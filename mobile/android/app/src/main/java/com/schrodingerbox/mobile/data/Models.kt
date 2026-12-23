@@ -475,10 +475,10 @@ internal object ModelParsers {
             sharedWorkspaceId = obj.optNullableString("shared_workspace_id"),
             harnesses = harnesses,
             modelsByHarness = modelsByHarness,
-            canCreateThread = caps?.optBoolean("create_thread", true) ?: true,
-            canSendMessage = caps?.optBoolean("send_message", true) ?: true,
-            canApprove = caps?.optBoolean("resolve_interaction", true) ?: true,
-            canReadFiles = caps?.optBoolean("read_files", true) ?: true,
+            canCreateThread = caps?.optBoolean("allow_create_thread", false) ?: false,
+            canSendMessage = caps?.optBoolean("allow_send", false) ?: false,
+            canApprove = caps?.optBoolean("allow_resolve_approval", false) ?: false,
+            canReadFiles = caps?.optBoolean("allow_read_files", false) ?: false,
         )
     }
 

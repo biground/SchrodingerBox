@@ -93,7 +93,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed with exit code $LASTEXITCODE"
 }
 
-$SoSource = Join-Path $RepoRoot "mobile\peer-client\target\aarch64-linux-android\$RustProfileDir\libsb_mobile_peer_client.so"
+$CargoTargetRoot = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $env:CARGO_TARGET_DIR
+} else {
+    Join-Path $RepoRoot "mobile\peer-client\target"
+}
+$SoSource = Join-Path $CargoTargetRoot "aarch64-linux-android\$RustProfileDir\libsb_mobile_peer_client.so"
 if (-not (Test-Path $SoSource)) {
     throw "Expected JNI shared library not found at $SoSource"
 }
@@ -101,6 +106,33 @@ if (-not (Test-Path $SoSource)) {
 Write-Host "[2/3] Copying libsb_mobile_peer_client.so into jniLibs/arm64-v8a..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $JniLibsDir | Out-Null
 Copy-Item -Force $SoSource (Join-Path $JniLibsDir "libsb_mobile_peer_client.so")
+
+# Forward HTTP(S)_PROXY to Gradle via GRADLE_OPTS when present
+$ProxyOpts = @()
+foreach ($entry in @(
+    @{ Env = $env:HTTP_PROXY; Scheme = "http" },
+    @{ Env = $env:HTTPS_PROXY; Scheme = "https" }
+)) {
+    if (-not [string]::IsNullOrWhiteSpace($entry.Env)) {
+        try {
+            $uri = [System.Uri]$entry.Env
+            if (-not [string]::IsNullOrWhiteSpace($uri.Host) -and $uri.Port -gt 0) {
+                $ProxyOpts += "-D$($entry.Scheme).proxyHost=$($uri.Host)"
+                $ProxyOpts += "-D$($entry.Scheme).proxyPort=$($uri.Port)"
+            }
+        } catch {
+            Write-Warning "Ignoring malformed $($entry.Scheme.ToUpper())_PROXY value: $($entry.Env)"
+        }
+    }
+}
+if ($ProxyOpts.Count -gt 0) {
+    $joinedProxy = $ProxyOpts -join " "
+    if ([string]::IsNullOrWhiteSpace($env:GRADLE_OPTS)) {
+        $env:GRADLE_OPTS = $joinedProxy
+    } elseif ($env:GRADLE_OPTS -notmatch "proxyHost=") {
+        $env:GRADLE_OPTS = "$($env:GRADLE_OPTS) $joinedProxy"
+    }
+}
 
 $GradleTask = if ($Release) { "assembleRelease" } else { "assembleDebug" }
 Write-Host "[3/3] Running Gradle $GradleTask..." -ForegroundColor Cyan

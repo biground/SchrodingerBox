@@ -98,17 +98,22 @@ class SbRelayForegroundService : Service() {
             currentMap.remove(removedId)
         }
 
-        // Connect all paired hosts
+        // Connect paired hosts that are not already connected
         for (host in pairedHosts) {
-            val status = runCatching { PeerClient.connectHost(host) }.getOrElse { err ->
-                HostConnectionStatus(
-                    hostId = host.hostId,
-                    displayName = host.displayName,
-                    connected = false,
-                    transport = null,
-                    reconnectAttempts = 1,
-                    lastError = err.message,
-                )
+            val existing = runCatching { PeerClient.hostConnectionStatus(host.hostId) }.getOrNull()
+            val status = if (existing?.connected == true) {
+                existing
+            } else {
+                runCatching { PeerClient.connectHost(host) }.getOrElse { err ->
+                    HostConnectionStatus(
+                        hostId = host.hostId,
+                        displayName = host.displayName,
+                        connected = false,
+                        transport = null,
+                        reconnectAttempts = 1,
+                        lastError = err.message,
+                    )
+                }
             }
             currentMap[host.hostId] = status
         }
@@ -166,7 +171,14 @@ class SbRelayForegroundService : Service() {
             hostId = event.hostId,
             displayName = prev?.displayName ?: hostName,
             connected = event.connected,
-            transport = if (event.connected) event.detail.removePrefix("connected via ").ifBlank { prev?.transport } else null,
+            transport = if (event.connected) {
+                event.detail
+                    .removePrefix("reconnected via ")
+                    .removePrefix("connected via ")
+                    .ifBlank { prev?.transport }
+            } else {
+                null
+            },
             reconnectAttempts = if (event.connected) 0 else (prev?.reconnectAttempts ?: 0) + 1,
             lastError = if (event.connected) null else event.detail.ifBlank { prev?.lastError },
         )
