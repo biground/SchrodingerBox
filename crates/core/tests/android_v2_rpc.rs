@@ -3224,8 +3224,8 @@ fn wo_142a_p1_01a_sanitized_index_digest_and_p1_b_pre_upgrade_invite_redeem() {
     let pre_upgrade_digest = sha256_hex(legacy_canonical.as_bytes());
     let legacy_snapshot_json = json!({
         "allowed_workspace_ids": ["sws-compat"],
-        "allowed_harnesses": ["codex"],
-        "allowed_models": { "codex": ["M1"] },
+        "allowed_harnesses": ["Codex"],
+        "allowed_models": { "Codex": ["M1"] },
         "capabilities": legacy_caps_json,
     })
     .to_string();

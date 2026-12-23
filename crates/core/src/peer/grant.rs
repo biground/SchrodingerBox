@@ -1040,8 +1040,8 @@ mod tests {
 
         let legacy_draft_json = json!({
             "allowed_workspace_ids": ["sws-alpha"],
-            "allowed_harnesses": ["codex"],
-            "allowed_models": { "codex": ["gpt-5.4"] },
+            "allowed_harnesses": ["Codex"],
+            "allowed_models": { "Codex": ["gpt-5.4"] },
             "capabilities": legacy_caps_val,
         })
         .to_string();
