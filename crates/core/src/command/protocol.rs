@@ -606,10 +606,12 @@ pub enum UiCommand {
         relay_url: Option<String>,
         ttl_ms: Option<i64>,
     },
-    /// Generates a permissioned one-time `wbpair2:` pairing code persisted in `peer_invites` (`WO-119A-1`).
+    /// Generates a permissioned one-time `sbpair2:` pairing code persisted in `peer_invites` (`WO-119A-1`/`WO-136`).
     GeneratePermissionedPairingCode {
         draft: PeerGrantDraft,
         ttl_ms: Option<i64>,
+        endpoints_override: Option<Vec<String>>,
+        relay_url_override: Option<Option<String>>,
     },
     /// Cancels an active one-time permissioned pairing invite (`WO-119A-1`).
     CancelPeerInvite {

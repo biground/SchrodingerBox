@@ -240,6 +240,161 @@ fn default_models_for_harness(harness: HarnessKind) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn expected_full_models_for_harness(
+    harness: HarnessKind,
+    snap: Option<&SettingsSnapshot>,
+) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = snap
+        .map(|s| {
+            s.models_for_harness(harness)
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if set.is_empty() {
+        set.extend(default_models_for_harness(harness));
+    }
+    set
+}
+
+fn covers_all_expected_models(
+    selected_models: &BTreeMap<HarnessKind, BTreeSet<String>>,
+    snap: Option<&SettingsSnapshot>,
+) -> bool {
+    GRANT_HARNESS_ORDER.iter().all(|&harness| {
+        let expected = expected_full_models_for_harness(harness, snap);
+        selected_models
+            .get(&harness)
+            .is_some_and(|selected| expected.iter().all(|id| selected.contains(id)))
+    })
+}
+
+/// Strictly validates a custom public `host:port` (or IPv6 `[addr]:port`) address (`WO-136`).
+///
+/// Rejects whitespace, scheme prefixes (`://`), port `0`, and malformed hostnames/IPs.
+pub fn validate_custom_public_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入公网地址，例如 my.host.com:47821".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("公网地址不能包含空白字符，请输入 主机:端口 格式".to_string());
+    }
+    if trimmed.contains("://") {
+        return Err("公网地址不需要协议前缀（如 https:// 或 wss://），请直接输入 主机:端口".to_string());
+    }
+
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6_str, port_str)) = rest.split_once("]:") else {
+            return Err("IPv6 地址必须使用 [地址]:端口 格式，例如 [2001:db8::1]:47821".to_string());
+        };
+        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("方括号内不是有效的 IPv6 地址".to_string());
+        }
+        (ipv6_str, port_str)
+    } else {
+        let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+            return Err("请输入 主机:端口 格式，例如 my.host.com:47821".to_string());
+        };
+        if host.is_empty() || host.contains(':') {
+            return Err("主机名格式无效（IPv6 请使用 [地址]:端口 格式）".to_string());
+        }
+        let valid_host = host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.starts_with('-')
+            && !host.ends_with('-')
+            && !host.contains("..");
+        if !valid_host {
+            return Err("主机名包含非法字符，请输入有效域名或 IPv4 地址".to_string());
+        }
+        (host, port_str)
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "端口必须是 1–65535 之间的整数".to_string())?;
+    if port == 0 {
+        return Err("端口不能为 0，请输入 1–65535 之间的有效端口".to_string());
+    }
+    let _ = host;
+    Ok(trimmed.to_string())
+}
+
+/// Resolves `(endpoints_override, relay_url_override)` for pairing code generation based on
+/// the active [`PeerShareChannel`] (`WO-136`).
+pub fn resolve_channel_pairing_transport(
+    channel: PeerShareChannel,
+    snap: &SettingsSnapshot,
+    tailnet_ips: &[String],
+    custom_public_addr: Option<&str>,
+) -> Result<(Option<Vec<String>>, Option<Option<String>>), String> {
+    let listen_port = snap
+        .peer_server_listen_addr
+        .as_deref()
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.port())
+        .unwrap_or(41234);
+
+    match channel {
+        PeerShareChannel::SelfHostedRelay => Ok((None, Some(snap.peer_relay_url.clone()))),
+        PeerShareChannel::Lan => {
+            let eps = snap
+                .peer_server_listen_addr
+                .clone()
+                .map(|a| vec![a])
+                .unwrap_or_default();
+            Ok((Some(eps), Some(None)))
+        }
+        PeerShareChannel::Tailscale => {
+            let eps: Vec<String> = tailnet_ips
+                .iter()
+                .filter_map(|raw| raw.parse::<std::net::IpAddr>().ok())
+                .map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => format!("{v4}:{listen_port}"),
+                    std::net::IpAddr::V6(v6) => format!("[{v6}]:{listen_port}"),
+                })
+                .collect();
+            Ok((Some(eps), Some(None)))
+        }
+        PeerShareChannel::CustomAddress => {
+            let Some(raw) = custom_public_addr else {
+                return Err("请先填写并保存有效的自定义公网地址（主机:端口）".to_string());
+            };
+            let validated = validate_custom_public_addr(raw)?;
+            Ok((Some(vec![validated]), Some(None)))
+        }
+    }
+}
+
+fn is_issued_invite_full_open(
+    invite: &crate::settings::state::GeneratedPermissionedInvite,
+    snap: &SettingsSnapshot,
+) -> bool {
+    let full_draft = PeerGrantDraftState::default().to_core_draft_for_snapshot(snap);
+    if !full_draft.allowed_workspace_ids.is_empty() && invite.grant_digest == full_draft.digest_hex()
+    {
+        return true;
+    }
+    if let Ok(payload) = decode_pairing_v2_code(&invite.code) {
+        let enabled_ws_count = snap.shared_workspaces.iter().filter(|w| w.enabled).count();
+        let expected_models_count: usize = GRANT_HARNESS_ORDER
+            .iter()
+            .map(|&h| expected_full_models_for_harness(h, Some(snap)).len())
+            .sum();
+        let full_tags = PeerCapabilities::all().summary_tags();
+        return payload.summary.workspace_count >= enabled_ws_count
+            && enabled_ws_count > 0
+            && payload.summary.harness_count >= GRANT_HARNESS_ORDER.len()
+            && payload.summary.model_count >= expected_models_count
+            && payload.summary.capability_tags == full_tags;
+    }
+    false
+}
+
 /// Interactive draft state shared between the permissioned pairing generator and the inline
 /// paired-peer grant editor (`WO-119A-2` / `WO-136`).
 ///
@@ -288,7 +443,8 @@ impl PeerGrantDraftState {
         let covers_all_harnesses = GRANT_HARNESS_ORDER
             .iter()
             .all(|h| grant.allowed_harnesses.contains(h));
-        let restricted = !(is_full_caps && covers_all_harnesses);
+        let covers_all_models = covers_all_expected_models(&selected_models, None);
+        let restricted = !(is_full_caps && covers_all_harnesses && covers_all_models);
         let custom_caps_expanded = PeerGrantPreset::detect(&grant.capabilities).is_none();
         Self {
             restricted,
@@ -313,9 +469,15 @@ impl PeerGrantDraftState {
             && enabled_ws
                 .iter()
                 .all(|id| state.selected_workspace_ids.contains(*id));
-        if !covers_all_ws && !enabled_ws.is_empty() {
-            state.restricted = true;
-        }
+        let is_full_caps = grant.capabilities == PeerCapabilities::all();
+        let covers_all_harnesses = GRANT_HARNESS_ORDER
+            .iter()
+            .all(|h| grant.allowed_harnesses.contains(h));
+        let covers_all_models = covers_all_expected_models(&state.selected_models, Some(snap));
+        state.restricted = !(is_full_caps
+            && covers_all_harnesses
+            && (enabled_ws.is_empty() || covers_all_ws)
+            && covers_all_models);
         state
     }
 
@@ -1352,7 +1514,6 @@ fn render_selected_channel_detail(
             let has_url = !relay_url.trim().is_empty();
             let cfg_open = window_view.is_relay_config_expanded();
             let relay_input = window_view.relay_url_input();
-            let relay_token_input = window_view.relay_token_input();
             let relay_dirty = window_view.relay_url_guard().is_dirty();
             let relay_saving = window_view.relay_url_guard().has_pending_submit();
             let prompt_copied = copied_key == Some("settings-peer-relay-ai-prompt");
@@ -1616,33 +1777,9 @@ fn render_selected_channel_detail(
                         )
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .w(px(84.))
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_muted)
-                                        .flex_shrink_0()
-                                        .child("访问 Token"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .child(
-                                            Input::new(relay_token_input)
-                                                .text_size(px(theme.typo.ui_size)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
                                 .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
-                                .child("没有自己的中转服务器？点击上方「复制 AI 部署中转 Prompt」，发给 VPS 上的 AI 助手即可自动安装并配置 sb-relay（出站 443 WSS，端到端 mTLS 加密）。"),
+                                .child("sb-relay 原生采用 Ed25519 双向鉴权，无需额外 Token；没有自己的中转服务器可点击上方「复制 AI 部署中转 Prompt」，发给 VPS 上的 AI 助手即可一键部署。"),
                         ),
                 );
             }
@@ -1876,18 +2013,18 @@ fn render_pairing_qr_core(
         },
     };
 
-    let scope_sig = theme.signal(if draft.restricted {
-        SignalPriority::Pending
-    } else {
-        SignalPriority::Success
-    });
-
     match active_invite {
         Some(invite) => {
             let (countdown, expired) = format_pairing_countdown(invite.expires_at_ms, now_ms);
             let full_code = invite.code.clone();
             let preview = truncate_code_preview(&full_code);
             let cancel_id = invite.invite_id.clone();
+            let invite_full_open = is_issued_invite_full_open(invite, snap);
+            let scope_sig = theme.signal(if invite_full_open {
+                SignalPriority::Success
+            } else {
+                SignalPriority::Pending
+            });
 
             let qr_box = div()
                 .w(px(236.))
@@ -2041,10 +2178,10 @@ fn render_pairing_qr_core(
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(scope_sig.ink)
-                                        .child(if draft.restricted {
-                                            "受限授权"
-                                        } else {
+                                        .child(if invite_full_open {
                                             "完全开放"
+                                        } else {
+                                            "受限授权"
                                         }),
                                 ),
                         )
@@ -2284,6 +2421,21 @@ fn render_pairing_qr_core(
                             .text_color(theme.text_muted)
                             .child(format!("{channel_hint} · {}", draft.summary_line())),
                     )
+                    .when(scope_dirty, |col| {
+                        let warn_sig = theme.signal(SignalPriority::Pending);
+                        col.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(theme.r_control)
+                                .bg(warn_sig.bg)
+                                .border_1()
+                                .border_color(warn_sig.border)
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(warn_sig.ink)
+                                .child("范围或连接方式已变更，旧配对码已自动作废，请重新生成。"),
+                        )
+                    })
                     .when_some(missing_hint, |col, hint| {
                         let pend_sig = theme.signal(SignalPriority::Pending);
                         col.child(
@@ -5338,6 +5490,209 @@ mod tests {
                 "SELF_HOSTED_RELAY_AI_PROMPT must contain `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn wo_136_subset_models_grant_stays_restricted_and_never_enlarges_on_save() {
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        snap.shared_workspaces = vec![SharedWorkspaceRecord {
+            shared_workspace_id: "sws-only".into(),
+            project_id: "ws-1".into(),
+            enabled: true,
+            updated_at_ms: 100,
+        }];
+        snap.models_by_harness.insert(
+            HarnessKind::Codex,
+            vec![
+                ModelOption {
+                    id: "gpt-5.4".into(),
+                    label: "GPT-5.4".into(),
+                    harness: HarnessKind::Codex,
+                    context_window_tokens: None,
+                    supports_image: None,
+                    supported_thinking_levels: Vec::new(),
+                },
+                ModelOption {
+                    id: "o4-mini".into(),
+                    label: "o4-mini".into(),
+                    harness: HarnessKind::Codex,
+                    context_window_tokens: None,
+                    supports_image: None,
+                    supported_thinking_levels: Vec::new(),
+                },
+            ],
+        );
+        snap.models_by_harness.insert(
+            HarnessKind::Agy,
+            vec![ModelOption {
+                id: "gemini-2.5-pro".into(),
+                label: "Gemini 2.5 Pro".into(),
+                harness: HarnessKind::Agy,
+                context_window_tokens: None,
+                supports_image: None,
+                supported_thinking_levels: Vec::new(),
+            }],
+        );
+        snap.models_by_harness.insert(
+            HarnessKind::Pi,
+            vec![ModelOption {
+                id: "claude-sonnet-4".into(),
+                label: "Claude Sonnet 4".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: None,
+                supports_image: None,
+                supported_thinking_levels: Vec::new(),
+            }],
+        );
+
+        // Full capabilities + all 3 harnesses + all shared workspaces, but ONLY 1 of 2 Codex models.
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+        allowed_models.insert(HarnessKind::Agy, vec!["gemini-2.5-pro".into()]);
+        allowed_models.insert(HarnessKind::Pi, vec!["claude-sonnet-4".into()]);
+
+        let subset_grant = PeerPermissionGrant {
+            peer_id: "wb-peer-sub".into(),
+            grant_id: "pgr-sub".into(),
+            bound_fp: "a".repeat(64),
+            version: 1,
+            source_invite_id: None,
+            allowed_workspace_ids: vec!["sws-only".into()],
+            allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
+            allowed_models: allowed_models.clone(),
+            capabilities: PeerCapabilities::all(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 100,
+        };
+
+        let edited = PeerGrantDraftState::from_grant_for_snapshot(&subset_grant, &snap);
+        assert!(
+            edited.restricted,
+            "grant with only a subset of catalog models must be marked restricted"
+        );
+        let saved = edited
+            .validate_for_snapshot(&snap)
+            .expect("saving subset grant must succeed");
+        assert_eq!(
+            saved.allowed_models.get(&HarnessKind::Codex),
+            Some(&vec!["gpt-5.4".to_string()]),
+            "saving must never enlarge the model whitelist to include o4-mini"
+        );
+
+        // When all catalog models ARE covered, `restricted` is false.
+        let mut full_grant = subset_grant.clone();
+        full_grant
+            .allowed_models
+            .insert(HarnessKind::Codex, vec!["gpt-5.4".into(), "o4-mini".into()]);
+        let full_state = PeerGrantDraftState::from_grant_for_snapshot(&full_grant, &snap);
+        assert!(
+            !full_state.restricted,
+            "grant covering all capabilities, harnesses, workspaces, and catalog models is unrestricted"
+        );
+    }
+
+    #[test]
+    fn wo_136_custom_public_addr_validation_and_channel_transport_resolution() {
+        // Valid host:port, IPv4:port, and IPv6 [addr]:port.
+        assert_eq!(
+            validate_custom_public_addr("my.host.com:47821").as_deref(),
+            Ok("my.host.com:47821")
+        );
+        assert_eq!(
+            validate_custom_public_addr("203.0.113.10:443").as_deref(),
+            Ok("203.0.113.10:443")
+        );
+        assert_eq!(
+            validate_custom_public_addr("[2001:db8::1]:47821").as_deref(),
+            Ok("[2001:db8::1]:47821")
+        );
+
+        // Reject whitespace, protocol schemes, port 0, missing port, and malformed hosts.
+        for bad in [
+            "",
+            "   ",
+            "my host.com:47821",
+            "https://my.host.com:443",
+            "wss://relay.example.com:443",
+            "my.host.com:0",
+            "[2001:db8::1]:0",
+            "my.host.com",
+            "2001:db8::1:47821",
+            "[not-ipv6]:47821",
+            "-bad.host:47821",
+            "bad..host:47821",
+        ] {
+            assert!(
+                validate_custom_public_addr(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // Channel transport resolution reflects each channel distinctly.
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        snap.peer_relay_url = Some("wss://relay.example.com".into());
+        snap.peer_server_listen_addr = Some("100.64.0.8:41234".into());
+        let tailnet = vec!["100.64.0.8".to_string()];
+
+        assert_eq!(
+            resolve_channel_pairing_transport(
+                PeerShareChannel::SelfHostedRelay,
+                &snap,
+                &tailnet,
+                Some("my.host.com:47821")
+            )
+            .unwrap(),
+            (None, Some(Some("wss://relay.example.com".to_string())))
+        );
+        assert_eq!(
+            resolve_channel_pairing_transport(
+                PeerShareChannel::CustomAddress,
+                &snap,
+                &tailnet,
+                Some("my.host.com:47821")
+            )
+            .unwrap(),
+            (Some(vec!["my.host.com:47821".to_string()]), Some(None))
+        );
+        assert!(
+            resolve_channel_pairing_transport(
+                PeerShareChannel::CustomAddress,
+                &snap,
+                &tailnet,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_channel_pairing_transport(PeerShareChannel::Tailscale, &snap, &tailnet, None)
+                .unwrap(),
+            (Some(vec!["100.64.0.8:41234".to_string()]), Some(None))
+        );
+        assert_eq!(
+            resolve_channel_pairing_transport(PeerShareChannel::Lan, &snap, &tailnet, None)
+                .unwrap(),
+            (Some(vec!["100.64.0.8:41234".to_string()]), Some(None))
+        );
+
+        // UiPreferences persistence round-trip with backwards-compatible default `remote_access_enabled = true`.
+        let legacy = crate::theme::UiPreferences::from_conf_str("prose_size=standard\n");
+        assert!(legacy.remote_access_enabled);
+        assert_eq!(legacy.peer_share_channel, "relay");
+        assert_eq!(legacy.custom_public_addr, None);
+
+        let mut prefs = crate::theme::UiPreferences::default();
+        prefs.remote_access_enabled = false;
+        prefs.peer_share_channel = "custom".to_string();
+        prefs.custom_public_addr = Some("my.host.com:47821".to_string());
+        let conf = prefs.to_conf_string();
+        let reloaded = crate::theme::UiPreferences::from_conf_str(&conf);
+        assert!(!reloaded.remote_access_enabled);
+        assert_eq!(reloaded.peer_share_channel, "custom");
+        assert_eq!(
+            reloaded.custom_public_addr.as_deref(),
+            Some("my.host.com:47821")
+        );
     }
 
     #[test]

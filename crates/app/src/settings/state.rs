@@ -382,6 +382,24 @@ impl PeerShareChannel {
         Self::CustomAddress,
     ];
 
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::SelfHostedRelay => "relay",
+            Self::Lan => "lan",
+            Self::Tailscale => "tailscale",
+            Self::CustomAddress => "custom",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lan" => Self::Lan,
+            "tailscale" => Self::Tailscale,
+            "custom" => Self::CustomAddress,
+            _ => Self::SelfHostedRelay,
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::SelfHostedRelay => "自建加密中转",

@@ -761,6 +761,12 @@ pub struct UiPreferences {
     pub session_tabs: Vec<String>,
     /// Active top-level tab key restored across restarts (`WO-026`).
     pub session_tab_active: Option<String>,
+    /// Whether remote access sharing is enabled on this host (`WO-136`, defaults to `true`).
+    pub remote_access_enabled: bool,
+    /// Preferred share connectivity channel key (`relay` | `lan` | `tailscale` | `custom`, `WO-136`).
+    pub peer_share_channel: String,
+    /// Optional validated custom public `host:port` endpoint (`WO-136`).
+    pub custom_public_addr: Option<String>,
 }
 
 impl Default for UiPreferences {
@@ -797,6 +803,9 @@ impl Default for UiPreferences {
             session_nav_mode: SessionNavMode::Sidebar,
             session_tabs: Vec::new(),
             session_tab_active: None,
+            remote_access_enabled: true,
+            peer_share_channel: "relay".to_string(),
+            custom_public_addr: None,
         }
     }
 }
@@ -1498,6 +1507,24 @@ impl UiPreferences {
             out.push_str(self.default_approval_mode.key());
             out.push('\n');
         }
+        out.push_str(&format!(
+            "remote_access_enabled={}\n",
+            self.remote_access_enabled
+        ));
+        let clean_ch = sanitize_single_line(&self.peer_share_channel);
+        if !clean_ch.is_empty() {
+            out.push_str("peer_share_channel=");
+            out.push_str(&clean_ch);
+            out.push('\n');
+        }
+        if let Some(addr) = self.custom_public_addr.as_deref() {
+            let clean_addr = sanitize_single_line(addr);
+            if !clean_addr.is_empty() {
+                out.push_str("custom_public_addr=");
+                out.push_str(&clean_addr);
+                out.push('\n');
+            }
+        }
         out
     }
 
@@ -1687,6 +1714,21 @@ impl UiPreferences {
                     if !clean.is_empty() {
                         parsed_session_tab_active = Some(clean);
                     }
+                }
+                "remote_access_enabled" => {
+                    if let Some(v) = parse_conf_bool(val) {
+                        prefs.remote_access_enabled = v;
+                    }
+                }
+                "peer_share_channel" => {
+                    let clean = sanitize_single_line(val);
+                    if matches!(clean.as_str(), "relay" | "lan" | "tailscale" | "custom") {
+                        prefs.peer_share_channel = clean;
+                    }
+                }
+                "custom_public_addr" => {
+                    let clean = sanitize_single_line(val);
+                    prefs.custom_public_addr = (!clean.is_empty()).then_some(clean);
                 }
                 _ => {}
             }
@@ -2785,6 +2827,19 @@ pub fn set_code_font_size_px(px_val: f32, cx: &mut App) {
 
 pub fn set_default_approval_mode_preference(mode: DefaultApprovalMode, cx: &mut App) -> bool {
     update_ui_preferences_if_changed(cx, |prefs| prefs.set_default_approval_mode(mode))
+}
+
+pub fn set_remote_access_enabled_preference(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.remote_access_enabled = enabled);
+}
+
+pub fn set_peer_share_channel_preference(channel: &str, cx: &mut App) {
+    let key = channel.trim().to_string();
+    update_ui_preferences(cx, |prefs, _| prefs.peer_share_channel = key);
+}
+
+pub fn set_custom_public_addr_preference(addr: Option<String>, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.custom_public_addr = addr);
 }
 
 pub fn set_ui_density(density: UiDensity, cx: &mut App) {
