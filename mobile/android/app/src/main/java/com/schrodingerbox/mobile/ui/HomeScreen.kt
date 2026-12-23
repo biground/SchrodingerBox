@@ -53,12 +53,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -73,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.HomeBoardMode
 import com.schrodingerbox.mobile.HomeBoardScope
+import com.schrodingerbox.mobile.HomeScrollAnchor
 import com.schrodingerbox.mobile.HomeUiState
 import com.schrodingerbox.mobile.SbViewModel
 import com.schrodingerbox.mobile.data.HostConnectionStatus
@@ -166,7 +169,9 @@ fun HomeScreen(viewModel: SbViewModel) {
                         currentStatus = currentStatus,
                         homeState = homeState,
                         initialScrollAnchor = remember { viewModel.getHomeScrollAnchor() },
-                        onSaveScrollAnchor = { idx, off -> viewModel.saveHomeScrollAnchor(idx, off) },
+                        onSaveScrollAnchor = { tid, idx, off -> viewModel.saveHomeScrollAnchor(tid, idx, off) },
+                        onClearHomeAnchorTarget = { viewModel.clearHomeAnchorTarget() },
+                        onFlushScrollAnchor = { viewModel.flushPersistedScrollAnchors() },
                         pinnedIds = pinnedIds,
                         isPinned = { hId, tId -> viewModel.isThreadPinned(hId, tId) },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
@@ -271,8 +276,10 @@ private fun SessionsBoardPage(
     currentHost: PairedHostRecord?,
     currentStatus: HostConnectionStatus?,
     homeState: HomeUiState,
-    initialScrollAnchor: com.schrodingerbox.mobile.data.ThreadScrollAnchor,
-    onSaveScrollAnchor: (Int, Int) -> Unit,
+    initialScrollAnchor: HomeScrollAnchor,
+    onSaveScrollAnchor: (String?, Int, Int) -> Unit,
+    onClearHomeAnchorTarget: () -> Unit,
+    onFlushScrollAnchor: () -> Unit,
     pinnedIds: Set<String>,
     isPinned: (hostId: String, threadId: String) -> Boolean,
     onOpenDrawer: () -> Unit,
@@ -308,14 +315,11 @@ private fun SessionsBoardPage(
         initialFirstVisibleItemIndex = initialScrollAnchor.firstVisibleIndex,
         initialFirstVisibleItemScrollOffset = initialScrollAnchor.firstVisibleOffset,
     )
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .collect { (idx, off) ->
-                revealedKey = null
-                onSaveScrollAnchor(idx, off)
-            }
-    }
     LaunchedEffect(boardScope, homeState.boardMode) { revealedKey = null }
+
+    DisposableEffect(Unit) {
+        onDispose { onFlushScrollAnchor() }
+    }
 
     val wsById = remember(homeState.workspaces) {
         homeState.workspaces.associateBy { it.sharedWorkspaceId }
@@ -359,6 +363,67 @@ private fun SessionsBoardPage(
     val scopeIsLoadingMore = when (boardScope) {
         HomeBoardScope.ATTENTION -> homeState.attentionIsLoadingMore
         else -> homeState.isLoadingMore
+    }
+
+    val headerItemCount =
+        (if (pinnedRows.isNotEmpty() && boardScope == HomeBoardScope.ALL) 1 else 0) +
+        1 + // "filters"
+        (if (boardScope == HomeBoardScope.ATTENTION && homeState.selectedWorkspaceId != null) 1 else 0) +
+        (if (homeState.isLegacyHost) 1 else 0) +
+        (if (scopeError != null) 1 else 0)
+
+    val latestHomeState by rememberUpdatedState(homeState)
+    val latestVisibleRows by rememberUpdatedState(visibleRows)
+    val latestHeaderCount by rememberUpdatedState(headerItemCount)
+    val latestIsScopeLoading by rememberUpdatedState(isScopeLoading)
+
+    // P2-R5-01: Pause scroll writeback while cold-start deep-page anchor restore is in flight,
+    // and save stable `threadId` + index + offset once data is loaded!
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, off) ->
+                revealedKey = null
+                val cur = latestHomeState
+                val restoring = cur.isRestoringAnchor ||
+                    cur.pendingAnchorThreadId != null ||
+                    cur.pendingAnchorIndex != null
+                if (restoring || latestIsScopeLoading || latestVisibleRows.isEmpty()) return@collect
+                val rowIdx = idx - latestHeaderCount
+                val anchorThreadId = latestVisibleRows.getOrNull(rowIdx)?.summary?.threadId
+                onSaveScrollAnchor(anchorThreadId, idx, off)
+            }
+    }
+
+    // P2-R5-01: After cold-start multi-page hydration reaches the saved target, scroll ONCE by
+    // stable `ThreadKey` (fallback clamped index) and clear the pending target!
+    LaunchedEffect(
+        homeState.isRestoringAnchor,
+        homeState.pendingAnchorThreadId,
+        homeState.pendingAnchorIndex,
+        homeState.pendingAnchorOffset,
+        isScopeLoading,
+        visibleRows.size,
+        headerItemCount,
+    ) {
+        val targetThreadId = homeState.pendingAnchorThreadId
+        val targetIndex = homeState.pendingAnchorIndex
+        if (homeState.isRestoringAnchor || isScopeLoading || (targetThreadId == null && targetIndex == null)) {
+            return@LaunchedEffect
+        }
+        if (visibleRows.isEmpty()) {
+            onClearHomeAnchorTarget()
+            return@LaunchedEffect
+        }
+        val byThreadIdx = targetThreadId?.let { tid ->
+            visibleRows.indexOfFirst { it.summary.threadId == tid }.takeIf { it >= 0 }
+        }
+        val resolvedItemIdx = if (byThreadIdx != null) {
+            headerItemCount + byThreadIdx
+        } else {
+            (targetIndex ?: 0).coerceIn(0, (headerItemCount + visibleRows.lastIndex).coerceAtLeast(0))
+        }
+        listState.scrollToItem(resolvedItemIdx, homeState.pendingAnchorOffset.coerceAtLeast(0))
+        onClearHomeAnchorTarget()
     }
 
     val hasActiveFilters = homeState.selectedWorkspaceId != null ||

@@ -49,6 +49,13 @@ object SbNotificationHelper {
     // click-through cancellation NEVER wipes a newer interaction that replaced the slot (`P1-R4-06`).
     private val activeSlotInteractionIds = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    // P1-R5-04: Per-tag striped locks serialize slot identity checks, map updates, notify, and cancel
+    // across ForegroundService (Dispatchers.IO) and ViewModel (Main) with zero memory growth.
+    private val slotLocks = Array(64) { Any() }
+
+    private fun slotLockFor(tag: String): Any =
+        slotLocks[(tag.hashCode() and 0x7fffffff) % slotLocks.size]
+
     fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
         Uri.Builder()
             .scheme("sb")
@@ -254,32 +261,35 @@ object SbNotificationHelper {
 
         val tag = "sb:${payload.hostId}:${payload.threadId}"
         val manager = NotificationManagerCompat.from(context)
-        // P2-R3-03 + P1-R1-18: Cancel ONLY the generic NeedsAttention fallback notification when
-        // a concrete QuestionRequired or concrete ApprovalRequired notification arrives for the
-        // exact same `(hostId, threadId)`, preserving any concurrent concrete approval alert!
-        if (payload.kind == NotificationKind.QUESTION_REQUIRED ||
-            (payload.kind == NotificationKind.APPROVAL_REQUIRED && !isGenericFallback)
-        ) {
-            runCatching {
-                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
-            }
-        }
         val slotKey = "$tag#$notifId"
         val concreteId = payload.interactionId?.trim()?.takeIf { it.isNotEmpty() }
-        if (concreteId != null) {
-            activeSlotInteractionIds[slotKey] = concreteId
-        } else {
-            activeSlotInteractionIds.remove(slotKey)
-        }
-        runCatching {
-            manager.notify(tag, notifId, notification)
+        // P1-R5-04: Serialize fallback cancel, activeSlotInteractionIds update, and notify per thread tag!
+        synchronized(slotLockFor(tag)) {
+            // P2-R3-03 + P1-R1-18: Cancel ONLY the generic NeedsAttention fallback notification when
+            // a concrete QuestionRequired or concrete ApprovalRequired notification arrives for the
+            // exact same `(hostId, threadId)`, preserving any concurrent concrete approval alert!
+            if (payload.kind == NotificationKind.QUESTION_REQUIRED ||
+                (payload.kind == NotificationKind.APPROVAL_REQUIRED && !isGenericFallback)
+            ) {
+                runCatching {
+                    manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+                }
+            }
+            if (concreteId != null) {
+                activeSlotInteractionIds[slotKey] = concreteId
+            } else {
+                activeSlotInteractionIds.remove(slotKey)
+            }
+            runCatching {
+                manager.notify(tag, notifId, notification)
+            }
         }
     }
 
     /**
      * Cancels a concrete notification slot ONLY if the notification currently posted in that slot
-     * still matches [interactionId] (`P1-R4-06`), ensuring a newer interaction replacing the slot
-     * during connect/pre-auth is NEVER mistakenly cancelled!
+     * still matches [interactionId] (`P1-R4-06` / `P1-R5-04`), serialized per thread tag so a
+     * concurrent ForegroundService post for a newer interaction can NEVER be cancelled!
      */
     fun cancelNotificationIfMatchingInteraction(
         context: Context,
@@ -291,18 +301,21 @@ object SbNotificationHelper {
         if (cleanId.isEmpty()) return
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
-        for (slot in listOf(NOTIF_ID_APPROVAL_CONCRETE, NOTIF_ID_QUESTION_REQUIRED)) {
-            val slotKey = "$tag#$slot"
-            if (activeSlotInteractionIds.remove(slotKey, cleanId)) {
-                runCatching { manager.cancel(tag, slot) }
+        synchronized(slotLockFor(tag)) {
+            for (slot in listOf(NOTIF_ID_APPROVAL_CONCRETE, NOTIF_ID_QUESTION_REQUIRED)) {
+                val slotKey = "$tag#$slot"
+                if (activeSlotInteractionIds[slotKey] == cleanId) {
+                    activeSlotInteractionIds.remove(slotKey)
+                    runCatching { manager.cancel(tag, slot) }
+                }
             }
         }
     }
 
     /**
      * Reconciles thread action notifications against the authoritative post-replay pending set
-     * (`P1-R3-08` / `P1-R4-06`): cancels generic fallback, cancels approval slot ONLY when zero
-     * approvals remain, and cancels question slot ONLY when zero questions remain.
+     * (`P1-R3-08` / `P1-R4-06` / `P1-R5-04`): cancels generic fallback, cancels approval slot ONLY
+     * when zero approvals remain, and cancels question slot ONLY when zero questions remain.
      */
     fun syncThreadActionNotifications(
         context: Context,
@@ -313,15 +326,17 @@ object SbNotificationHelper {
     ) {
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
-        runCatching {
-            manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
-            if (!hasPendingApproval) {
-                activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
-                manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
-            }
-            if (!hasPendingQuestion) {
-                activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
-                manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+        synchronized(slotLockFor(tag)) {
+            runCatching {
+                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+                if (!hasPendingApproval) {
+                    activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
+                    manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+                }
+                if (!hasPendingQuestion) {
+                    activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
+                    manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+                }
             }
         }
     }
@@ -329,12 +344,14 @@ object SbNotificationHelper {
     fun cancelThreadActionNotifications(context: Context, hostId: String, threadId: String) {
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
-        activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
-        activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
-        runCatching {
-            manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
-            manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
-            manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+        synchronized(slotLockFor(tag)) {
+            activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
+            activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
+            runCatching {
+                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+                manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+                manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+            }
         }
     }
 
