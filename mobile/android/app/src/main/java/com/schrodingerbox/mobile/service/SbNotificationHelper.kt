@@ -203,8 +203,26 @@ object SbNotificationHelper {
 
         val tag = "sb:${payload.hostId}:${payload.threadId}"
         val id = payload.kind.ordinal + 2000
+        val manager = NotificationManagerCompat.from(context)
+        // P2-R3-03: When a concrete QuestionRequired notification arrives for a thread, cancel any
+        // prior generic ApprovalRequired fallback notification for that same thread so the shade
+        // never shows two competing action alerts simultaneously.
+        if (payload.kind == NotificationKind.QUESTION_REQUIRED) {
+            runCatching {
+                manager.cancel(tag, NotificationKind.APPROVAL_REQUIRED.ordinal + 2000)
+            }
+        }
         runCatching {
-            NotificationManagerCompat.from(context).notify(tag, id, notification)
+            manager.notify(tag, id, notification)
+        }
+    }
+
+    fun cancelThreadActionNotifications(context: Context, hostId: String, threadId: String) {
+        val tag = "sb:$hostId:$threadId"
+        val manager = NotificationManagerCompat.from(context)
+        runCatching {
+            manager.cancel(tag, NotificationKind.APPROVAL_REQUIRED.ordinal + 2000)
+            manager.cancel(tag, NotificationKind.QUESTION_REQUIRED.ordinal + 2000)
         }
     }
 

@@ -2,28 +2,45 @@ package com.schrodingerbox.mobile
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.schrodingerbox.mobile.ui.SbToast
-import com.schrodingerbox.mobile.ui.SbToastKind
+import com.schrodingerbox.mobile.data.CachedRemoteFile
 import com.schrodingerbox.mobile.data.HostConnectionStatus
 import com.schrodingerbox.mobile.data.InvitePreview
 import com.schrodingerbox.mobile.data.MobileBridgeEvent
 import com.schrodingerbox.mobile.data.ModelParsers
 import com.schrodingerbox.mobile.data.PairedHostRecord
+import com.schrodingerbox.mobile.data.PeerBridgeException
 import com.schrodingerbox.mobile.data.PeerClient
 import com.schrodingerbox.mobile.data.PendingInteractionRef
 import com.schrodingerbox.mobile.data.RemoteCapabilities
 import com.schrodingerbox.mobile.data.RemoteChangeSummary
 import com.schrodingerbox.mobile.data.RemoteDirEntry
+import com.schrodingerbox.mobile.data.RemoteFileErrorKind
+import com.schrodingerbox.mobile.data.RemoteFileException
+import com.schrodingerbox.mobile.data.RemoteFileFormat
+import com.schrodingerbox.mobile.data.RemoteFileTransfer
 import com.schrodingerbox.mobile.data.RemoteReadFileResult
 import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
+import com.schrodingerbox.mobile.data.RemoteThreadIndexRow
 import com.schrodingerbox.mobile.data.RemoteThreadSummary
+import com.schrodingerbox.mobile.data.SavedDownloadResult
+import com.schrodingerbox.mobile.data.SbThemePreference
 import com.schrodingerbox.mobile.data.SequencedTranscriptItem
+import com.schrodingerbox.mobile.data.ThreadIndexView
+import com.schrodingerbox.mobile.data.ThreadOriginGroup
+import com.schrodingerbox.mobile.data.ThreadRef
 import com.schrodingerbox.mobile.data.ThreadRunState
+import com.schrodingerbox.mobile.data.ThreadStatusFilter
 import com.schrodingerbox.mobile.data.ToolPayload
 import com.schrodingerbox.mobile.data.TranscriptItem
+import com.schrodingerbox.mobile.service.SbNotificationHelper
 import com.schrodingerbox.mobile.service.SbRelayForegroundService
+import com.schrodingerbox.mobile.ui.SbToast
+import com.schrodingerbox.mobile.ui.SbToastKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.TreeMap
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class SbRoute {
     data object Home : SbRoute()
@@ -43,14 +61,42 @@ sealed class SbRoute {
     ) : SbRoute()
 }
 
+enum class HomeBoardMode(val label: String) {
+    MAIN("主会话"),
+    ALL("全部会话"),
+    AUTOMATION("定时自动"),
+    UNCLASSIFIED("来源未确认"),
+    DELEGATED("其他委派"),
+}
+
 data class HomeUiState(
     val selectedWorkspaceId: String? = null,
+    val selectedHarness: String? = null,
+    val boardMode: HomeBoardMode = HomeBoardMode.MAIN,
     val workspaces: List<RemoteSharedWorkspaceInfo> = emptyList(),
     val capabilities: RemoteCapabilities? = null,
-    val searchQuery: String = "",
-    val threads: List<RemoteThreadSummary> = emptyList(),
+    val indexRows: List<RemoteThreadIndexRow> = emptyList(),
+    val attentionRows: List<RemoteThreadIndexRow> = emptyList(),
+    val attentionThreadCount: Int = 0,
+    val unclassifiedCount: Int = 0,
+    val automationCount: Int = 0,
+    val nextCursor: String? = null,
+    val hasMore: Boolean = false,
+    val isLegacyHost: Boolean = false,
     val isRefreshing: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val isCreatingThread: Boolean = false,
+    val errorMessage: String? = null,
+) {
+    val threads: List<RemoteThreadSummary> get() = indexRows.map { it.summary }
+}
+
+data class SearchUiState(
+    val query: String = "",
+    val selectedHarness: String? = null,
+    val selectedWorkspaceId: String? = null,
+    val results: List<RemoteThreadIndexRow> = emptyList(),
+    val isSearching: Boolean = false,
     val errorMessage: String? = null,
 )
 
@@ -62,15 +108,57 @@ data class PairingUiState(
     val errorMessage: String? = null,
 )
 
+data class SubSessionChildrenPage(
+    val rows: List<RemoteThreadIndexRow> = emptyList(),
+    val nextCursor: String? = null,
+    val hasMore: Boolean = false,
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+enum class SubSessionFilterMode(val label: String) {
+    ALL("全部子会话"),
+    ATTENTION("待处理"),
+    AUTOMATION("定时与自动"),
+}
+
+data class SubSessionsState(
+    val isOpen: Boolean = false,
+    val rootHostId: String = "",
+    val rootThreadId: String = "",
+    val rootTitle: String = "",
+    val rootWorkspaceId: String? = null,
+    val filterMode: SubSessionFilterMode = SubSessionFilterMode.ALL,
+    val childrenByParent: Map<String, SubSessionChildrenPage> = emptyMap(),
+    val expandedParents: Set<String> = emptySet(),
+    val automationRows: List<RemoteThreadIndexRow> = emptyList(),
+    val isLoadingAutomation: Boolean = false,
+    val automationError: String? = null,
+)
+
 data class FilesDrawerState(
     val currentPath: String = "",
     val entries: List<RemoteDirEntry> = emptyList(),
     val isLoadingDir: Boolean = false,
-    val openedFile: RemoteReadFileResult? = null,
-    val isLoadingFile: Boolean = false,
     val changes: List<RemoteChangeSummary> = emptyList(),
     val isLoadingChanges: Boolean = false,
     val errorMessage: String? = null,
+)
+
+data class FileViewerUiState(
+    val isOpen: Boolean = false,
+    val hostId: String = "",
+    val sharedWorkspaceId: String = "",
+    val relativePath: String = "",
+    val isLoading: Boolean = false,
+    val receivedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val cachedFile: CachedRemoteFile? = null,
+    val legacyPreview: RemoteReadFileResult? = null,
+    val legacyFormat: RemoteFileFormat? = null,
+    val error: RemoteFileException? = null,
+    val isSavingDownload: Boolean = false,
+    val savedResult: SavedDownloadResult? = null,
 )
 
 data class ThreadDetailUiState(
@@ -78,7 +166,12 @@ data class ThreadDetailUiState(
     val threadId: String = "",
     val sharedWorkspaceId: String? = null,
     val subscriptionId: Long? = null,
+    val connectionEpoch: Long = 0L,
     val summary: RemoteThreadSummary? = null,
+    val detailStack: List<ThreadRef> = emptyList(),
+    val pathComplete: Boolean = true,
+    val isLoadingPath: Boolean = false,
+    val rootRollup: RemoteThreadIndexRow? = null,
     val items: List<SequencedTranscriptItem> = emptyList(),
     val pendingInteractions: List<PendingInteractionRef> = emptyList(),
     val hasMoreHistory: Boolean = false,
@@ -88,7 +181,13 @@ data class ThreadDetailUiState(
     val isResolvingInteractionId: String? = null,
     val errorMessage: String? = null,
     val capabilities: RemoteCapabilities? = null,
-)
+) {
+    val isSubSession: Boolean
+        get() = detailStack.size > 1 || (!pathComplete) || (summary?.isMarkedDelegated == true)
+
+    val depth: Int
+        get() = (detailStack.size - 1).coerceAtLeast(if (isSubSession) 1 else 0)
+}
 
 class SbViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as SbApplication
@@ -98,6 +197,16 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     val selectedHostId: StateFlow<String?> = hostStore.selectedHostId
     val hostStatuses: StateFlow<Map<String, HostConnectionStatus>> = SbRelayForegroundService.hostStatuses
 
+    private val uiPrefs = application.applicationContext.getSharedPreferences("sb_ui_prefs", Context.MODE_PRIVATE)
+
+    private val _themePreference = MutableStateFlow(
+        SbThemePreference.fromWire(uiPrefs.getString(KEY_THEME_PREF, null))
+    )
+    val themePreference: StateFlow<SbThemePreference> = _themePreference.asStateFlow()
+
+    private val _savedDownloadsCount = MutableStateFlow(uiPrefs.getInt(KEY_SAVED_DOWNLOADS_COUNT, 0))
+    val savedDownloadsCount: StateFlow<Int> = _savedDownloadsCount.asStateFlow()
+
     private val _route = MutableStateFlow<SbRoute>(
         if (hostStore.currentHosts().isEmpty()) SbRoute.Pairing else SbRoute.Home
     )
@@ -106,16 +215,23 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
 
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
     private val _pairingState = MutableStateFlow(PairingUiState())
     val pairingState: StateFlow<PairingUiState> = _pairingState.asStateFlow()
 
     private val _threadState = MutableStateFlow(ThreadDetailUiState())
     val threadState: StateFlow<ThreadDetailUiState> = _threadState.asStateFlow()
 
+    private val _subSessionsState = MutableStateFlow(SubSessionsState())
+    val subSessionsState: StateFlow<SubSessionsState> = _subSessionsState.asStateFlow()
+
     private val _filesState = MutableStateFlow(FilesDrawerState())
     val filesState: StateFlow<FilesDrawerState> = _filesState.asStateFlow()
 
-    private val uiPrefs = application.applicationContext.getSharedPreferences("sb_ui_prefs", Context.MODE_PRIVATE)
+    private val _fileViewerState = MutableStateFlow(FileViewerUiState())
+    val fileViewerState: StateFlow<FileViewerUiState> = _fileViewerState.asStateFlow()
 
     private val _pinnedThreadIds = MutableStateFlow(
         uiPrefs.getStringSet("pinned_threads", emptySet()).orEmpty().toSet()
@@ -134,7 +250,21 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     val toast: StateFlow<SbToast?> = _toast.asStateFlow()
 
     private val transcriptBySeq = TreeMap<Long, SequencedTranscriptItem>()
+    private val openGenerationCounter = AtomicLong(0L)
+    private val homeRefreshCounter = AtomicLong(0L)
+    private val searchRefreshCounter = AtomicLong(0L)
+
     private var searchDebounceJob: Job? = null
+    private var indexInvalidationDebounceJob: Job? = null
+    private var fileTransferJob: Job? = null
+
+    private data class ActiveIndexSub(
+        val hostId: String,
+        val subscriptionId: Long,
+        val connectionEpoch: Long,
+    )
+
+    private var activeIndexSub: ActiveIndexSub? = null
 
     init {
         viewModelScope.launch {
@@ -147,15 +277,50 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         observeServiceEvents()
     }
 
+    // -----------------------------------------------------------------------
+    // Theme & UI Preferences
+    // -----------------------------------------------------------------------
+
+    fun setThemePreference(pref: SbThemePreference) {
+        _themePreference.value = pref
+        uiPrefs.edit().putString(KEY_THEME_PREF, pref.wire).apply()
+        showToast("已切换主题：${pref.label}", SbToastKind.Information)
+    }
+
+    fun isThreadPinned(hostId: String, threadId: String): Boolean {
+        val pins = _pinnedThreadIds.value
+        return "$hostId:$threadId" in pins || threadId in pins
+    }
+
+    fun togglePinThread(hostId: String, threadId: String) {
+        val scopedKey = "$hostId:$threadId"
+        val current = _pinnedThreadIds.value
+        val alreadyPinned = scopedKey in current || threadId in current
+        val next = if (alreadyPinned) {
+            current - scopedKey - threadId
+        } else {
+            current + scopedKey
+        }
+        _pinnedThreadIds.value = next
+        uiPrefs.edit().putStringSet("pinned_threads", next).apply()
+        showToast(if (!alreadyPinned) "已置顶会话" else "已取消置顶", SbToastKind.Success)
+    }
+
+    // -----------------------------------------------------------------------
+    // Service Push Event Loop & Epoch-Safe Subscriptions
+    // -----------------------------------------------------------------------
+
     private fun observeServiceEvents() {
         viewModelScope.launch {
             SbRelayForegroundService.events.collect { event ->
                 when (event) {
                     is MobileBridgeEvent.HostStateChanged -> handleHostStateChanged(event)
                     is MobileBridgeEvent.ThreadStreamEvent -> handleThreadStreamEvent(event)
+                    is MobileBridgeEvent.ThreadIndexInvalidated -> handleThreadIndexInvalidated(event)
+                    is MobileBridgeEvent.ThreadIndexClosed -> handleThreadIndexClosed(event)
                     is MobileBridgeEvent.Notification -> {
                         if (_route.value is SbRoute.Home && event.payload.hostId == selectedHostId.value) {
-                            refreshThreadsOnly()
+                            scheduleCoalescedIndexRefresh(event.payload.hostId)
                         }
                     }
                 }
@@ -164,9 +329,13 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleHostStateChanged(event: MobileBridgeEvent.HostStateChanged) {
-        if (!event.connected) return
+        if (!event.connected) {
+            if (activeIndexSub?.hostId == event.hostId) {
+                activeIndexSub = null
+            }
+            return
+        }
 
-        // WO-131 P1-3 contract: re-subscribe active thread immediately after mTLS reconnect.
         val currentRoute = _route.value
         if (currentRoute is SbRoute.ThreadDetail && currentRoute.hostId == event.hostId) {
             val afterSeq = transcriptBySeq.lastKeyOrNull()
@@ -176,14 +345,113 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 sharedWorkspaceId = _threadState.value.sharedWorkspaceId ?: currentRoute.sharedWorkspaceId,
                 afterSeq = afterSeq,
             )
+            if (selectedHostId.value == event.hostId) {
+                viewModelScope.launch {
+                    val caps = runCatching { PeerClient.getCapabilities(event.hostId) }.getOrNull()
+                    if (caps != null) {
+                        ensureThreadIndexSubscription(event.hostId, caps)
+                    }
+                }
+            }
         } else if (currentRoute is SbRoute.Home && selectedHostId.value == event.hostId) {
             refreshHome()
+        }
+    }
+
+    private fun handleThreadIndexInvalidated(event: MobileBridgeEvent.ThreadIndexInvalidated) {
+        val activeSub = activeIndexSub
+        if (activeSub != null &&
+            activeSub.hostId == event.hostId &&
+            event.connectionEpoch > 0L &&
+            activeSub.connectionEpoch > 0L &&
+            event.connectionEpoch != activeSub.connectionEpoch
+        ) {
+            // Stale epoch event from prior connection — safely ignore.
+            return
+        }
+        scheduleCoalescedIndexRefresh(event.hostId)
+    }
+
+    private fun handleThreadIndexClosed(event: MobileBridgeEvent.ThreadIndexClosed) {
+        val current = activeIndexSub
+        if (current != null && current.hostId == event.hostId && current.subscriptionId == event.subscriptionId) {
+            activeIndexSub = null
+        }
+        if (event.reason == "grant_expired" || event.reason == "unauthorized") {
+            RemoteFileTransfer.clearHostCache(event.hostId)
+            showToast("主机授权已变更或过期，正在重新同步权限", SbToastKind.Warning)
+        }
+        if (selectedHostId.value == event.hostId) {
+            refreshHome()
+        }
+    }
+
+    private fun scheduleCoalescedIndexRefresh(hostId: String) {
+        indexInvalidationDebounceJob?.cancel()
+        indexInvalidationDebounceJob = viewModelScope.launch {
+            delay(250L)
+            if (selectedHostId.value == hostId && _route.value is SbRoute.Home) {
+                refreshThreadsOnly()
+            }
+            val subState = _subSessionsState.value
+            if (subState.isOpen && subState.rootHostId == hostId) {
+                refreshOpenSubSessions()
+            }
+            val detail = _threadState.value
+            if (_route.value is SbRoute.ThreadDetail && detail.hostId == hostId) {
+                refreshDetailRootRollup(detail.hostId, detail.detailStack.firstOrNull()?.threadId ?: detail.threadId)
+            }
+        }
+    }
+
+    private suspend fun ensureThreadIndexSubscription(hostId: String, caps: RemoteCapabilities?) {
+        if (caps?.supportsThreadIndexEvents != true) {
+            unsubscribeIndexIfAny()
+            return
+        }
+        val currentStatusEpoch = hostStatuses.value[hostId]?.connectionEpoch ?: 0L
+        val existing = activeIndexSub
+        if (existing != null &&
+            existing.hostId == hostId &&
+            (currentStatusEpoch == 0L || existing.connectionEpoch == currentStatusEpoch)
+        ) {
+            return
+        }
+        unsubscribeIndexIfAny()
+        runCatching { PeerClient.subscribeThreadIndex(hostId) }
+            .onSuccess { sub ->
+                activeIndexSub = ActiveIndexSub(
+                    hostId = sub.hostId.ifBlank { hostId },
+                    subscriptionId = sub.subscriptionId,
+                    connectionEpoch = sub.connectionEpoch,
+                )
+            }
+    }
+
+    private fun unsubscribeIndexIfAny() {
+        val current = activeIndexSub ?: return
+        activeIndexSub = null
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.unsubscribeThreadIndex(
+                    hostId = current.hostId,
+                    subscriptionId = current.subscriptionId,
+                    connectionEpoch = current.connectionEpoch.takeIf { it > 0L },
+                )
+            }
         }
     }
 
     private fun handleThreadStreamEvent(event: MobileBridgeEvent.ThreadStreamEvent) {
         val active = _threadState.value
         if (active.hostId != event.hostId || active.threadId != event.threadId) return
+        if (active.connectionEpoch > 0L && event.connectionEpoch > 0L && active.connectionEpoch != event.connectionEpoch) {
+            return
+        }
+        if (active.subscriptionId != null && event.subscriptionId != 0L && active.subscriptionId != event.subscriptionId) {
+            return
+        }
+
         val payload = event.eventJson
         when (payload.optString("update_type")) {
             "transcript_item_appended", "transcript_item_upserted" -> {
@@ -246,7 +514,15 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 val title = payload.optString("title")
                 if (title.isNotBlank()) {
                     _threadState.update { st ->
-                        st.copy(summary = st.summary?.copy(title = title))
+                        val updatedStack = st.detailStack.map { ref ->
+                            if (ref.hostId == active.hostId && ref.threadId == active.threadId) {
+                                ref.copy(title = title)
+                            } else ref
+                        }
+                        st.copy(
+                            summary = st.summary?.copy(title = title),
+                            detailStack = updatedStack,
+                        )
                     }
                 }
             }
@@ -301,6 +577,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             }
             "thread_view_lagged" -> {
                 val afterSeq = transcriptBySeq.lastKeyOrNull()
+                val gen = openGenerationCounter.get()
                 viewModelScope.launch {
                     runCatching {
                         PeerClient.loadTranscriptSnapshot(
@@ -309,10 +586,22 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                             sharedWorkspaceId = active.sharedWorkspaceId,
                             afterSeq = afterSeq,
                             limit = 80,
+                            ackSubscriptionId = active.subscriptionId,
+                            connectionEpoch = active.connectionEpoch.takeIf { it > 0L },
                         )
                     }.onSuccess { page ->
+                        if (openGenerationCounter.get() != gen) return@onSuccess
                         page.items.forEach { transcriptBySeq[it.itemSeq] = it }
                         publishTranscript()
+                    }.onFailure {
+                        if (openGenerationCounter.get() == gen) {
+                            resubscribeActiveThread(
+                                hostId = active.hostId,
+                                threadId = active.threadId,
+                                sharedWorkspaceId = active.sharedWorkspaceId,
+                                afterSeq = null,
+                            )
+                        }
                     }
                 }
             }
@@ -339,7 +628,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Navigation & Deep Link
+    // Navigation, Ancestry Stack & Deep Link
     // -----------------------------------------------------------------------
 
     fun openPairing() {
@@ -348,18 +637,89 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateHome() {
+        closeFileViewer()
+        closeSubSessionsSheet()
         unsubscribeActiveIfAny()
+        openGenerationCounter.incrementAndGet()
         _route.value = SbRoute.Home
         refreshHome()
     }
 
-    fun openDeepLink(hostId: String, threadId: String) {
-        if (hostId.isBlank() || threadId.isBlank()) return
-        if (hostStore.findHost(hostId) != null) {
-            hostStore.selectHost(hostId)
+    fun navigateBackInDetail() {
+        if (_fileViewerState.value.isOpen) {
+            closeFileViewer()
+            return
         }
+        if (_subSessionsState.value.isOpen) {
+            closeSubSessionsSheet()
+            return
+        }
+        val stack = _threadState.value.detailStack
+        if (stack.size > 1) {
+            val parentStack = stack.dropLast(1)
+            val parent = parentStack.last()
+            openThreadInternal(
+                hostId = parent.hostId,
+                threadId = parent.threadId,
+                sharedWorkspaceId = parent.sharedWorkspaceId,
+                knownStack = parentStack,
+                knownTitle = parent.title,
+            )
+        } else {
+            navigateHome()
+        }
+    }
+
+    fun popToRootThread() {
+        val stack = _threadState.value.detailStack
+        val root = stack.firstOrNull()
+        if (root == null || stack.size <= 1) {
+            navigateHome()
+            return
+        }
+        openThreadInternal(
+            hostId = root.hostId,
+            threadId = root.threadId,
+            sharedWorkspaceId = root.sharedWorkspaceId,
+            knownStack = listOf(root),
+            knownTitle = root.title,
+        )
+    }
+
+    fun navigateToAncestor(index: Int) {
+        val stack = _threadState.value.detailStack
+        if (index !in stack.indices) return
+        if (index == stack.lastIndex) return
+        val trimmed = stack.subList(0, index + 1)
+        val target = trimmed.last()
+        openThreadInternal(
+            hostId = target.hostId,
+            threadId = target.threadId,
+            sharedWorkspaceId = target.sharedWorkspaceId,
+            knownStack = trimmed,
+            knownTitle = target.title,
+        )
+    }
+
+    fun openDeepLink(hostId: String, threadId: String) {
+        val cleanHost = hostId.trim()
+        val cleanThread = threadId.trim()
+        if (cleanHost.isEmpty() || cleanThread.isEmpty()) return
+        // Security invariant: only navigate to an already paired host; never auto-pair from external URI.
+        if (hostStore.findHost(cleanHost) == null) {
+            showToast("未找到已配对主机，无法打开该会话链接", SbToastKind.Warning)
+            return
+        }
+        hostStore.selectHost(cleanHost)
         SbRelayForegroundService.startOrSync(app)
-        openThread(hostId = hostId, threadId = threadId, sharedWorkspaceId = null)
+        SbNotificationHelper.cancelThreadActionNotifications(app, cleanHost, cleanThread)
+        openThreadInternal(
+            hostId = cleanHost,
+            threadId = cleanThread,
+            sharedWorkspaceId = null,
+            knownStack = null,
+            knownTitle = null,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -418,20 +778,31 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Hosts & Home
+    // Hosts & Home (v2 Denoised Thread Index + Legacy Fallback)
     // -----------------------------------------------------------------------
 
     fun selectHost(hostId: String) {
+        unsubscribeIndexIfAny()
         hostStore.selectHost(hostId)
         _homeState.update {
             it.copy(
                 selectedWorkspaceId = null,
+                selectedHarness = null,
+                boardMode = HomeBoardMode.MAIN,
                 workspaces = emptyList(),
-                threads = emptyList(),
+                indexRows = emptyList(),
+                attentionRows = emptyList(),
+                attentionThreadCount = 0,
+                unclassifiedCount = 0,
+                automationCount = 0,
+                nextCursor = null,
+                hasMore = false,
                 capabilities = null,
+                isLegacyHost = false,
                 errorMessage = null,
             )
         }
+        _searchState.value = SearchUiState()
         refreshHome()
     }
 
@@ -441,17 +812,6 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissToast(id: Long) {
         if (_toast.value?.id == id) _toast.value = null
-    }
-
-    fun togglePinThread(threadId: String) {
-        val next = if (threadId in _pinnedThreadIds.value) {
-            _pinnedThreadIds.value - threadId
-        } else {
-            _pinnedThreadIds.value + threadId
-        }
-        _pinnedThreadIds.value = next
-        uiPrefs.edit().putStringSet("pinned_threads", next).apply()
-        showToast(if (threadId in next) "已置顶会话" else "已取消置顶", SbToastKind.Success)
     }
 
     fun rememberSearch(term: String) {
@@ -502,6 +862,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeHost(hostId: String) {
         viewModelScope.launch {
+            if (activeIndexSub?.hostId == hostId) {
+                unsubscribeIndexIfAny()
+            }
+            RemoteFileTransfer.clearHostCache(hostId)
             runCatching { PeerClient.disconnectHost(hostId) }
             hostStore.removeHost(hostId)
             if (hostStore.currentHosts().isEmpty()) {
@@ -515,52 +879,81 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectWorkspace(workspaceId: String?) {
-        _homeState.update { it.copy(selectedWorkspaceId = workspaceId) }
+        _homeState.update { it.copy(selectedWorkspaceId = workspaceId, nextCursor = null, hasMore = false) }
         refreshThreadsOnly()
     }
 
-    fun updateSearchQuery(query: String) {
-        _homeState.update { it.copy(searchQuery = query) }
-        searchDebounceJob?.cancel()
-        searchDebounceJob = viewModelScope.launch {
-            delay(300L)
-            refreshThreadsOnly()
+    fun selectHarnessFilter(harness: String?) {
+        _homeState.update { it.copy(selectedHarness = harness, nextCursor = null, hasMore = false) }
+        refreshThreadsOnly()
+    }
+
+    fun selectHomeBoardMode(mode: HomeBoardMode) {
+        if (_homeState.value.boardMode == mode) return
+        _homeState.update { it.copy(boardMode = mode, nextCursor = null, hasMore = false) }
+        refreshThreadsOnly()
+    }
+
+    fun resetHomeFilters() {
+        _homeState.update {
+            it.copy(
+                selectedWorkspaceId = null,
+                selectedHarness = null,
+                boardMode = HomeBoardMode.MAIN,
+                nextCursor = null,
+                hasMore = false,
+            )
         }
+        refreshThreadsOnly()
     }
 
     fun refreshHome() {
         val hostId = selectedHostId.value ?: return
         val host = hostStore.findHost(hostId)
+        val gen = homeRefreshCounter.incrementAndGet()
         _homeState.update { it.copy(isRefreshing = true, errorMessage = null) }
+
         viewModelScope.launch {
             runCatching {
                 PeerClient.ensureInitialized(app)
-                val status = PeerClient.hostConnectionStatus(hostId)
-                if (!status.connected && host != null) {
+                val status = runCatching { PeerClient.hostConnectionStatus(hostId) }.getOrNull()
+                if (status?.connected != true && host != null) {
                     PeerClient.connectHost(host)
                 }
                 val workspaces = PeerClient.listSharedWorkspaces(hostId)
                 val selectedWs = _homeState.value.selectedWorkspaceId
                     ?.takeIf { id -> workspaces.any { it.sharedWorkspaceId == id } }
                 val caps = runCatching { PeerClient.getCapabilities(hostId, selectedWs) }.getOrNull()
-                val threadsRes = PeerClient.listThreads(
+                ensureThreadIndexSubscription(hostId, caps)
+                val pageData = fetchHomePage(
                     hostId = hostId,
-                    sharedWorkspaceId = selectedWs,
-                    search = _homeState.value.searchQuery.takeIf { it.isNotBlank() },
-                    limit = 50,
+                    caps = caps,
+                    workspaceId = selectedWs,
+                    harness = _homeState.value.selectedHarness,
+                    mode = _homeState.value.boardMode,
+                    cursor = null,
                 )
-                Triple(workspaces, caps, threadsRes.threads)
-            }.onSuccess { (workspaces, caps, threads) ->
+                Triple(workspaces, caps, pageData)
+            }.onSuccess { (workspaces, caps, pageData) ->
+                if (homeRefreshCounter.get() != gen) return@onSuccess
                 _homeState.update {
                     it.copy(
                         workspaces = workspaces,
                         capabilities = caps,
-                        threads = threads,
+                        indexRows = pageData.rows,
+                        attentionRows = pageData.attentionRows,
+                        attentionThreadCount = pageData.attentionCount,
+                        unclassifiedCount = pageData.unclassifiedCount,
+                        automationCount = pageData.automationCount,
+                        nextCursor = pageData.nextCursor,
+                        hasMore = pageData.hasMore,
+                        isLegacyHost = pageData.isLegacy,
                         isRefreshing = false,
                         errorMessage = null,
                     )
                 }
             }.onFailure { err ->
+                if (homeRefreshCounter.get() != gen) return@onFailure
                 _homeState.update {
                     it.copy(isRefreshing = false, errorMessage = err.message ?: "刷新失败")
                 }
@@ -568,24 +961,264 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun refreshThreadsOnly() {
+    fun refreshThreadsOnly() {
         val hostId = selectedHostId.value ?: return
-        val wsId = _homeState.value.selectedWorkspaceId
-        val search = _homeState.value.searchQuery.takeIf { it.isNotBlank() }
+        val snapshot = _homeState.value
+        val gen = homeRefreshCounter.incrementAndGet()
         _homeState.update { it.copy(isRefreshing = true, errorMessage = null) }
+
         viewModelScope.launch {
             runCatching {
-                PeerClient.listThreads(
+                fetchHomePage(
                     hostId = hostId,
-                    sharedWorkspaceId = wsId,
-                    search = search,
-                    limit = 50,
+                    caps = snapshot.capabilities,
+                    workspaceId = snapshot.selectedWorkspaceId,
+                    harness = snapshot.selectedHarness,
+                    mode = snapshot.boardMode,
+                    cursor = null,
                 )
-            }.onSuccess { res ->
-                _homeState.update { it.copy(threads = res.threads, isRefreshing = false) }
+            }.onSuccess { pageData ->
+                if (homeRefreshCounter.get() != gen) return@onSuccess
+                _homeState.update {
+                    it.copy(
+                        indexRows = pageData.rows,
+                        attentionRows = pageData.attentionRows,
+                        attentionThreadCount = pageData.attentionCount,
+                        unclassifiedCount = pageData.unclassifiedCount,
+                        automationCount = pageData.automationCount,
+                        nextCursor = pageData.nextCursor,
+                        hasMore = pageData.hasMore,
+                        isLegacyHost = pageData.isLegacy,
+                        isRefreshing = false,
+                        errorMessage = null,
+                    )
+                }
             }.onFailure { err ->
+                if (homeRefreshCounter.get() != gen) return@onFailure
                 _homeState.update { it.copy(isRefreshing = false, errorMessage = err.message) }
             }
+        }
+    }
+
+    fun loadMoreHomeThreads() {
+        val hostId = selectedHostId.value ?: return
+        val snapshot = _homeState.value
+        val cursor = snapshot.nextCursor ?: return
+        if (!snapshot.hasMore || snapshot.isLoadingMore || snapshot.isRefreshing) return
+        _homeState.update { it.copy(isLoadingMore = true) }
+
+        viewModelScope.launch {
+            runCatching {
+                fetchHomePage(
+                    hostId = hostId,
+                    caps = snapshot.capabilities,
+                    workspaceId = snapshot.selectedWorkspaceId,
+                    harness = snapshot.selectedHarness,
+                    mode = snapshot.boardMode,
+                    cursor = cursor,
+                )
+            }.onSuccess { pageData ->
+                _homeState.update { st ->
+                    val existingKeys = st.indexRows.map { it.key }.toSet()
+                    val merged = st.indexRows + pageData.rows.filterNot { it.key in existingKeys }
+                    st.copy(
+                        indexRows = merged,
+                        nextCursor = pageData.nextCursor,
+                        hasMore = pageData.hasMore,
+                        isLoadingMore = false,
+                    )
+                }
+            }.onFailure { err ->
+                _homeState.update { it.copy(isLoadingMore = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    private data class HomePageFetchResult(
+        val rows: List<RemoteThreadIndexRow>,
+        val attentionRows: List<RemoteThreadIndexRow>,
+        val attentionCount: Int,
+        val unclassifiedCount: Int,
+        val automationCount: Int,
+        val nextCursor: String?,
+        val hasMore: Boolean,
+        val isLegacy: Boolean,
+    )
+
+    private suspend fun fetchHomePage(
+        hostId: String,
+        caps: RemoteCapabilities?,
+        workspaceId: String?,
+        harness: String?,
+        mode: HomeBoardMode,
+        cursor: String?,
+    ): HomePageFetchResult {
+        val supportsIndex = caps?.supportsThreadIndex == true
+        if (supportsIndex) {
+            try {
+                val (view, originGroup) = when (mode) {
+                    HomeBoardMode.MAIN -> ThreadIndexView.MAIN to null
+                    HomeBoardMode.ALL -> ThreadIndexView.ALL to null
+                    HomeBoardMode.AUTOMATION -> ThreadIndexView.ALL to ThreadOriginGroup.AUTOMATION
+                    HomeBoardMode.UNCLASSIFIED -> ThreadIndexView.ALL to ThreadOriginGroup.UNCLASSIFIED
+                    HomeBoardMode.DELEGATED -> ThreadIndexView.ALL to ThreadOriginGroup.DELEGATED
+                }
+                val res = PeerClient.listThreadIndex(
+                    hostId = hostId,
+                    view = view,
+                    sharedWorkspaceId = workspaceId,
+                    originGroup = originGroup,
+                    harness = harness,
+                    cursor = cursor,
+                    limit = 50,
+                )
+                // Always fetch independent attention list on first page so hidden sub-session
+                // approvals/questions are immediately reachable and counted accurately!
+                val attnRes = if (cursor == null) {
+                    runCatching {
+                        PeerClient.listThreadIndex(
+                            hostId = hostId,
+                            view = ThreadIndexView.ATTENTION,
+                            sharedWorkspaceId = workspaceId,
+                            limit = 50,
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val attnRows = attnRes?.rows ?: _homeState.value.attentionRows
+                val attnCount = res.attentionThreadCount ?: attnRows.size
+                val unclassCount = res.unclassifiedCount ?: _homeState.value.unclassifiedCount
+                val autoCount = res.automationCount ?: _homeState.value.automationCount
+                return HomePageFetchResult(
+                    rows = res.rows,
+                    attentionRows = attnRows,
+                    attentionCount = attnCount,
+                    unclassifiedCount = unclassCount,
+                    automationCount = autoCount,
+                    nextCursor = res.nextCursor,
+                    hasMore = res.hasMore,
+                    isLegacy = false,
+                )
+            } catch (err: PeerBridgeException) {
+                if (err.code != "unknown_method") throw err
+                // Graceful fallback to legacy `list_threads` ONLY on `unknown_method`
+            }
+        }
+
+        // Legacy host fallback: fetch `list_threads`, locally de-noise marked delegated children
+        val legacy = PeerClient.listThreads(
+            hostId = hostId,
+            sharedWorkspaceId = workspaceId,
+            cursor = cursor,
+            limit = 50,
+        )
+        val allDistinct = legacy.threads.distinctBy { it.key }
+        val childrenByParentId = allDistinct
+            .filter { !it.parentThreadId.isNullOrBlank() }
+            .groupBy { it.parentThreadId!! }
+
+        val mappedAll = allDistinct.map { summary ->
+            val knownKids = childrenByParentId[summary.threadId].orEmpty()
+            val rollup = legacy.threadRollups[summary.threadId]
+            RemoteThreadIndexRow(
+                summary = summary,
+                creationOrigin = rollup?.creationOrigin ?: "unknown",
+                isDelegated = rollup?.isDelegated ?: summary.isMarkedDelegated,
+                directChildCount = rollup?.directChildCount ?: knownKids.size.takeIf { it > 0 },
+                childCount = rollup?.childCount ?: knownKids.size.takeIf { it > 0 },
+                runningChildCount = rollup?.runningChildCount ?: knownKids.count { it.state.isRunning }.takeIf { knownKids.isNotEmpty() },
+                attentionChildCount = rollup?.attentionChildCount ?: knownKids.count { it.selfNeedsAttention }.takeIf { knownKids.isNotEmpty() },
+                automationRunCount = rollup?.automationRunCount ?: 0,
+            )
+        }
+        val filteredRows = when (mode) {
+            HomeBoardMode.MAIN -> mappedAll.filterNot { it.isDelegated }
+            HomeBoardMode.DELEGATED -> mappedAll.filter { it.isDelegated }
+            HomeBoardMode.ALL, HomeBoardMode.AUTOMATION, HomeBoardMode.UNCLASSIFIED -> mappedAll
+        }.filter { row ->
+            harness.isNullOrBlank() || row.summary.harness.equals(harness, ignoreCase = true)
+        }
+        val attnRows = mappedAll.filter { it.selfNeedsAttention }
+        return HomePageFetchResult(
+            rows = filteredRows,
+            attentionRows = attnRows,
+            attentionCount = attnRows.size,
+            unclassifiedCount = 0,
+            automationCount = 0,
+            nextCursor = legacy.nextCursor,
+            hasMore = legacy.hasMore,
+            isLegacy = true,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Isolated Search (view = ALL, never overwrites Home main list!)
+    // -----------------------------------------------------------------------
+
+    fun updateSearchQuery(query: String) {
+        _searchState.update { it.copy(query = query) }
+        scheduleSearch()
+    }
+
+    fun updateSearchFilters(harness: String? = _searchState.value.selectedHarness, workspaceId: String? = _searchState.value.selectedWorkspaceId) {
+        _searchState.update { it.copy(selectedHarness = harness, selectedWorkspaceId = workspaceId) }
+        scheduleSearch()
+    }
+
+    fun clearSearchFilters() {
+        _searchState.update { SearchUiState() }
+    }
+
+    private fun scheduleSearch() {
+        searchDebounceJob?.cancel()
+        val st = _searchState.value
+        val phrase = st.query.trim()
+        if (phrase.isEmpty() && st.selectedHarness == null && st.selectedWorkspaceId == null) {
+            _searchState.update { it.copy(results = emptyList(), isSearching = false, errorMessage = null) }
+            return
+        }
+        searchDebounceJob = viewModelScope.launch {
+            delay(300L)
+            executeSearch()
+        }
+    }
+
+    private suspend fun executeSearch() {
+        val hostId = selectedHostId.value ?: return
+        val st = _searchState.value
+        val phrase = st.query.trim()
+        val gen = searchRefreshCounter.incrementAndGet()
+        _searchState.update { it.copy(isSearching = true, errorMessage = null) }
+
+        val caps = _homeState.value.capabilities
+        runCatching {
+            if (caps?.supportsThreadIndex == true) {
+                PeerClient.listThreadIndex(
+                    hostId = hostId,
+                    view = ThreadIndexView.ALL,
+                    sharedWorkspaceId = st.selectedWorkspaceId,
+                    search = phrase.takeIf { it.isNotEmpty() },
+                    harness = st.selectedHarness,
+                    limit = 50,
+                ).rows
+            } else {
+                val legacy = PeerClient.listThreads(
+                    hostId = hostId,
+                    sharedWorkspaceId = st.selectedWorkspaceId,
+                    search = phrase.takeIf { it.isNotEmpty() },
+                    limit = 50,
+                )
+                legacy.threads
+                    .filter { st.selectedHarness == null || it.harness.equals(st.selectedHarness, ignoreCase = true) }
+                    .map { RemoteThreadIndexRow(summary = it, isDelegated = it.isMarkedDelegated) }
+            }
+        }.onSuccess { rows ->
+            if (searchRefreshCounter.get() != gen) return@onSuccess
+            _searchState.update { it.copy(results = rows, isSearching = false, errorMessage = null) }
+        }.onFailure { err ->
+            if (searchRefreshCounter.get() != gen) return@onFailure
+            _searchState.update { it.copy(isSearching = false, errorMessage = err.message ?: "搜索失败") }
         }
     }
 
@@ -598,6 +1231,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val hostId = selectedHostId.value ?: return
         if (firstPrompt.isBlank()) return
+        val caps = _homeState.value.capabilities
+        val creationIntent = if (caps?.supportsCreationIntent == true) "interactive" else null
         _homeState.update { it.copy(isCreatingThread = true, errorMessage = null) }
         viewModelScope.launch {
             runCatching {
@@ -608,6 +1243,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     firstPrompt = firstPrompt.trim(),
                     modelId = modelId,
                     thinkingLevel = thinkingLevel,
+                    creationIntent = creationIntent,
                 )
             }.onSuccess { created ->
                 _homeState.update { it.copy(isCreatingThread = false) }
@@ -625,20 +1261,64 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Thread Detail & Live Stream
+    // Thread Detail, Ancestry Path & Sub-sessions Panel
     // -----------------------------------------------------------------------
 
-    fun openThread(hostId: String, threadId: String, sharedWorkspaceId: String?) {
+    fun openThread(hostId: String, threadId: String, sharedWorkspaceId: String?, initialTitle: String? = null) {
+        openThreadInternal(
+            hostId = hostId,
+            threadId = threadId,
+            sharedWorkspaceId = sharedWorkspaceId,
+            knownStack = null,
+            knownTitle = initialTitle,
+        )
+    }
+
+    fun openChildFromSubSessionsSheet(row: RemoteThreadIndexRow, pathToRow: List<ThreadRef>) {
+        closeSubSessionsSheet()
+        openThreadInternal(
+            hostId = row.summary.hostId,
+            threadId = row.summary.threadId,
+            sharedWorkspaceId = row.summary.sharedWorkspaceId,
+            knownStack = pathToRow,
+            knownTitle = row.summary.title,
+        )
+    }
+
+    private fun openThreadInternal(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        knownStack: List<ThreadRef>?,
+        knownTitle: String?,
+    ) {
+        closeFileViewer()
         unsubscribeActiveIfAny()
         transcriptBySeq.clear()
+        val gen = openGenerationCounter.incrementAndGet()
+
+        val initialStack = knownStack?.takeIf { it.isNotEmpty() }
+            ?: listOf(ThreadRef(hostId, threadId, sharedWorkspaceId, knownTitle))
+
+        // Seed rollup immediately if this root is already known in Home state
+        val seedRootId = initialStack.first().threadId
+        val seededRollup = _homeState.value.indexRows.firstOrNull {
+            it.summary.hostId == hostId && it.summary.threadId == seedRootId
+        }
+
         _route.value = SbRoute.ThreadDetail(hostId, threadId, sharedWorkspaceId)
         _threadState.value = ThreadDetailUiState(
             hostId = hostId,
             threadId = threadId,
             sharedWorkspaceId = sharedWorkspaceId,
+            detailStack = initialStack,
+            pathComplete = true,
+            isLoadingPath = true,
+            rootRollup = seededRollup,
             isLoading = true,
         )
         _filesState.value = FilesDrawerState()
+        SbNotificationHelper.cancelThreadActionNotifications(app, hostId, threadId)
 
         viewModelScope.launch {
             runCatching {
@@ -659,14 +1339,34 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 }.getOrNull()
                 Pair(sub, caps)
             }.onSuccess { (sub, caps) ->
-                if (_threadState.value.threadId != threadId) return@onSuccess
+                if (openGenerationCounter.get() != gen) {
+                    // Stale open completed after user navigated elsewhere — cleanly unsubscribe!
+                    runCatching {
+                        PeerClient.unsubscribeThread(
+                            hostId = hostId,
+                            subscriptionId = sub.subscriptionId,
+                            connectionEpoch = sub.connectionEpoch.takeIf { it > 0L },
+                        )
+                    }
+                    return@onSuccess
+                }
                 transcriptBySeq.clear()
                 sub.snapshot.items.forEach { transcriptBySeq[it.itemSeq] = it }
-                _threadState.update {
-                    it.copy(
+                _threadState.update { st ->
+                    val updatedStack = st.detailStack.map { ref ->
+                        if (ref.hostId == hostId && ref.threadId == threadId) {
+                            ref.copy(
+                                sharedWorkspaceId = sub.thread.sharedWorkspaceId,
+                                title = sub.thread.title,
+                            )
+                        } else ref
+                    }
+                    st.copy(
                         sharedWorkspaceId = sub.thread.sharedWorkspaceId,
                         subscriptionId = sub.subscriptionId,
+                        connectionEpoch = sub.connectionEpoch,
                         summary = sub.thread,
+                        detailStack = updatedStack,
                         items = transcriptBySeq.values.toList(),
                         pendingInteractions = sub.pendingInteractions,
                         hasMoreHistory = sub.snapshot.hasMore,
@@ -675,9 +1375,285 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         capabilities = caps,
                     )
                 }
+
+                // Concurrently load authoritative ancestry path (`get_thread_path`) if v2 supported
+                if (caps?.supportsThreadIndex == true) {
+                    launch { loadThreadPath(hostId, threadId, sub.thread.sharedWorkspaceId, gen) }
+                    launch { ensureThreadIndexSubscription(hostId, caps) }
+                } else {
+                    _threadState.update { it.copy(isLoadingPath = false) }
+                }
             }.onFailure { err ->
+                if (openGenerationCounter.get() != gen) return@onFailure
                 _threadState.update {
-                    it.copy(isLoading = false, errorMessage = err.message ?: "加载会话失败")
+                    it.copy(isLoading = false, isLoadingPath = false, errorMessage = err.message ?: "加载会话失败")
+                }
+            }
+        }
+    }
+
+    private suspend fun loadThreadPath(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        expectedGen: Long,
+    ) {
+        val pathRes = runCatching {
+            PeerClient.getThreadPath(
+                hostId = hostId,
+                threadId = threadId,
+                sharedWorkspaceId = sharedWorkspaceId,
+            )
+        }
+        if (openGenerationCounter.get() != expectedGen) return
+        pathRes.onSuccess { res ->
+            val nodes = res.nodes.map { n ->
+                ThreadRef(
+                    hostId = res.hostId.ifBlank { hostId },
+                    threadId = n.threadId,
+                    sharedWorkspaceId = n.sharedWorkspaceId,
+                    title = n.title,
+                )
+            }
+            if (nodes.isNotEmpty()) {
+                _threadState.update { st ->
+                    st.copy(
+                        detailStack = nodes,
+                        pathComplete = res.complete,
+                        isLoadingPath = false,
+                    )
+                }
+                val rootId = nodes.first().threadId
+                refreshDetailRootRollup(hostId, rootId)
+            } else {
+                _threadState.update { it.copy(pathComplete = res.complete, isLoadingPath = false) }
+            }
+        }.onFailure {
+            _threadState.update { it.copy(isLoadingPath = false) }
+        }
+    }
+
+    private suspend fun refreshDetailRootRollup(hostId: String, rootThreadId: String) {
+        val cached = _homeState.value.indexRows.firstOrNull {
+            it.summary.hostId == hostId && it.summary.threadId == rootThreadId
+        }
+        if (cached != null) {
+            _threadState.update { it.copy(rootRollup = cached) }
+        }
+        val caps = _threadState.value.capabilities ?: _homeState.value.capabilities
+        if (caps?.supportsThreadIndex != true) return
+        runCatching {
+            PeerClient.listThreadIndex(
+                hostId = hostId,
+                view = ThreadIndexView.CHILDREN,
+                parentThreadId = rootThreadId,
+                limit = 50,
+            )
+        }.onSuccess { childrenRes ->
+            val currentDetail = _threadState.value
+            val currentRootId = currentDetail.detailStack.firstOrNull()?.threadId ?: currentDetail.threadId
+            if (currentDetail.hostId == hostId && currentRootId == rootThreadId) {
+                val directCount = childrenRes.rows.size
+                val totalKids = childrenRes.rows.sumOf { 1 + (it.childCount ?: 0) }
+                val runningKids = childrenRes.rows.sumOf {
+                    (if (it.summary.state.isRunning) 1 else 0) + (it.runningChildCount ?: 0)
+                }
+                val attentionKids = childrenRes.rows.sumOf {
+                    (if (it.selfNeedsAttention) 1 else 0) + (it.attentionChildCount ?: 0)
+                }
+                val rootSummary = currentDetail.rootRollup?.summary
+                    ?: currentDetail.summary
+                    ?: return@onSuccess
+                _threadState.update { st ->
+                    st.copy(
+                        rootRollup = (st.rootRollup ?: RemoteThreadIndexRow(summary = rootSummary)).copy(
+                            directChildCount = directCount,
+                            childCount = totalKids,
+                            runningChildCount = runningKids,
+                            attentionChildCount = attentionKids,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Sub-sessions Secondary BottomSheet
+    // -----------------------------------------------------------------------
+
+    fun openSubSessionsSheet() {
+        val detail = _threadState.value
+        val rootRef = detail.detailStack.firstOrNull()
+            ?: ThreadRef(detail.hostId, detail.threadId, detail.sharedWorkspaceId, detail.summary?.title)
+        val rootTitle = rootRef.title?.takeIf { it.isNotBlank() }
+            ?: detail.rootRollup?.summary?.title
+            ?: detail.summary?.title
+            ?: "主会话"
+
+        _subSessionsState.value = SubSessionsState(
+            isOpen = true,
+            rootHostId = rootRef.hostId,
+            rootThreadId = rootRef.threadId,
+            rootTitle = rootTitle,
+            rootWorkspaceId = rootRef.sharedWorkspaceId ?: detail.sharedWorkspaceId,
+            filterMode = SubSessionFilterMode.ALL,
+            expandedParents = setOf(rootRef.threadId),
+        )
+        loadChildrenForParent(parentThreadId = rootRef.threadId, cursor = null)
+    }
+
+    fun closeSubSessionsSheet() {
+        _subSessionsState.update { it.copy(isOpen = false) }
+    }
+
+    fun setSubSessionFilterMode(mode: SubSessionFilterMode) {
+        val current = _subSessionsState.value
+        if (current.filterMode == mode) return
+        _subSessionsState.update {
+            it.copy(
+                filterMode = mode,
+                childrenByParent = emptyMap(),
+                expandedParents = setOf(it.rootThreadId),
+            )
+        }
+        if (mode == SubSessionFilterMode.AUTOMATION) {
+            loadAutomationSessionsForSheet()
+        } else {
+            loadChildrenForParent(parentThreadId = current.rootThreadId, cursor = null)
+        }
+    }
+
+    fun toggleSubSessionParentExpanded(parentThreadId: String) {
+        val current = _subSessionsState.value
+        val expanded = parentThreadId in current.expandedParents
+        if (expanded) {
+            _subSessionsState.update { it.copy(expandedParents = it.expandedParents - parentThreadId) }
+        } else {
+            _subSessionsState.update { it.copy(expandedParents = it.expandedParents + parentThreadId) }
+            if (current.childrenByParent[parentThreadId] == null) {
+                loadChildrenForParent(parentThreadId = parentThreadId, cursor = null)
+            }
+        }
+    }
+
+    fun loadMoreSubSessionChildren(parentThreadId: String) {
+        val page = _subSessionsState.value.childrenByParent[parentThreadId] ?: return
+        val cursor = page.nextCursor ?: return
+        if (!page.hasMore || page.isLoading) return
+        loadChildrenForParent(parentThreadId = parentThreadId, cursor = cursor)
+    }
+
+    fun refreshOpenSubSessions() {
+        val st = _subSessionsState.value
+        if (!st.isOpen) return
+        if (st.filterMode == SubSessionFilterMode.AUTOMATION) {
+            loadAutomationSessionsForSheet()
+        } else {
+            st.expandedParents.forEach { parentId ->
+                loadChildrenForParent(parentThreadId = parentId, cursor = null)
+            }
+        }
+    }
+
+    private fun loadChildrenForParent(parentThreadId: String, cursor: String?) {
+        val st = _subSessionsState.value
+        val hostId = st.rootHostId.ifBlank { _threadState.value.hostId }
+        if (hostId.isBlank()) return
+        val statusFilter = if (st.filterMode == SubSessionFilterMode.ATTENTION) ThreadStatusFilter.ATTENTION else null
+        val prevPage = st.childrenByParent[parentThreadId] ?: SubSessionChildrenPage()
+
+        _subSessionsState.update { cur ->
+            cur.copy(
+                childrenByParent = cur.childrenByParent + (
+                    parentThreadId to prevPage.copy(isLoading = true, errorMessage = null)
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val caps = _threadState.value.capabilities ?: _homeState.value.capabilities
+            runCatching {
+                if (caps?.supportsThreadIndex == true) {
+                    PeerClient.listThreadIndex(
+                        hostId = hostId,
+                        view = ThreadIndexView.CHILDREN,
+                        parentThreadId = parentThreadId,
+                        status = statusFilter,
+                        cursor = cursor,
+                        limit = 50,
+                    )
+                } else {
+                    // Legacy fallback: scan list_threads and match parentThreadId locally
+                    val legacy = PeerClient.listThreads(hostId = hostId, limit = 100)
+                    val matching = legacy.threads
+                        .filter { it.parentThreadId == parentThreadId }
+                        .filter { statusFilter != ThreadStatusFilter.ATTENTION || it.selfNeedsAttention }
+                        .map { RemoteThreadIndexRow(summary = it, isDelegated = true) }
+                    com.schrodingerbox.mobile.data.ListThreadIndexResult(
+                        hostId = hostId,
+                        rows = matching,
+                        nextCursor = null,
+                        hasMore = false,
+                        attentionThreadCount = null,
+                        unclassifiedCount = null,
+                        automationCount = null,
+                    )
+                }
+            }.onSuccess { res ->
+                _subSessionsState.update { cur ->
+                    val existing = if (cursor != null) cur.childrenByParent[parentThreadId]?.rows.orEmpty() else emptyList()
+                    val existingIds = existing.map { it.summary.threadId }.toSet()
+                    val merged = existing + res.rows.filterNot { it.summary.threadId in existingIds }
+                    cur.copy(
+                        childrenByParent = cur.childrenByParent + (
+                            parentThreadId to SubSessionChildrenPage(
+                                rows = merged,
+                                nextCursor = res.nextCursor,
+                                hasMore = res.hasMore,
+                                isLoading = false,
+                                errorMessage = null,
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _subSessionsState.update { cur ->
+                    cur.copy(
+                        childrenByParent = cur.childrenByParent + (
+                            parentThreadId to prevPage.copy(
+                                isLoading = false,
+                                errorMessage = err.message ?: "加载子会话失败",
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun loadAutomationSessionsForSheet() {
+        val st = _subSessionsState.value
+        val hostId = st.rootHostId.ifBlank { _threadState.value.hostId }
+        if (hostId.isBlank()) return
+        _subSessionsState.update { it.copy(isLoadingAutomation = true, automationError = null) }
+
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.listThreadIndex(
+                    hostId = hostId,
+                    view = ThreadIndexView.ALL,
+                    sharedWorkspaceId = st.rootWorkspaceId,
+                    originGroup = ThreadOriginGroup.AUTOMATION,
+                    limit = 50,
+                ).rows
+            }.onSuccess { rows ->
+                _subSessionsState.update {
+                    it.copy(automationRows = rows, isLoadingAutomation = false, automationError = null)
+                }
+            }.onFailure { err ->
+                _subSessionsState.update {
+                    it.copy(isLoadingAutomation = false, automationError = err.message ?: "加载定时会话失败")
                 }
             }
         }
@@ -689,6 +1665,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         sharedWorkspaceId: String?,
         afterSeq: Long?,
     ) {
+        val gen = openGenerationCounter.get()
         viewModelScope.launch {
             runCatching {
                 PeerClient.subscribeThread(
@@ -699,11 +1676,12 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     tailLimit = 60,
                 )
             }.onSuccess { sub ->
-                if (_threadState.value.threadId != threadId) return@onSuccess
+                if (openGenerationCounter.get() != gen || _threadState.value.threadId != threadId) return@onSuccess
                 sub.snapshot.items.forEach { transcriptBySeq[it.itemSeq] = it }
                 _threadState.update {
                     it.copy(
                         subscriptionId = sub.subscriptionId,
+                        connectionEpoch = sub.connectionEpoch,
                         summary = sub.thread,
                         items = transcriptBySeq.values.toList(),
                         pendingInteractions = sub.pendingInteractions,
@@ -718,9 +1696,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val current = _threadState.value
         val subId = current.subscriptionId ?: return
         val hostId = current.hostId
+        val epoch = current.connectionEpoch.takeIf { it > 0L }
         _threadState.update { it.copy(subscriptionId = null) }
         viewModelScope.launch {
-            runCatching { PeerClient.unsubscribeThread(hostId, subId) }
+            runCatching { PeerClient.unsubscribeThread(hostId, subId, epoch) }
         }
     }
 
@@ -728,9 +1707,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val current = _threadState.value
         if (current.isLoadingOlder || !current.hasMoreHistory) return
         val earliest = transcriptBySeq.firstKeyOrNull() ?: return
+        val gen = openGenerationCounter.get()
         _threadState.update { it.copy(isLoadingOlder = true) }
         viewModelScope.launch {
             runCatching {
+                // Ordinary backward pagination MUST NOT pass ackSubscriptionId
                 PeerClient.loadTranscriptSnapshot(
                     hostId = current.hostId,
                     threadId = current.threadId,
@@ -739,6 +1720,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     limit = 40,
                 )
             }.onSuccess { page ->
+                if (openGenerationCounter.get() != gen) return@onSuccess
                 page.items.forEach { transcriptBySeq[it.itemSeq] = it }
                 _threadState.update {
                     it.copy(
@@ -748,6 +1730,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onFailure { err ->
+                if (openGenerationCounter.get() != gen) return@onFailure
                 _threadState.update { it.copy(isLoadingOlder = false, errorMessage = err.message) }
             }
         }
@@ -835,6 +1818,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 applyInteractionResolutionLocal(
                     interactionId = interactionId,
                     label = when {
+                        res.alreadyResolved -> "已在其他端处理"
                         approved && forSession -> "已批准（本会话生效）"
                         approved -> "已批准"
                         else -> "已拒绝"
@@ -842,6 +1826,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     nextState = res.state,
                     pending = res.pendingInteractions,
                 )
+                showToast(if (approved) "已批准操作" else "已拒绝操作", SbToastKind.Success)
             }.onFailure { err ->
                 _threadState.update {
                     it.copy(isResolvingInteractionId = null, errorMessage = err.message ?: "审批提交失败")
@@ -872,10 +1857,15 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { res ->
                 applyInteractionResolutionLocal(
                     interactionId = interactionId,
-                    label = if (cancel) "已取消" else "已提交回答",
+                    label = when {
+                        res.alreadyResolved -> "已在其他端处理"
+                        cancel -> "已取消"
+                        else -> "已提交回答"
+                    },
                     nextState = res.state,
                     pending = res.pendingInteractions,
                 )
+                showToast(if (cancel) "已取消提问" else "已提交回答", SbToastKind.Success)
             }.onFailure { err ->
                 _threadState.update {
                     it.copy(isResolvingInteractionId = null, errorMessage = err.message ?: "提交回答失败")
@@ -904,10 +1894,15 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { res ->
                 applyInteractionResolutionLocal(
                     interactionId = interactionId,
-                    label = if (cancel) "已取消" else "已提交回答",
+                    label = when {
+                        res.alreadyResolved -> "已在其他端处理"
+                        cancel -> "已取消"
+                        else -> "已提交回答"
+                    },
                     nextState = res.state,
                     pending = res.pendingInteractions,
                 )
+                showToast(if (cancel) "已跳过提问" else "已提交全部回答", SbToastKind.Success)
             }.onFailure { err ->
                 _threadState.update {
                     it.copy(isResolvingInteractionId = null, errorMessage = err.message ?: "提交回答失败")
@@ -944,19 +1939,24 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Read-only Files & Changes Drawer
+    // Read-only Files, Changes Drawer & Native 4-Format File Viewer
     // -----------------------------------------------------------------------
 
     fun openFilesDrawer() {
-        loadFilesDir("")
-        loadThreadChanges()
+        val caps = _threadState.value.capabilities
+        if (caps?.canReadFiles != false) {
+            loadFilesDir("")
+        }
+        if (caps?.canReadDiff != false) {
+            loadThreadChanges()
+        }
     }
 
     fun loadFilesDir(relPath: String) {
         val current = _threadState.value
         val wsId = current.sharedWorkspaceId ?: current.summary?.sharedWorkspaceId ?: return
         _filesState.update {
-            it.copy(currentPath = relPath, isLoadingDir = true, openedFile = null, errorMessage = null)
+            it.copy(currentPath = relPath, isLoadingDir = true, errorMessage = null)
         }
         viewModelScope.launch {
             runCatching {
@@ -981,31 +1981,6 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun readRemoteFile(relPath: String) {
-        val current = _threadState.value
-        val wsId = current.sharedWorkspaceId ?: current.summary?.sharedWorkspaceId ?: return
-        _filesState.update { it.copy(isLoadingFile = true, errorMessage = null) }
-        viewModelScope.launch {
-            runCatching {
-                PeerClient.readFile(
-                    hostId = current.hostId,
-                    sharedWorkspaceId = wsId,
-                    relPath = relPath,
-                )
-            }.onSuccess { file ->
-                _filesState.update { it.copy(openedFile = file, isLoadingFile = false) }
-            }.onFailure { err ->
-                _filesState.update {
-                    it.copy(isLoadingFile = false, errorMessage = err.message ?: "读取文件失败")
-                }
-            }
-        }
-    }
-
-    fun closeOpenedFile() {
-        _filesState.update { it.copy(openedFile = null) }
-    }
-
     fun loadThreadChanges() {
         val current = _threadState.value
         _filesState.update { it.copy(isLoadingChanges = true) }
@@ -1026,9 +2001,260 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Opens the unified native 4-format file viewer for a workspace-relative path.
+     * Uses chunked `read_file_bytes` (192 KiB chunks, <= 16 MiB, SHA-256 verified) when the host
+     * advertises `file_bytes_v1`, or surfaces a clear permission guidance card with optional
+     * legacy text preview fallback.
+     */
+    fun openNativeFileViewer(relativePath: String, forceRefresh: Boolean = false) {
+        val current = _threadState.value
+        val wsId = current.sharedWorkspaceId ?: current.summary?.sharedWorkspaceId
+        if (current.hostId.isBlank() || wsId.isNullOrBlank()) {
+            showToast("当前会话缺少工作区信息，无法读取文件", SbToastKind.Warning)
+            return
+        }
+        val cleanPath = relativePath.trim().replace('\\', '/').trimStart('/')
+        if (cleanPath.isBlank() || cleanPath.contains("..")) {
+            showToast("无效的相对文件路径", SbToastKind.Warning)
+            return
+        }
+
+        fileTransferJob?.cancel()
+        val caps = current.capabilities ?: _homeState.value.capabilities
+        val hostSupportsFileBytes = caps?.supportsFileBytes == true
+
+        _fileViewerState.value = FileViewerUiState(
+            isOpen = true,
+            hostId = current.hostId,
+            sharedWorkspaceId = wsId,
+            relativePath = cleanPath,
+            isLoading = true,
+            receivedBytes = 0L,
+            totalBytes = 0L,
+        )
+
+        fileTransferJob = viewModelScope.launch {
+            val effectiveCaps = if (forceRefresh || caps == null || !hostSupportsFileBytes) {
+                runCatching { PeerClient.getCapabilities(current.hostId, wsId) }
+                    .onSuccess { fresh ->
+                        _threadState.update { st ->
+                            if (st.hostId == current.hostId) st.copy(capabilities = fresh) else st
+                        }
+                        if (selectedHostId.value == current.hostId) {
+                            _homeState.update { it.copy(capabilities = fresh) }
+                        }
+                    }
+                    .getOrNull() ?: caps
+            } else {
+                caps
+            }
+
+            if (effectiveCaps != null && !effectiveCaps.supportsFileBytes && effectiveCaps.supportsThreadIndex) {
+                _fileViewerState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = RemoteFileException(
+                            kind = RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES,
+                            code = "permission_denied",
+                            message = "桌面端尚未为当前设备开启文件原件读取权限。请在桌面端「设置 → 远程访问」中显式勾选「允许读取文件原件（最高 16 MiB）」，然后点击重试。",
+                            canFallbackToTextPreview = effectiveCaps.canReadFiles && RemoteFileTransfer.looksLikeTextExtension(cleanPath),
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            try {
+                val cached = RemoteFileTransfer.fetchOriginalToCache(
+                    context = app,
+                    hostId = current.hostId,
+                    sharedWorkspaceId = wsId,
+                    relativePath = cleanPath,
+                    forceRefresh = forceRefresh,
+                    onProgress = { received, total ->
+                        _fileViewerState.update { st ->
+                            if (st.isOpen && st.relativePath == cleanPath) {
+                                st.copy(receivedBytes = received, totalBytes = total)
+                            } else st
+                        }
+                    },
+                )
+                _fileViewerState.update { st ->
+                    if (st.isOpen && st.relativePath == cleanPath) {
+                        st.copy(
+                            isLoading = false,
+                            receivedBytes = cached.totalBytes,
+                            totalBytes = cached.totalBytes,
+                            cachedFile = cached,
+                            error = null,
+                        )
+                    } else st
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RemoteFileException) {
+                _fileViewerState.update { st ->
+                    if (st.isOpen && st.relativePath == cleanPath) {
+                        st.copy(isLoading = false, error = e)
+                    } else st
+                }
+            } catch (e: Exception) {
+                _fileViewerState.update { st ->
+                    if (st.isOpen && st.relativePath == cleanPath) {
+                        st.copy(
+                            isLoading = false,
+                            error = RemoteFileException(
+                                kind = RemoteFileErrorKind.GENERIC,
+                                code = "transfer_error",
+                                message = e.message ?: "读取文件失败",
+                                canFallbackToTextPreview = RemoteFileTransfer.looksLikeTextExtension(cleanPath),
+                            ),
+                        )
+                    } else st
+                }
+            }
+        }
+    }
+
+    fun loadLegacyTextPreviewInViewer(maxBytes: Int = 128 * 1024) {
+        val st = _fileViewerState.value
+        if (!st.isOpen || st.hostId.isBlank() || st.sharedWorkspaceId.isBlank()) return
+        fileTransferJob?.cancel()
+        _fileViewerState.update { it.copy(isLoading = true, error = null) }
+        fileTransferJob = viewModelScope.launch {
+            runCatching {
+                RemoteFileTransfer.fetchLegacyTextPreview(
+                    context = app,
+                    hostId = st.hostId,
+                    sharedWorkspaceId = st.sharedWorkspaceId,
+                    relativePath = st.relativePath,
+                    maxBytes = maxBytes,
+                )
+            }.onSuccess { (preview, format) ->
+                _fileViewerState.update { cur ->
+                    cur.copy(
+                        isLoading = false,
+                        legacyPreview = preview,
+                        legacyFormat = format,
+                        error = null,
+                    )
+                }
+            }.onFailure { err ->
+                _fileViewerState.update { cur ->
+                    cur.copy(
+                        isLoading = false,
+                        error = RemoteFileException(
+                            kind = RemoteFileErrorKind.GENERIC,
+                            code = "read_file_failed",
+                            message = err.message ?: "读取文本预览失败",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelFileViewerLoad() {
+        fileTransferJob?.cancel()
+        fileTransferJob = null
+        _fileViewerState.update { it.copy(isLoading = false) }
+        closeFileViewer()
+    }
+
+    fun closeFileViewer() {
+        fileTransferJob?.cancel()
+        fileTransferJob = null
+        _fileViewerState.value = FileViewerUiState()
+    }
+
+    fun saveCurrentViewerFileToDownloadsApi29Plus() {
+        val cached = _fileViewerState.value.cachedFile ?: run {
+            showToast("请先完成原件拉取后再保存到本地", SbToastKind.Warning)
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (_fileViewerState.value.isSavingDownload) return
+
+        _fileViewerState.update { it.copy(isSavingDownload = true) }
+        viewModelScope.launch {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                _fileViewerState.update { it.copy(isSavingDownload = false) }
+                return@launch
+            }
+            runCatching {
+                RemoteFileTransfer.saveToPublicDownloadsApi29Plus(app, cached)
+            }.onSuccess { saved ->
+                val nextCount = _savedDownloadsCount.value + 1
+                _savedDownloadsCount.value = nextCount
+                uiPrefs.edit().putInt(KEY_SAVED_DOWNLOADS_COUNT, nextCount).apply()
+                _fileViewerState.update { it.copy(isSavingDownload = false, savedResult = saved) }
+                showToast("已保存至 ${saved.locationLabel}", SbToastKind.Success)
+            }.onFailure { err ->
+                _fileViewerState.update { it.copy(isSavingDownload = false) }
+                showToast(err.message ?: "保存到下载目录失败", SbToastKind.Error)
+            }
+        }
+    }
+
+    fun saveCurrentViewerFileToSafUri(destUri: Uri) {
+        val cached = _fileViewerState.value.cachedFile ?: return
+        _fileViewerState.update { it.copy(isSavingDownload = true) }
+        viewModelScope.launch {
+            runCatching {
+                RemoteFileTransfer.copyCachedFileToUri(app, cached, destUri)
+            }.onSuccess { saved ->
+                val nextCount = _savedDownloadsCount.value + 1
+                _savedDownloadsCount.value = nextCount
+                uiPrefs.edit().putInt(KEY_SAVED_DOWNLOADS_COUNT, nextCount).apply()
+                _fileViewerState.update { it.copy(isSavingDownload = false, savedResult = saved) }
+                showToast("已保存文件：${saved.displayName}", SbToastKind.Success)
+            }.onFailure { err ->
+                _fileViewerState.update { it.copy(isSavingDownload = false) }
+                showToast(err.message ?: "保存文件失败", SbToastKind.Error)
+            }
+        }
+    }
+
+    fun openCurrentViewerFileExternally(shareMode: Boolean) {
+        val st = _fileViewerState.value
+        val cached = st.cachedFile ?: run {
+            showToast("仅支持对已完整校验的原件进行外部打开或分享", SbToastKind.Warning)
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val uri = RemoteFileTransfer.resolveShareUri(
+                    context = app,
+                    cached = cached,
+                    existingPublicUri = st.savedResult?.uri,
+                )
+                val launched = if (shareMode) {
+                    RemoteFileTransfer.shareWithOtherApp(app, uri, cached.mimeType, cached.displayName)
+                } else {
+                    RemoteFileTransfer.openWithSystemApp(app, uri, cached.mimeType, cached.displayName)
+                }
+                if (!launched) {
+                    showToast("未找到可处理该文件类型的系统应用", SbToastKind.Warning)
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "调起系统应用失败", SbToastKind.Error)
+            }
+        }
+    }
+
     override fun onCleared() {
+        fileTransferJob?.cancel()
+        searchDebounceJob?.cancel()
+        indexInvalidationDebounceJob?.cancel()
         unsubscribeActiveIfAny()
+        unsubscribeIndexIfAny()
         super.onCleared()
+    }
+
+    companion object {
+        private const val KEY_THEME_PREF = "sb_theme_preference"
+        private const val KEY_SAVED_DOWNLOADS_COUNT = "sb_saved_downloads_count"
     }
 }
 

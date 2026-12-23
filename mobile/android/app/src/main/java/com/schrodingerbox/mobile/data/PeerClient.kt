@@ -126,6 +126,7 @@ object PeerClient {
         search: String? = null,
         cursor: String? = null,
         limit: Int? = 50,
+        topLevelOnly: Boolean? = null,
     ): ListThreadsResult {
         val cmd = JSONObject()
             .put("cmd", "list_threads")
@@ -134,7 +135,73 @@ object PeerClient {
         if (!search.isNullOrBlank()) cmd.put("search", search)
         if (!cursor.isNullOrBlank()) cmd.put("cursor", cursor)
         if (limit != null) cmd.put("limit", limit)
+        if (topLevelOnly != null) cmd.put("top_level_only", topLevelOnly)
         return ModelParsers.parseListThreads(invoke(cmd))
+    }
+
+    suspend fun listThreadIndex(
+        hostId: String,
+        view: ThreadIndexView,
+        sharedWorkspaceId: String? = null,
+        parentThreadId: String? = null,
+        search: String? = null,
+        originGroup: ThreadOriginGroup? = null,
+        status: ThreadStatusFilter? = null,
+        harness: String? = null,
+        cursor: String? = null,
+        limit: Int? = 50,
+        pendingCursor: String? = null,
+    ): ListThreadIndexResult {
+        val cmd = JSONObject()
+            .put("cmd", "list_thread_index")
+            .put("host_id", hostId)
+            .put("view", view.wire)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        if (!parentThreadId.isNullOrBlank()) cmd.put("parent_thread_id", parentThreadId)
+        if (!search.isNullOrBlank()) cmd.put("search", search)
+        if (originGroup != null) cmd.put("origin_group", originGroup.wire)
+        if (status != null) cmd.put("status", status.wire)
+        if (!harness.isNullOrBlank()) cmd.put("harness", harness)
+        if (!cursor.isNullOrBlank()) cmd.put("cursor", cursor)
+        if (limit != null) cmd.put("limit", limit)
+        if (!pendingCursor.isNullOrBlank()) cmd.put("pending_cursor", pendingCursor)
+        return ModelParsers.parseListThreadIndex(invoke(cmd))
+    }
+
+    suspend fun getThreadPath(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): GetThreadPathResult {
+        val cmd = JSONObject()
+            .put("cmd", "get_thread_path")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        return ModelParsers.parseThreadPath(invoke(cmd))
+    }
+
+    suspend fun subscribeThreadIndex(hostId: String): SubscribeThreadIndexResult {
+        val cmd = JSONObject()
+            .put("cmd", "subscribe_thread_index")
+            .put("host_id", hostId)
+        return ModelParsers.parseSubscribeThreadIndex(invoke(cmd))
+    }
+
+    suspend fun unsubscribeThreadIndex(
+        hostId: String,
+        subscriptionId: Long,
+        connectionEpoch: Long? = null,
+    ): Boolean {
+        val cmd = JSONObject()
+            .put("cmd", "unsubscribe_thread_index")
+            .put("host_id", hostId)
+            .put("subscription_id", subscriptionId)
+        if (connectionEpoch != null && connectionEpoch > 0L) {
+            cmd.put("connection_epoch", connectionEpoch)
+        }
+        val data = invoke(cmd)
+        return data.optBoolean("unsubscribed", false)
     }
 
     suspend fun subscribeThread(
@@ -154,13 +221,19 @@ object PeerClient {
         return ModelParsers.parseSubscribeThread(invoke(cmd))
     }
 
-    suspend fun unsubscribeThread(hostId: String, subscriptionId: Long): Boolean {
-        val data = invoke(
-            JSONObject()
-                .put("cmd", "unsubscribe_thread")
-                .put("host_id", hostId)
-                .put("subscription_id", subscriptionId)
-        )
+    suspend fun unsubscribeThread(
+        hostId: String,
+        subscriptionId: Long,
+        connectionEpoch: Long? = null,
+    ): Boolean {
+        val cmd = JSONObject()
+            .put("cmd", "unsubscribe_thread")
+            .put("host_id", hostId)
+            .put("subscription_id", subscriptionId)
+        if (connectionEpoch != null && connectionEpoch > 0L) {
+            cmd.put("connection_epoch", connectionEpoch)
+        }
+        val data = invoke(cmd)
         return data.optBoolean("unsubscribed", false)
     }
 
@@ -171,6 +244,8 @@ object PeerClient {
         beforeSeq: Long? = null,
         afterSeq: Long? = null,
         limit: Int? = 40,
+        ackSubscriptionId: Long? = null,
+        connectionEpoch: Long? = null,
     ): TranscriptPage {
         val cmd = JSONObject()
             .put("cmd", "load_transcript_snapshot")
@@ -180,6 +255,12 @@ object PeerClient {
         if (beforeSeq != null) cmd.put("before_seq", beforeSeq)
         if (afterSeq != null) cmd.put("after_seq", afterSeq)
         if (limit != null) cmd.put("limit", limit)
+        if (ackSubscriptionId != null && ackSubscriptionId > 0L) {
+            cmd.put("ack_subscription_id", ackSubscriptionId)
+        }
+        if (connectionEpoch != null && connectionEpoch > 0L) {
+            cmd.put("connection_epoch", connectionEpoch)
+        }
         return ModelParsers.parseTranscriptPage(invoke(cmd))
     }
 
@@ -220,6 +301,7 @@ object PeerClient {
         firstPrompt: String,
         modelId: String? = null,
         thinkingLevel: String? = null,
+        creationIntent: String? = null,
     ): RemoteCreateThreadResult {
         val cmd = JSONObject()
             .put("cmd", "create_thread")
@@ -229,6 +311,7 @@ object PeerClient {
             .put("first_prompt", firstPrompt)
         if (!modelId.isNullOrBlank()) cmd.put("model_id", modelId)
         if (!thinkingLevel.isNullOrBlank()) cmd.put("thinking_level", thinkingLevel)
+        if (!creationIntent.isNullOrBlank()) cmd.put("creation_intent", creationIntent)
         return ModelParsers.parseCreateThread(invoke(cmd))
     }
 
@@ -350,6 +433,25 @@ object PeerClient {
             .put("rel_path", relPath)
         if (maxBytes != null) cmd.put("max_bytes", maxBytes)
         return ModelParsers.parseReadFile(invoke(cmd))
+    }
+
+    suspend fun readFileBytes(
+        hostId: String,
+        sharedWorkspaceId: String,
+        relPath: String,
+        offset: Long,
+        length: Int? = 192 * 1024,
+        expectedRevision: String? = null,
+    ): RemoteReadFileBytesChunk {
+        val cmd = JSONObject()
+            .put("cmd", "read_file_bytes")
+            .put("host_id", hostId)
+            .put("shared_workspace_id", sharedWorkspaceId)
+            .put("rel_path", relPath)
+            .put("offset", offset)
+        if (length != null) cmd.put("length", length)
+        if (!expectedRevision.isNullOrBlank()) cmd.put("expected_revision", expectedRevision)
+        return ModelParsers.parseReadFileBytesChunk(invoke(cmd))
     }
 
     suspend fun listChanges(

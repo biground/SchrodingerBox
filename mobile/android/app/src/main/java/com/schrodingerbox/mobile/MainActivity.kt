@@ -3,21 +3,26 @@ package com.schrodingerbox.mobile
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import com.schrodingerbox.mobile.data.SbThemePreference
 import com.schrodingerbox.mobile.service.SbNotificationHelper
 import com.schrodingerbox.mobile.service.SbRelayForegroundService
 import com.schrodingerbox.mobile.ui.HomeScreen
@@ -42,10 +47,30 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestNotificationPermissionIfNeeded()
-        handleNavigationIntent(intent)
+        if (savedInstanceState == null) {
+            handleNavigationIntent(intent)
+        }
 
         setContent {
-            SbTheme {
+            val themePref by viewModel.themePreference.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (themePref) {
+                SbThemePreference.SYSTEM -> systemDark
+                SbThemePreference.DARK -> true
+                SbThemePreference.LIGHT -> false
+            }
+
+            DisposableEffect(darkTheme) {
+                val style = if (darkTheme) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                onDispose {}
+            }
+
+            SbTheme(darkTheme = darkTheme) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val route by viewModel.route.collectAsState()
                     val toast by viewModel.toast.collectAsState()
@@ -86,23 +111,36 @@ class MainActivity : ComponentActivity() {
 
     private fun handleNavigationIntent(intent: Intent?) {
         if (intent == null) return
-        var hostId = intent.getStringExtra(SbNotificationHelper.EXTRA_HOST_ID)
-        var threadId = intent.getStringExtra(SbNotificationHelper.EXTRA_THREAD_ID)
+        val extraHost = intent.getStringExtra(SbNotificationHelper.EXTRA_HOST_ID)?.trim()
+        val extraThread = intent.getStringExtra(SbNotificationHelper.EXTRA_THREAD_ID)?.trim()
 
-        // Also parse deep link URI: sb://remote/<host_id>/threads/<thread_id>
-        if (hostId.isNullOrBlank() || threadId.isNullOrBlank()) {
-            val data = intent.data
-            if (data != null && data.scheme == "sb" && data.host == "remote") {
-                val segs = data.pathSegments
-                if (segs.size >= 3 && segs[1] == "threads") {
-                    hostId = segs[0]
-                    threadId = segs[2]
-                }
+        var uriHost: String? = null
+        var uriThread: String? = null
+        val data = intent.data
+        if (data != null && data.scheme == "sb" && data.host == "remote") {
+            val segs = data.pathSegments
+            if (segs.size == 3 && segs[1] == "threads") {
+                uriHost = segs[0]?.trim()
+                uriThread = segs[2]?.trim()
+            } else {
+                // Reject malformed sb://remote URIs
+                return
             }
         }
 
-        if (!hostId.isNullOrBlank() && !threadId.isNullOrBlank()) {
-            viewModel.openDeepLink(hostId = hostId, threadId = threadId)
+        // Security check: if both extras and URI are present, they must agree exactly
+        if (!extraHost.isNullOrEmpty() && !uriHost.isNullOrEmpty() && extraHost != uriHost) return
+        if (!extraThread.isNullOrEmpty() && !uriThread.isNullOrEmpty() && extraThread != uriThread) return
+
+        val resolvedHost = extraHost?.takeIf { it.isNotEmpty() } ?: uriHost
+        val resolvedThread = extraThread?.takeIf { it.isNotEmpty() } ?: uriThread
+
+        if (!resolvedHost.isNullOrBlank() && !resolvedThread.isNullOrBlank()) {
+            // Consume intent extras/data so rotation or re-delivery does not replay stale deep links
+            intent.removeExtra(SbNotificationHelper.EXTRA_HOST_ID)
+            intent.removeExtra(SbNotificationHelper.EXTRA_THREAD_ID)
+            intent.data = null
+            viewModel.openDeepLink(hostId = resolvedHost, threadId = resolvedThread)
         }
     }
 }

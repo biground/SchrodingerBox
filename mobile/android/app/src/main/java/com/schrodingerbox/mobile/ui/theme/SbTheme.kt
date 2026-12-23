@@ -8,6 +8,10 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -15,85 +19,223 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * 1:1 parity design tokens adapted from the authorized native Android Compose reference.
- * Existing fields used by PairingScreen.kt are preserved verbatim.
+ * SchrodingerBox v7.2 Authentic Color Tokens — 1:1 parity with `android-v2-design-demo.html`
+ * and `crates/core/src/theme.rs`.
+ *
+ * Zero purple gradients, zero neon glow, zero harsh #FFFFFF glare, 1px architectural hairlines.
  */
-object SbStyle {
-    // Primary accents & surfaces
-    val BrandBlue = Color(0xFF4176E6)
-    val BrandBlueDark = Color(0xFF92B5FF)
-    val UserBubbleLight = Color(0xFFEDF2FE)
-    val UserBubbleDark = Color(0xFF283855)
-    val SettingsCanvasLight = Color(0xFFF2F2F7)
-    val SelectedRowLight = Color(0xFFEAEAED)
-    val ScopeTrackLight = Color(0xFFEFF0F2)
-    val ScopeInkLight = Color(0xFF737982)
-    val SearchBodyLight = Color(0xFFF3F4F6)
-    val ComposerSheetLight = Color(0xFFF4F4F4)
-
-    // Status & semantic colors
-    val StatusOnline = Color(0xFF34C759)
-    val StatusReconnecting = Color(0xFFF59E0B)
-    val StatusOffline = Color(0xFF8A8F99)
-    val AttentionOrange = Color(0xFFF59E0B)
-    val AttentionBgLight = Color(0xFFFFF7ED)
-    val AttentionBgDark = Color(0xFF332615)
-    val DangerRed = Color(0xFFEC1313)
-    val DisconnectBannerLight = Color(0xFFFFE7E9)
-
-    // Diff colors
-    val DiffAddBgLight = Color(0x1A16A34A)
-    val DiffAddBgDark = Color(0xFF193224)
-    val DiffAddText = Color(0xFF1A8E47)
-    val DiffDelBgLight = Color(0x14DC2626)
-    val DiffDelBgDark = Color(0xFF3A1D21)
-    val DiffDelText = Color(0xFFDC2626)
-}
-
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF18191B),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFEAF0FD),
-    onPrimaryContainer = Color(0xFF2858B7),
-    secondary = SbStyle.BrandBlue,
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFEAF0FD),
-    onSecondaryContainer = Color(0xFF2858B7),
-    surface = Color.White,
-    background = Color(0xFFFAFAFA),
-    onSurface = Color(0xFF18191B),
-    onSurfaceVariant = Color(0xFF96989D),
-    surfaceContainer = Color(0xFFF7F7F8),
-    surfaceContainerLow = Color(0xFFF7F7F8),
-    surfaceContainerHigh = Color(0xFFF0F1F4),
-    surfaceContainerHighest = Color(0xFFECEEF1),
-    surfaceTint = Color.Transparent,
-    outline = Color(0xFFDADCE0),
-    outlineVariant = Color(0xFFEDEDF0),
-    error = Color(0xFFCF3434),
+@Immutable
+data class SbColors(
+    val bg: Color,
+    val panel: Color,
+    val shell: Color,
+    val floating: Color,
+    val raised: Color,
+    val inset: Color,
+    val hover: Color,
+    val active: Color,
+    val beacon: Color,
+    val wishBg: Color,
+    val wishBorder: Color,
+    val line: Color,
+    val lineOpaque: Color,
+    val lineStrong: Color,
+    val lineSubtle: Color,
+    val scrim: Color,
+    val text: Color,
+    val textMuted: Color,
+    val textFaint: Color,
+    val textGhost: Color,
+    val ink: Color,
+    val inkFg: Color,
+    val brand: Color,
+    val brandHover: Color,
+    val brandPress: Color,
+    val brandFg: Color,
+    val accentSoft: Color,
+    val accentInk: Color,
+    val good: Color,
+    val goodSoft: Color,
+    val caution: Color,
+    val cautionSoft: Color,
+    val bad: Color,
+    val badSoft: Color,
+    val sigRun: Color,
+    val sigRunSoft: Color,
+    val diffAddBg: Color,
+    val diffAddText: Color,
+    val diffDelBg: Color,
+    val diffDelText: Color,
 )
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFFE9EAED),
-    onPrimary = Color(0xFF18191B),
-    primaryContainer = Color(0xFF283855),
-    onPrimaryContainer = Color(0xFFBDD2FF),
-    secondary = SbStyle.BrandBlueDark,
-    onSecondary = Color(0xFF0E1B33),
-    secondaryContainer = Color(0xFF283855),
-    onSecondaryContainer = Color(0xFFBDD2FF),
-    surface = Color(0xFF18191B),
-    background = Color(0xFF18191B),
-    onSurface = Color(0xFFE9EAED),
-    onSurfaceVariant = Color(0xFF9B9EA7),
-    surfaceContainer = Color(0xFF24262A),
-    surfaceContainerLow = Color(0xFF202226),
-    surfaceContainerHigh = Color(0xFF2B2D32),
-    surfaceContainerHighest = Color(0xFF33363C),
+val SbDarkColors = SbColors(
+    bg = Color(0xFF191A1D),
+    panel = Color(0xFF1E1F22),
+    shell = Color(0xFF151618),
+    floating = Color(0xFF242529),
+    raised = Color(0xFF2A2B2F),
+    inset = Color(0xFF18191C),
+    hover = Color(0xFF25262B),
+    active = Color(0xFF2C2D33),
+    beacon = Color(0xFF342A1F),
+    wishBg = Color(0xFF262321),
+    wishBorder = Color(0xFFF2BB7C).copy(alpha = 0.18f),
+    line = Color.White.copy(alpha = 0.08f),
+    lineOpaque = Color(0xFF2E3138),
+    lineStrong = Color.White.copy(alpha = 0.14f),
+    lineSubtle = Color.White.copy(alpha = 0.05f),
+    scrim = Color(0xFF090A0C).copy(alpha = 0.58f),
+    text = Color(0xFFEDEDEF),
+    textMuted = Color(0xFFAAABB3),
+    textFaint = Color(0xFF999AA4),
+    textGhost = Color(0xFF6E707A),
+    ink = Color(0xFFEDEDEF),
+    inkFg = Color(0xFF191A1D),
+    brand = Color(0xFFF2BB7C),
+    brandHover = Color(0xFFFAC78F),
+    brandPress = Color(0xFFE0A564),
+    brandFg = Color(0xFF24190D),
+    accentSoft = Color(0xFF342A1F),
+    accentInk = Color(0xFFF2BB7C),
+    good = Color(0xFF89CAA7),
+    goodSoft = Color(0xFF89CAA7).copy(alpha = 0.14f),
+    caution = Color(0xFFF2BB7C),
+    cautionSoft = Color(0xFFF2BB7C).copy(alpha = 0.15f),
+    bad = Color(0xFFE49187),
+    badSoft = Color(0xFFE49187).copy(alpha = 0.15f),
+    sigRun = Color(0xFF91BCE7),
+    sigRunSoft = Color(0xFF91BCE7).copy(alpha = 0.15f),
+    diffAddBg = Color(0xFF1E3026),
+    diffAddText = Color(0xFF89CAA7),
+    diffDelBg = Color(0xFF362223),
+    diffDelText = Color(0xFFE49187),
+)
+
+val SbLightColors = SbColors(
+    bg = Color(0xFFE3E0D9),
+    panel = Color(0xFFEEECE6),
+    shell = Color(0xFFD8D4CB),
+    floating = Color(0xFFF5F3EE),
+    raised = Color(0xFFF5F3EE),
+    inset = Color(0xFFE6E3DC),
+    hover = Color(0xFFE8E5DE),
+    active = Color(0xFFDFDBD2),
+    beacon = Color(0xFFEBE0CF),
+    wishBg = Color(0xFFF6F1E7),
+    wishBorder = Color(0xFF77400D).copy(alpha = 0.18f),
+    line = Color(0xFF362B18).copy(alpha = 0.11f),
+    lineOpaque = Color(0xFFD7D3CB),
+    lineStrong = Color(0xFF302410).copy(alpha = 0.20f),
+    lineSubtle = Color(0xFF362B18).copy(alpha = 0.06f),
+    scrim = Color(0xFF292722).copy(alpha = 0.36f),
+    text = Color(0xFF2A2C30),
+    textMuted = Color(0xFF4C5059),
+    textFaint = Color(0xFF5B5F68),
+    textGhost = Color(0xFF7D7F86),
+    ink = Color(0xFF2A2C30),
+    inkFg = Color(0xFFF5F3EE),
+    brand = Color(0xFF77400D),
+    brandHover = Color(0xFF8C4D12),
+    brandPress = Color(0xFF613309),
+    brandFg = Color(0xFFF5F3EE),
+    accentSoft = Color(0xFFEAE0D1),
+    accentInk = Color(0xFF77400D),
+    good = Color(0xFF1D5940),
+    goodSoft = Color(0xFF1D5940).copy(alpha = 0.12f),
+    caution = Color(0xFF77400D),
+    cautionSoft = Color(0xFF77400D).copy(alpha = 0.12f),
+    bad = Color(0xFF90342E),
+    badSoft = Color(0xFF90342E).copy(alpha = 0.12f),
+    sigRun = Color(0xFF2F5080),
+    sigRunSoft = Color(0xFF2F5080).copy(alpha = 0.12f),
+    diffAddBg = Color(0xFF1D5940).copy(alpha = 0.11f),
+    diffAddText = Color(0xFF1D5940),
+    diffDelBg = Color(0xFF90342E).copy(alpha = 0.10f),
+    diffDelText = Color(0xFF90342E),
+)
+
+private val LocalSbColors = staticCompositionLocalOf { SbDarkColors }
+private val LocalSbIsDark = staticCompositionLocalOf { true }
+
+object SbThemeTokens {
+    val colors: SbColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalSbColors.current
+
+    val isDark: Boolean
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalSbIsDark.current
+}
+
+/**
+ * Legacy compatibility token bridge re-mapped strictly to SchrodingerBox v7.2 palette.
+ * Zero legacy bright blue or pure white glare remains.
+ */
+object SbStyle {
+    val AccentAmberDark = Color(0xFFF2BB7C)
+    val AccentAmberLight = Color(0xFF77400D)
+    val StatusOnlineDark = Color(0xFF89CAA7)
+    val StatusOnlineLight = Color(0xFF1D5940)
+    val StatusRunningDark = Color(0xFF91BCE7)
+    val StatusRunningLight = Color(0xFF2F5080)
+    val DangerDark = Color(0xFFE49187)
+    val DangerLight = Color(0xFF90342E)
+}
+
+private val LightMaterialColors = lightColorScheme(
+    primary = SbLightColors.brand,
+    onPrimary = SbLightColors.brandFg,
+    primaryContainer = SbLightColors.accentSoft,
+    onPrimaryContainer = SbLightColors.accentInk,
+    secondary = SbLightColors.brand,
+    onSecondary = SbLightColors.brandFg,
+    secondaryContainer = SbLightColors.accentSoft,
+    onSecondaryContainer = SbLightColors.accentInk,
+    surface = SbLightColors.panel,
+    background = SbLightColors.bg,
+    onSurface = SbLightColors.text,
+    onBackground = SbLightColors.text,
+    onSurfaceVariant = SbLightColors.textMuted,
+    surfaceContainer = SbLightColors.floating,
+    surfaceContainerLow = SbLightColors.inset,
+    surfaceContainerHigh = SbLightColors.hover,
+    surfaceContainerHighest = SbLightColors.active,
     surfaceTint = Color.Transparent,
-    outline = Color(0xFF41444B),
-    outlineVariant = Color(0xFF41444B),
-    error = Color(0xFFFF8C8C),
+    outline = SbLightColors.lineStrong,
+    outlineVariant = SbLightColors.lineOpaque,
+    error = SbLightColors.bad,
+    onError = SbLightColors.brandFg,
+    errorContainer = SbLightColors.badSoft,
+    onErrorContainer = SbLightColors.bad,
+)
+
+private val DarkMaterialColors = darkColorScheme(
+    primary = SbDarkColors.brand,
+    onPrimary = SbDarkColors.brandFg,
+    primaryContainer = SbDarkColors.accentSoft,
+    onPrimaryContainer = SbDarkColors.accentInk,
+    secondary = SbDarkColors.brand,
+    onSecondary = SbDarkColors.brandFg,
+    secondaryContainer = SbDarkColors.accentSoft,
+    onSecondaryContainer = SbDarkColors.accentInk,
+    surface = SbDarkColors.panel,
+    background = SbDarkColors.bg,
+    onSurface = SbDarkColors.text,
+    onBackground = SbDarkColors.text,
+    onSurfaceVariant = SbDarkColors.textMuted,
+    surfaceContainer = SbDarkColors.floating,
+    surfaceContainerLow = SbDarkColors.inset,
+    surfaceContainerHigh = SbDarkColors.raised,
+    surfaceContainerHighest = SbDarkColors.active,
+    surfaceTint = Color.Transparent,
+    outline = SbDarkColors.lineStrong,
+    outlineVariant = SbDarkColors.lineOpaque,
+    error = SbDarkColors.bad,
+    onError = SbDarkColors.brandFg,
+    errorContainer = SbDarkColors.badSoft,
+    onErrorContainer = SbDarkColors.bad,
 )
 
 @Composable
@@ -101,79 +243,93 @@ fun SbTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
+    val sbColors = if (darkTheme) SbDarkColors else SbLightColors
     val base = Typography()
     fun text(size: Int, line: Int, weight: FontWeight = FontWeight.Normal) =
         TextStyle(fontSize = size.sp, lineHeight = line.sp, fontWeight = weight, letterSpacing = 0.sp)
 
-    MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
-        typography = base.copy(
-            headlineSmall = text(23, 30, FontWeight.SemiBold),
-            titleLarge = text(20, 27, FontWeight.SemiBold),
-            titleMedium = text(16, 23, FontWeight.SemiBold),
-            titleSmall = text(14, 20, FontWeight.Medium),
-            bodyLarge = text(16, 24),
-            bodyMedium = text(14, 21),
-            bodySmall = text(12, 18),
-            labelLarge = text(15, 21, FontWeight.Medium),
-            labelMedium = text(13, 18, FontWeight.Medium),
-            labelSmall = text(11, 16),
-        ),
-        shapes = Shapes(
-            extraSmall = RoundedCornerShape(8.dp),
-            small = RoundedCornerShape(12.dp),
-            medium = RoundedCornerShape(16.dp),
-            large = RoundedCornerShape(22.dp),
-            extraLarge = RoundedCornerShape(28.dp),
-        ),
-        content = content,
-    )
+    CompositionLocalProvider(
+        LocalSbColors provides sbColors,
+        LocalSbIsDark provides darkTheme,
+    ) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) DarkMaterialColors else LightMaterialColors,
+            typography = base.copy(
+                headlineSmall = text(22, 29, FontWeight.SemiBold),
+                titleLarge = text(19, 26, FontWeight.SemiBold),
+                titleMedium = text(16, 22, FontWeight.SemiBold),
+                titleSmall = text(14, 20, FontWeight.Medium),
+                bodyLarge = text(15, 24),
+                bodyMedium = text(14, 21),
+                bodySmall = text(12, 18),
+                labelLarge = text(14, 20, FontWeight.Medium),
+                labelMedium = text(12, 17, FontWeight.Medium),
+                labelSmall = text(11, 15),
+            ),
+            shapes = Shapes(
+                extraSmall = RoundedCornerShape(4.dp),
+                small = RoundedCornerShape(6.dp),
+                medium = RoundedCornerShape(10.dp),
+                large = RoundedCornerShape(16.dp),
+                extraLarge = RoundedCornerShape(20.dp),
+            ),
+            content = content,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Semantic chat & settings colors (1:1 parity with reference helpers)
+// Semantic helper accessors bound strictly to LocalSbColors (honor manual theme toggle!)
 // ---------------------------------------------------------------------------
 
 @Composable
-fun chatInk(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.onSurface else Color(0xFF0F1115)
+@ReadOnlyComposable
+fun sbColors(): SbColors = SbThemeTokens.colors
 
 @Composable
-fun chatError(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.error else SbStyle.DangerRed
+@ReadOnlyComposable
+fun sbIsDark(): Boolean = SbThemeTokens.isDark
 
 @Composable
-fun chatDivider(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.outlineVariant else Color.Black.copy(alpha = 0.10f)
+@ReadOnlyComposable
+fun chatInk(): Color = SbThemeTokens.colors.text
 
 @Composable
-fun chatTertiary(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF81858C)
+@ReadOnlyComposable
+fun chatError(): Color = SbThemeTokens.colors.bad
 
 @Composable
-fun chatSecondary(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF61666B)
+@ReadOnlyComposable
+fun chatDivider(): Color = SbThemeTokens.colors.line
 
 @Composable
-fun chatRunning(): Color = if (isSystemInDarkTheme())
-    Color(0xFF7D9ADF) else Color(0xFF345EBA)
+@ReadOnlyComposable
+fun chatTertiary(): Color = SbThemeTokens.colors.textFaint
 
 @Composable
-fun chatRunningHighlight(): Color = if (isSystemInDarkTheme())
-    Color(0xFF8ABCFE) else Color(0xFF243D80)
+@ReadOnlyComposable
+fun chatSecondary(): Color = SbThemeTokens.colors.textMuted
 
 @Composable
-fun chatPanel(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.surfaceContainer else Color(0xFFF9FAFB)
+@ReadOnlyComposable
+fun chatRunning(): Color = SbThemeTokens.colors.sigRun
 
 @Composable
-fun chatBorder(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.outlineVariant else Color.Black.copy(alpha = 0.04f)
+@ReadOnlyComposable
+fun chatRunningHighlight(): Color = SbThemeTokens.colors.brand
 
 @Composable
-fun settingsCanvas(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.background else SbStyle.SettingsCanvasLight
+@ReadOnlyComposable
+fun chatPanel(): Color = SbThemeTokens.colors.panel
 
 @Composable
-fun composerSheetCanvas(): Color = if (isSystemInDarkTheme())
-    MaterialTheme.colorScheme.surfaceContainer else SbStyle.ComposerSheetLight
+@ReadOnlyComposable
+fun chatBorder(): Color = SbThemeTokens.colors.line
+
+@Composable
+@ReadOnlyComposable
+fun settingsCanvas(): Color = SbThemeTokens.colors.bg
+
+@Composable
+@ReadOnlyComposable
+fun composerSheetCanvas(): Color = SbThemeTokens.colors.floating

@@ -2,9 +2,7 @@ package com.schrodingerbox.mobile.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,7 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -30,7 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.data.UnifiedDiffFile
-import com.schrodingerbox.mobile.ui.theme.SbStyle
+import com.schrodingerbox.mobile.ui.theme.sbColors
 
 private data class RenderedDiffRow(
     val isHeader: Boolean,
@@ -40,10 +38,6 @@ private data class RenderedDiffRow(
     val text: String,
 )
 
-/**
- * 1:1 parity with dudu DiffContent.kt:
- * Dual aligned monospace line numbers + subtle green/red row highlights + SelectionContainer.
- */
 @Composable
 internal fun UnifiedDiffViewer(
     file: UnifiedDiffFile,
@@ -72,7 +66,6 @@ internal fun UnifiedDiffViewer(
     DiffRowsLazyList(rows = rows, modifier = modifier)
 }
 
-/** Renders a raw unified diff string (e.g. from RemoteChangeSummary.diffPreview). */
 @Composable
 internal fun RawDiffViewer(
     diffText: String,
@@ -118,8 +111,8 @@ private fun DiffRowsLazyList(
     rows: List<RenderedDiffRow>,
     modifier: Modifier = Modifier,
 ) {
-    val dark = isSystemInDarkTheme()
-    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp)
+    val sb = sbColors()
+    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp, fontFeatureSettings = "tnum")
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val largest = remember(rows) { rows.maxOfOrNull { maxOf(it.oldLine ?: 0, it.newLine ?: 0) } ?: 0 }
@@ -128,16 +121,18 @@ private fun DiffRowsLazyList(
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .background(sb.inset),
+        contentPadding = PaddingValues(12.dp),
     ) {
         if (rows.isEmpty()) {
             item {
                 Text(
                     text = "暂无差异内容",
                     modifier = Modifier.padding(16.dp),
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.5.sp,
+                    color = sb.textMuted,
                 )
             }
         }
@@ -148,42 +143,42 @@ private fun DiffRowsLazyList(
                         text = row.text,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 32.dp)
-                            .padding(vertical = 8.dp),
+                            .heightIn(min = 28.dp)
+                            .padding(vertical = 6.dp),
                         style = style,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = sb.textFaint,
                     )
                 } else {
                     val bg = when (row.prefix) {
-                        "+" -> if (dark) SbStyle.DiffAddBgDark else SbStyle.DiffAddBgLight
-                        "-" -> if (dark) SbStyle.DiffDelBgDark else SbStyle.DiffDelBgLight
+                        "+" -> sb.diffAddBg
+                        "-" -> sb.diffDelBg
                         else -> Color.Transparent
                     }
                     val textColor = when (row.prefix) {
-                        "-" -> MaterialTheme.colorScheme.error
-                        "+" -> if (dark) Color(0xFF86EFAC) else MaterialTheme.colorScheme.onSurface
-                        else -> MaterialTheme.colorScheme.onSurface
+                        "-" -> sb.diffDelText
+                        "+" -> sb.diffAddText
+                        else -> sb.text
                     }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(bg)
                             .padding(vertical = 2.dp, horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = row.oldLine?.toString().orEmpty(),
                             modifier = Modifier.width(numberWidth),
                             style = style,
                             textAlign = TextAlign.End,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = sb.textGhost,
                         )
                         Text(
                             text = row.newLine?.toString().orEmpty(),
                             modifier = Modifier.width(numberWidth),
                             style = style,
                             textAlign = TextAlign.End,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = sb.textGhost,
                         )
                         Text(
                             text = "${row.prefix}${row.text}",
@@ -203,20 +198,23 @@ private fun DiffRowsLazyList(
 
 @Composable
 internal fun FileChangeCounts(added: Int, deleted: Int) {
+    val sb = sbColors()
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             text = "+$added",
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             lineHeight = 16.sp,
             fontFamily = FontFamily.Monospace,
-            color = SbStyle.DiffAddText,
+            color = sb.diffAddText,
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
         )
         Text(
             text = "−$deleted",
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             lineHeight = 16.sp,
             fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.error,
+            color = sb.diffDelText,
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
         )
     }
 }

@@ -3,6 +3,6 @@
     <style name="Theme.SchrodingerBox" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:windowBackground">#18191B</item>
+        <item name="android:windowBackground">#191A1D</item>
     </style>
 </resources>

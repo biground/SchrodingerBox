@@ -12,7 +12,9 @@ import androidx.core.content.ContextCompat
 import com.schrodingerbox.mobile.SbApplication
 import com.schrodingerbox.mobile.data.HostConnectionStatus
 import com.schrodingerbox.mobile.data.MobileBridgeEvent
+import com.schrodingerbox.mobile.data.PeerBridgeException
 import com.schrodingerbox.mobile.data.PeerClient
+import com.schrodingerbox.mobile.data.ThreadIndexView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Foreground keep-alive service (`FOREGROUND_SERVICE_DATA_SYNC`).
@@ -36,12 +39,20 @@ import kotlinx.coroutines.launch
  * continuously consumes `poll_events(timeout_ms = 5000)`, broadcasts events to foreground UI
  * via [events], and posts high-priority system notifications with deep links for every
  * `notification` event.
+ *
+ * Background scanning uses `list_thread_index(view = attention)` (plus cursor rotation and a
+ * `view = main` pass for `Running -> Completed` transitions) when the host advertises
+ * `thread_index_v1`, falling back cleanly to `list_threads` for legacy hosts.
  */
 class SbRelayForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     private var backgroundScanJob: Job? = null
+
+    private val hostSupportsIndex = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val attentionCursors = ConcurrentHashMap<String, String>()
+    private val inFlightScanHosts = ConcurrentHashMap.newKeySet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -96,6 +107,8 @@ class SbRelayForegroundService : Service() {
         currentMap.keys.filterNot { it in pairedIds }.forEach { removedId ->
             runCatching { PeerClient.disconnectHost(removedId) }
             currentMap.remove(removedId)
+            hostSupportsIndex.remove(removedId)
+            attentionCursors.remove(removedId)
         }
 
         // Connect paired hosts that are not already connected
@@ -112,10 +125,14 @@ class SbRelayForegroundService : Service() {
                         transport = null,
                         reconnectAttempts = 1,
                         lastError = err.message,
+                        connectionEpoch = existing?.connectionEpoch ?: 0L,
                     )
                 }
             }
             currentMap[host.hostId] = status
+            if (status.connected) {
+                scope.launch { scanSingleHost(host.hostId, status.connectionEpoch) }
+            }
         }
         _hostStatuses.value = currentMap
         updateKeepaliveNotification()
@@ -130,9 +147,21 @@ class SbRelayForegroundService : Service() {
                     when (event) {
                         is MobileBridgeEvent.HostStateChanged -> {
                             applyHostStateChanged(event)
+                            if (event.connected) {
+                                hostSupportsIndex.remove(event.hostId)
+                                attentionCursors.remove(event.hostId)
+                                scope.launch { scanSingleHost(event.hostId, event.connectionEpoch) }
+                            }
                         }
                         is MobileBridgeEvent.Notification -> {
                             SbNotificationHelper.showEventNotification(applicationContext, event.payload)
+                        }
+                        is MobileBridgeEvent.ThreadIndexInvalidated -> {
+                            scope.launch { scanSingleHost(event.hostId, event.connectionEpoch) }
+                        }
+                        is MobileBridgeEvent.ThreadIndexClosed -> {
+                            hostSupportsIndex.remove(event.hostId)
+                            attentionCursors.remove(event.hostId)
                         }
                         is MobileBridgeEvent.ThreadStreamEvent -> Unit
                     }
@@ -147,18 +176,72 @@ class SbRelayForegroundService : Service() {
     }
 
     /**
-     * Periodically polls `list_threads` for connected hosts so Rust's `NotificationTracker`
-     * can emit idempotent approval/question notifications even when no specific thread is open.
+     * Periodically scans connected hosts so Rust's `NotificationTracker` emits idempotent
+     * approval/question and completion notifications even when no specific thread is open.
      */
     private suspend fun runBackgroundPendingScan() {
         while (scope.isActive) {
             delay(20_000L)
-            val connectedHostIds = _hostStatuses.value.values
-                .filter { it.connected }
-                .map { it.hostId }
-            for (hostId in connectedHostIds) {
+            val connectedStatuses = _hostStatuses.value.values.filter { it.connected }
+            for (status in connectedStatuses) {
+                scanSingleHost(status.hostId, status.connectionEpoch)
+            }
+        }
+    }
+
+    private suspend fun scanSingleHost(hostId: String, connectionEpoch: Long) {
+        if (!inFlightScanHosts.add(hostId)) return
+        try {
+            val cached = hostSupportsIndex[hostId]
+            val supportsIndex = if (cached != null && cached.first == connectionEpoch) {
+                cached.second
+            } else {
+                val probed = runCatching {
+                    PeerClient.getCapabilities(hostId).supportsThreadIndex
+                }.getOrDefault(false)
+                hostSupportsIndex[hostId] = connectionEpoch to probed
+                probed
+            }
+
+            if (supportsIndex) {
+                val cursor = attentionCursors[hostId]
+                val attnRes = runCatching {
+                    PeerClient.listThreadIndex(
+                        hostId = hostId,
+                        view = ThreadIndexView.ATTENTION,
+                        cursor = cursor,
+                        limit = 40,
+                    )
+                }
+                attnRes.onSuccess { page ->
+                    val next = page.nextCursor
+                    if (page.hasMore && !next.isNullOrBlank()) {
+                        attentionCursors[hostId] = next
+                    } else {
+                        attentionCursors.remove(hostId)
+                    }
+                    // Also sample main threads so Running -> Completed transitions stay tracked
+                    runCatching {
+                        PeerClient.listThreadIndex(
+                            hostId = hostId,
+                            view = ThreadIndexView.MAIN,
+                            limit = 25,
+                        )
+                    }
+                }.onFailure { err ->
+                    if (err is PeerBridgeException && err.code == "unknown_method") {
+                        hostSupportsIndex[hostId] = connectionEpoch to false
+                        attentionCursors.remove(hostId)
+                        runCatching { PeerClient.listThreads(hostId = hostId, limit = 25) }
+                    } else if (cursor != null) {
+                        attentionCursors.remove(hostId)
+                    }
+                }
+            } else {
                 runCatching { PeerClient.listThreads(hostId = hostId, limit = 25) }
             }
+        } finally {
+            inFlightScanHosts.remove(hostId)
         }
     }
 
@@ -181,6 +264,7 @@ class SbRelayForegroundService : Service() {
             },
             reconnectAttempts = if (event.connected) 0 else (prev?.reconnectAttempts ?: 0) + 1,
             lastError = if (event.connected) null else event.detail.ifBlank { prev?.lastError },
+            connectionEpoch = if (event.connectionEpoch > 0L) event.connectionEpoch else (prev?.connectionEpoch ?: 0L),
         )
         _hostStatuses.value = updated
         updateKeepaliveNotification()

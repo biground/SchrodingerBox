@@ -3,55 +3,60 @@
 package com.schrodingerbox.mobile.ui
 
 import androidx.activity.BackEventCompat
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -67,12 +73,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.SbViewModel
+import com.schrodingerbox.mobile.ThreadDetailUiState
 import com.schrodingerbox.mobile.data.SequencedTranscriptItem
 import com.schrodingerbox.mobile.data.ThreadRunState
 import com.schrodingerbox.mobile.data.ToolCallRecord
 import com.schrodingerbox.mobile.data.TranscriptItem
-import com.schrodingerbox.mobile.ui.theme.chatInk
-import com.schrodingerbox.mobile.ui.theme.chatTertiary
+import com.schrodingerbox.mobile.ui.theme.sbColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -145,468 +151,766 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
 }
 
 /**
- * 1:1 parity with dudu Conversation.kt + ConversationBack.kt:
- * 48dp centered top bar, predictive back gesture, grouped thinking/tool timeline,
- * floating island composer, upward quick-config panel, interactive approvals/questions,
- * and read-only Files/Diff sheet.
+ * 1:1 with View 2 (`view-thread`) in `android-v2-design-demo.html`:
+ * - Top AppBar on `sb.panel` with `⑂ 子会话 N` secondary panel trigger & files/controls actions
+ * - Contextual Ancestor Return Bar (`sb.beacon`) when viewing a sub-session, with clickable
+ *   breadcrumb levels and friendly truncation hint when `pathComplete == false`
+ * - Wish Slip user message cards, collapsible process timeline, inline file attachment cards
+ * - Unified Native 4-Format File Viewer & Secondary Sub-sessions BottomSheet
  */
 @Composable
 fun ThreadDetailScreen(viewModel: SbViewModel) {
     val state by viewModel.threadState.collectAsState()
     val filesState by viewModel.filesState.collectAsState()
+    val subSessionsState by viewModel.subSessionsState.collectAsState()
+    val fileViewerState by viewModel.fileViewerState.collectAsState()
+    val homeState by viewModel.homeState.collectAsState()
 
-    val coroutine = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-    val density = LocalDensity.current
+    val sb = sbColors()
 
-    var draft by remember(state.threadId) { mutableStateOf("") }
-    var showControlsSheet by remember { mutableStateOf(false) }
-    var showFilesSheet by remember { mutableStateOf(false) }
-    var filesInitialTab by remember { mutableIntStateOf(0) }
-    var inspectedTool by remember { mutableStateOf<ToolCallRecord?>(null) }
+    key(state.hostId, state.threadId) {
+        val coroutine = rememberCoroutineScope()
+        val listState = rememberLazyListState()
+        val density = LocalDensity.current
 
-    val summary = state.summary
-    val isRunning = summary?.state?.isRunning == true
-    val runActionSummary = (summary?.state as? ThreadRunState.Running)?.actionSummary.orEmpty()
-    val runStartedAt = remember(state.threadId, isRunning) {
-        if (isRunning) System.currentTimeMillis() else null
-    }
+        var draft by remember(state.hostId, state.threadId) { mutableStateOf("") }
+        var showControlsSheet by remember { mutableStateOf(false) }
+        var showFilesSheet by remember { mutableStateOf(false) }
+        var filesInitialTab by remember { mutableIntStateOf(1) }
+        var inspectedTool by remember { mutableStateOf<ToolCallRecord?>(null) }
 
-    val entries = remember(state.items) { groupTranscriptItems(state.items) }
-    val lastEntryIndex = entries.size + (if (isRunning) 1 else 0) + (if (filesState.changes.isNotEmpty() && !isRunning) 1 else 0) - 1
-
-    val availableModels = remember(state.capabilities, summary?.harness) {
-        val harness = summary?.harness.orEmpty()
-        state.capabilities?.modelsByHarness?.entries
-            ?.firstOrNull { it.key.equals(harness, ignoreCase = true) }
-            ?.value
-            .orEmpty()
-    }
-
-    var following by remember(state.threadId) { mutableStateOf(true) }
-    var dragging by remember(state.threadId) { mutableStateOf(false) }
-    var landed by remember(state.threadId) { mutableStateOf(false) }
-
-    val awayFromEnd by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            if (info.totalItemsCount == 0 || last == null) false
-            else if (last.index != info.totalItemsCount - 1) true
-            else last.offset + last.size + info.afterContentPadding - info.viewportEndOffset >
-                maxOf(with(density) { 120.dp.roundToPx() }, info.viewportSize.height / 10)
+        val summary = state.summary
+        val isRunning = summary?.state?.isRunning == true
+        val runActionSummary = (summary?.state as? ThreadRunState.Running)?.actionSummary.orEmpty()
+        val runStartedAt = remember(state.hostId, state.threadId, isRunning) {
+            if (isRunning) System.currentTimeMillis() else null
         }
-    }
 
-    LaunchedEffect(listState) {
-        launch {
-            listState.interactionSource.interactions.collect {
-                if (it is DragInteraction.Start) dragging = true
+        val workspaceName = remember(homeState.workspaces, state.sharedWorkspaceId, summary?.sharedWorkspaceId) {
+            val wsId = state.sharedWorkspaceId ?: summary?.sharedWorkspaceId
+            homeState.workspaces.firstOrNull { it.sharedWorkspaceId == wsId }?.name
+        }
+
+        val entries = remember(state.items) { groupTranscriptItems(state.items) }
+        val lastEntryIndex = entries.size + (if (isRunning) 1 else 0) + (if (filesState.changes.isNotEmpty() && !isRunning) 1 else 0) - 1
+
+        val availableModels = remember(state.capabilities, summary?.harness) {
+            val harness = summary?.harness.orEmpty()
+            state.capabilities?.modelsByHarness?.entries
+                ?.firstOrNull { it.key.equals(harness, ignoreCase = true) }
+                ?.value
+                .orEmpty()
+        }
+
+        val canReadFiles = state.capabilities?.canReadFiles != false
+        val canReadDiff = state.capabilities?.canReadDiff != false
+        val canResolveApproval = state.capabilities?.canApprove != false
+        val canAnswerQuestion = state.capabilities?.canAnswerQuestion != false
+
+        val subCount = state.rootRollup?.childCount ?: state.rootRollup?.directChildCount
+        val subPending = state.rootRollup?.attentionChildCount ?: 0
+        val subRunning = state.rootRollup?.runningChildCount ?: 0
+        val showSubSessionsButton = (subCount ?: 0) > 0 || state.isSubSession || state.capabilities?.supportsThreadIndex == true
+
+        var following by remember(state.hostId, state.threadId) { mutableStateOf(true) }
+        var dragging by remember(state.hostId, state.threadId) { mutableStateOf(false) }
+        var landed by remember(state.hostId, state.threadId) { mutableStateOf(false) }
+
+        val awayFromEnd by remember {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                val last = info.visibleItemsInfo.lastOrNull()
+                if (info.totalItemsCount == 0 || last == null) false
+                else if (last.index != info.totalItemsCount - 1) true
+                else last.offset + last.size + info.afterContentPadding - info.viewportEndOffset >
+                    maxOf(with(density) { 120.dp.roundToPx() }, info.viewportSize.height / 10)
             }
         }
-        launch {
-            snapshotFlow { listState.isScrollInProgress }.collect { if (!it) dragging = false }
-        }
-        launch {
-            snapshotFlow { Triple(dragging, listState.isScrollInProgress, listState.canScrollForward) }
-                .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
-        }
-        snapshotFlow {
-            val layout = listState.layoutInfo
-            val last = layout.visibleItemsInfo.lastOrNull()
-            Triple(following && !dragging && !listState.isScrollInProgress && listState.canScrollForward, layout.totalItemsCount, last?.size)
-        }.distinctUntilChanged().collect { (shouldFollow, count, _) ->
-            if (shouldFollow && count > 0) {
-                listState.scrollToItem(count - 1, SCROLL_END_OFFSET)
-            }
-        }
-    }
 
-    LaunchedEffect(state.threadId, entries.isNotEmpty()) {
-        if (!landed && lastEntryIndex >= 0) {
-            listState.scrollToItem(lastEntryIndex, SCROLL_END_OFFSET)
-            landed = true
-        }
-    }
-
-    // Load older history when reaching top
-    LaunchedEffect(listState, state.hasMoreHistory, state.isLoadingOlder) {
-        snapshotFlow { landed && listState.firstVisibleItemIndex == 0 }
-            .distinctUntilChanged()
-            .collect { atTop ->
-                if (atTop && state.hasMoreHistory && !state.isLoadingOlder) {
-                    viewModel.loadOlderHistory()
+        LaunchedEffect(listState) {
+            launch {
+                listState.interactionSource.interactions.collect {
+                    if (it is DragInteraction.Start) dragging = true
                 }
             }
-    }
-
-    val backProgress = remember { Animatable(0f) }
-    var backFromLeft by remember { mutableStateOf(true) }
-    val backMoving by remember { derivedStateOf { backProgress.value > 0f } }
-    val backEnabled = !showControlsSheet && !showFilesSheet && inspectedTool == null
-
-    PredictiveBackHandler(enabled = backEnabled) { events ->
-        var seen = false
-        try {
-            events.collect { event ->
-                seen = true
-                backFromLeft = event.swipeEdge == BackEventCompat.EDGE_LEFT
-                backProgress.snapTo(event.progress)
+            launch {
+                snapshotFlow { listState.isScrollInProgress }.collect { if (!it) dragging = false }
             }
-            if (seen) backProgress.animateTo(1f, tween(110))
-            viewModel.navigateHome()
-        } catch (cancelled: CancellationException) {
-            coroutine.launch { backProgress.animateTo(0f, tween(150)) }
-            throw cancelled
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .then(
-                if (!backMoving) Modifier
-                else Modifier.graphicsLayer {
-                    val p = backProgress.value.coerceIn(0f, 1f)
-                    val scale = 1f - 0.08f * p
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = (if (backFromLeft) 1f else -1f) * p * size.width * 0.04f
-                    alpha = if (p < 0.8f) 1f else 1f - (p - 0.8f) / 0.2f
-                    shape = RoundedCornerShape(28.dp.toPx() * minOf(1f, p * 3f))
-                    clip = true
+            launch {
+                snapshotFlow { Triple(dragging, listState.isScrollInProgress, listState.canScrollForward) }
+                    .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
+            }
+            snapshotFlow {
+                val layout = listState.layoutInfo
+                val last = layout.visibleItemsInfo.lastOrNull()
+                Triple(following && !dragging && !listState.isScrollInProgress && listState.canScrollForward, layout.totalItemsCount, last?.size)
+            }.distinctUntilChanged().collect { (shouldFollow, count, _) ->
+                if (shouldFollow && count > 0) {
+                    listState.scrollToItem(count - 1, SCROLL_END_OFFSET)
                 }
-            ),
-    ) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                CenterAlignedTopAppBar(
-                    title = {
-                        Text(
-                            text = summary?.title ?: "会话",
-                            maxLines = 1,
-                            fontSize = 17.sp,
-                            overflow = TextOverflow.Ellipsis,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    },
-                    expandedHeight = 48.dp,
-                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                    ),
-                    navigationIcon = {
-                        IconButton(onClick = { viewModel.navigateHome() }) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                modifier = Modifier.size(22.dp),
+            }
+        }
+
+        LaunchedEffect(state.hostId, state.threadId, entries.isNotEmpty()) {
+            if (!landed && lastEntryIndex >= 0) {
+                listState.scrollToItem(lastEntryIndex, SCROLL_END_OFFSET)
+                landed = true
+            }
+        }
+
+        LaunchedEffect(listState, state.hasMoreHistory, state.isLoadingOlder) {
+            snapshotFlow { landed && listState.firstVisibleItemIndex == 0 }
+                .distinctUntilChanged()
+                .collect { atTop ->
+                    if (atTop && state.hasMoreHistory && !state.isLoadingOlder) {
+                        viewModel.loadOlderHistory()
+                    }
+                }
+        }
+
+        val backProgress = remember { Animatable(0f) }
+        var backFromLeft by remember { mutableStateOf(true) }
+        val backMoving by remember { derivedStateOf { backProgress.value > 0f } }
+        val backEnabled = !showControlsSheet && !showFilesSheet && inspectedTool == null &&
+            !subSessionsState.isOpen && !fileViewerState.isOpen
+
+        PredictiveBackHandler(enabled = backEnabled) { events ->
+            var seen = false
+            try {
+                events.collect { event ->
+                    seen = true
+                    backFromLeft = event.swipeEdge == BackEventCompat.EDGE_LEFT
+                    backProgress.snapTo(event.progress)
+                }
+                if (seen) backProgress.animateTo(1f, tween(110))
+                viewModel.navigateBackInDetail()
+            } catch (cancelled: CancellationException) {
+                coroutine.launch { backProgress.animateTo(0f, tween(150)) }
+                throw cancelled
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (!backMoving) Modifier
+                    else Modifier.graphicsLayer {
+                        val p = backProgress.value.coerceIn(0f, 1f)
+                        val scale = 1f - 0.08f * p
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = (if (backFromLeft) 1f else -1f) * p * size.width * 0.04f
+                        alpha = if (p < 0.8f) 1f else 1f - (p - 0.8f) / 0.2f
+                        shape = RoundedCornerShape(24.dp.toPx() * minOf(1f, p * 3f))
+                        clip = true
+                    }
+                ),
+        ) {
+            Scaffold(
+                containerColor = sb.bg,
+                topBar = {
+                    Column {
+                        // 1:1 `.appbar` on `sb.panel` with `⑂ 子会话` trigger pill
+                        Surface(color = sb.panel) {
+                            Column(Modifier.statusBarsPadding()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp)
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    IconButton(
+                                        onClick = { viewModel.navigateBackInDetail() },
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "返回",
+                                            modifier = Modifier.size(20.dp),
+                                            tint = sb.text,
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(horizontal = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
+                                            maxLines = 1,
+                                            fontSize = 15.5.sp,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = sb.text,
+                                        )
+                                        val subLine = remember(summary, workspaceName) {
+                                            listOfNotNull(
+                                                summary?.harness?.let(::harnessDisplayName),
+                                                summary?.modelId?.takeIf { it.isNotBlank() },
+                                                workspaceName?.takeIf { it.isNotBlank() },
+                                            ).joinToString(" · ")
+                                        }
+                                        if (subLine.isNotBlank()) {
+                                            Text(
+                                                text = subLine,
+                                                maxLines = 1,
+                                                fontSize = 11.sp,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = sb.textMuted,
+                                            )
+                                        }
+                                    }
+
+                                    // Secondary Panel Entry: `⑂ 子会话 N` (1:1 `.sub-entry-btn`)
+                                    if (showSubSessionsButton) {
+                                        val hasAlert = subPending > 0
+                                        val btnShape = RoundedCornerShape(6.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .clip(btnShape)
+                                                .background(if (hasAlert) sb.cautionSoft else sb.inset)
+                                                .border(1.dp, if (hasAlert) sb.brand else sb.lineStrong, btnShape)
+                                                .clickable { viewModel.openSubSessionsSheet() }
+                                                .padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            val dotColor = when {
+                                                hasAlert -> sb.caution
+                                                subRunning > 0 -> sb.sigRun
+                                                (subCount ?: 0) > 0 -> sb.good
+                                                else -> sb.textFaint
+                                            }
+                                            SbStatusDot(color = dotColor, pulse = !hasAlert && subRunning > 0, size = 5.5.dp)
+                                            val label = if ((subCount ?: 0) > 0) "⑂ 子会话 $subCount" else "⑂ 子会话"
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (hasAlert) sb.accentInk else sb.text,
+                                                maxLines = 1,
+                                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                            )
+                                        }
+                                    }
+
+                                    if (canReadFiles || canReadDiff) {
+                                        IconButton(
+                                            onClick = {
+                                                filesInitialTab = if (canReadFiles) 1 else 0
+                                                viewModel.openFilesDrawer()
+                                                showFilesSheet = true
+                                            },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Description, contentDescription = "文件与变更", modifier = Modifier.size(19.dp), tint = sb.text)
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { showControlsSheet = true },
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Tune, contentDescription = "会话控制", modifier = Modifier.size(19.dp), tint = sb.textMuted)
+                                    }
+                                }
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+                            }
+                        }
+
+                        // Contextual Ancestor Return Bar when viewing a Sub-session (1:1 `.sub-banner`)
+                        if (state.isSubSession) {
+                            AncestorReturnBanner(
+                                state = state,
+                                onJumpToAncestor = { idx -> viewModel.navigateToAncestor(idx) },
+                                onReturnMain = {
+                                    if (state.detailStack.size > 1) {
+                                        viewModel.popToRootThread()
+                                    } else {
+                                        viewModel.navigateHome()
+                                    }
+                                },
                             )
                         }
-                    },
-                    actions = {
-                        if (state.capabilities?.canReadFiles != false) {
-                            IconButton(
-                                onClick = {
-                                    filesInitialTab = 0
-                                    viewModel.openFilesDrawer()
-                                    showFilesSheet = true
-                                },
-                            ) {
-                                Icon(Icons.Rounded.Difference, contentDescription = "文件与变更", modifier = Modifier.size(21.dp))
-                            }
-                        }
-                        IconButton(onClick = { showControlsSheet = true }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "会话控制", modifier = Modifier.size(21.dp))
-                        }
-                    },
-                )
-            },
-            bottomBar = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
-                ) {
-                    if (summary != null) {
-                        QuickConfigUpwardBar(
-                            harness = summary.harness,
-                            currentModel = summary.modelId,
-                            currentThinking = summary.thinkingLevel,
-                            availableModels = availableModels,
-                            onUpdateConfig = { modelId, thinking ->
-                                viewModel.updateThreadConfig(modelId, thinking)
-                            },
-                        )
                     }
-                    FloatingIslandComposer(
-                        text = draft,
-                        enabled = state.capabilities?.canSendMessage != false,
-                        isRunning = isRunning,
-                        isSending = state.isSending,
-                        placeholder = if (state.capabilities?.canSendMessage == false) "当前为只读权限" else "发消息",
-                        onTextChange = { draft = it },
-                        onOpenPlusMenu = { showControlsSheet = true },
-                        onSend = {
-                            val toSend = draft.trim()
-                            if (toSend.isNotEmpty()) {
-                                draft = ""
-                                following = true
-                                viewModel.sendMessage(toSend)
-                            }
-                        },
-                        onStop = { viewModel.stopCurrentThread() },
-                    )
-                }
-            },
-        ) { insets ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(insets),
-            ) {
-                when {
-                    state.isLoading && entries.isEmpty() -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            DeliveryLoadingMark(24)
-                        }
-                    }
-                    entries.isEmpty() && !isRunning && state.errorMessage != null -> {
-                        Box(
+                },
+                bottomBar = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(sb.bg)
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                    ) {
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.lineSubtle))
+                        Column(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 24.dp),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier.fillMaxWidth(),
+                            if (summary != null) {
+                                QuickConfigUpwardBar(
+                                    harness = summary.harness,
+                                    currentModel = summary.modelId,
+                                    currentThinking = summary.thinkingLevel,
+                                    availableModels = availableModels,
+                                    onUpdateConfig = { modelId, thinking ->
+                                        viewModel.updateThreadConfig(modelId, thinking)
+                                    },
+                                )
+                            }
+                            FloatingIslandComposer(
+                                text = draft,
+                                enabled = state.capabilities?.canSendMessage != false,
+                                isRunning = isRunning,
+                                isSending = state.isSending,
+                                placeholder = when {
+                                    state.capabilities?.canSendMessage == false -> "当前为只读权限"
+                                    state.isSubSession -> "发消息控制子会话 (${harnessDisplayName(summary?.harness)})…"
+                                    else -> "发消息给当前会话…"
+                                },
+                                onTextChange = { draft = it },
+                                onOpenPlusMenu = { showControlsSheet = true },
+                                onSend = {
+                                    val toSend = draft.trim()
+                                    if (toSend.isNotEmpty()) {
+                                        draft = ""
+                                        following = true
+                                        viewModel.sendMessage(toSend)
+                                    }
+                                },
+                                onStop = { viewModel.stopCurrentThread() },
+                            )
+                        }
+                    }
+                },
+            ) { insets ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(insets),
+                ) {
+                    when {
+                        state.isLoading && entries.isEmpty() -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                DeliveryLoadingMark(24)
+                            }
+                        }
+                        entries.isEmpty() && !isRunning && state.errorMessage != null -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 24.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.ErrorOutline,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(32.dp),
-                                        tint = MaterialTheme.colorScheme.error,
-                                    )
-                                    Text(
-                                        text = "加载会话失败",
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = chatInk(),
-                                    )
-                                    Text(
-                                        text = state.errorMessage.orEmpty(),
-                                        fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedButton(onClick = { viewModel.navigateHome() }) {
-                                            Text("返回")
-                                        }
-                                        Button(
-                                            onClick = {
-                                                viewModel.openThread(
-                                                    hostId = state.hostId,
-                                                    threadId = state.threadId,
-                                                    sharedWorkspaceId = state.sharedWorkspaceId,
-                                                )
-                                            },
-                                        ) {
-                                            Text("重试")
+                                InsetCard {
+                                    Column(
+                                        modifier = Modifier.padding(20.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ErrorOutline,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(30.dp),
+                                            tint = sb.bad,
+                                        )
+                                        Text(
+                                            text = "会话加载失败或不可用",
+                                            fontSize = 15.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = sb.text,
+                                        )
+                                        Text(
+                                            text = state.errorMessage.orEmpty(),
+                                            fontSize = 13.sp,
+                                            color = sb.textMuted,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            OutlinedButton(onClick = { viewModel.navigateBackInDetail() }) {
+                                                Text("返回", color = sb.text)
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    viewModel.openThread(
+                                                        hostId = state.hostId,
+                                                        threadId = state.threadId,
+                                                        sharedWorkspaceId = state.sharedWorkspaceId,
+                                                    )
+                                                },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = sb.brand,
+                                                    contentColor = sb.brandFg,
+                                                ),
+                                            ) {
+                                                Text("重试", fontWeight = FontWeight.SemiBold)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    entries.isEmpty() && !isRunning -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "探索未至之境",
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = chatInk(),
-                            )
+                        entries.isEmpty() && !isRunning -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "探索未至之境",
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = sb.textFaint,
+                                )
+                            }
                         }
-                    }
-                    else -> {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            state = listState,
-                            contentPadding = PaddingValues(
-                                start = 20.dp,
-                                end = 20.dp,
-                                top = 12.dp,
-                                bottom = 24.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                        ) {
-                            state.errorMessage?.let { err ->
-                                item("error") {
-                                    Text(
-                                        text = err,
-                                        fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                }
-                            }
-
-                            items(entries, key = { it.key }) { entry ->
-                                when (entry) {
-                                    is DisplayTranscriptEntry.User -> UserMessageBubble(entry.content)
-                                    is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(entry.content, entry.isStreaming)
-                                    is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
-                                        groupKey = entry.key,
-                                        records = entry.records,
-                                        isRunning = isRunning && entry == entries.lastOrNull(),
-                                        onOpenTool = { inspectedTool = it },
-                                    )
-                                    is DisplayTranscriptEntry.Interaction -> InteractionCardView(
-                                        card = entry.item.card,
-                                        isResolving = state.isResolvingInteractionId == entry.item.card.id,
-                                        canApprove = state.capabilities?.canApprove != false,
-                                        onResolveApproval = { approved, forSession ->
-                                            viewModel.resolveApproval(entry.item.card.id, approved, forSession)
-                                        },
-                                        onResolveSingleQuestion = { opts, freeText, cancel ->
-                                            viewModel.resolveSingleQuestion(entry.item.card.id, opts, freeText, cancel)
-                                        },
-                                        onResolveMultiQuestion = { answers, cancel ->
-                                            viewModel.resolveMultiQuestion(entry.item.card.id, answers, cancel)
-                                        },
-                                    )
-                                    is DisplayTranscriptEntry.Notice -> SystemNoticeRow(entry.content)
-                                }
-                            }
-
-                            if (!isRunning && filesState.changes.isNotEmpty()) {
-                                item("changes-card") {
-                                    val totalAdd = filesState.changes.sumOf { it.additions }
-                                    val totalDel = filesState.changes.sumOf { it.deletions }
-                                    val singleName = filesState.changes.singleOrNull()?.relativePath?.substringAfterLast('/')
-                                    TurnChangesSummaryCard(
-                                        fileCount = filesState.changes.size,
-                                        additions = totalAdd,
-                                        deletions = totalDel,
-                                        singleFileName = singleName,
-                                        onOpen = {
-                                            filesInitialTab = 0
-                                            viewModel.openFilesDrawer()
-                                            showFilesSheet = true
-                                        },
-                                    )
-                                }
-                            }
-
-                            if (isRunning) {
-                                item("running-status") {
-                                    Box(Modifier.padding(top = 2.dp)) {
-                                        RunningStatusRow(
-                                            actionSummary = runActionSummary,
-                                            startedAtMs = runStartedAt,
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                state = listState,
+                                contentPadding = PaddingValues(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    top = 14.dp,
+                                    bottom = 24.dp,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                state.errorMessage?.let { err ->
+                                    item("error") {
+                                        Text(
+                                            text = err,
+                                            fontSize = 13.sp,
+                                            color = sb.bad,
                                         )
                                     }
                                 }
+
+                                items(entries, key = { it.key }) { entry ->
+                                    when (entry) {
+                                        is DisplayTranscriptEntry.User -> UserMessageBubble(entry.content)
+                                        is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
+                                            content = entry.content,
+                                            isStreaming = entry.isStreaming,
+                                            canOpenFiles = canReadFiles,
+                                            onOpenFile = { path -> viewModel.openNativeFileViewer(path) },
+                                        )
+                                        is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
+                                            groupKey = entry.key,
+                                            records = entry.records,
+                                            isRunning = isRunning && entry == entries.lastOrNull(),
+                                            onOpenTool = { inspectedTool = it },
+                                        )
+                                        is DisplayTranscriptEntry.Interaction -> InteractionCardView(
+                                            card = entry.item.card,
+                                            isResolving = state.isResolvingInteractionId == entry.item.card.id,
+                                            canResolveApproval = canResolveApproval,
+                                            canAnswerQuestion = canAnswerQuestion,
+                                            onResolveApproval = { approved, forSession ->
+                                                viewModel.resolveApproval(entry.item.card.id, approved, forSession)
+                                            },
+                                            onResolveSingleQuestion = { opts, freeText, cancel ->
+                                                viewModel.resolveSingleQuestion(entry.item.card.id, opts, freeText, cancel)
+                                            },
+                                            onResolveMultiQuestion = { answers, cancel ->
+                                                viewModel.resolveMultiQuestion(entry.item.card.id, answers, cancel)
+                                            },
+                                        )
+                                        is DisplayTranscriptEntry.Notice -> SystemNoticeRow(entry.content)
+                                    }
+                                }
+
+                                if (!isRunning && filesState.changes.isNotEmpty() && canReadDiff) {
+                                    item("changes-card") {
+                                        val totalAdd = filesState.changes.sumOf { it.additions }
+                                        val totalDel = filesState.changes.sumOf { it.deletions }
+                                        val singleName = filesState.changes.singleOrNull()?.relativePath?.substringAfterLast('/')
+                                        TurnChangesSummaryCard(
+                                            fileCount = filesState.changes.size,
+                                            additions = totalAdd,
+                                            deletions = totalDel,
+                                            singleFileName = singleName,
+                                            onOpen = {
+                                                filesInitialTab = 0
+                                                viewModel.openFilesDrawer()
+                                                showFilesSheet = true
+                                            },
+                                        )
+                                    }
+                                }
+
+                                if (isRunning) {
+                                    item("running-status") {
+                                        Box(Modifier.padding(top = 2.dp)) {
+                                            RunningStatusRow(
+                                                actionSummary = runActionSummary,
+                                                startedAtMs = runStartedAt,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                // Older history loading indicator
-                if (state.isLoadingOlder) {
-                    DeliveryLoadingMark(
-                        size = 18,
-                        color = chatTertiary(),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 8.dp),
-                    )
-                }
+                    if (state.isLoadingOlder) {
+                        DeliveryLoadingMark(
+                            size = 18,
+                            color = sb.textFaint,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 8.dp),
+                        )
+                    }
 
-                // 44dp circular "scroll to latest" button (1:1 dudu Conversation.kt)
-                val showLatest = awayFromEnd && !following
-                val latestAlpha by animateFloatAsState(if (showLatest) 1f else 0f, tween(200), label = "latest")
-                if (latestAlpha > 0f) {
-                    Surface(
-                        onClick = {
-                            coroutine.launch {
-                                following = true
-                                val count = listState.layoutInfo.totalItemsCount
-                                if (count > 0) listState.animateScrollToItem(count - 1, SCROLL_END_OFFSET)
-                            }
-                        },
-                        enabled = showLatest,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp)
-                            .size(44.dp)
-                            .graphicsLayer {
-                                alpha = latestAlpha
-                                scaleX = 0.85f + 0.15f * latestAlpha
-                                scaleY = 0.85f + 0.15f * latestAlpha
+                    val showLatest = awayFromEnd && !following
+                    val latestAlpha by animateFloatAsState(if (showLatest) 1f else 0f, tween(200), label = "latest")
+                    if (latestAlpha > 0f) {
+                        Surface(
+                            onClick = {
+                                coroutine.launch {
+                                    following = true
+                                    val count = listState.layoutInfo.totalItemsCount
+                                    if (count > 0) listState.animateScrollToItem(count - 1, SCROLL_END_OFFSET)
+                                }
                             },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        shadowElevation = 3.dp,
-                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "回到最新消息", modifier = Modifier.size(22.dp))
+                            enabled = showLatest,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp)
+                                .size(40.dp)
+                                .graphicsLayer {
+                                    alpha = latestAlpha
+                                    scaleX = 0.85f + 0.15f * latestAlpha
+                                    scaleY = 0.85f + 0.15f * latestAlpha
+                                },
+                            shape = CircleShape,
+                            color = sb.floating,
+                            shadowElevation = 4.dp,
+                            border = BorderStroke(1.dp, sb.lineStrong),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "回到最新消息", modifier = Modifier.size(20.dp), tint = sb.text)
+                            }
                         }
                     }
                 }
             }
         }
+
+        if (showControlsSheet) {
+            ConversationControlsSheet(
+                currentModel = summary?.modelId,
+                currentThinking = summary?.thinkingLevel,
+                availableModels = availableModels,
+                isRunning = isRunning,
+                canReadFiles = canReadFiles,
+                canReadDiff = canReadDiff,
+                onUpdateConfig = { modelId, thinking ->
+                    viewModel.updateThreadConfig(modelId, thinking)
+                },
+                onStop = { viewModel.stopCurrentThread() },
+                onOpenChanges = {
+                    filesInitialTab = 0
+                    viewModel.openFilesDrawer()
+                    showFilesSheet = true
+                },
+                onOpenFiles = {
+                    filesInitialTab = 1
+                    viewModel.openFilesDrawer()
+                    showFilesSheet = true
+                },
+                onDismiss = { showControlsSheet = false },
+            )
+        }
+
+        if (showFilesSheet) {
+            FilesAndChangesSheet(
+                filesState = filesState,
+                initialTab = filesInitialTab,
+                canReadFiles = canReadFiles,
+                canReadDiff = canReadDiff,
+                onLoadDir = { viewModel.loadFilesDir(it) },
+                onOpenFileViewer = { path -> viewModel.openNativeFileViewer(path) },
+                onRefreshChanges = { viewModel.loadThreadChanges() },
+                onDismiss = { showFilesSheet = false },
+            )
+        }
+
+        inspectedTool?.let { record ->
+            ToolDetailSheet(
+                record = record,
+                canReadFiles = canReadFiles,
+                onOpenFile = { path ->
+                    inspectedTool = null
+                    viewModel.openNativeFileViewer(path)
+                },
+                dismiss = { inspectedTool = null },
+            )
+        }
+
+        if (subSessionsState.isOpen) {
+            val rootSummary = state.rootRollup?.summary ?: summary
+            val rootSub = listOfNotNull(
+                rootSummary?.harness?.let(::harnessDisplayName),
+                rootSummary?.modelId?.takeIf { it.isNotBlank() },
+                "顶层协调会话",
+            ).joinToString(" · ")
+            SubSessionsSheet(
+                state = subSessionsState,
+                activeThreadId = state.threadId,
+                rootSummarySubtitle = rootSub,
+                onSelectFilter = { viewModel.setSubSessionFilterMode(it) },
+                onToggleExpand = { viewModel.toggleSubSessionParentExpanded(it) },
+                onLoadMore = { viewModel.loadMoreSubSessionChildren(it) },
+                onRefresh = { viewModel.refreshOpenSubSessions() },
+                onOpenRoot = {
+                    viewModel.closeSubSessionsSheet()
+                    viewModel.popToRootThread()
+                },
+                onOpenChild = { row, path -> viewModel.openChildFromSubSessionsSheet(row, path) },
+                onDismiss = { viewModel.closeSubSessionsSheet() },
+            )
+        }
+
+        if (fileViewerState.isOpen) {
+            NativeFileViewerOverlay(
+                state = fileViewerState,
+                onRetryOriginal = {
+                    viewModel.openNativeFileViewer(fileViewerState.relativePath, forceRefresh = true)
+                },
+                onLoadTextFallback = { viewModel.loadLegacyTextPreviewInViewer() },
+                onCancelLoad = { viewModel.cancelFileViewerLoad() },
+                onSaveDownloadsApi29Plus = { viewModel.saveCurrentViewerFileToDownloadsApi29Plus() },
+                onSaveSafUri = { uri -> viewModel.saveCurrentViewerFileToSafUri(uri) },
+                onOpenWithSystem = { viewModel.openCurrentViewerFileExternally(shareMode = false) },
+                onShareFile = { viewModel.openCurrentViewerFileExternally(shareMode = true) },
+                onCopyToast = { msg -> viewModel.showToast(msg, SbToastKind.Success) },
+                onClose = { viewModel.closeFileViewer() },
+            )
+        }
+    }
+}
+
+/**
+ * 1:1 with `.sub-banner` in `android-v2-design-demo.html`:
+ * Restrained warm-beacon ancestry return bar with clickable breadcrumb hierarchy,
+ * graceful truncation hint when `pathComplete == false`, and one-tap Return button.
+ */
+@Composable
+private fun AncestorReturnBanner(
+    state: ThreadDetailUiState,
+    onJumpToAncestor: (Int) -> Unit,
+    onReturnMain: () -> Unit,
+) {
+    val sb = sbColors()
+    val summary = state.summary
+    val harness = harnessDisplayName(summary?.harness)
+    val stateLabel = summary?.state?.label() ?: "子会话"
+    val stack = state.detailStack
+
+    val returnLabel = when {
+        state.pathComplete && stack.size > 1 -> "↩ 返回主会话"
+        !state.pathComplete && stack.size > 1 -> "↩ 返回可见上级"
+        else -> "↩ 返回列表"
     }
 
-    if (showControlsSheet) {
-        ConversationControlsSheet(
-            currentModel = summary?.modelId,
-            currentThinking = summary?.thinkingLevel,
-            availableModels = availableModels,
-            isRunning = isRunning,
-            canReadFiles = state.capabilities?.canReadFiles != false,
-            onUpdateConfig = { modelId, thinking ->
-                viewModel.updateThreadConfig(modelId, thinking)
-            },
-            onStop = { viewModel.stopCurrentThread() },
-            onOpenChanges = {
-                filesInitialTab = 0
-                viewModel.openFilesDrawer()
-                showFilesSheet = true
-            },
-            onOpenFiles = {
-                filesInitialTab = 1
-                viewModel.openFilesDrawer()
-                showFilesSheet = true
-            },
-            onDismiss = { showControlsSheet = false },
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(sb.beacon),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "⑂ L${state.depth} 子会话 · $harness ($stateLabel)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = sb.accentInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                if (stack.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        stack.forEachIndexed { idx, node ->
+                            val isCurrent = idx == stack.lastIndex
+                            Text(
+                                text = node.title?.takeIf { it.isNotBlank() } ?: if (idx == 0) "主会话" else "L$idx",
+                                fontSize = 11.sp,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isCurrent) sb.text else sb.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .then(
+                                        if (!isCurrent) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .clickable { onJumpToAncestor(idx) }
+                                                .padding(horizontal = 2.dp)
+                                        } else Modifier
+                                    ),
+                            )
+                            if (!isCurrent) {
+                                Text("›", fontSize = 11.sp, color = sb.textFaint)
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = if (!state.pathComplete) "上级路径因权限或归档截断" else "独立委派子会话",
+                        fontSize = 11.sp,
+                        color = sb.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (!state.pathComplete && stack.size > 1) {
+                    Text(
+                        text = "提示：更早祖先因权限或归档截断，仅展示连续可见层级",
+                        fontSize = 10.5.sp,
+                        color = sb.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(sb.brand)
+                    .clickable(onClick = onReturnMain)
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = returnLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = sb.brandFg,
+                    maxLines = 1,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(sb.wishBorder),
         )
-    }
-
-    if (showFilesSheet) {
-        FilesAndChangesSheet(
-            filesState = filesState,
-            initialTab = filesInitialTab,
-            onLoadDir = { viewModel.loadFilesDir(it) },
-            onReadFile = { viewModel.readRemoteFile(it) },
-            onCloseFile = { viewModel.closeOpenedFile() },
-            onRefreshChanges = { viewModel.loadThreadChanges() },
-            onDismiss = {
-                viewModel.closeOpenedFile()
-                showFilesSheet = false
-            },
-        )
-    }
-
-    inspectedTool?.let { record ->
-        ToolDetailSheet(record = record) { inspectedTool = null }
     }
 }

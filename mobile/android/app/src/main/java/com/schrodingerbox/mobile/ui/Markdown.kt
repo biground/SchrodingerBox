@@ -1,6 +1,7 @@
 package com.schrodingerbox.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,7 +20,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -44,20 +45,16 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.schrodingerbox.mobile.ui.theme.sbColors
 import kotlinx.coroutines.delay
 
-/**
- * 1:1 parity with dudu Markdown.kt ChatTypography:
- * 17sp body, 24sp lineHeight, -0.41sp letterSpacing, 16dp block gap,
- * 24dp before headings, 8dp after headings.
- */
 private object ChatTypography {
-    val size = 17.sp
-    val lineHeight = 24.sp
-    val tracking = (-0.41).sp
-    val blockGap = 16.dp
-    val beforeHeading = 24.dp
-    val afterHeading = 8.dp
+    val size = 15.sp
+    val lineHeight = 25.sp
+    val tracking = (-0.1).sp
+    val blockGap = 12.dp
+    val beforeHeading = 18.dp
+    val afterHeading = 6.dp
 }
 
 data class MarkdownBlock(
@@ -72,6 +69,7 @@ internal fun MarkdownContent(
     compact: Boolean = false,
     selectable: Boolean = true,
 ) {
+    val sb = sbColors()
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     Column(Modifier.fillMaxWidth()) {
         blocks.forEachIndexed { index, block ->
@@ -95,30 +93,35 @@ internal fun MarkdownContent(
                             .filterNot { it.matches(Regex("[| :\\-]+")) }
                             .map { it.trim().trim('|').split('|').map(String::trim) }
                     }
-                    Column(Modifier.horizontalScroll(rememberScrollState())) {
+                    Column(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(1.dp, sb.lineStrong, RoundedCornerShape(6.dp))
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
                         rows.forEachIndexed { rowIdx, row ->
                             Row(
-                                Modifier.background(
-                                    if (rowIdx == 0) MaterialTheme.colorScheme.surfaceContainer
-                                    else MaterialTheme.colorScheme.surface,
-                                )
+                                Modifier.background(if (rowIdx == 0) sb.panel else sb.bg),
                             ) {
                                 row.forEach { cell ->
                                     Text(
                                         text = inlineMarkdown(cell),
                                         modifier = Modifier
-                                            .widthIn(min = 96.dp, max = 240.dp)
-                                            .padding(10.dp),
-                                        fontSize = 14.sp,
-                                        fontWeight = if (rowIdx == 0) FontWeight.Medium else FontWeight.Normal,
+                                            .widthIn(min = 84.dp, max = 220.dp)
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        fontSize = 12.5.sp,
+                                        color = sb.text,
+                                        fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
                                     )
                                 }
                             }
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            if (rowIdx < rows.lastIndex) {
+                                HorizontalDivider(thickness = 1.dp, color = sb.line)
+                            }
                         }
                     }
                 }
-                "rule" -> HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                "rule" -> HorizontalDivider(thickness = 1.dp, color = sb.line)
                 else -> {
                     val heading = block.kind.toIntOrNull()
                     val paragraph: @Composable () -> Unit = {
@@ -127,25 +130,27 @@ internal fun MarkdownContent(
                             modifier = if (block.kind == "quote") {
                                 Modifier
                                     .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(8.dp))
-                                    .padding(12.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(sb.panel)
+                                    .border(1.dp, sb.line, RoundedCornerShape(6.dp))
+                                    .padding(10.dp)
                             } else {
                                 Modifier
                             },
                             fontSize = when (heading) {
-                                1 -> 24.sp
-                                2 -> 21.sp
-                                3 -> ChatTypography.size
-                                else -> if (compact) 14.sp else ChatTypography.size
+                                1 -> 19.sp
+                                2 -> 17.sp
+                                3 -> 15.5.sp
+                                else -> if (compact) 13.5.sp else ChatTypography.size
                             },
-                            lineHeight = if (compact) 22.sp else when (heading) {
-                                1 -> 31.sp
-                                2 -> 27.sp
+                            lineHeight = if (compact) 21.sp else when (heading) {
+                                1 -> 26.sp
+                                2 -> 24.sp
                                 else -> ChatTypography.lineHeight
                             },
                             letterSpacing = if (compact) TextUnit.Unspecified else ChatTypography.tracking,
                             fontWeight = if (heading != null) FontWeight.SemiBold else FontWeight.Normal,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = if (heading != null) sb.accentInk else sb.text,
                         )
                     }
                     if (selectable) SelectionContainer { paragraph() } else paragraph()
@@ -210,9 +215,10 @@ internal fun parseMarkdownBlocks(text: String): List<MarkdownBlock> {
 
 @Composable
 private fun inlineMarkdown(text: String): AnnotatedString {
-    val linkColor = MaterialTheme.colorScheme.secondary
-    val codeColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    return remember(text, linkColor, codeColor) {
+    val sb = sbColors()
+    val linkColor = sb.accentInk
+    val codeBg = sb.inset
+    return remember(text, linkColor, codeBg) {
         buildAnnotatedString {
             val regex = Regex("!?\\[([^]]+)]\\(([^)]+)\\)|`([^`]+)`|\\*\\*([^*]+)\\*\\*|__([^_]+)__|~~([^~]+)~~|\\*([^*]+)\\*")
             var from = 0
@@ -233,7 +239,7 @@ private fun inlineMarkdown(text: String): AnnotatedString {
                         }
                     }
                     match.groups[3] != null -> withStyle(
-                        SpanStyle(fontFamily = FontFamily.Monospace, background = codeColor)
+                        SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)
                     ) {
                         append(match.groupValues[3])
                     }
@@ -260,6 +266,7 @@ private fun inlineMarkdown(text: String): AnnotatedString {
 
 @Composable
 internal fun MarkdownCodeBlock(text: String, language: String = "") {
+    val sb = sbColors()
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -268,47 +275,54 @@ internal fun MarkdownCodeBlock(text: String, language: String = "") {
             copied = false
         }
     }
+    val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp)),
+            .clip(shape)
+            .background(sb.inset)
+            .border(1.dp, sb.line, shape),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp),
+                .background(sb.panel)
+                .padding(start = 10.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = language.ifBlank { "code" },
                 modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = sb.textFaint,
             )
             IconButton(
                 onClick = {
                     clipboard.setText(AnnotatedString(text))
                     copied = true
                 },
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(32.dp),
             ) {
                 Icon(
                     if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                     contentDescription = "复制代码",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                    tint = if (copied) sb.good else sb.textMuted,
                 )
             }
         }
+        HorizontalDivider(thickness = 1.dp, color = sb.line)
         SelectionContainer {
             Text(
                 text = text,
                 modifier = Modifier
                     .horizontalScroll(rememberScrollState())
-                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    .padding(10.dp),
                 fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
+                fontSize = 12.sp,
+                lineHeight = 19.sp,
+                color = sb.text,
             )
         }
     }

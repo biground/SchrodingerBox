@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Strictly expose ONLY ephemeral verified share copies; never expose root cache, filesDir, peer keys, or .part files. -->
+    <cache-path
+        name="peer_share"
+        path="peer-share/" />
+</paths>
