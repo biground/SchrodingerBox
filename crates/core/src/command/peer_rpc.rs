@@ -757,23 +757,26 @@ impl CoreWorker {
                 ) {
                     Ok(page) => {
                         const MAX_HYDRATED_ANCESTORS: usize = 64;
+                        const RESPONSE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
                         let mut pending_interactions = Vec::new();
                         let mut threads = Vec::with_capacity(page.threads.len());
                         let mut seen_ids = BTreeSet::new();
                         let mut pending_parent_ids = VecDeque::new();
+                        let mut approx_bytes = RESPONSE_ENVELOPE_OVERHEAD_BYTES;
+                        let mut has_more = page.has_more;
+                        let mut truncated_by_budget = false;
+                        let mut last_primary_cursor: Option<String> = None;
+
                         for (sw_id, summary) in page.threads {
-                            seen_ids.insert(summary.id.clone());
-                            if hydrate_ancestors
-                                && let Some(pid) = summary
-                                    .parent_thread_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            {
-                                pending_parent_ids.push_back(pid.to_string());
-                            }
+                            let thread_dto = RemoteThreadSummary::from_local_summary(
+                                &local_host_id,
+                                &sw_id,
+                                &summary,
+                            );
+                            let mut thread_pending =
+                                Vec::with_capacity(summary.pending_interactions.len());
                             for pending in &summary.pending_interactions {
-                                pending_interactions.push(RemotePendingInteraction {
+                                thread_pending.push(RemotePendingInteraction {
                                     host_id: local_host_id.clone(),
                                     shared_workspace_id: sw_id.clone(),
                                     thread_id: summary.id.clone(),
@@ -785,12 +788,63 @@ impl CoreWorker {
                                     updated_at_ms: summary.updated_at_ms,
                                 });
                             }
-                            threads.push(RemoteThreadSummary::from_local_summary(
-                                &local_host_id,
-                                &sw_id,
-                                &summary,
-                            ));
+
+                            let summary_bytes = serde_json::to_vec(&thread_dto)
+                                .map(|b| b.len())
+                                .unwrap_or(512)
+                                .saturating_add(4);
+                            let mut pending_bytes = 0usize;
+                            let mut exceeds_single = false;
+                            for item in &thread_pending {
+                                let item_bytes = serde_json::to_vec(item)
+                                    .map(|b| b.len())
+                                    .unwrap_or(512)
+                                    .saturating_add(2);
+                                if RESPONSE_ENVELOPE_OVERHEAD_BYTES
+                                    .saturating_add(summary_bytes)
+                                    .saturating_add(item_bytes)
+                                    > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                                {
+                                    exceeds_single = true;
+                                    break;
+                                }
+                                pending_bytes = pending_bytes.saturating_add(item_bytes);
+                            }
+
+                            let entry_bytes = summary_bytes.saturating_add(pending_bytes);
+                            if exceeds_single
+                                || approx_bytes.saturating_add(entry_bytes)
+                                    > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                            {
+                                if threads.is_empty() {
+                                    return PeerRpcControlReply::err(
+                                        413,
+                                        "response_too_large",
+                                        "response_too_large: single thread pending interactions exceed frame size budget",
+                                    );
+                                }
+                                truncated_by_budget = true;
+                                has_more = true;
+                                break;
+                            }
+
+                            seen_ids.insert(summary.id.clone());
+                            if hydrate_ancestors
+                                && let Some(pid) = summary
+                                    .parent_thread_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                pending_parent_ids.push_back(pid.to_string());
+                            }
+                            last_primary_cursor =
+                                Some(format!("{}:{}", summary.updated_at_ms, summary.id));
+                            pending_interactions.extend(thread_pending);
+                            threads.push(thread_dto);
+                            approx_bytes = approx_bytes.saturating_add(entry_bytes);
                         }
+
                         let mut hydrated_ancestors = 0usize;
                         while hydrated_ancestors < MAX_HYDRATED_ANCESTORS
                             && let Some(pid) = pending_parent_ids.pop_front()
@@ -806,16 +860,15 @@ impl CoreWorker {
                             ) else {
                                 continue;
                             };
-                            if let Some(grandparent_id) = meta
-                                .parent_thread_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                pending_parent_ids.push_back(grandparent_id.to_string());
-                            }
+                            let anc_dto = RemoteThreadSummary::from_local_summary(
+                                &local_host_id,
+                                &auth_ws.shared_workspace_id,
+                                &meta,
+                            );
+                            let mut anc_pending =
+                                Vec::with_capacity(meta.pending_interactions.len());
                             for pending in &meta.pending_interactions {
-                                pending_interactions.push(RemotePendingInteraction {
+                                anc_pending.push(RemotePendingInteraction {
                                     host_id: local_host_id.clone(),
                                     shared_workspace_id: auth_ws.shared_workspace_id.clone(),
                                     thread_id: meta.id.clone(),
@@ -827,23 +880,63 @@ impl CoreWorker {
                                     updated_at_ms: meta.updated_at_ms,
                                 });
                             }
-                            threads.push(RemoteThreadSummary::from_local_summary(
-                                &local_host_id,
-                                &auth_ws.shared_workspace_id,
-                                &meta,
-                            ));
+                            let anc_bytes = serde_json::to_vec(&anc_dto)
+                                .map(|b| b.len())
+                                .unwrap_or(512)
+                                .saturating_add(4)
+                                .saturating_add(
+                                    anc_pending
+                                        .iter()
+                                        .map(|item| {
+                                            serde_json::to_vec(item)
+                                                .map(|b| b.len())
+                                                .unwrap_or(512)
+                                                .saturating_add(2)
+                                        })
+                                        .fold(0usize, usize::saturating_add),
+                                );
+                            if approx_bytes.saturating_add(anc_bytes)
+                                > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                            {
+                                continue;
+                            }
+                            if let Some(grandparent_id) = meta
+                                .parent_thread_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_parent_ids.push_back(grandparent_id.to_string());
+                            }
+                            pending_interactions.extend(anc_pending);
+                            threads.push(anc_dto);
+                            approx_bytes = approx_bytes.saturating_add(anc_bytes);
                             hydrated_ancestors += 1;
                         }
+
+                        let next_cursor = if truncated_by_budget {
+                            last_primary_cursor
+                        } else {
+                            page.next_cursor
+                        };
+                        let resp = ListRemoteThreadsResponse {
+                            host_id: local_host_id,
+                            threads,
+                            next_cursor,
+                            has_more,
+                            pending_interactions,
+                            thread_rollups: BTreeMap::new(),
+                        };
+                        let encoded_len = serde_json::to_vec(&resp).map(|b| b.len()).unwrap_or(0);
+                        if encoded_len > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                            return PeerRpcControlReply::err(
+                                413,
+                                "response_too_large",
+                                "response_too_large: threads response exceeds frame size budget",
+                            );
+                        }
                         PeerRpcControlReply::ok(
-                            serde_json::to_value(ListRemoteThreadsResponse {
-                                host_id: local_host_id,
-                                threads,
-                                next_cursor: page.next_cursor,
-                                has_more: page.has_more,
-                                pending_interactions,
-                                thread_rollups: BTreeMap::new(),
-                            })
-                            .unwrap_or_else(|_| serde_json::json!({})),
+                            serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
                         )
                     }
                     Err(err) => PeerRpcControlReply::err(400, "invalid_payload", err.to_string()),

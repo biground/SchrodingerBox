@@ -2629,10 +2629,32 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
             .await
             .expect("legacy list_threads sws-hard");
         assert!(
+            serde_json::to_vec(&legacy_hard).unwrap().len()
+                <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
+            "legacy list_threads must also respect the 3 MiB response frame budget"
+        );
+        assert_eq!(legacy_hard.threads.len(), 1);
+        assert_eq!(legacy_hard.threads[0].thread_id, big_root_2_id);
+        assert!(legacy_hard.has_more);
+        assert!(
             !legacy_hard
                 .threads
                 .iter()
                 .any(|t| t.thread_id == unknown_harness_tid)
+        );
+        let legacy_search_unknown = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                search: Some("Unknown".into()),
+                cursor: None,
+                limit: Some(50),
+                top_level_only: None,
+            })
+            .await
+            .expect("legacy list_threads search unknown");
+        assert!(
+            legacy_search_unknown.threads.is_empty(),
+            "unknown harness thread must remain invisible even under targeted legacy search"
         );
         let path_unknown = client
             .get_thread_path(&GetThreadPathParams {
@@ -2800,8 +2822,22 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         );
         assert!(top_p2.threads.iter().any(|t| t.thread_id == big_root_1_id));
 
-        // P1-04: Single >3 MiB interaction returns explicit `413 response_too_large` on both RPCs
-        // without disconnecting the mTLS stream.
+        // P1-04: Single >3 MiB interaction returns explicit `413 response_too_large` on all list
+        // RPCs (legacy `list_threads`, `top_level_only=true`, and `list_thread_index`) without
+        // disconnecting the mTLS stream.
+        let giant_legacy_err = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-giant".into()),
+                search: None,
+                cursor: None,
+                limit: Some(10),
+                top_level_only: None,
+            })
+            .await
+            .expect_err("single >3 MiB pending interaction must return 413 on legacy list_threads");
+        assert_eq!(giant_legacy_err.status_code, 413);
+        assert_eq!(giant_legacy_err.code, "response_too_large");
+
         let giant_top_err = client
             .list_threads(&ListRemoteThreadsParams {
                 shared_workspace_id: Some("sws-giant".into()),
