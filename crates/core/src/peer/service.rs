@@ -2394,7 +2394,7 @@ mod tests {
 
             let mock_core = tokio::spawn(async move {
                 while let Ok(env) = rx.recv_async().await {
-                    let ControlRequest::PeerRpcCall { method, .. } = env.request else {
+                    let ControlRequest::PeerRpcCall { method, .. } = &env.request else {
                         let _ = env.respond(Ok(ControlResponse::PeerRpcResult(
                             PeerRpcControlReply::err(400, "unexpected", "unexpected request"),
                         )));
