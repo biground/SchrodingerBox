@@ -184,6 +184,23 @@ internal fun SearchScreen(
                         DeliveryLoadingMark(22)
                     }
                     searchState.errorMessage != null -> SearchEmptyState(searchState.errorMessage)
+                    searchState.results.isEmpty() && searchState.hasMore -> Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 110.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SearchMagnifier(40.dp, sb.textGhost)
+                        Text("当前已扫描分页暂无匹配会话", fontSize = 14.sp, color = sb.textMuted)
+                        if (searchState.isLoadingMore) {
+                            DeliveryLoadingMark(18)
+                        } else {
+                            TextButton(onClick = onLoadMore) {
+                                Text("继续向后扫描更多会话", fontSize = 13.sp, color = sb.accentInk)
+                            }
+                        }
+                    }
                     searchState.results.isEmpty() -> SearchEmptyState("没有匹配的会话或子会话")
                     else -> LazyColumn(
                         modifier = Modifier.fillMaxSize(),

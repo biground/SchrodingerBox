@@ -44,9 +44,6 @@ object SbNotificationHelper {
     private const val NOTIF_ID_APPROVAL_CONCRETE = 2002
     private const val NOTIF_ID_QUESTION_REQUIRED = 2003
 
-    /** Exact fallback summary emitted by `mobile/peer-client/src/events.rs` for bare `NeedsAttention`. */
-    private const val GENERIC_NEEDS_ATTENTION_FALLBACK_SUMMARY = "会话需要审批或人工处理"
-
     fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
         Uri.Builder()
             .scheme("sb")
@@ -161,9 +158,9 @@ object SbNotificationHelper {
         return true
     }
 
+    // P1-R2-07: Strictly classify fallback by the explicit Rust `is_fallback` flag (never by summary text!)
     private fun isGenericFallbackApproval(payload: MobileNotificationPayload): Boolean =
-        payload.kind == NotificationKind.APPROVAL_REQUIRED &&
-            payload.summary.trim() == GENERIC_NEEDS_ATTENTION_FALLBACK_SUMMARY
+        payload.kind == NotificationKind.APPROVAL_REQUIRED && payload.isFallback
 
     private fun sanitizeNotificationText(raw: String, maxLen: Int): String =
         raw.replace(Regex("[\\r\\n\\t\\p{Cntrl}]+"), " ").trim().take(maxLen)

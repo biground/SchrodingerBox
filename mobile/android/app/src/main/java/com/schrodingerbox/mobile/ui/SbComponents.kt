@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -44,7 +43,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -638,7 +636,8 @@ fun SbToastOverlay(
         delay(current.kind.millis)
         onDismiss(current.id)
     }
-    // P2-R1-12: Bottom-anchored 74dp above navigation bar, sliding smoothly upward from bottom
+    val slideOffsetPx = with(LocalDensity.current) { 10.dp.roundToPx() }
+    // P2-R1-12: 1:1 with Demo `.toast` (`left: 16px; right: 16px; bottom: 74px; 160ms; translateY(10px)`)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -648,8 +647,8 @@ fun SbToastOverlay(
     ) {
         AnimatedVisibility(
             visible = toast != null,
-            enter = slideInVertically(tween(180)) { it } + fadeIn(tween(180)),
-            exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(180)),
+            enter = slideInVertically(tween(160)) { slideOffsetPx } + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(160)) { slideOffsetPx } + fadeOut(tween(160)),
         ) {
             shown?.let { message ->
                 SbToastCapsule(message) { onDismiss(message.id) }
@@ -674,8 +673,7 @@ private fun SbToastCapsule(toast: SbToast, dismiss: () -> Unit) {
     }
     Surface(
         modifier = Modifier
-            .widthIn(max = 380.dp)
-            .defaultMinSize(minHeight = 44.dp)
+            .fillMaxWidth()
             .semantics { liveRegion = LiveRegionMode.Polite },
         shape = shape,
         color = sb.floating,
@@ -683,24 +681,29 @@ private fun SbToastCapsule(toast: SbToast, dismiss: () -> Unit) {
         shadowElevation = 6.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 13.dp, end = if (toast.showsClose) 4.dp else 13.dp, top = 8.dp, bottom = 8.dp),
+            modifier = Modifier.padding(
+                start = 13.dp,
+                end = if (toast.showsClose) 8.dp else 13.dp,
+                top = 10.dp,
+                bottom = 10.dp,
+            ),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SbStatusDot(color = dotColor, size = 7.dp)
             Text(
                 text = toast.text,
-                modifier = Modifier.weight(1f, fill = false),
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
+                modifier = Modifier.weight(1f),
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
                 fontWeight = FontWeight.Medium,
                 color = sb.text,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (toast.showsClose) {
-                IconButton(onClick = dismiss, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭提示", modifier = Modifier.size(15.dp), tint = sb.textMuted)
+                IconButton(onClick = dismiss, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "关闭提示", modifier = Modifier.size(14.dp), tint = sb.textMuted)
                 }
             }
         }
@@ -735,11 +738,11 @@ internal fun SbSheet(
     dismiss: () -> Unit,
     containerColor: Color = sbColors().floating,
     canDismiss: Boolean = true,
-    cornerRadius: Dp = 18.dp,
+    cornerRadius: Dp = 20.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sb = sbColors()
-    // P2-R1-07: Max height 78% of screen height + 1dp top hairline border matching Demo `.sheet`
+    // 1:1 Demo `.sheet`: 20dp top radius, total sheet height INCLUDING top border & handle capped at 78%
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) dismiss() },
@@ -751,24 +754,22 @@ internal fun SbSheet(
             skipPartiallyExpanded = true,
             confirmValueChange = { it != SheetValue.Hidden || canDismiss },
         ),
-        dragHandle = {
-            Column(Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(sb.lineStrong),
-                )
-                SheetHandle()
-            }
-        },
+        dragHandle = null,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = maxHeight),
-            content = content,
-        )
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(sb.lineStrong),
+            )
+            SheetHandle()
+            content()
+        }
     }
 }
 
@@ -785,7 +786,7 @@ internal fun SheetHeader(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

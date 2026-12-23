@@ -21,15 +21,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,69 +40,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.layoutId
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.ui.theme.sbColors
 
-private enum class ComposerPart { Plus, Text, Trailing }
-
-@Composable
-internal fun ComposerRow(
-    wraps: (Int) -> Boolean,
-    modifier: Modifier = Modifier,
-    plus: @Composable () -> Unit,
-    text: @Composable () -> Unit,
-    trailing: @Composable () -> Unit,
-) {
-    Layout(
-        content = {
-            Box(Modifier.layoutId(ComposerPart.Plus)) { plus() }
-            Box(Modifier.layoutId(ComposerPart.Text), propagateMinConstraints = true) { text() }
-            Box(Modifier.layoutId(ComposerPart.Trailing)) { trailing() }
-        },
-        modifier = modifier,
-    ) { measurables, constraints ->
-        // P2-R1-06: Exact 42dp composer base height matching Demo `.composer-box`
-        val action = 42.dp.roundToPx()
-        val textInset = 12.dp.roundToPx()
-        val actionInset = 5.dp.roundToPx()
-        val width = constraints.maxWidth
-        fun part(id: ComposerPart) = measurables.first { it.layoutId == id }
-        val trailingPlaceable = part(ComposerPart.Trailing).measure(
-            Constraints(maxWidth = width, minHeight = action, maxHeight = action)
-        )
-        val compact = (width - action - trailingPlaceable.width).coerceAtLeast(1)
-        val expanded = wraps(compact)
-        val textWidth = if (expanded) (width - textInset * 2).coerceAtLeast(1) else compact
-        val fieldPlaceable = part(ComposerPart.Text).measure(
-            Constraints(minWidth = textWidth, maxWidth = textWidth, minHeight = action)
-        )
-        val plusPlaceable = part(ComposerPart.Plus).measure(Constraints.fixed(action, action))
-        val height = if (expanded) fieldPlaceable.height + action + actionInset else maxOf(action, fieldPlaceable.height)
-        layout(width, height) {
-            val inset = if (expanded) actionInset else 0
-            val actionY = if (expanded) height - action - inset else (height - action) / 2
-            plusPlaceable.place(inset, actionY)
-            fieldPlaceable.place(if (expanded) textInset else action, 0)
-            trailingPlaceable.place(width - trailingPlaceable.width - inset, actionY)
-        }
-    }
-}
-
 /**
  * 1:1 with `.composer-box` & `.send-btn` in `android-v2-design-demo.html`:
- * `sb.floating` matte surface, 16dp radius, 1px `sb.lineStrong` border,
- * and warm amber `sb.brand` / `sb.brandFg` circular send button.
+ * `sb.floating` matte surface, 16dp radius, 1px `sb.lineStrong` border, 42dp base height,
+ * text starting at 12dp left inset (no permanent `+` shift), and 32dp warm amber circular send button.
  */
 @Composable
 internal fun FloatingIslandComposer(
@@ -114,24 +63,15 @@ internal fun FloatingIslandComposer(
     isSending: Boolean,
     placeholder: String,
     onTextChange: (String) -> Unit,
-    onOpenPlusMenu: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
 ) {
     val sb = sbColors()
-    val density = LocalDensity.current
-    val measurer = rememberTextMeasurer()
     val boxStyle = TextStyle(
         fontSize = 14.5.sp,
         lineHeight = 20.sp,
         color = sb.text,
     )
-    val wraps: (Int) -> Boolean = { width ->
-        text.isNotEmpty() && run {
-            val available = (width - with(density) { 1.dp.roundToPx() }).coerceAtLeast(1)
-            measurer.measure(text, boxStyle, constraints = Constraints(maxWidth = available)).lineCount > 1
-        }
-    }
     val canSend = text.isNotBlank() && enabled && !isSending
 
     Surface(
@@ -140,103 +80,95 @@ internal fun FloatingIslandComposer(
         color = sb.floating,
         border = BorderStroke(1.dp, sb.lineStrong),
     ) {
-        ComposerRow(
-            wraps = wraps,
-            plus = {
-                IconButton(
-                    onClick = onOpenPlusMenu,
-                    modifier = Modifier.size(42.dp),
-                    enabled = !isSending,
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "控制与工具", modifier = Modifier.size(19.dp), tint = sb.textMuted)
-                }
-            },
-            text = {
-                Row(
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 42.dp)
+                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 34.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = onTextChange,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(vertical = 10.dp),
-                        textStyle = boxStyle,
-                        cursorBrush = SolidColor(sb.brand),
-                        maxLines = 5,
-                        enabled = enabled && !isSending,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                        decorationBox = { inner ->
-                            Box {
-                                if (text.isEmpty()) {
-                                    Text(
-                                        text = placeholder,
-                                        style = boxStyle.copy(color = sb.textGhost),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                inner()
-                            }
-                        },
-                    )
-                }
-            },
-            trailing = {
-                Row(
-                    modifier = Modifier.padding(end = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (isRunning && canStop && text.isBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(sb.bad)
-                                .clickable(role = Role.Button, onClick = onStop),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Rounded.Stop,
-                                contentDescription = "停止运行",
-                                modifier = Modifier.size(16.dp),
-                                tint = sb.brandFg,
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) sb.brand else sb.raised)
-                                .clickable(enabled = canSend, role = Role.Button, onClick = onSend),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (isSending) {
-                                DeliveryLoadingMark(15, sb.brandFg)
-                            } else {
-                                Icon(
-                                    Icons.Rounded.ArrowUpward,
-                                    contentDescription = "发送",
-                                    modifier = Modifier.size(17.dp),
-                                    tint = if (canSend) sb.brandFg else sb.textFaint,
+                        .padding(vertical = 6.dp),
+                    textStyle = boxStyle,
+                    cursorBrush = SolidColor(sb.brand),
+                    maxLines = 5,
+                    enabled = enabled && !isSending,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = boxStyle.copy(color = sb.textGhost),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            inner()
                         }
+                    },
+                )
+            }
+
+            if (isRunning && canStop && text.isBlank()) {
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 1.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(sb.bad)
+                        .clickable(role = Role.Button, onClick = onStop),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Stop,
+                        contentDescription = "停止运行",
+                        modifier = Modifier.size(16.dp),
+                        tint = sb.brandFg,
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 1.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) sb.brand else sb.raised)
+                        .clickable(enabled = canSend, role = Role.Button, onClick = onSend),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSending) {
+                        DeliveryLoadingMark(15, sb.brandFg)
+                    } else {
+                        Icon(
+                            Icons.Rounded.ArrowUpward,
+                            contentDescription = "发送",
+                            modifier = Modifier.size(17.dp),
+                            tint = if (canSend) sb.brandFg else sb.textFaint,
+                        )
                     }
                 }
-            },
-        )
+            }
+        }
     }
 }
 
 /**
  * 1:1 with `.quick-cfg` in `android-v2-design-demo.html` (`P2-R1-06`, `P1-R1-16`):
- * Compact 32dp upward-expanding model & thinking bar gated by `canChangeConfig`.
+ * Compact 32dp upward-expanding model & thinking bar gated by `canChangeConfig`,
+ * with optional compact trailing control-sheet trigger so thread controls stay 1-tap reachable
+ * without crowding the Top AppBar or shifting Composer text.
  */
 @Composable
 internal fun QuickConfigUpwardBar(
@@ -245,6 +177,7 @@ internal fun QuickConfigUpwardBar(
     currentThinking: String?,
     availableModels: List<String>,
     canChangeConfig: Boolean = true,
+    onOpenControls: (() -> Unit)? = null,
     onUpdateConfig: (modelId: String?, thinkingLevel: String?) -> Unit,
 ) {
     val sb = sbColors()
@@ -316,6 +249,22 @@ internal fun QuickConfigUpwardBar(
                             modifier = Modifier.size(16.dp),
                             tint = sb.textFaint,
                         )
+                    }
+                    if (onOpenControls != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .clickable(role = Role.Button, onClick = onOpenControls),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Tune,
+                                contentDescription = "会话控制",
+                                modifier = Modifier.size(15.dp),
+                                tint = sb.textFaint,
+                            )
+                        }
                     }
                 }
 

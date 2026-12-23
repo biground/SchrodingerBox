@@ -41,7 +41,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -61,6 +60,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -88,25 +88,31 @@ private const val SCROLL_END_OFFSET = 1_000_000
 
 private sealed interface DisplayTranscriptEntry {
     val key: String
+    val anchorSeq: Long
 
     data class User(val seq: Long, val content: String) : DisplayTranscriptEntry {
         override val key: String get() = "u-$seq"
+        override val anchorSeq: Long get() = seq
     }
 
     data class Assistant(val seq: Long, val content: String, val isStreaming: Boolean) : DisplayTranscriptEntry {
         override val key: String get() = "a-$seq"
+        override val anchorSeq: Long get() = seq
     }
 
     data class ProcessGroup(val firstSeq: Long, val records: List<ToolCallRecord>) : DisplayTranscriptEntry {
         override val key: String get() = "p-$firstSeq"
+        override val anchorSeq: Long get() = firstSeq
     }
 
     data class Interaction(val seq: Long, val item: TranscriptItem.Interaction) : DisplayTranscriptEntry {
         override val key: String get() = "i-$seq-${item.card.id}"
+        override val anchorSeq: Long get() = seq
     }
 
     data class Notice(val seq: Long, val content: String) : DisplayTranscriptEntry {
         override val key: String get() = "n-$seq"
+        override val anchorSeq: Long get() = seq
     }
 }
 
@@ -221,17 +227,31 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
         val canChangeConfig = state.capabilities?.canChangeConfig == true
         val canFetchOriginal = state.capabilities?.supportsFileBytes == true
 
-        // P2-R1-08: Distinguish confirmed 0 children from unknown count; hide pill when confirmed 0 on main thread!
+        // P1-R2-04: Hide sub-sessions button ONLY when authoritatively confirmed 0 children;
+        // keep entry clickable whenever count is unknown, loading, incomplete, or on legacy hosts.
         val subCount = state.rootRollup?.childCount ?: state.rootRollup?.directChildCount
         val subPending = state.rootRollup?.attentionChildCount ?: 0
         val subRunning = state.rootRollup?.runningChildCount ?: 0
-        val showSubSessionsButton = state.isSubSession ||
-            state.rootRollupIncomplete ||
-            (subCount != null && subCount > 0)
+        val confirmedZeroSubSessions = !state.isSubSession &&
+            !state.isLoadingPath &&
+            !state.rootRollupIncomplete &&
+            state.rootRollup != null &&
+            subCount == 0
+        val showSubSessionsButton = !confirmedZeroSubSessions
 
-        var following by remember(state.hostId, state.threadId) { mutableStateOf(savedAnchor == null) }
+        val headerItemCount = (if (state.errorMessage != null) 1 else 0) +
+            (if (state.isLocatingPending) 1 else 0) +
+            (if (state.pendingLocateExhausted && !state.isLocatingPending) 1 else 0)
+        val latestEntries by rememberUpdatedState(entries)
+        val latestHeaderCount by rememberUpdatedState(headerItemCount)
+
+        var following by remember(state.hostId, state.threadId) {
+            mutableStateOf(savedAnchor == null && state.anchorTargetSeq == null && state.pendingLocateTargetSeq == null)
+        }
         var dragging by remember(state.hostId, state.threadId) { mutableStateOf(false) }
-        var landed by remember(state.hostId, state.threadId) { mutableStateOf(savedAnchor != null) }
+        var landed by remember(state.hostId, state.threadId) {
+            mutableStateOf(savedAnchor != null && state.anchorTargetSeq == null)
+        }
 
         val awayFromEnd by remember {
             derivedStateOf {
@@ -258,12 +278,14 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                     .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
             }
             launch {
-                // P1-R1-15: Persist per-thread scroll anchor when user navigates away or deeper
+                // P1-R2-12: Persist stable `itemSeq`-based scroll anchor when user scrolls through history
                 snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
                     .distinctUntilChanged()
                     .collect { (idx, off) ->
                         if (landed && (idx > 0 || off > 0)) {
-                            viewModel.saveScrollAnchor(state.hostId, state.threadId, idx, off)
+                            val entryIdx = (idx - latestHeaderCount).coerceAtLeast(0)
+                            val anchorSeq = latestEntries.getOrNull(entryIdx)?.anchorSeq
+                            viewModel.saveScrollAnchor(state.hostId, state.threadId, anchorSeq, idx, off)
                         }
                     }
             }
@@ -278,9 +300,36 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             }
         }
 
-        LaunchedEffect(state.hostId, state.threadId, entries.isNotEmpty()) {
-            if (!landed && lastEntryIndex >= 0) {
-                listState.scrollToItem(lastEntryIndex, SCROLL_END_OFFSET)
+        // P1-R2-12: Restore saved `itemSeq` anchor after older history pages finish loading
+        LaunchedEffect(state.hostId, state.threadId, state.anchorTargetSeq, entries.size) {
+            val targetSeq = state.anchorTargetSeq ?: return@LaunchedEffect
+            if (entries.isEmpty()) return@LaunchedEffect
+            val entryIdx = entries.indexOfFirst { it.anchorSeq >= targetSeq }
+                .takeIf { it >= 0 } ?: entries.lastIndex
+            following = false
+            landed = true
+            listState.scrollToItem(headerItemCount + entryIdx, state.anchorTargetOffset)
+            viewModel.clearAnchorTarget()
+        }
+
+        // P1-R2-05: Scroll directly to the located pending interaction card once found
+        LaunchedEffect(state.hostId, state.threadId, state.pendingLocateTargetSeq, entries.size) {
+            val targetSeq = state.pendingLocateTargetSeq ?: return@LaunchedEffect
+            if (entries.isEmpty()) return@LaunchedEffect
+            val exactIdx = entries.indexOfFirst {
+                it is DisplayTranscriptEntry.Interaction && it.seq == targetSeq
+            }
+            val entryIdx = if (exactIdx >= 0) exactIdx
+            else entries.indexOfFirst { it.anchorSeq >= targetSeq }.takeIf { it >= 0 } ?: entries.lastIndex
+            following = false
+            landed = true
+            listState.animateScrollToItem(headerItemCount + entryIdx)
+            viewModel.clearPendingLocateTarget()
+        }
+
+        LaunchedEffect(state.hostId, state.threadId, entries.isNotEmpty(), state.anchorTargetSeq, state.pendingLocateTargetSeq) {
+            if (!landed && state.anchorTargetSeq == null && state.pendingLocateTargetSeq == null && lastEntryIndex >= 0) {
+                listState.scrollToItem(headerItemCount + lastEntryIndex, SCROLL_END_OFFSET)
                 landed = true
             }
         }
@@ -338,13 +387,18 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 containerColor = sb.bg,
                 topBar = {
                     Column {
-                        // 1:1 `.appbar` on `sb.panel` (`P2-R1-01`: 48dp height, 10dp pad, 34dp buttons, 16sp/11.5sp)
+                        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline, 4dp title inset, controls folded into QuickConfigBar
                         Surface(color = sb.panel) {
-                            Column(Modifier.statusBarsPadding()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .height(48.dp),
+                            ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
+                                        .weight(1f)
                                         .padding(horizontal = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -361,7 +415,9 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                         )
                                     }
                                     Column(
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(horizontal = 4.dp),
                                     ) {
                                         Text(
                                             text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
@@ -441,13 +497,6 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                             Icon(Icons.Rounded.Description, contentDescription = "文件与变更", modifier = Modifier.size(19.dp), tint = sb.text)
                                         }
                                     }
-
-                                    IconButton(
-                                        onClick = { showControlsSheet = true },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.Tune, contentDescription = "会话控制", modifier = Modifier.size(19.dp), tint = sb.textMuted)
-                                    }
                                 }
                                 Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
                             }
@@ -518,6 +567,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                     currentThinking = summary.thinkingLevel,
                                     availableModels = availableModels,
                                     canChangeConfig = canChangeConfig,
+                                    onOpenControls = { showControlsSheet = true },
                                     onUpdateConfig = { modelId, thinking ->
                                         viewModel.updateThreadConfig(modelId, thinking)
                                     },
@@ -536,7 +586,6 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                     else -> "发消息给当前会话…"
                                 },
                                 onTextChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
-                                onOpenPlusMenu = { showControlsSheet = true },
                                 onSend = {
                                     val toSend = draft.trim()
                                     if (toSend.isNotEmpty()) {
@@ -670,6 +719,34 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                                 text = "  正在回溯历史以定位待处理交互卡片…",
                                                 fontSize = 12.sp,
                                                 color = sb.accentInk,
+                                            )
+                                        }
+                                    }
+                                } else if (state.pendingLocateExhausted) {
+                                    // P1-R2-05: Interactive continuation trigger when pending card lies beyond first auto-backfill batch
+                                    item("locate-pending-more") {
+                                        val bannerShape = RoundedCornerShape(8.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(bannerShape)
+                                                .background(sb.beacon)
+                                                .border(1.dp, sb.wishBorder, bannerShape)
+                                                .clickable { viewModel.continueLocatingPendingInteractions() }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "待处理交互位于更早历史中",
+                                                fontSize = 12.sp,
+                                                color = sb.accentInk,
+                                            )
+                                            Text(
+                                                text = "继续向上查找 ›",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = sb.brand,
                                             )
                                         }
                                     }
@@ -855,6 +932,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 state = subSessionsState,
                 activeThreadId = state.threadId,
                 rootSummarySubtitle = rootSub,
+                workspaces = homeState.workspaces,
                 onSelectFilter = { viewModel.setSubSessionFilterMode(it) },
                 onToggleExpand = { viewModel.toggleSubSessionParentExpanded(it) },
                 onLoadMore = { viewModel.loadMoreSubSessionChildren(it) },

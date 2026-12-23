@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.SubSessionFilterMode
 import com.schrodingerbox.mobile.SubSessionsState
+import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
 import com.schrodingerbox.mobile.data.RemoteThreadIndexRow
 import com.schrodingerbox.mobile.data.ThreadRef
 import com.schrodingerbox.mobile.ui.theme.sbColors
@@ -89,6 +90,7 @@ internal fun SubSessionsSheet(
     state: SubSessionsState,
     activeThreadId: String,
     rootSummarySubtitle: String,
+    workspaces: List<RemoteSharedWorkspaceInfo> = emptyList(),
     onSelectFilter: (SubSessionFilterMode) -> Unit,
     onToggleExpand: (String) -> Unit,
     onLoadMore: (String) -> Unit,
@@ -100,6 +102,7 @@ internal fun SubSessionsSheet(
     onDismiss: () -> Unit,
 ) {
     val sb = sbColors()
+    val wsById = remember(workspaces) { workspaces.associateBy { it.sharedWorkspaceId } }
     val rootRef = remember(state.rootHostId, state.rootThreadId, state.rootWorkspaceId, state.rootTitle) {
         ThreadRef(
             hostId = state.rootHostId,
@@ -266,10 +269,14 @@ internal fun SubSessionsSheet(
                     }
                 } else {
                     items(state.automationRows, key = { "auto-${it.summary.threadId}" }) { row ->
+                        val nodeWsLabel = row.summary.sharedWorkspaceId
+                            ?.takeIf { it.isNotBlank() && it != state.rootWorkspaceId }
+                            ?.let { wsById[it]?.name ?: it }
                         SubTreeNodeCard(
                             row = row,
                             depth = 0,
                             isCurrent = row.summary.threadId == activeThreadId,
+                            workspaceLabel = nodeWsLabel,
                             hasExpandable = false,
                             isExpanded = false,
                             onToggleExpand = {},
@@ -376,15 +383,21 @@ internal fun SubSessionsSheet(
                 } else {
                     items(flatTree, key = { it.key }) { entry ->
                         when (entry) {
-                            is FlatSubTreeEntry.Node -> SubTreeNodeCard(
-                                row = entry.row,
-                                depth = entry.depth,
-                                isCurrent = entry.row.summary.threadId == activeThreadId,
-                                hasExpandable = entry.hasExpandableChildren,
-                                isExpanded = entry.isExpanded,
-                                onToggleExpand = { onToggleExpand(entry.row.summary.threadId) },
-                                onClick = { onOpenChild(entry.row, entry.pathToRow) },
-                            )
+                            is FlatSubTreeEntry.Node -> {
+                                val nodeWsLabel = entry.row.summary.sharedWorkspaceId
+                                    ?.takeIf { it.isNotBlank() && it != state.rootWorkspaceId }
+                                    ?.let { wsById[it]?.name ?: it }
+                                SubTreeNodeCard(
+                                    row = entry.row,
+                                    depth = entry.depth,
+                                    isCurrent = entry.row.summary.threadId == activeThreadId,
+                                    workspaceLabel = nodeWsLabel,
+                                    hasExpandable = entry.hasExpandableChildren,
+                                    isExpanded = entry.isExpanded,
+                                    onToggleExpand = { onToggleExpand(entry.row.summary.threadId) },
+                                    onClick = { onOpenChild(entry.row, entry.pathToRow) },
+                                )
+                            }
                             is FlatSubTreeEntry.Loading -> Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -442,6 +455,7 @@ private fun SubTreeNodeCard(
     row: RemoteThreadIndexRow,
     depth: Int,
     isCurrent: Boolean,
+    workspaceLabel: String? = null,
     hasExpandable: Boolean,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -462,11 +476,19 @@ private fun SubTreeNodeCard(
         if (row.pendingInteractions.isNotEmpty()) {
             append("待处理：")
             append(row.pendingInteractions.first().summary.ifBlank { "等待人工确认" })
+            if (!workspaceLabel.isNullOrBlank()) {
+                append(" · ")
+                append(workspaceLabel)
+            }
         } else {
             append(summary.state.label())
             if (!summary.modelId.isNullOrBlank()) {
                 append(" · ")
                 append(summary.modelId)
+            }
+            if (!workspaceLabel.isNullOrBlank()) {
+                append(" · ")
+                append(workspaceLabel)
             }
             if (!phaseText.isNullOrBlank()) {
                 append(" · ")

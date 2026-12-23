@@ -16,6 +16,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -27,6 +28,7 @@ import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -42,6 +44,7 @@ enum class RemoteFileFormat(val badge: String) {
 
 enum class RemoteFileErrorKind {
     PERMISSION_DENIED_FILE_BYTES,
+    PERMISSION_DENIED_READ_FILE,
     SECURITY_PATH_REJECTED,
     FILE_TOO_LARGE,
     FILE_CHANGED_OR_CORRUPT,
@@ -177,6 +180,19 @@ object RemoteFileTransfer {
     private val verifiedCache = HashMap<CacheKey, CacheEntry>()
     private val activePreviewRefCounts = HashMap<CacheKey, Int>()
     private val pendingPrefsLock = Any()
+    // P1-R2-01: Monotonic per-host authorization generation preventing revoked downloads from re-registering!
+    private val hostAuthGenerations = ConcurrentHashMap<String, AtomicLong>()
+
+    fun currentHostAuthGeneration(hostId: String): Long =
+        hostAuthGenerations.computeIfAbsent(hostId) { AtomicLong(0L) }.get()
+
+    fun bumpHostAuthGeneration(hostId: String): Long =
+        hostAuthGenerations.computeIfAbsent(hostId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun shareHostPrefix(hostId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(hostId.toByteArray(Charsets.UTF_8))
+        return "h_" + digest.take(8).joinToString("") { "%02x".format(it) } + "_"
+    }
 
     fun previewCacheDir(context: Context): File =
         File(context.applicationContext.cacheDir, PREVIEW_DIR_NAME).apply { mkdirs() }
@@ -262,6 +278,8 @@ object RemoteFileTransfer {
     }
 
     fun clearHostCache(context: Context? = null, hostId: String) {
+        // P1-R2-01: Bump auth generation FIRST so any in-flight download finishing concurrently cannot re-register!
+        bumpHostAuthGeneration(hostId)
         val removedFiles = mutableListOf<File>()
         synchronized(cacheLock) {
             val keys = verifiedCache.keys.filter { it.hostId == hostId }
@@ -271,8 +289,25 @@ object RemoteFileTransfer {
             }
         }
         removedFiles.forEach { runCatching { it.delete() } }
-        context?.let {
-            runCatching { pruneShareCache(shareCacheDir(it), System.currentTimeMillis(), forceAll = false) }
+        context?.let { ctx ->
+            // P1-R2-01: Immediately purge unpublished `peer-share/` copies belonging to this revoked host
+            val prefix = shareHostPrefix(hostId)
+            runCatching {
+                val shareRoot = shareCacheDir(ctx)
+                shareRoot.listFiles()?.forEach { entry ->
+                    if (entry.name.startsWith(prefix)) {
+                        entry.deleteRecursively()
+                    }
+                }
+                pruneShareCache(shareRoot, System.currentTimeMillis(), forceAll = false)
+            }
+        }
+    }
+
+    /** Best-effort deletion of a newly created SAF document URI on pre-copy cancellation/failure (`P1-R2-09`). */
+    fun deleteSafDocumentBestEffort(context: Context, destUri: Uri) {
+        runCatching {
+            DocumentsContract.deleteDocument(context.applicationContext.contentResolver, destUri)
         }
     }
 
@@ -353,6 +388,7 @@ object RemoteFileTransfer {
                 "拒绝读取非法路径或越界路径。",
             )
 
+        val startAuthGen = currentHostAuthGeneration(hostId)
         val key = CacheKey(hostId, sharedWorkspaceId, validPath)
         if (!forceRefresh) {
             val existing = synchronized(cacheLock) { verifiedCache[key]?.cached }
@@ -577,12 +613,27 @@ object RemoteFileTransfer {
                 truncated = false,
             )
 
+            // P1-R2-01: Final atomic check of cancellation + host authorization generation RIGHT BEFORE registration!
             var evictedOld: File? = null
+            var rejectedByRevocation = false
             synchronized(cacheLock) {
-                val old = verifiedCache.put(key, CacheEntry(result))
-                if (old != null && old.cached.file.absolutePath != destFile.absolutePath) {
-                    evictedOld = old.cached.file
+                if (!coroutineContext.isActive || currentHostAuthGeneration(hostId) != startAuthGen) {
+                    rejectedByRevocation = true
+                } else {
+                    val old = verifiedCache.put(key, CacheEntry(result))
+                    if (old != null && old.cached.file.absolutePath != destFile.absolutePath) {
+                        evictedOld = old.cached.file
+                    }
                 }
+            }
+            if (rejectedByRevocation) {
+                runCatching { destFile.delete() }
+                coroutineContext.ensureActive()
+                throw RemoteFileException(
+                    RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES,
+                    "grant_changed",
+                    "下载完成期间主机授权已变更，已立即丢弃临时文件。",
+                )
             }
             evictedOld?.let { runCatching { it.delete() } }
             prunePreviewCache(dir)
@@ -656,6 +707,15 @@ object RemoteFileTransfer {
                 maxBytes = maxBytes.coerceIn(1024, EXPANDED_TEXT_PREVIEW_BYTES),
             )
         } catch (err: PeerBridgeException) {
+            // P1-R2-11: Distinguish legacy `read_file` permission_denied from `read_file_bytes` permission_denied!
+            if (err.code == "permission_denied") {
+                throw RemoteFileException(
+                    kind = RemoteFileErrorKind.PERMISSION_DENIED_READ_FILE,
+                    code = err.code,
+                    message = "桌面端未授予工作区文件只读权限，无法预览该文本文件。",
+                    canFallbackToTextPreview = false,
+                )
+            }
             throw mapBridgeError(err, validPath)
         }
         val leaf = validPath.substringAfterLast('/')
@@ -1037,8 +1097,8 @@ object RemoteFileTransfer {
 
     /**
      * Copies a verified cached original to a user-chosen SAF document URI (API 28 fallback),
-     * revalidating authorization/revision/SHA-256 first (`P0-R1-01`) and deleting the newly created
-     * orphan document on failure/cancel (`P1-R1-04`).
+     * keeping revalidation, context checks, and chunked writes ALL inside `try/finally` so any
+     * revocation, cancellation, or context switch cleans up the newly created empty SAF document (`P1-R2-09`).
      */
     suspend fun copyCachedFileToUri(
         context: Context,
@@ -1047,13 +1107,13 @@ object RemoteFileTransfer {
         isStillValid: () -> Boolean = { true },
         onProgress: (writtenBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): SavedDownloadResult = withContext(Dispatchers.IO) {
-        revalidateOriginal(context, cached)
-        coroutineContext.ensureActive()
-        check(isStillValid()) { "文件上下文已切换，已取消本次保存" }
-
         val resolver = context.applicationContext.contentResolver
         var success = false
         try {
+            revalidateOriginal(context, cached)
+            coroutineContext.ensureActive()
+            check(isStillValid()) { "文件上下文已切换，已取消本次保存" }
+
             val expectedLen = cached.totalBytes
             var copied = 0L
             onProgress(0L, expectedLen)
@@ -1092,31 +1152,70 @@ object RemoteFileTransfer {
     }
 
     /**
-     * Creates a scoped read-only `content://` URI for system Open / Share (`P0-R1-01` & `P0-R1-02`):
+     * Creates a scoped read-only `content://` URI for system Open / Share (`P0-R1-01`, `P0-R1-02`,
+     * `P1-R2-01`, `P2-R2-01`, `P2-R2-02`):
+     * - Refuses unknown/conflict `BINARY` originals (save-only per Architecture §6.1).
      * - Reuses `existingPublicResult.uri` ONLY when `existingPublicResult.fileIdentity == cached.identity`.
-     * - Otherwise revalidates authorization, revision, length & SHA-256 against the desktop host
-     *   BEFORE copying into `cacheDir/peer-share/<random>/`, and prunes old share copies at runtime.
+     * - Otherwise revalidates authorization, revision, length & SHA-256, reserves share cache budget
+     *   INCLUDING incoming file size, copies in cancellable 64 KiB chunks under a host-prefixed bucket
+     *   so revocation purges it immediately, and checks host auth generation before returning URI.
      */
     suspend fun resolveShareUri(
         context: Context,
         cached: CachedRemoteFile,
         existingPublicResult: SavedDownloadResult? = null,
     ): Uri = withContext(Dispatchers.IO) {
+        if (cached.format == RemoteFileFormat.BINARY) {
+            throw RemoteFileException(
+                RemoteFileErrorKind.GENERIC,
+                "binary_save_only",
+                "未知或格式冲突的二进制文件仅支持保存到本地，不支持直接外部打开或分享。",
+            )
+        }
         if (existingPublicResult != null && existingPublicResult.fileIdentity == cached.identity) {
             return@withContext existingPublicResult.uri
         }
-        // P0-R1-01: Unpublished private cache MUST be re-authorized before exporting to peer-share!
+        val startAuthGen = currentHostAuthGeneration(cached.hostId)
         revalidateOriginal(context, cached)
         coroutineContext.ensureActive()
 
         val shareRoot = shareCacheDir(context)
-        pruneShareCache(shareRoot, System.currentTimeMillis())
+        // P2-R2-01: Reserve space INCLUDING incoming file size so consecutive 16 MiB shares stay <= 16 MiB budget
+        pruneShareCache(shareRoot, System.currentTimeMillis(), incomingBytes = cached.totalBytes)
 
-        val bucket = File(shareRoot, UUID.randomUUID().toString()).apply { mkdirs() }
+        val bucketName = "${shareHostPrefix(cached.hostId)}${UUID.randomUUID()}"
+        val bucket = File(shareRoot, bucketName).apply { mkdirs() }
         val safeName = sanitizeDownloadFileName(cached.relativePath, cached.mimeType)
         val shareFile = File(bucket, safeName)
         try {
-            cached.file.copyTo(shareFile, overwrite = true)
+            // P2-R2-01: Chunked cancellable copy checking coroutine cancellation & host auth gen
+            FileInputStream(cached.file).use { input ->
+                FileOutputStream(shareFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        if (currentHostAuthGeneration(cached.hostId) != startAuthGen) {
+                            throw RemoteFileException(
+                                RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES,
+                                "grant_changed",
+                                "主机授权已变更，已中止生成外部临时副本。",
+                            )
+                        }
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            coroutineContext.ensureActive()
+            if (currentHostAuthGeneration(cached.hostId) != startAuthGen) {
+                throw RemoteFileException(
+                    RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES,
+                    "grant_changed",
+                    "主机授权已变更，已中止分享。",
+                )
+            }
             FileProvider.getUriForFile(
                 context.applicationContext,
                 "${context.applicationContext.packageName}.fileprovider",
@@ -1181,7 +1280,8 @@ object RemoteFileTransfer {
             val prefs = context.applicationContext.getSharedPreferences(PENDING_PREFS_NAME, Context.MODE_PRIVATE)
             val set = prefs.getStringSet(KEY_PENDING_URIS, emptySet()).orEmpty().toMutableSet()
             set.add(uri.toString())
-            prefs.edit().putStringSet(KEY_PENDING_URIS, set).apply()
+            // P1-R2-09: Synchronous commit() on IO thread so crash immediately after insert never loses pending URI!
+            prefs.edit().putStringSet(KEY_PENDING_URIS, set).commit()
         }
     }
 
@@ -1190,7 +1290,7 @@ object RemoteFileTransfer {
             val prefs = context.applicationContext.getSharedPreferences(PENDING_PREFS_NAME, Context.MODE_PRIVATE)
             val set = prefs.getStringSet(KEY_PENDING_URIS, emptySet()).orEmpty().toMutableSet()
             if (set.remove(uri.toString())) {
-                prefs.edit().putStringSet(KEY_PENDING_URIS, set).apply()
+                prefs.edit().putStringSet(KEY_PENDING_URIS, set).commit()
             }
         }
     }
@@ -1205,21 +1305,33 @@ object RemoteFileTransfer {
         val resolver = context.applicationContext.contentResolver
         for (raw in uris) {
             val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
-            runCatching {
-                val stillPending = resolver.query(
+            // P1-R2-09: ONLY remove recovery record when entry is verified published, absent, or deleted cleanly!
+            val safeToForget = try {
+                val queryState = resolver.query(
                     uri,
                     arrayOf(MediaStore.MediaColumns.IS_PENDING),
                     null,
                     null,
                     null,
                 )?.use { c ->
-                    c.moveToFirst() && c.getInt(0) == 1
-                } ?: false
-                if (stillPending) {
-                    resolver.delete(uri, null, null)
+                    if (!c.moveToFirst()) 0 // absent -> safe to forget
+                    else if (c.getInt(0) == 1) 1 // still pending -> must delete
+                    else 2 // already published -> safe to forget
+                } ?: 0
+                when (queryState) {
+                    1 -> {
+                        resolver.delete(uri, null, null)
+                        true
+                    }
+                    else -> true
                 }
+            } catch (_: Throwable) {
+                // Transient MediaStore / storage error -> KEEP URI in prefs so next startup retries cleanup!
+                false
             }
-            removePendingDownloadUri(context, uri)
+            if (safeToForget) {
+                removePendingDownloadUri(context, uri)
+            }
         }
     }
 
@@ -1275,7 +1387,12 @@ object RemoteFileTransfer {
         toDelete.forEach { runCatching { it.delete() } }
     }
 
-    private fun pruneShareCache(dir: File, nowMs: Long, forceAll: Boolean = false) {
+    private fun pruneShareCache(
+        dir: File,
+        nowMs: Long,
+        forceAll: Boolean = false,
+        incomingBytes: Long = 0L,
+    ) {
         val entries = dir.listFiles()?.toList().orEmpty()
         var total = 0L
         val sized = entries.map { entry ->
@@ -1284,9 +1401,12 @@ object RemoteFileTransfer {
             entry to size
         }.sortedBy { it.first.lastModified() }
 
+        val targetLimit = (MAX_SHARE_CACHE_BYTES - incomingBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
         for ((entry, size) in sized) {
             val expired = nowMs - entry.lastModified() > SHARE_RETENTION_MS
-            if (forceAll || expired || total > MAX_SHARE_CACHE_BYTES) {
+            val recentlyHandedOff = nowMs - entry.lastModified() < 15_000L
+            val overBudget = total > targetLimit
+            if (forceAll || expired || (overBudget && (!recentlyHandedOff || total + incomingBytes > MAX_SHARE_CACHE_BYTES))) {
                 if (entry.deleteRecursively()) {
                     total -= size
                 }

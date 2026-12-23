@@ -36,18 +36,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -179,7 +172,6 @@ fun HomeScreen(viewModel: SbViewModel) {
                         onOpenSearch = { viewModel.selectHomeTab(SbHomeTab.Search) },
                         onOpenNewSession = { showNewSessionSheet = true },
                         onOpenHostPicker = { showHostPickerSheet = true },
-                        onOpenPairing = { viewModel.openPairing() },
                         onRefresh = { viewModel.refreshHome() },
                         onLoadMore = { viewModel.loadMoreHomeThreads() },
                         onRefreshAttention = { viewModel.refreshAttentionList() },
@@ -286,7 +278,6 @@ private fun SessionsBoardPage(
     onOpenSearch: () -> Unit,
     onOpenNewSession: () -> Unit,
     onOpenHostPicker: () -> Unit,
-    onOpenPairing: () -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onRefreshAttention: () -> Unit,
@@ -306,7 +297,6 @@ private fun SessionsBoardPage(
     val boardScope = homeState.boardScope
     var showFilterSheet by remember { mutableStateOf(false) }
     var revealedKey by remember { mutableStateOf<String?>(null) }
-    var moreMenu by remember { mutableStateOf(false) }
     var pulled by remember { mutableStateOf(false) }
 
     LaunchedEffect(pulled, homeState.isRefreshing, homeState.attentionIsLoading) {
@@ -398,13 +388,18 @@ private fun SessionsBoardPage(
             .fillMaxSize()
             .background(sb.bg),
     ) {
-        // 1:1 with `.appbar` in android-v2-design-demo.html (`P2-R1-01`: 48dp height, 10dp pad, 34dp buttons, 6dp gap)
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline, 4dp title inset, no extra More button
         Surface(color = sb.panel) {
-            Column(Modifier.statusBarsPadding()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(48.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .weight(1f)
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -415,7 +410,8 @@ private fun SessionsBoardPage(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clickable(onClick = onOpenHostPicker),
+                            .clickable(onClick = onOpenHostPicker)
+                            .padding(horizontal = 4.dp),
                     ) {
                         Text(
                             text = "薛定谔的魔盒",
@@ -463,49 +459,6 @@ private fun SessionsBoardPage(
                             tint = if (canCreateSession) sb.text else sb.textGhost,
                         )
                     }
-                    Box {
-                        IconButton(onClick = { revealedKey = null; moreMenu = true }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.MoreHoriz, contentDescription = "更多", modifier = Modifier.size(19.dp), tint = sb.textMuted)
-                        }
-                        DropdownMenu(
-                            expanded = moreMenu,
-                            onDismissRequest = { moreMenu = false },
-                            containerColor = sb.floating,
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("切换视图与筛选", color = sb.text) },
-                                leadingIcon = { Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                                onClick = {
-                                    moreMenu = false
-                                    showFilterSheet = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("切换桌面主机", color = sb.text) },
-                                leadingIcon = { Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                                onClick = {
-                                    moreMenu = false
-                                    onOpenHostPicker()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("扫码配对新主机", color = sb.text) },
-                                leadingIcon = { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                                onClick = {
-                                    moreMenu = false
-                                    onOpenPairing()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("刷新会话列表", color = sb.text) },
-                                leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                                onClick = {
-                                    moreMenu = false
-                                    onRefresh()
-                                },
-                            )
-                        }
-                    }
                 }
                 Box(
                     modifier = Modifier
@@ -551,15 +504,19 @@ private fun SessionsBoardPage(
                     }
                 }
 
-                // 1:1 with `.filter-bar` + `.scope-track` + `.denoise-hint`
+                // 1:1 with `.filter-bar` + `.scope-track` + `.denoise-hint` (honest `N+` when paginated)
                 item("filters") {
                     BoardFilterBar(
                         scope = boardScope,
                         allCount = homeState.mainRows.size.takeIf { homeState.boardMode == HomeBoardMode.MAIN } ?: homeState.indexRows.size,
+                        allHasMore = if (homeState.boardMode == HomeBoardMode.MAIN) homeState.mainHasMore else homeState.hasMore,
                         runningCount = runningCount,
+                        runningHasMore = if (boardScope == HomeBoardScope.RUNNING) homeState.hasMore else homeState.mainHasMore,
                         attentionCount = homeState.attentionThreadCount,
+                        attentionIsExact = homeState.attentionCountIsExact,
                         boardMode = homeState.boardMode,
                         foldedCount = foldedChildAndAutomationCount,
+                        foldedIsPartial = homeState.mainHasMore || homeState.isLegacyHost,
                         filterActive = hasActiveFilters,
                         onOpenFilters = {
                             revealedKey = null
@@ -828,10 +785,14 @@ private fun BoardConnectionNotice(hostName: String, onClick: () -> Unit) {
 private fun BoardFilterBar(
     scope: HomeBoardScope,
     allCount: Int,
+    allHasMore: Boolean,
     runningCount: Int,
+    runningHasMore: Boolean,
     attentionCount: Int,
+    attentionIsExact: Boolean,
     boardMode: HomeBoardMode,
     foldedCount: Int,
+    foldedIsPartial: Boolean,
     filterActive: Boolean,
     onOpenFilters: () -> Unit,
     onSelectScope: (HomeBoardScope) -> Unit,
@@ -848,7 +809,7 @@ private fun BoardFilterBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Segmented scope track
+            // Segmented scope track (honest `N+` suffix when paginated / partial)
             Row(
                 modifier = Modifier
                     .clip(trackShape)
@@ -860,12 +821,13 @@ private fun BoardFilterBar(
             ) {
                 HomeBoardScope.entries.forEach { option ->
                     val selected = option == scope
-                    val count = when (option) {
-                        HomeBoardScope.ALL -> allCount
-                        HomeBoardScope.RUNNING -> runningCount
-                        HomeBoardScope.ATTENTION -> attentionCount
+                    val (count, isPartial) = when (option) {
+                        HomeBoardScope.ALL -> allCount to allHasMore
+                        HomeBoardScope.RUNNING -> runningCount to runningHasMore
+                        HomeBoardScope.ATTENTION -> attentionCount to !attentionIsExact
                     }
-                    val label = if (count > 0) "${option.label} $count" else option.label
+                    val suffix = if (isPartial) "+" else ""
+                    val label = if (count > 0) "${option.label} $count$suffix" else option.label
                     Box(
                         modifier = Modifier
                             .height(28.dp)
@@ -890,9 +852,10 @@ private fun BoardFilterBar(
 
             Spacer(Modifier.weight(1f))
 
-            // Restrained denoise / view mode trigger pill (`P2-R1-04`: true folded count; omit when 0/legacy)
+            // Restrained denoise / view mode trigger pill (honest `N+` when main rows are paginated)
             val hintText = when {
                 boardMode != HomeBoardMode.MAIN -> boardMode.label
+                foldedCount > 0 && foldedIsPartial -> "仅主会话 · 折叠 ${foldedCount}+"
                 foldedCount > 0 -> "仅主会话 · 折叠 $foldedCount"
                 else -> "仅主会话"
             }
@@ -1269,7 +1232,8 @@ private fun BoardFilterSheet(
 
 /**
  * 1:1 with Tab 4 (`tab-body-settings`) in `android-v2-design-demo.html` (`P2-R1-13`):
- * Clean 3-card restrained settings page (no studio swatch showcase grid, accurate API 28 SAF wording).
+ * Compact single-row theme entry opening a secondary BottomSheet for System / Dark / Light selection,
+ * accurate API 28 SAF wording, and restrained 3-card layout.
  */
 @Composable
 private fun SettingsTabScreen(
@@ -1281,9 +1245,12 @@ private fun SettingsTabScreen(
 ) {
     val sb = sbColors()
     val isDark = sbIsDark()
-    val trackShape = RoundedCornerShape(8.dp)
-    val btnShape = RoundedCornerShape(6.dp)
-    val themeSubtitle = if (isDark) "深色 · 石墨暖珀 (#191a1d / #f2bb7c)" else "浅色 · 温润纸灰 (#e3e0d9 / #77400d)"
+    var showThemeSheet by remember { mutableStateOf(false) }
+    val polarityLabel = if (isDark) "深色 · 石墨暖珀 (#191a1d / #f2bb7c)" else "浅色 · 温润纸灰 (#e3e0d9 / #77400d)"
+    val themeSubtitle = when (themePreference) {
+        SbThemePreference.SYSTEM -> "跟随系统 · $polarityLabel"
+        SbThemePreference.DARK, SbThemePreference.LIGHT -> polarityLabel
+    }
     val downloadLocationText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         "Download/SchrodingerBox/（MediaStore）"
     } else {
@@ -1295,12 +1262,18 @@ private fun SettingsTabScreen(
             .fillMaxSize()
             .background(sb.bg),
     ) {
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline
         Surface(color = sb.panel) {
-            Column(Modifier.statusBarsPadding()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(48.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .weight(1f)
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1308,10 +1281,14 @@ private fun SettingsTabScreen(
                     IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
-                    Column(Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
+                    ) {
                         Text("设置", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
                         Text(
-                            text = themeSubtitle,
+                            text = polarityLabel,
                             fontSize = 11.5.sp,
                             lineHeight = 14.sp,
                             fontFamily = FontFamily.Monospace,
@@ -1334,13 +1311,19 @@ private fun SettingsTabScreen(
         ) {
             SectionLabel(title = "外观与阅读质感 (v7.2)", trailing = if (isDark) "Dark" else "Light", top = 0)
             InsetCard {
-                Column(
+                val pillShape = RoundedCornerShape(6.dp)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .clickable { showThemeSheet = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         Text(
                             text = "界面主题极性",
                             fontSize = 14.5.sp,
@@ -1352,43 +1335,26 @@ private fun SettingsTabScreen(
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             color = sb.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Row(
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(trackShape)
+                            .height(28.dp)
+                            .clip(pillShape)
                             .background(sb.inset)
-                            .border(1.dp, sb.line, trackShape)
-                            .padding(2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            .border(1.dp, sb.lineStrong, pillShape)
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        val labels = listOf(
-                            SbThemePreference.SYSTEM to "跟随系统",
-                            SbThemePreference.DARK to "☾ 石墨暖珀",
-                            SbThemePreference.LIGHT to "☀ 温润纸灰",
+                        Text(
+                            text = "点此切换",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sb.text,
+                            maxLines = 1,
                         )
-                        labels.forEach { (pref, text) ->
-                            val selected = themePreference == pref
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(32.dp)
-                                    .clip(btnShape)
-                                    .background(if (selected) sb.raised else Color.Transparent)
-                                    .then(if (selected) Modifier.border(1.dp, sb.lineStrong, btnShape) else Modifier)
-                                    .clickable { onSelectTheme(pref) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = text,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) sb.accentInk else sb.textMuted,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -1450,6 +1416,47 @@ private fun SettingsTabScreen(
             }
 
             Spacer(Modifier.height(12.dp))
+        }
+    }
+
+    if (showThemeSheet) {
+        SbSheet(dismiss = { showThemeSheet = false }, containerColor = sb.floating) {
+            SheetHeader(
+                title = "选择界面主题极性",
+                subtitle = "支持跟随系统自动切换或手动锁定深浅质感",
+                dismiss = { showThemeSheet = false },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                InsetCard {
+                    val options = listOf(
+                        Triple(SbThemePreference.SYSTEM, "跟随系统", "自动匹配 Android 设备当前的深浅色外观"),
+                        Triple(SbThemePreference.DARK, "☾ 深色 · 石墨暖珀", "#191a1d 哑光石墨底色 / #f2bb7c 暖琥珀强调"),
+                        Triple(SbThemePreference.LIGHT, "☀ 浅色 · 温润纸灰", "#e3e0d9 暖纸张底色 / #77400d 复古铜棕强调"),
+                    )
+                    options.forEachIndexed { idx, (pref, title, detail) ->
+                        OptionLine(
+                            title = title,
+                            detail = detail,
+                            trailing = if (themePreference == pref) {
+                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
+                            } else null,
+                            action = {
+                                onSelectTheme(pref)
+                                showThemeSheet = false
+                            },
+                        )
+                        if (idx < options.lastIndex) {
+                            HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
         }
     }
 }

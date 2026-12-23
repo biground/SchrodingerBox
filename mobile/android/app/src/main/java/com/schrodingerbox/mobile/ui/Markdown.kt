@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -45,8 +46,35 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.schrodingerbox.mobile.data.RemoteFileTransfer
 import com.schrodingerbox.mobile.ui.theme.sbColors
 import kotlinx.coroutines.delay
+import kotlin.math.min
+
+private const val MAX_MD_CODE_LINES_PER_BLOCK = 100
+private const val MAX_MD_CODE_CHARS_PER_BLOCK = 6_000
+private const val MAX_MD_PARAGRAPH_CHARS_PER_BLOCK = 2_400
+private const val MAX_MD_TABLE_ROWS_PER_BLOCK = 24
+private const val MAX_MD_TABLE_CELLS_PER_BLOCK = 120
+private const val MAX_MD_FALLBACK_CHUNK_LINES = 48
+private const val MAX_MD_FALLBACK_CHUNK_CHARS = 3_200
+private const val MAX_MD_SINGLE_LINE_CHARS = 1_500
+
+/**
+ * Unified bounded clipboard copy (`P1-R2-10`) preventing Binder `TransactionTooLargeException`
+ * across all Markdown and file-viewer copy triggers.
+ *
+ * @return `true` when [rawText] was truncated to [RemoteFileTransfer.MAX_CLIPBOARD_CHARS].
+ */
+internal fun copyBoundedToClipboard(clipboard: ClipboardManager, rawText: String): Boolean {
+    return if (rawText.length > RemoteFileTransfer.MAX_CLIPBOARD_CHARS) {
+        clipboard.setText(AnnotatedString(rawText.substring(0, RemoteFileTransfer.MAX_CLIPBOARD_CHARS)))
+        true
+    } else {
+        clipboard.setText(AnnotatedString(rawText))
+        false
+    }
+}
 
 private object ChatTypography {
     val size = 15.sp
@@ -98,6 +126,50 @@ internal fun MarkdownBlockItem(
     val sb = sbColors()
     when (block.kind) {
         "code" -> MarkdownCodeBlock(block.text, block.language)
+        "plain_code" -> {
+            val shape = RoundedCornerShape(6.dp)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(sb.inset)
+                    .border(1.dp, sb.line, shape),
+            ) {
+                if (block.language.isNotBlank()) {
+                    Text(
+                        text = block.language,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(sb.panel)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = sb.textFaint,
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = sb.line)
+                }
+                Text(
+                    text = block.text,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 19.sp,
+                    color = sb.text,
+                )
+            }
+        }
+        "plain_text" -> {
+            Text(
+                text = block.text,
+                fontSize = if (compact) 13.5.sp else ChatTypography.size,
+                lineHeight = if (compact) 21.sp else ChatTypography.lineHeight,
+                letterSpacing = if (compact) TextUnit.Unspecified else ChatTypography.tracking,
+                color = sb.text,
+            )
+        }
         "table" -> {
             val rows = remember(block.text) {
                 block.text.lines()
@@ -185,13 +257,24 @@ internal fun parseMarkdownBlocks(text: String): List<MarkdownBlock> {
                     code.add(lines[i])
                     i++
                 }
-                result.add(MarkdownBlock("code", code.joinToString("\n"), language))
+                emitBoundedCodeBlocks(code, language, result)
             }
             line.isBlank() -> Unit
             line.trim().matches(Regex("([-*_])(?:\\s*\\1){2,}")) -> result.add(MarkdownBlock("rule", ""))
-            line.matches(Regex("^#{1,6} .*")) -> result.add(
-                MarkdownBlock(line.takeWhile { it == '#' }.length.toString(), line.substringAfter(' '))
-            )
+            line.matches(Regex("^#{1,6} .*")) -> {
+                val level = line.takeWhile { it == '#' }.length.toString()
+                val headingText = line.substringAfter(' ')
+                if (headingText.length <= MAX_MD_PARAGRAPH_CHARS_PER_BLOCK) {
+                    result.add(MarkdownBlock(level, headingText))
+                } else {
+                    emitBoundedPlainChunks(
+                        lines = listOf(headingText),
+                        kind = "plain_text",
+                        firstHeader = "",
+                        out = result,
+                    )
+                }
+            }
             line.contains('|') && i + 1 < lines.size && lines[i + 1].matches(Regex("[| :\\-]+")) -> {
                 val rows = mutableListOf(line)
                 i++
@@ -200,9 +283,21 @@ internal fun parseMarkdownBlocks(text: String): List<MarkdownBlock> {
                     i++
                 }
                 i--
-                result.add(MarkdownBlock("table", rows.joinToString("\n")))
+                emitBoundedTableBlocks(rows, result)
             }
-            line.startsWith(">") -> result.add(MarkdownBlock("quote", line.removePrefix(">").trimStart()))
+            line.startsWith(">") -> {
+                val quoted = line.removePrefix(">").trimStart()
+                if (quoted.length <= MAX_MD_PARAGRAPH_CHARS_PER_BLOCK) {
+                    result.add(MarkdownBlock("quote", quoted))
+                } else {
+                    emitBoundedPlainChunks(
+                        lines = listOf(quoted),
+                        kind = "plain_text",
+                        firstHeader = "",
+                        out = result,
+                    )
+                }
+            }
             else -> {
                 val paragraph = mutableListOf(line.replace(Regex("^\\s*[-*+] "), "• "))
                 while (
@@ -214,12 +309,130 @@ internal fun parseMarkdownBlocks(text: String): List<MarkdownBlock> {
                     i++
                     paragraph.add(lines[i])
                 }
-                result.add(MarkdownBlock("text", paragraph.joinToString("\n")))
+                val joined = paragraph.joinToString("\n")
+                if (joined.length <= MAX_MD_PARAGRAPH_CHARS_PER_BLOCK && paragraph.size <= MAX_MD_FALLBACK_CHUNK_LINES) {
+                    result.add(MarkdownBlock("text", joined))
+                } else {
+                    emitBoundedPlainChunks(
+                        lines = paragraph,
+                        kind = "plain_text",
+                        firstHeader = "",
+                        out = result,
+                    )
+                }
             }
         }
         i++
     }
     return result
+}
+
+private fun emitBoundedCodeBlocks(
+    codeLines: List<String>,
+    language: String,
+    out: MutableList<MarkdownBlock>,
+) {
+    val totalChars = codeLines.sumOf { it.length + 1 }
+    val hasUltraLongLine = codeLines.any { it.length > MAX_MD_SINGLE_LINE_CHARS }
+    if (
+        codeLines.size <= MAX_MD_CODE_LINES_PER_BLOCK &&
+        totalChars <= MAX_MD_CODE_CHARS_PER_BLOCK &&
+        !hasUltraLongLine
+    ) {
+        out.add(MarkdownBlock("code", codeLines.joinToString("\n"), language))
+        return
+    }
+    val label = language.ifBlank { "code" }
+    emitBoundedPlainChunks(
+        lines = codeLines,
+        kind = "plain_code",
+        firstHeader = "$label · 超长代码块已分段降级展示",
+        out = out,
+    )
+}
+
+private fun emitBoundedTableBlocks(
+    rawRows: List<String>,
+    out: MutableList<MarkdownBlock>,
+) {
+    val contentRows = rawRows.filterNot { it.matches(Regex("[| :\\-]+")) }
+    var totalCells = 0
+    var totalChars = 0
+    var hasWideLine = false
+    for (row in contentRows) {
+        totalChars += row.length + 1
+        if (row.length > MAX_MD_SINGLE_LINE_CHARS) {
+            hasWideLine = true
+        }
+        val cells = row.trim().trim('|').split('|')
+        totalCells += cells.size
+    }
+    if (
+        contentRows.size <= MAX_MD_TABLE_ROWS_PER_BLOCK &&
+        totalCells <= MAX_MD_TABLE_CELLS_PER_BLOCK &&
+        totalChars <= MAX_MD_CODE_CHARS_PER_BLOCK &&
+        !hasWideLine
+    ) {
+        out.add(MarkdownBlock("table", rawRows.joinToString("\n")))
+        return
+    }
+    emitBoundedPlainChunks(
+        lines = rawRows,
+        kind = "plain_code",
+        firstHeader = "table · 超大表格（${contentRows.size} 行 / $totalCells 单元格）已分段降级展示",
+        out = out,
+    )
+}
+
+private fun emitBoundedPlainChunks(
+    lines: List<String>,
+    kind: String,
+    firstHeader: String,
+    out: MutableList<MarkdownBlock>,
+) {
+    val normalized = ArrayList<String>(lines.size)
+    for (raw in lines) {
+        if (raw.length <= MAX_MD_SINGLE_LINE_CHARS) {
+            normalized.add(raw)
+        } else {
+            var pos = 0
+            while (pos < raw.length) {
+                val end = min(pos + MAX_MD_SINGLE_LINE_CHARS, raw.length)
+                normalized.add(raw.substring(pos, end))
+                pos = end
+            }
+        }
+    }
+    if (normalized.isEmpty()) {
+        out.add(MarkdownBlock(kind, "", firstHeader))
+        return
+    }
+
+    val chunk = ArrayList<String>()
+    var chunkChars = 0
+    var chunkIndex = 0
+
+    fun flushChunk() {
+        if (chunk.isEmpty()) return
+        val header = if (chunkIndex == 0) firstHeader else ""
+        out.add(MarkdownBlock(kind, chunk.joinToString("\n"), header))
+        chunk.clear()
+        chunkChars = 0
+        chunkIndex++
+    }
+
+    for (line in normalized) {
+        val nextChars = chunkChars + line.length + 1
+        if (
+            chunk.isNotEmpty() &&
+            (chunk.size >= MAX_MD_FALLBACK_CHUNK_LINES || nextChars > MAX_MD_FALLBACK_CHUNK_CHARS)
+        ) {
+            flushChunk()
+        }
+        chunk.add(line)
+        chunkChars += line.length + 1
+    }
+    flushChunk()
 }
 
 @Composable
@@ -308,7 +521,7 @@ internal fun MarkdownCodeBlock(text: String, language: String = "") {
             )
             IconButton(
                 onClick = {
-                    clipboard.setText(AnnotatedString(text))
+                    copyBoundedToClipboard(clipboard, text)
                     copied = true
                 },
                 modifier = Modifier.size(32.dp),

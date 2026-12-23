@@ -426,8 +426,10 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
     );
     assert!(dup_completed.is_empty());
 
-    // 3. Order B: NeedsAttention arrives BEFORE InteractionRequested in the same approval turn
-    //    -> emits exactly 1 ApprovalRequired notification total (mutually exclusive).
+    // 3. Order B (`P1-R2-07` / `P2-R3-03`): NeedsAttention arrives BEFORE concrete InteractionRequested
+    //    -> emits generic fallback (`is_fallback=true, interaction_id=None`), then concrete approval
+    //    upgrades it (`is_fallback=false, interaction_id=Some(...)`) so a later concurrent QuestionRequired
+    //    cancelling the fallback slot NEVER wipes out the real approval alert!
     let needs_attn = tracker.on_thread_view_update(
         host_id,
         host_name,
@@ -441,6 +443,8 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
     );
     assert_eq!(needs_attn.len(), 1);
     assert_eq!(needs_attn[0].kind, MobileNotificationKind::ApprovalRequired);
+    assert!(needs_attn[0].is_fallback);
+    assert_eq!(needs_attn[0].interaction_id, None);
 
     let dup_needs_attn = tracker.on_thread_view_update(
         host_id,
@@ -477,7 +481,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::InteractionRequested {
             item: Box::new(SequencedTranscriptItem {
                 item_seq: 9,
-                item: TranscriptItem::interaction("item-approve-b", approval_card_order_b),
+                item: TranscriptItem::interaction("item-approve-b", approval_card_order_b.clone()),
             }),
             state: ThreadRunState::NeedsAttention,
             pending_interactions: vec![PendingInteractionRef {
@@ -488,10 +492,42 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         },
         1_360,
     );
-    assert!(
-        approval_after_needs_attn.is_empty(),
-        "same approval turn must not emit a second ApprovalRequired after NeedsAttention fallback"
+    assert_eq!(
+        approval_after_needs_attn.len(),
+        1,
+        "concrete approval must upgrade generic NeedsAttention fallback into a dedicated approval alert"
     );
+    assert_eq!(
+        approval_after_needs_attn[0].kind,
+        MobileNotificationKind::ApprovalRequired
+    );
+    assert!(!approval_after_needs_attn[0].is_fallback);
+    assert_eq!(
+        approval_after_needs_attn[0].interaction_id.as_deref(),
+        Some("int-approve-order-b")
+    );
+
+    // Repeating the same concrete approval interaction MUST still be deduplicated.
+    let dup_order_b = tracker.on_thread_view_update(
+        host_id,
+        host_name,
+        thread_id,
+        title,
+        &RemoteThreadViewUpdate::InteractionRequested {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 9,
+                item: TranscriptItem::interaction("item-approve-b", approval_card_order_b),
+            }),
+            state: ThreadRunState::NeedsAttention,
+            pending_interactions: vec![PendingInteractionRef {
+                id: "int-approve-order-b".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "Approve command execution".into(),
+            }],
+        },
+        1_365,
+    );
+    assert!(dup_order_b.is_empty());
 
     // 4. Order A (fresh Running turn): InteractionRequested arrives BEFORE
     //    ThreadStateUpdated{NeedsAttention} -> emits exactly 1 ApprovalRequired total.
@@ -1567,6 +1603,79 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         MobileNotificationKind::QuestionRequired
     );
     assert_eq!(live_question[0].summary, "Pick deployment region?");
+    assert!(!live_question[0].is_fallback);
+    assert_eq!(
+        live_question[0].interaction_id.as_deref(),
+        Some("q-live-ooo-1")
+    );
+
+    // P1-R2-07: Bare NeedsAttention -> concrete Approval A -> concurrent Question Q on same thread
+    // must emit fallback (is_fallback=true), upgrade A (is_fallback=false), and Q (is_fallback=false)
+    // so Android cancelling the fallback slot on Q preserves real approval A!
+    let mut t_r2 = NotificationTracker::new();
+    let ev_fb = t_r2.on_thread_view_update(
+        "wb-h1",
+        "Desktop",
+        "thr-r2-07",
+        "Concurrent Approval & Question",
+        &RemoteThreadViewUpdate::ThreadStateUpdated {
+            state: ThreadRunState::NeedsAttention,
+            turn_metrics: TurnMetrics::default(),
+        },
+        2000,
+    );
+    assert_eq!(ev_fb.len(), 1);
+    assert!(ev_fb[0].is_fallback);
+    assert_eq!(ev_fb[0].interaction_id, None);
+
+    let ev_ap = t_r2.on_remote_pending_interactions(
+        "wb-h1",
+        "Desktop",
+        &[RemotePendingInteraction {
+            host_id: "wb-h1".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: "thr-r2-07".into(),
+            thread_title: "Concurrent Approval & Question".into(),
+            harness: HarnessKind::Codex,
+            interaction_id: "int-real-approval".into(),
+            kind: PendingInteractionKind::Approval,
+            // Even when summary matches the generic fallback text, is_fallback MUST be false!
+            summary: "会话需要审批或人工处理".into(),
+            updated_at_ms: 2010,
+        }],
+        2010,
+    );
+    assert_eq!(ev_ap.len(), 1);
+    assert_eq!(ev_ap[0].kind, MobileNotificationKind::ApprovalRequired);
+    assert!(!ev_ap[0].is_fallback);
+    assert_eq!(
+        ev_ap[0].interaction_id.as_deref(),
+        Some("int-real-approval")
+    );
+
+    let ev_q = t_r2.on_remote_pending_interactions(
+        "wb-h1",
+        "Desktop",
+        &[RemotePendingInteraction {
+            host_id: "wb-h1".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: "thr-r2-07".into(),
+            thread_title: "Concurrent Approval & Question".into(),
+            harness: HarnessKind::Codex,
+            interaction_id: "int-concurrent-q".into(),
+            kind: PendingInteractionKind::Question,
+            summary: "Pick staging or prod?".into(),
+            updated_at_ms: 2020,
+        }],
+        2020,
+    );
+    assert_eq!(ev_q.len(), 1);
+    assert_eq!(ev_q[0].kind, MobileNotificationKind::QuestionRequired);
+    assert!(!ev_q[0].is_fallback);
+    assert_eq!(
+        ev_q[0].interaction_id.as_deref(),
+        Some("int-concurrent-q")
+    );
 
     // --- P1-07: Complete `read_file_bytes` chunk contract negative tests ---
     let valid_payload = b"hello";

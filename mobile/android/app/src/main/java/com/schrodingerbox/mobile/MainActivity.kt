@@ -120,10 +120,10 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Strict exported Activity deep-link validator (`P1-R1-17`):
-     * - Requires an exact `sb://remote/<host_id>/threads/<thread_id>` URI (exact scheme, exact
-     *   authority with no port/userinfo/query, exact 3 path segments, opaque ID validation).
-     * - Rejects extras-only intents and rejects any URI/extras mismatch.
+     * Strict exported Activity deep-link validator (`P1-R1-17` / `P2-R2-03`):
+     * - Requires an exact `sb://remote/<host_id>/threads/<thread_id>` URI matching server
+     *   `validate_opaque_remote_id` (`crates/core/src/peer/policy.rs`): rejects `:`, leading `.`/`~`,
+     *   `..`, slashes, percent-encoded slashes, query/fragment, extras-only intents, and mismatches.
      * - Consumes validated intent so rotation/re-delivery never replays stale navigation.
      */
     private fun handleNavigationIntent(intent: Intent?) {
@@ -133,13 +133,20 @@ class MainActivity : ComponentActivity() {
         if (data.encodedAuthority != "remote") return
         if (!data.encodedQuery.isNullOrEmpty() || !data.fragment.isNullOrEmpty()) return
 
+        val encodedPath = data.encodedPath.orEmpty()
+        if (encodedPath.contains("//") ||
+            encodedPath.contains("%2f", ignoreCase = true) ||
+            encodedPath.contains("%5c", ignoreCase = true)
+        ) {
+            return
+        }
+
         val segs = data.pathSegments
         if (segs == null || segs.size != 3 || segs[1] != "threads") return
 
         val uriHost = segs[0]?.trim().orEmpty()
         val uriThread = segs[2]?.trim().orEmpty()
-        if (!OPAQUE_ID_REGEX.matches(uriHost) || !OPAQUE_ID_REGEX.matches(uriThread)) return
-        if (uriHost.contains("..") || uriThread.contains("..")) return
+        if (!isValidOpaqueRemoteId(uriHost) || !isValidOpaqueRemoteId(uriThread)) return
 
         val extraHost = intent.getStringExtra(SbNotificationHelper.EXTRA_HOST_ID)?.trim()
         val extraThread = intent.getStringExtra(SbNotificationHelper.EXTRA_THREAD_ID)?.trim()
@@ -153,7 +160,14 @@ class MainActivity : ComponentActivity() {
         viewModel.openDeepLink(hostId = uriHost, threadId = uriThread)
     }
 
+    private fun isValidOpaqueRemoteId(raw: String): Boolean {
+        if (raw.isEmpty() || raw.length > 128) return false
+        if (raw.startsWith('.') || raw.startsWith('~')) return false
+        if (raw.contains("..") || raw.contains(':') || raw.contains('/') || raw.contains('\\')) return false
+        return OPAQUE_ID_REGEX.matches(raw)
+    }
+
     companion object {
-        private val OPAQUE_ID_REGEX = Regex("^[A-Za-z0-9._:@-]{1,128}$")
+        private val OPAQUE_ID_REGEX = Regex("^[A-Za-z0-9_@-][A-Za-z0-9._@-]{0,127}$")
     }
 }

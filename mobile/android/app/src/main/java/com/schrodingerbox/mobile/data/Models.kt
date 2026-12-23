@@ -105,6 +105,7 @@ data class RemoteSharedWorkspaceInfo(
 )
 
 data class ThreadScrollAnchor(
+    val anchorItemSeq: Long? = null,
     val firstVisibleIndex: Int = 0,
     val firstVisibleOffset: Int = 0,
 )
@@ -545,6 +546,8 @@ data class MobileNotificationPayload(
     val kind: NotificationKind,
     val summary: String,
     val createdAtMs: Long,
+    val isFallback: Boolean = false,
+    val interactionId: String? = null,
 )
 
 sealed class MobileBridgeEvent {
@@ -1261,6 +1264,8 @@ internal object ModelParsers {
                             kind = kind,
                             summary = ev.optString("summary"),
                             createdAtMs = ev.optLong("created_at_ms", System.currentTimeMillis()),
+                            isFallback = ev.optBoolean("is_fallback", false),
+                            interactionId = ev.optNullableString("interaction_id"),
                         )
                     )
                 }

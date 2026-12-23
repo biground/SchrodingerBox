@@ -54,6 +54,8 @@ class SbRelayForegroundService : Service() {
 
     private val hostSupportsIndex = ConcurrentHashMap<String, Pair<Long, Boolean>>()
     private val attentionRowCursors = ConcurrentHashMap<String, String>()
+    // P1-R2-06: Persist unfinished per-thread pending_cursor across scan cycles keyed by (hostId, epoch)
+    private val threadPendingCursors = ConcurrentHashMap<String, Pair<Long, ConcurrentHashMap<String, String>>>()
     private val allSampleCursors = ConcurrentHashMap<String, String>()
     private val legacyCursors = ConcurrentHashMap<String, String>()
     private val inFlightScanHosts = ConcurrentHashMap.newKeySet<String>()
@@ -142,8 +144,19 @@ class SbRelayForegroundService : Service() {
     private fun clearHostScanState(hostId: String) {
         hostSupportsIndex.remove(hostId)
         attentionRowCursors.remove(hostId)
+        threadPendingCursors.remove(hostId)
         allSampleCursors.remove(hostId)
         legacyCursors.remove(hostId)
+    }
+
+    private fun pendingCursorsFor(hostId: String, connectionEpoch: Long): ConcurrentHashMap<String, String> {
+        val existing = threadPendingCursors[hostId]
+        if (existing != null && existing.first == connectionEpoch) {
+            return existing.second
+        }
+        val fresh = ConcurrentHashMap<String, String>()
+        threadPendingCursors[hostId] = connectionEpoch to fresh
+        return fresh
     }
 
     private suspend fun runEventLoop() {
@@ -228,22 +241,52 @@ class SbRelayForegroundService : Service() {
                         attentionRowCursors.remove(hostId)
                     }
 
-                    // P1-R1-12: Follow per-thread `pending_more` / `pending_cursor` continuation pages
-                    // (never combining `pending_cursor` with `cursor`).
+                    // P1-R2-06: Resume unfinished per-thread `pending_cursor` entries from prior cycles first
+                    // so threads with > 384 interactions NEVER starve across scan cycles!
+                    val savedPendingMap = pendingCursorsFor(hostId, connectionEpoch)
+                    val newlyQueued = LinkedHashMap<String, String>()
+                    for ((tid, savedCursor) in savedPendingMap.entries.toList()) {
+                        newlyQueued[tid] = savedCursor
+                    }
                     for (row in page.rows) {
-                        var pCursor = if (row.pendingMore) row.pendingCursor else null
+                        if (row.pendingMore && !row.pendingCursor.isNullOrBlank()) {
+                            newlyQueued.putIfAbsent(row.summary.threadId, row.pendingCursor)
+                        }
+                    }
+
+                    for ((tid, initialPendingCursor) in newlyQueued) {
+                        var pCursor: String? = initialPendingCursor
                         var hop = 0
                         while (!pCursor.isNullOrBlank() && hop < MAX_PENDING_CONTINUATION_PAGES) {
                             hop++
-                            val cont = runCatching {
+                            val contRes = runCatching {
                                 PeerClient.listThreadIndex(
                                     hostId = hostId,
                                     view = ThreadIndexView.ATTENTION,
                                     pendingCursor = pCursor,
                                 )
-                            }.getOrNull() ?: break
-                            val nextRow = cont.rows.firstOrNull { it.summary.threadId == row.summary.threadId }
-                            pCursor = if (nextRow?.pendingMore == true) nextRow.pendingCursor else null
+                            }
+                            if (contRes.isFailure) {
+                                // Clear expired/invalid cursor on error so next cycle starts cleanly
+                                val err = contRes.exceptionOrNull()
+                                if (err is PeerBridgeException && err.code in setOf("invalid_cursor", "invalid_payload", "not_found")) {
+                                    pCursor = null
+                                }
+                                break
+                            }
+                            val cont = contRes.getOrThrow()
+                            val nextRow = cont.rows.firstOrNull { it.summary.threadId == tid }
+                            val nextCursor = if (nextRow?.pendingMore == true) nextRow.pendingCursor else null
+                            if (nextCursor.isNullOrBlank() || nextCursor == pCursor) {
+                                pCursor = null
+                                break
+                            }
+                            pCursor = nextCursor
+                        }
+                        if (!pCursor.isNullOrBlank()) {
+                            savedPendingMap[tid] = pCursor
+                        } else {
+                            savedPendingMap.remove(tid)
                         }
                     }
 

@@ -68,7 +68,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -163,7 +162,7 @@ internal fun UserMessageBubble(content: String) {
                         leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = sb.textMuted) },
                         onClick = {
                             menuOpen = false
-                            clipboard.setText(AnnotatedString(content))
+                            copyBoundedToClipboard(clipboard, content)
                         },
                     )
                     DropdownMenuItem(
@@ -253,7 +252,7 @@ internal fun AssistantMessageRow(
                 leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = sb.textMuted) },
                 onClick = {
                     menuOpen = false
-                    clipboard.setText(AnnotatedString(content))
+                    copyBoundedToClipboard(clipboard, content)
                 },
             )
             DropdownMenuItem(
@@ -679,7 +678,7 @@ internal fun ToolDetailSheet(
         SheetHeader(
             title = "${toolActionLabel(record)} · ${record.toolName}",
             dismiss = dismiss,
-            action = if (payload is ToolPayload.ReadResult && canReadFiles && onOpenFile != null && !payload.path.startsWith("/") && !payload.path.contains("..")) {
+            action = if (payload is ToolPayload.ReadResult && canReadFiles && onOpenFile != null && RemoteFileTransfer.validateRelativePath(payload.path) != null) {
                 {
                     TextButton(onClick = { onOpenFile(payload.path) }) {
                         Text("查看原件", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = sb.accentInk)

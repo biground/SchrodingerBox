@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.net.Uri
@@ -70,7 +71,6 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -104,6 +104,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -113,6 +114,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -123,6 +125,7 @@ import com.schrodingerbox.mobile.data.RemoteFileException
 import com.schrodingerbox.mobile.data.RemoteFileFormat
 import com.schrodingerbox.mobile.data.RemoteFileTransfer
 import com.schrodingerbox.mobile.ui.theme.sbColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -133,6 +136,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -199,11 +203,9 @@ internal fun NativeFileViewerOverlay(
     }
 
     val safeCopyToClipboard: (String, String) -> Unit = { rawText, label ->
-        if (rawText.length > RemoteFileTransfer.MAX_CLIPBOARD_CHARS) {
-            clipboard.setText(AnnotatedString(rawText.substring(0, RemoteFileTransfer.MAX_CLIPBOARD_CHARS)))
+        if (copyBoundedToClipboard(clipboard, rawText)) {
             onCopyToast("文本过大，已复制前 256 KiB；完整内容请保存到本地")
         } else {
-            clipboard.setText(AnnotatedString(rawText))
             onCopyToast(label)
         }
     }
@@ -240,13 +242,18 @@ internal fun NativeFileViewerOverlay(
         color = sb.bg,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top AppBar (1:1 `.appbar`: 48dp height, 10dp horizontal padding, 34dp buttons, 16sp/11.5sp)
+            // Top AppBar (1:1 border-box `.appbar`: total 48dp INCLUDING 1dp hairline, 4dp title inset, no extra permanent button)
             Surface(color = sb.panel) {
-                Column(Modifier.statusBarsPadding()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .height(48.dp),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .weight(1f)
                             .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -262,7 +269,11 @@ internal fun NativeFileViewerOverlay(
                                 tint = sb.text,
                             )
                         }
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                        ) {
                             Text(
                                 text = fileName,
                                 fontSize = 16.sp,
@@ -283,55 +294,41 @@ internal fun NativeFileViewerOverlay(
                                 style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                             )
                         }
-                        if (!state.isLoading) {
-                            IconButton(
-                                onClick = onRetryOriginal,
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = "重新拉取",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = sb.textMuted,
-                                )
-                            }
-                        }
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
                 }
             }
 
-            // Multi-file quick-switch tab bar (1:1 `.viewer-tabs`, `P2-R1-09`)
+            // Multi-file quick-switch tab bar (1:1 `.viewer-tabs` & `.v-tab.active` weak-emphasis style)
             if (state.siblingPaths.size > 1) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(sb.panel)
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     state.siblingPaths.forEach { path ->
                         val active = path == state.relativePath
-                        val tabLabel = path.substringAfterLast('/').ifBlank { path }
-                        val shape = RoundedCornerShape(6.dp)
+                        val tabLabel = formatViewerTabLabel(path)
+                        val shape = RoundedCornerShape(5.dp)
                         Box(
                             modifier = Modifier
-                                .height(26.dp)
                                 .clip(shape)
-                                .background(if (active) sb.brand else sb.inset)
-                                .border(1.dp, if (active) Color.Transparent else sb.line, shape)
+                                .background(if (active) sb.accentSoft else sb.inset)
+                                .border(1.dp, if (active) sb.brand else sb.line, shape)
                                 .clickable(enabled = !active) { onSwitchFile(path) }
-                                .padding(horizontal = 9.dp),
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = tabLabel,
                                 fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 14.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) sb.brandFg else sb.textMuted,
+                                color = if (active) sb.accentInk else sb.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -402,7 +399,12 @@ internal fun NativeFileViewerOverlay(
                                         }
                                     }
                                 },
-                                onOpenShare = { showShareSheet = true },
+                                onCopySha256 = {
+                                    safeCopyToClipboard(
+                                        "${cached.displayName}\nSHA-256: ${cached.sha256}",
+                                        "已复制文件名与 SHA-256 指纹",
+                                    )
+                                },
                             )
                         }
                     }
@@ -475,7 +477,7 @@ internal fun NativeFileViewerOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (state.isSavingDownload) {
@@ -596,34 +598,37 @@ internal fun NativeFileViewerOverlay(
                                     )
                                 }
 
-                                OutlinedButton(
-                                    onClick = {
-                                        if (cached != null) {
-                                            showShareSheet = true
-                                        } else {
-                                            onFetchFullOriginal()
-                                        }
-                                    },
-                                    enabled = !state.isSavingDownload && !state.isSharing,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(38.dp),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.dp, sb.lineStrong),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = sb.raised,
-                                        contentColor = sb.text,
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                ) {
-                                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (cached != null) "打开 / 分享" else "拉取完整原件",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
+                                // P2-R2-02: Unknown/format-conflict binaries are save-only; never expose Open / Share
+                                if (cached?.format != RemoteFileFormat.BINARY) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (cached != null) {
+                                                showShareSheet = true
+                                            } else {
+                                                onFetchFullOriginal()
+                                            }
+                                        },
+                                        enabled = !state.isSavingDownload && !state.isSharing,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(38.dp),
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, sb.lineStrong),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = sb.raised,
+                                            contentColor = sb.text,
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = if (cached != null) "打开 / 分享" else "拉取完整原件",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -633,8 +638,8 @@ internal fun NativeFileViewerOverlay(
         }
     }
 
-    // Overlay 4: System Open / Share Sheet (1:1 `sheet-share` in demo)
-    if (showShareSheet && state.cachedFile != null) {
+    // Overlay 4: System Open / Share Sheet (1:1 `sheet-share` in demo; never shown for BINARY)
+    if (showShareSheet && state.cachedFile != null && state.cachedFile.format != RemoteFileFormat.BINARY) {
         val cached = state.cachedFile
         val matchingSaved = state.savedResult?.takeIf { it.fileIdentity == cached.identity }
         SbSheet(dismiss = { showShareSheet = false }, containerColor = sb.floating) {
@@ -903,6 +908,8 @@ private fun FileViewerErrorStage(
     val (title, icon) = when (error.kind) {
         RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES ->
             "桌面端未开启文件原件读取权限" to Icons.Rounded.Lock
+        RemoteFileErrorKind.PERMISSION_DENIED_READ_FILE ->
+            "桌面端未开启工作区文件只读权限" to Icons.Rounded.Lock
         RemoteFileErrorKind.SECURITY_PATH_REJECTED ->
             "路径被服务端安全策略拒绝" to Icons.Rounded.Shield
         RemoteFileErrorKind.FILE_TOO_LARGE ->
@@ -918,6 +925,8 @@ private fun FileViewerErrorStage(
         RemoteFileErrorKind.GENERIC ->
             "文件加载失败" to Icons.Rounded.ErrorOutline
     }
+    val isPermissionDenied = error.kind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES ||
+        error.kind == RemoteFileErrorKind.PERMISSION_DENIED_READ_FILE
 
     Box(
         modifier = Modifier
@@ -926,7 +935,7 @@ private fun FileViewerErrorStage(
         contentAlignment = Alignment.Center,
     ) {
         InsetCard(
-            borderColor = if (error.kind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES) sb.wishBorder else sb.lineStrong,
+            borderColor = if (isPermissionDenied) sb.wishBorder else sb.lineStrong,
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -940,7 +949,7 @@ private fun FileViewerErrorStage(
                         imageVector = icon,
                         contentDescription = null,
                         modifier = Modifier.size(22.dp),
-                        tint = if (error.kind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES) sb.caution else sb.bad,
+                        tint = if (isPermissionDenied) sb.caution else sb.bad,
                     )
                     Text(
                         text = title,
@@ -957,7 +966,12 @@ private fun FileViewerErrorStage(
                     color = sb.textMuted,
                 )
 
-                if (error.kind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES) {
+                if (isPermissionDenied) {
+                    val hintText = if (error.kind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES) {
+                        "开启路径：桌面端「设置 → 远程访问 → 已配对设备权限 → 允许读取文件原件（16 MiB）」"
+                    } else {
+                        "开启路径：桌面端「设置 → 远程访问 → 已配对设备权限 → 允许读取工作区文件」"
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -967,7 +981,7 @@ private fun FileViewerErrorStage(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = "开启路径：桌面端「设置 → 远程访问 → 已配对设备权限 → 允许读取文件原件（16 MiB）」",
+                            text = hintText,
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
                             color = sb.accentInk,
@@ -1021,12 +1035,20 @@ private fun FileViewerErrorStage(
 
 private data class DecodedImageInfo(
     val bitmap: Bitmap,
-    val originalWidth: Int,
-    val originalHeight: Int,
+    val displayWidth: Int,
+    val displayHeight: Int,
     val sampleSize: Int,
-    val rotationDegrees: Float,
-    val flipHorizontal: Boolean,
 )
+
+private fun clampImageOffset(candidate: Offset, targetScale: Float, box: IntSize): Offset {
+    if (targetScale <= 1f || box.width <= 0 || box.height <= 0) return Offset.Zero
+    val maxX = (box.width * (targetScale - 1f)) / 2f
+    val maxY = (box.height * (targetScale - 1f)) / 2f
+    return Offset(
+        x = candidate.x.coerceIn(-maxX, maxX),
+        y = candidate.y.coerceIn(-maxY, maxY),
+    )
+}
 
 @Composable
 private fun ImageViewerStage(cached: CachedRemoteFile) {
@@ -1043,6 +1065,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
     var decodeError by remember(cached.identity) { mutableStateOf<String?>(null) }
     var scale by remember(cached.identity) { mutableFloatStateOf(1f) }
     var offset by remember(cached.identity) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember(cached.identity) { mutableStateOf(IntSize.Zero) }
     var showCheckerboard by remember(cached.identity) { mutableStateOf(false) }
 
     LaunchedEffect(cached.identity, maxTargetPx) {
@@ -1051,6 +1074,11 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
         val res = withContext(Dispatchers.IO) { decodeImageSafely(cached.file, cached.mimeType, maxTargetPx) }
         res.onSuccess { decoded = it }
             .onFailure { decodeError = it.message ?: "图片解码失败" }
+    }
+
+    // Re-clamp pan offset whenever viewport size or zoom scale changes so the image can never drift off-screen
+    LaunchedEffect(containerSize, scale) {
+        offset = clampImageOffset(offset, scale, containerSize)
     }
 
     DisposableEffect(cached.identity) {
@@ -1076,16 +1104,23 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                     onClick = { showCheckerboard = !showCheckerboard },
                 )
                 ViewerToolPill(label = "－", onClick = {
-                    val next = (scale - 0.25f).coerceIn(1f, 5f)
+                    val prev = scale
+                    val next = (prev - 0.25f).coerceIn(1f, 5f)
                     scale = next
-                    if (next <= 1f) offset = Offset.Zero
+                    offset = if (next <= 1f) {
+                        Offset.Zero
+                    } else {
+                        clampImageOffset(offset * (next / prev), next, containerSize)
+                    }
                 })
                 ViewerToolPill(label = "100%", active = scale == 1f, onClick = {
                     scale = 1f
                     offset = Offset.Zero
                 })
                 ViewerToolPill(label = "＋", onClick = {
-                    scale = (scale + 0.25f).coerceIn(1f, 5f)
+                    val next = (scale + 0.25f).coerceIn(1f, 5f)
+                    scale = next
+                    offset = clampImageOffset(offset, next, containerSize)
                 })
             }
         }
@@ -1095,6 +1130,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                 .fillMaxWidth()
                 .weight(1f)
                 .clipToBounds()
+                .onSizeChanged { containerSize = it }
                 .pointerInput(cached.identity) {
                     detectTapGestures(
                         onDoubleTap = { tapPos ->
@@ -1106,13 +1142,8 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                                 val nextScale = 1.75f
                                 val center = Offset(size.width / 2f, size.height / 2f)
                                 val focusDelta = (center - tapPos) * (nextScale - 1f)
-                                val maxX = (size.width * (nextScale - 1f)) / 2f
-                                val maxY = (size.height * (nextScale - 1f)) / 2f
                                 scale = nextScale
-                                offset = Offset(
-                                    x = focusDelta.x.coerceIn(-maxX, maxX),
-                                    y = focusDelta.y.coerceIn(-maxY, maxY),
-                                )
+                                offset = clampImageOffset(focusDelta, nextScale, size)
                             }
                         },
                     )
@@ -1122,19 +1153,14 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                         val prevScale = scale
                         val nextScale = (prevScale * zoom).coerceIn(1f, 5f)
                         scale = nextScale
-                        if (nextScale <= 1f) {
-                            offset = Offset.Zero
+                        offset = if (nextScale <= 1f) {
+                            Offset.Zero
                         } else {
                             // P2-R1-10: Focal-point-aware pinch zoom preserving point under `centroid`
                             val center = Offset(size.width / 2f, size.height / 2f)
                             val scaleFactor = nextScale / prevScale
                             val focusedOffset = (offset - (centroid - center)) * scaleFactor + (centroid - center) + pan
-                            val maxOffsetX = (size.width * (nextScale - 1f)) / 2f
-                            val maxOffsetY = (size.height * (nextScale - 1f)) / 2f
-                            offset = Offset(
-                                x = focusedOffset.x.coerceIn(-maxOffsetX, maxOffsetX),
-                                y = focusedOffset.y.coerceIn(-maxOffsetY, maxOffsetY),
-                            )
+                            clampImageOffset(focusedOffset, nextScale, size)
                         }
                     }
                 },
@@ -1154,6 +1180,8 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                 decoded == null -> DeliveryLoadingMark(22)
                 else -> {
                     val info = decoded!!
+                    // Bitmap is already transformed into its true EXIF orientation on IO thread,
+                    // so `ContentScale.Fit` fits the exact rotated aspect ratio cleanly without clipping.
                     Image(
                         bitmap = info.bitmap.asImageBitmap(),
                         contentDescription = cached.displayName,
@@ -1162,9 +1190,8 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                             .fillMaxSize()
                             .padding(12.dp)
                             .graphicsLayer {
-                                scaleX = scale * if (info.flipHorizontal) -1f else 1f
+                                scaleX = scale
                                 scaleY = scale
-                                rotationZ = info.rotationDegrees
                                 translationX = offset.x
                                 translationY = offset.y
                             },
@@ -1181,7 +1208,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                     ) {
                         val sampleNote = if (info.sampleSize > 1) " · 采样 1/${info.sampleSize}" else ""
                         Text(
-                            text = "${info.originalWidth}×${info.originalHeight} px · ${cached.mimeType.substringAfter('/').uppercase()} · ${formatByteSize(cached.totalBytes)}$sampleNote · 双击复位",
+                            text = "${info.displayWidth}×${info.displayHeight} px · ${cached.mimeType.substringAfter('/').uppercase()} · ${formatByteSize(cached.totalBytes)}$sampleNote · 双击复位",
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             color = sb.textMuted,
@@ -1204,40 +1231,49 @@ private fun decodeImageSafely(file: File, mimeType: String, maxTargetPx: Int): R
     require(rawW > 0 && rawH > 0) { "无法识别图片尺寸，文件可能已损坏" }
     require(rawW <= 32_768 && rawH <= 32_768) { "图片像素尺寸异常过大（${rawW}×${rawH}），已停止解码以防止内存溢出" }
 
-    // P2-R1-10: Read JPEG EXIF orientation cleanly on IO thread without duplicating bitmap pixels
-    var rotationDegrees = 0f
-    var flipHorizontal = false
+    // Read EXIF orientation and build real Matrix so portrait/90/270-rotated images fit their true aspect ratio
+    val exifMatrix = Matrix()
+    var swapsDimensions = false
     if (mimeType == "image/jpeg" || mimeType == "image/webp") {
         runCatching {
             val exif = ExifInterface(file.absolutePath)
             when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> rotationDegrees = 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> rotationDegrees = 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> rotationDegrees = 270f
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> flipHorizontal = true
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
-                    rotationDegrees = 180f
-                    flipHorizontal = true
+                ExifInterface.ORIENTATION_ROTATE_90 -> {
+                    exifMatrix.postRotate(90f)
+                    swapsDimensions = true
                 }
+                ExifInterface.ORIENTATION_ROTATE_180 -> exifMatrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> {
+                    exifMatrix.postRotate(270f)
+                    swapsDimensions = true
+                }
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> exifMatrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> exifMatrix.postScale(1f, -1f)
                 ExifInterface.ORIENTATION_TRANSPOSE -> {
-                    rotationDegrees = 90f
-                    flipHorizontal = true
+                    exifMatrix.postRotate(90f)
+                    exifMatrix.postScale(-1f, 1f)
+                    swapsDimensions = true
                 }
                 ExifInterface.ORIENTATION_TRANSVERSE -> {
-                    rotationDegrees = 270f
-                    flipHorizontal = true
+                    exifMatrix.postRotate(270f)
+                    exifMatrix.postScale(-1f, 1f)
+                    swapsDimensions = true
                 }
             }
         }
     }
 
+    val needsTransform = !exifMatrix.isIdentity
     val budgetBytes = min(24L * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 8L)
+    // Reserve headroom for temporary coexistence during Matrix transform
+    val decodeBudgetBytes = if (needsTransform) (budgetBytes / 2L).coerceAtLeast(2L * 1024L * 1024L) else budgetBytes
+
     var sampleSize = 1
     while (true) {
         val sw = (rawW / sampleSize).coerceAtLeast(1)
         val sh = (rawH / sampleSize).coerceAtLeast(1)
         val estBytes = sw.toLong() * sh.toLong() * 4L
-        if (estBytes <= budgetBytes && sw <= maxTargetPx && sh <= maxTargetPx) {
+        if (estBytes <= decodeBudgetBytes && sw <= maxTargetPx && sh <= maxTargetPx) {
             break
         }
         sampleSize *= 2
@@ -1254,7 +1290,7 @@ private fun decodeImageSafely(file: File, mimeType: String, maxTargetPx: Int): R
         }
         val candidate = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
             ?: error("系统图片解码器返回空结果，请保存到本地后使用系统相册打开")
-        if (candidate.allocationByteCount.toLong() <= budgetBytes) {
+        if (candidate.allocationByteCount.toLong() <= decodeBudgetBytes) {
             bmp = candidate
             break
         }
@@ -1262,14 +1298,39 @@ private fun decodeImageSafely(file: File, mimeType: String, maxTargetPx: Int): R
         sampleSize *= 2
     }
 
-    val finalBitmap = bmp ?: error("图片解码后内存占用超出安全预算，请保存到本地后使用系统相册打开")
+    val decodedBitmap = bmp ?: error("图片解码后内存占用超出安全预算，请保存到本地后使用系统相册打开")
+    val finalBitmap = if (needsTransform) {
+        try {
+            val transformed = Bitmap.createBitmap(
+                decodedBitmap,
+                0,
+                0,
+                decodedBitmap.width,
+                decodedBitmap.height,
+                exifMatrix,
+                true,
+            )
+            if (transformed !== decodedBitmap) {
+                decodedBitmap.recycle()
+            }
+            if (transformed.allocationByteCount.toLong() > budgetBytes) {
+                transformed.recycle()
+                error("旋转后图片内存占用超出安全预算，请保存到本地后使用系统相册打开")
+            }
+            transformed
+        } catch (err: Throwable) {
+            if (!decodedBitmap.isRecycled) decodedBitmap.recycle()
+            throw err
+        }
+    } else {
+        decodedBitmap
+    }
+
     DecodedImageInfo(
         bitmap = finalBitmap,
-        originalWidth = rawW,
-        originalHeight = rawH,
+        displayWidth = if (swapsDimensions) rawH else rawW,
+        displayHeight = if (swapsDimensions) rawW else rawH,
         sampleSize = sampleSize,
-        rotationDegrees = rotationDegrees,
-        flipHorizontal = flipHorizontal,
     )
 }
 
@@ -1313,13 +1374,12 @@ private class PdfSessionHolder(
     private val renderer: PdfRenderer,
 ) {
     private val lock = Any()
-    @Volatile
-    private var closed = false
+    private val closedFlag = AtomicBoolean(false)
     val pageCount: Int = renderer.pageCount
 
     fun renderPage(pageIndex: Int, baseWidthPx: Int): Result<Bitmap?> = runCatching {
         synchronized(lock) {
-            if (closed) return@runCatching null
+            if (closedFlag.get()) return@runCatching null
             renderer.openPage(pageIndex).use { page ->
                 require(page.width > 0 && page.height > 0) { "PDF 页面尺寸无效（${page.width}×${page.height}）" }
                 val ratio = page.height.toDouble() / page.width.toDouble()
@@ -1354,7 +1414,7 @@ private class PdfSessionHolder(
     }
 
     fun closeAsync() {
-        closed = true
+        if (!closedFlag.compareAndSet(false, true)) return
         CoroutineScope(Dispatchers.IO).launch {
             synchronized(lock) {
                 runCatching { renderer.close() }
@@ -1386,8 +1446,9 @@ private fun PdfViewerStage(
     var isRenderingPage by remember(cached.identity) { mutableStateOf(false) }
     var showJumpDialog by remember(cached.identity) { mutableStateOf(false) }
 
-    // Holder ref owned across IO init + DisposableEffect cleanup (`P1-R1-06`: never construct PdfRenderer on main thread!)
-    val sessionOwnerRef = remember(cached.identity) { arrayOfNulls<PdfSessionHolder>(1) }
+    // P1-R2-08: Atomic ownership handoff across IO init + DisposableEffect cleanup so coroutine
+    // cancellation during `withContext(Dispatchers.IO)` NEVER orphans a `PdfRenderer` or FD.
+    val sessionOwnerRef = remember(cached.identity) { AtomicReference<PdfSessionHolder?>(null) }
     val disposedFlag = remember(cached.identity) { AtomicBoolean(false) }
 
     LaunchedEffect(cached.identity) {
@@ -1395,27 +1456,52 @@ private fun PdfViewerStage(
         initError = null
         pageRenderError = null
         renderedPage = null
-        val opened = withContext(Dispatchers.IO) {
-            var pfd: ParcelFileDescriptor? = null
-            try {
-                pfd = ParcelFileDescriptor.open(cached.file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val renderer = PdfRenderer(pfd)
-                Result.success(PdfSessionHolder(pfd, renderer))
-            } catch (err: Exception) {
-                runCatching { pfd?.close() }
-                Result.failure(err)
+        try {
+            val opened = withContext(Dispatchers.IO) {
+                var pfd: ParcelFileDescriptor? = null
+                var holder: PdfSessionHolder? = null
+                try {
+                    pfd = ParcelFileDescriptor.open(cached.file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = PdfRenderer(pfd)
+                    holder = PdfSessionHolder(pfd, renderer)
+                    // Publish ownership BEFORE leaving Dispatchers.IO and re-check `disposedFlag`
+                    // under sequentially consistent atomics so at least one side guarantees `closeAsync()`.
+                    if (disposedFlag.get() || !sessionOwnerRef.compareAndSet(null, holder)) {
+                        holder.closeAsync()
+                        holder = null
+                        Result.success(null)
+                    } else if (disposedFlag.get()) {
+                        sessionOwnerRef.getAndSet(null)?.closeAsync()
+                        holder = null
+                        Result.success(null)
+                    } else {
+                        val published = holder
+                        holder = null
+                        Result.success(published)
+                    }
+                } catch (err: Exception) {
+                    if (holder != null) {
+                        holder.closeAsync()
+                    } else {
+                        runCatching { pfd?.close() }
+                    }
+                    Result.failure(err)
+                }
             }
-        }
-        isOpeningPdf = false
-        opened.onSuccess { holder ->
-            if (disposedFlag.get()) {
-                holder.closeAsync()
-            } else {
-                sessionOwnerRef[0] = holder
-                session = holder
+            isOpeningPdf = false
+            opened.onSuccess { holder ->
+                if (holder == null) return@onSuccess
+                if (disposedFlag.get()) {
+                    sessionOwnerRef.getAndSet(null)?.closeAsync()
+                } else {
+                    session = holder
+                }
+            }.onFailure { err ->
+                initError = "无法解析该 PDF（可能受密码保护或格式损坏）：${err.message ?: "PdfRenderer 错误"}"
             }
-        }.onFailure { err ->
-            initError = "无法解析该 PDF（可能受密码保护或格式损坏）：${err.message ?: "PdfRenderer 错误"}"
+        } catch (ce: CancellationException) {
+            sessionOwnerRef.getAndSet(null)?.closeAsync()
+            throw ce
         }
     }
 
@@ -1423,8 +1509,7 @@ private fun PdfViewerStage(
         onDispose {
             disposedFlag.set(true)
             renderedPage = null
-            sessionOwnerRef[0]?.closeAsync()
-            sessionOwnerRef[0] = null
+            sessionOwnerRef.getAndSet(null)?.closeAsync()
             session = null
         }
     }
@@ -1456,83 +1541,116 @@ private fun PdfViewerStage(
     val totalPages = session?.pageCount ?: 0
 
     Column(Modifier.fillMaxSize()) {
-        // PDF Toolbar: prev/next + clickable page jump pill + zoom (`P2-R1-11`)
-        ViewerToolbarStrip {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ViewerToolPill(
-                    label = "‹",
-                    enabled = currentPage > 0,
-                    onClick = { currentPage = (currentPage - 1).coerceAtLeast(0) },
-                )
-                ViewerToolPill(
-                    label = if (totalPages > 0) "${currentPage + 1} / $totalPages" else "0 / 0",
-                    enabled = totalPages > 1,
-                    onClick = { if (totalPages > 1) showJumpDialog = true },
-                )
-                ViewerToolPill(
-                    label = "›",
-                    enabled = currentPage + 1 < totalPages,
-                    onClick = { currentPage = (currentPage + 1).coerceAtMost((totalPages - 1).coerceAtLeast(0)) },
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                ViewerToolPill(label = "－", onClick = { zoomScale = (zoomScale - 0.25f).coerceIn(0.75f, 3f) })
-                ViewerToolPill(
-                    label = "${(zoomScale * 100f).roundToInt()}%",
-                    active = zoomScale == 1f,
-                    onClick = { zoomScale = 1f },
-                )
-                ViewerToolPill(label = "＋", onClick = { zoomScale = (zoomScale + 0.25f).coerceIn(0.75f, 3f) })
-            }
-        }
-
-        // Quick page pills for <= 12 pages, or quick jump bar for > 12 pages (`P2-R1-11`)
-        if (totalPages in 2..12) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(sb.panel)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                for (i in 0 until totalPages) {
+        // PDF Toolbar (1:1 Demo D:1666-1675: short docs <= 12 pages use a SINGLE row with P1..PN + prev/next;
+        // long docs > 12 pages preserve dedicated quick-jump & zoom controls)
+        if (totalPages in 1..12) {
+            ViewerToolbarStrip {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (i in 0 until totalPages) {
+                        ViewerToolPill(
+                            label = "P${i + 1}",
+                            active = i == currentPage,
+                            onClick = { currentPage = i },
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     ViewerToolPill(
-                        label = "P${i + 1}",
-                        active = i == currentPage,
-                        onClick = { currentPage = i },
+                        label = "‹",
+                        enabled = currentPage > 0,
+                        onClick = { currentPage = (currentPage - 1).coerceAtLeast(0) },
+                    )
+                    Text(
+                        text = "${currentPage + 1} / $totalPages",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sb.text,
+                        modifier = if (totalPages > 1) Modifier.clickable { showJumpDialog = true } else Modifier,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    )
+                    ViewerToolPill(
+                        label = "›",
+                        enabled = currentPage + 1 < totalPages,
+                        onClick = { currentPage = (currentPage + 1).coerceAtMost((totalPages - 1).coerceAtLeast(0)) },
                     )
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
-        } else if (totalPages > 12) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(sb.panel)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    ViewerToolPill(label = "首页", active = currentPage == 0, onClick = { currentPage = 0 })
-                    ViewerToolPill(label = "-10", enabled = currentPage > 0, onClick = { currentPage = (currentPage - 10).coerceAtLeast(0) })
-                    ViewerToolPill(label = "+10", enabled = currentPage + 1 < totalPages, onClick = { currentPage = (currentPage + 10).coerceAtMost(totalPages - 1) })
-                    ViewerToolPill(label = "末页", active = currentPage == totalPages - 1, onClick = { currentPage = totalPages - 1 })
+        } else {
+            ViewerToolbarStrip {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ViewerToolPill(
+                        label = "‹",
+                        enabled = currentPage > 0,
+                        onClick = { currentPage = (currentPage - 1).coerceAtLeast(0) },
+                    )
+                    ViewerToolPill(
+                        label = if (totalPages > 0) "${currentPage + 1} / $totalPages" else "0 / 0",
+                        enabled = totalPages > 1,
+                        onClick = { if (totalPages > 1) showJumpDialog = true },
+                    )
+                    ViewerToolPill(
+                        label = "›",
+                        enabled = currentPage + 1 < totalPages,
+                        onClick = { currentPage = (currentPage + 1).coerceAtMost((totalPages - 1).coerceAtLeast(0)) },
+                    )
                 }
-                ViewerToolPill(label = "跳转页码", onClick = { showJumpDialog = true })
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ViewerToolPill(label = "－", onClick = { zoomScale = (zoomScale - 0.25f).coerceIn(0.75f, 3f) })
+                    ViewerToolPill(
+                        label = "${(zoomScale * 100f).roundToInt()}%",
+                        active = zoomScale == 1f,
+                        onClick = { zoomScale = 1f },
+                    )
+                    ViewerToolPill(label = "＋", onClick = { zoomScale = (zoomScale + 0.25f).coerceIn(0.75f, 3f) })
+                }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+            if (totalPages > 12) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(sb.panel)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        ViewerToolPill(label = "首页", active = currentPage == 0, onClick = { currentPage = 0 })
+                        ViewerToolPill(label = "-10", enabled = currentPage > 0, onClick = { currentPage = (currentPage - 10).coerceAtLeast(0) })
+                        ViewerToolPill(label = "+10", enabled = currentPage + 1 < totalPages, onClick = { currentPage = (currentPage + 10).coerceAtMost(totalPages - 1) })
+                        ViewerToolPill(label = "末页", active = currentPage == totalPages - 1, onClick = { currentPage = totalPages - 1 })
+                    }
+                    ViewerToolPill(label = "跳转页码", onClick = { showJumpDialog = true })
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+            }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .clipToBounds(),
+                .clipToBounds()
+                .pointerInput(cached.identity) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            zoomScale = if (zoomScale > 1.05f) 1f else 1.75f
+                        },
+                    )
+                },
             contentAlignment = Alignment.Center,
         ) {
             val activeError = initError ?: pageRenderError
@@ -2270,14 +2388,14 @@ private fun SandboxedHtmlWebView(
 }
 
 // ---------------------------------------------------------------------------
-// Unsupported Binary Fallback Stage (safe download only — no direct execution)
+// Unsupported Binary Fallback Stage (safe download only — no direct execution or share, `P2-R2-02`)
 // ---------------------------------------------------------------------------
 
 @Composable
 private fun BinaryFileFallbackStage(
     cached: CachedRemoteFile,
     onSaveLocal: () -> Unit,
-    onOpenShare: () -> Unit,
+    onCopySha256: () -> Unit,
 ) {
     val sb = sbColors()
     Box(
@@ -2293,7 +2411,7 @@ private fun BinaryFileFallbackStage(
             ) {
                 Text(cached.displayName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
                 Text(
-                    text = "该格式或扩展名暂不支持应用内直接渲染，已完成完整分块与 SHA-256 校验，已按安全二进制归档处理，可保存到本地或分享。",
+                    text = "该格式或扩展名暂不支持应用内渲染，已完成分块传输与 SHA-256 校验。出于安全策略不提供外部打开或分享入口，请保存到本地后自行处理。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = sb.textMuted,
@@ -2318,8 +2436,8 @@ private fun BinaryFileFallbackStage(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    OutlinedButton(onClick = onOpenShare, shape = RoundedCornerShape(8.dp)) {
-                        Text("分享 / 指纹", color = sb.text)
+                    OutlinedButton(onClick = onCopySha256, shape = RoundedCornerShape(8.dp)) {
+                        Text("复制 SHA-256", color = sb.text)
                     }
                     Button(
                         onClick = onSaveLocal,
@@ -2338,23 +2456,46 @@ private fun BinaryFileFallbackStage(
 // Shared Viewer Toolbar Primitives
 // ---------------------------------------------------------------------------
 
+private fun formatViewerTabLabel(path: String): String {
+    val name = path.substringAfterLast('/').ifBlank { path }
+    val dot = name.lastIndexOf('.')
+    val hasExt = dot in 1 until name.lastIndex
+    val ext = if (hasExt) name.substring(dot + 1).uppercase().take(6) else "FILE"
+    val stem = (if (hasExt) name.substring(0, dot) else name).take(12)
+    return "$ext · $stem"
+}
+
+/**
+ * 1:1 border-box `.viewer-toolbar` (`min-height: 38px; padding: 5px 12px; border-bottom: 1px solid var(--line)`):
+ * the 1dp bottom hairline sits INSIDE the `38dp` minimum height container rather than stacking outside.
+ */
 @Composable
 private fun ViewerToolbarStrip(
-    content: @Composable () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
     val sb = sbColors()
-    Column(Modifier.fillMaxWidth().background(sb.inset)) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 38.dp)
+            .background(sb.inset),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 38.dp)
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+                .align(Alignment.Center)
+                .padding(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
-        ) {
-            content()
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+            content = content,
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(sb.line),
+        )
     }
 }
 

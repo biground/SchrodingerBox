@@ -245,12 +245,14 @@ fun SbTheme(
 ) {
     val sbColors = if (darkTheme) SbDarkColors else SbLightColors
     val base = Typography()
+    // 1:1 Demo D:98-112: global SansSerif body mapping + global `tabular-nums` alignment across all scales
     fun text(
         size: Int,
         line: Int,
         weight: FontWeight = FontWeight.Normal,
-        tabular: Boolean = false,
+        tabular: Boolean = true,
     ) = TextStyle(
+        fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif,
         fontSize = size.sp,
         lineHeight = line.sp,
         fontWeight = weight,
@@ -271,10 +273,10 @@ fun SbTheme(
                 titleSmall = text(14, 20, FontWeight.Medium),
                 bodyLarge = text(15, 24),
                 bodyMedium = text(14, 21),
-                bodySmall = text(12, 18, tabular = true),
+                bodySmall = text(12, 18),
                 labelLarge = text(14, 20, FontWeight.Medium),
-                labelMedium = text(12, 16, FontWeight.Medium, tabular = true),
-                labelSmall = text(11, 14, tabular = true),
+                labelMedium = text(12, 16, FontWeight.Medium),
+                labelSmall = text(11, 14),
             ),
             shapes = Shapes(
                 extraSmall = RoundedCornerShape(4.dp),
@@ -283,8 +285,15 @@ fun SbTheme(
                 large = RoundedCornerShape(16.dp),
                 extraLarge = RoundedCornerShape(20.dp),
             ),
-            content = content,
-        )
+        ) {
+            androidx.compose.material3.ProvideTextStyle(
+                value = TextStyle(
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif,
+                    fontFeatureSettings = "tnum",
+                ),
+                content = content,
+            )
+        }
     }
 }
 

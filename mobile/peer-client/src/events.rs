@@ -36,6 +36,15 @@ pub struct MobileNotificationEvent {
     pub kind: MobileNotificationKind,
     pub summary: String,
     pub created_at_ms: i64,
+    /// `true` ONLY when emitted as a generic `NeedsAttention` fallback (without a concrete
+    /// `interaction_id`), allowing clients to safely cancel or upgrade the fallback slot without
+    /// ever cancelling concrete approval alerts (`P1-R2-07` / `P2-R3-03`).
+    #[serde(default)]
+    pub is_fallback: bool,
+    /// Concrete interaction identifier when this notification originates from a specific approval
+    /// or question interaction (`P1-R2-07`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
 }
 
 /// Events consumed by the mobile UI and background keep-alive service via `poll_events`.
@@ -298,6 +307,8 @@ impl NotificationTracker {
                 MobileNotificationKind::ApprovalRequired,
                 format!("needs-attention-epoch-{initial_epoch}"),
                 "会话需要审批或人工处理".to_string(),
+                true,
+                None,
                 now_ms,
             ) {
                 if let Some(meta) = self
@@ -513,6 +524,8 @@ impl NotificationTracker {
                 MobileNotificationKind::TaskCompleted,
                 format!("completed-epoch-{run_epoch}"),
                 "任务已完成".to_string(),
+                false,
+                None,
                 now_ms,
             ) {
                 out.push(ev);
@@ -528,6 +541,8 @@ impl NotificationTracker {
                 MobileNotificationKind::ApprovalRequired,
                 format!("needs-attention-epoch-{run_epoch}"),
                 "会话需要审批或人工处理".to_string(),
+                true,
+                None,
                 now_ms,
             ) {
                 if let Some(meta) = self.threads.get_mut(&key) {
@@ -566,10 +581,12 @@ impl NotificationTracker {
         out
     }
 
-    /// Emits a notification for a concrete `interaction_id`, coordinating with the
-    /// `NeedsAttention` fallback so a single approval turn does not duplicate the generic
-    /// `ApprovalRequired` fallback, while concrete `QuestionRequired` interactions ALWAYS break
-    /// through and emit their real question notification (`P1-05`).
+    /// Emits a notification for a concrete `interaction_id` (`P1-R2-07` / `P2-R3-03`):
+    /// - Always emits concrete `ApprovalRequired` and `QuestionRequired` events with
+    ///   `is_fallback = false` and `interaction_id = Some(...)`, upgrading any earlier generic
+    ///   `NeedsAttention` fallback slot instead of swallowing the concrete approval!
+    /// - Guarantees that cancelling the fallback slot when a concurrent `QuestionRequired` arrives
+    ///   can NEVER wipe out a real pending approval alert.
     fn emit_interaction_once(
         &mut self,
         host_id: &str,
@@ -580,40 +597,30 @@ impl NotificationTracker {
         now_ms: i64,
     ) -> Option<MobileNotificationEvent> {
         let map_key = (host_id.to_string(), thread_id.to_string());
-        let mut covered_by_fallback = false;
         if let Some(meta) = self.threads.get_mut(&map_key) {
             meta.active_interaction_ids
                 .insert(interaction_id.to_string());
             if meta.needs_attention_notified_epoch == Some(meta.run_epoch) {
+                // Concrete interaction arrived for this attention epoch; clear fallback tracking so
+                // the client upgrades the generic fallback slot cleanly into a concrete alert.
                 meta.needs_attention_notified_epoch = None;
-                // The generic `NeedsAttention` fallback emits `ApprovalRequired`; NEVER allow it
-                // to swallow a concrete `QuestionRequired` interaction arriving afterward (`P1-05`).
-                if kind == MobileNotificationKind::ApprovalRequired {
-                    covered_by_fallback = true;
-                }
             }
         }
 
-        let dedup_key = NotificationDedupKey {
-            host_id: host_id.to_string(),
-            thread_id: thread_id.to_string(),
-            kind,
-            key: format!("interaction:{interaction_id}"),
-        };
-        if covered_by_fallback {
-            self.emitted.insert(dedup_key);
-            return None;
-        }
+        let dedup_key = format!("interaction:{interaction_id}");
         self.emit_once(
             host_id,
             thread_id,
             kind,
-            dedup_key.key,
+            dedup_key,
             summary,
+            false,
+            Some(interaction_id.to_string()),
             now_ms,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_once(
         &mut self,
         host_id: &str,
@@ -621,6 +628,8 @@ impl NotificationTracker {
         kind: MobileNotificationKind,
         dedup_key: String,
         summary: String,
+        is_fallback: bool,
+        interaction_id: Option<String>,
         now_ms: i64,
     ) -> Option<MobileNotificationEvent> {
         let key = NotificationDedupKey {
@@ -647,6 +656,8 @@ impl NotificationTracker {
             kind,
             summary,
             created_at_ms: now_ms,
+            is_fallback,
+            interaction_id,
         })
     }
 }

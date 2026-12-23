@@ -102,12 +102,18 @@ internal fun ComputersTabScreen(
             .fillMaxSize()
             .background(sb.bg),
     ) {
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline
         Surface(color = sb.panel) {
-            Column(Modifier.statusBarsPadding()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(48.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .weight(1f)
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -115,9 +121,13 @@ internal fun ComputersTabScreen(
                     IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text("已配对桌面主机", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
-                        Text("mTLS 双向证书认证 · 共 ${hosts.size} 台", fontSize = 11.5.sp, color = sb.textMuted)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text("已配对桌面主机", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
+                        Text("mTLS 双向证书认证 · 共 ${hosts.size} 台", fontSize = 11.5.sp, lineHeight = 14.sp, color = sb.textMuted)
                     }
                     IconButton(onClick = onAddHost, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Add, contentDescription = "扫码添加主机", modifier = Modifier.size(20.dp), tint = sb.text)
@@ -389,12 +399,18 @@ private fun HostDetailScreen(
             .fillMaxSize()
             .background(sb.bg),
     ) {
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline
         Surface(color = sb.panel) {
-            Column(Modifier.statusBarsPadding()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(48.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .weight(1f)
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -404,8 +420,11 @@ private fun HostDetailScreen(
                     }
                     Text(
                         text = host.displayName,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
                         fontSize = 16.sp,
+                        lineHeight = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = sb.text,
                         maxLines = 1,
