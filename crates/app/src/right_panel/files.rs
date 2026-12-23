@@ -6450,18 +6450,23 @@ mod tests {
         assert!(RightPanelFilesState::is_placeholder_id("__wb_empty__:docs"));
         assert!(!RightPanelFilesState::is_placeholder_id("src/main.rs"));
 
-        assert_eq!(RightPanelViewTab::Changes.index(), 0);
+        assert_eq!(RightPanelViewTab::Review.index(), 0);
+        assert_eq!(RightPanelViewTab::Changes, RightPanelViewTab::Review);
         assert_eq!(RightPanelViewTab::Files.index(), 1);
         assert_eq!(RightPanelViewTab::Session.index(), 2);
-        assert_eq!(RightPanelViewTab::Changes.label(), "改动");
+        assert_eq!(RightPanelViewTab::Scratchpad.index(), 3);
+        assert_eq!(RightPanelViewTab::Review.label(), "审阅");
         assert_eq!(RightPanelViewTab::Files.label(), "文件");
         assert_eq!(RightPanelViewTab::Session.label(), "会话");
+        assert_eq!(RightPanelViewTab::Scratchpad.label(), "草稿纸");
 
         let mut layout = LayoutState::new(WindowChromeMode::Custom);
         layout.set_right_panel_width(360.0, 1440.0);
         let m_session = layout.metrics(1440.0, 860.0);
         assert_eq!(m_session.right_panel_width, 360.0);
         assert!(m_session.right_panel_width >= 360.0);
+        layout.set_right_panel_tab(RightPanelViewTab::Scratchpad);
+        assert_eq!(layout.metrics(1440.0, 860.0).right_panel_width, 360.0);
     }
 
     #[test]
