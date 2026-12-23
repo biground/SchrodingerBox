@@ -903,15 +903,6 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
             .unwrap();
         db.set_thread_lineage(&g.id, Some(&c.id), Some("del-g"), t0 + 30)
             .unwrap();
-        db.update_thread_state_and_metrics(
-            &c.id,
-            &ThreadRunState::Running {
-                action_summary: "Working".into(),
-            },
-            &TurnMetrics::empty(),
-            t0 + 20,
-        )
-        .unwrap();
         db.update_thread_state_and_metrics(&g.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 30)
             .unwrap();
         p_id = p.id;
@@ -926,7 +917,7 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             true,
         );
-    let server = CoreRuntime::spawn_file(db_path, cfg);
+    let server = CoreRuntime::spawn_file(db_path.clone(), cfg);
     let (server_id, server_addr) = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
         CoreEvent::PeerServerStarted {
             host_id,
@@ -934,6 +925,19 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
         _ => None,
     });
+    // Transition C to live `Running` AFTER cold-start crash recovery completes.
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("reopen desktop db for live running state");
+        db.update_thread_state_and_metrics(
+            &c_id,
+            &ThreadRunState::Running {
+                action_summary: "Working".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 20,
+        )
+        .unwrap();
+    }
 
     let mut allowed_models = BTreeMap::new();
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
@@ -1037,6 +1041,8 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
     assert_eq!(main_idx["ok"], json!(true));
     assert_eq!(main_idx["data"]["rows"].as_array().unwrap().len(), 1);
     assert_eq!(main_idx["data"]["rows"][0]["child_count"], json!(2));
+    assert_eq!(main_idx["data"]["rows"][0]["running_child_count"], json!(1));
+    assert_eq!(main_idx["data"]["rows"][0]["attention_child_count"], json!(1));
     assert_eq!(main_idx["data"]["attention_thread_count"], json!(1));
 
     let children_idx = call(json!({

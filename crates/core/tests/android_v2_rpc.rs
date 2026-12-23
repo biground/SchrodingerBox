@@ -697,15 +697,6 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
             .unwrap();
         db.set_thread_lineage(&c.id, Some(&p_id), Some("del-c"), t0 + 110)
             .unwrap();
-        db.update_thread_state_and_metrics(
-            &c.id,
-            &ThreadRunState::Running {
-                action_summary: "Building artifacts".into(),
-            },
-            &TurnMetrics::empty(),
-            t0 + 110,
-        )
-        .unwrap();
         c_id = c.id.clone();
 
         let g = db
@@ -755,15 +746,6 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
             .unwrap();
         db.set_thread_lineage(&hidden.id, Some(&p_id), Some("del-hidden"), t0 + 130)
             .unwrap();
-        db.update_thread_state_and_metrics(
-            &hidden.id,
-            &ThreadRunState::Running {
-                action_summary: "Secret".into(),
-            },
-            &TurnMetrics::empty(),
-            t0 + 130,
-        )
-        .unwrap();
         hidden_child_id = hidden.id.clone();
 
         // Archived child of P (must NEVER count in P's rollups).
@@ -888,7 +870,30 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         }
     }
 
-    let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
+    let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path.clone());
+    // Set live `Running` states AFTER cold-start crash recovery (`reconcile_stale_running_threads_on_startup`)
+    // has completed so the runtime does not reset them to `idle` and bump their `updated_at_ms`.
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("reopen server db for live running states");
+        db.update_thread_state_and_metrics(
+            &c_id,
+            &ThreadRunState::Running {
+                action_summary: "Building artifacts".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 110,
+        )
+        .unwrap();
+        db.update_thread_state_and_metrics(
+            &hidden_child_id,
+            &ThreadRunState::Running {
+                action_summary: "Secret".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 130,
+        )
+        .unwrap();
+    }
     let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
     mutually_pair_nodes(
         (&server, &server_id, server_addr),
