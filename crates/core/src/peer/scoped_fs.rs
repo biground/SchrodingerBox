@@ -469,7 +469,7 @@ mod unix_fs {
     fn map_errno(errno: Option<i32>, dir_context: bool) -> ScopedFsError {
         match errno {
             Some(libc::ELOOP) => ScopedFsError::SymlinkOrReparseForbidden,
-            Some(libc::EXDEV) => ScopedFsError::PathTraversal,
+            Some(libc::EXDEV) => ScopedFsError::PathEscapesRoot,
             Some(libc::ENOENT) => ScopedFsError::NotFound,
             Some(libc::ENOTDIR) => ScopedFsError::NotADirectory,
             Some(libc::EISDIR) if !dir_context => ScopedFsError::NotAFile,

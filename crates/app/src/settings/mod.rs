@@ -1146,6 +1146,7 @@ impl SettingsWindow {
         } else if outcome.cancelled_invite_id.is_some() {
             self.permissioned_invite_invalidated_notice = false;
             self.qr_revealed = false;
+            self.pairing_grant_draft.capabilities.allow_read_file_bytes = false;
             self.sync_pairing_countdown_task(cx);
         } else if is_snapshot_replace {
             self.sync_pairing_countdown_task(cx);
@@ -1153,12 +1154,15 @@ impl SettingsWindow {
                 self.probe_tailnet_status(cx);
             }
         }
-        if let Some(updated_grant) = outcome.updated_peer_grant
-            && self.editing_grant_peer_id.as_deref() == Some(updated_grant.peer_id.as_str())
-        {
-            self.editing_grant_peer_id = None;
-            self.editing_grant_error = None;
-            self.editing_grant_needs_version_resync = false;
+        if let Some(updated_grant) = outcome.updated_peer_grant {
+            if self.snapshot.generated_permissioned_invite.is_none() {
+                self.pairing_grant_draft.capabilities.allow_read_file_bytes = false;
+            }
+            if self.editing_grant_peer_id.as_deref() == Some(updated_grant.peer_id.as_str()) {
+                self.editing_grant_peer_id = None;
+                self.editing_grant_error = None;
+                self.editing_grant_needs_version_resync = false;
+            }
         }
         if let Some(revoked_id) = outcome.revoked_peer_grant_id
             && self.editing_grant_peer_id.as_deref() == Some(revoked_id.as_str())
@@ -3366,6 +3370,7 @@ impl SettingsWindow {
     ) {
         self.pending_inline_unpair_peer_id = None;
         self.pending_revoke_peer_id = None;
+        self.pairing_grant_draft.capabilities.allow_read_file_bytes = false;
         if !crate::dispatch_settings_command(
             UiCommand::RemovePairedPeer {
                 host_id: host_id.clone(),

@@ -30,7 +30,7 @@ use workbench_core::delegation::{
 };
 use workbench_core::model::{
     ForkMode, HarnessKind, PendingInteractionKind, PendingInteractionRef, SubmitOrigin,
-    ThreadCreationOrigin, ThreadForkInfo, ThreadRunState, TurnMetrics,
+    ThreadCreationOrigin, ThreadForkInfo, ThreadRunState, TranscriptItem, TurnMetrics,
 };
 use workbench_core::peer::{
     FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
@@ -40,7 +40,7 @@ use workbench_core::peer::{
     PeerPushEvent, PeerRpcClient, ReadRemoteThreadParams, RemoteCreateThreadParams,
     RemoteGetCapabilitiesParams, RemoteReadFileBytesParams, RemoteReadFileParams,
     SubscribeThreadViewParams, ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter,
-    hash_pairing_secret_hex, sha256_hex,
+    ThreadTranscriptSnapshotParams, hash_pairing_secret_hex, sha256_hex,
 };
 use workbench_core::store::schema::{CURRENT_SCHEMA_VERSION, apply_migration_019_in_tx};
 use workbench_core::store::{
@@ -2414,6 +2414,9 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
     let unknown_harness_tid = "thr-unknown-harness-1".to_string();
     let multi_pending_tid: String;
     let giant_pending_tid: String;
+    let near_budget_tid: String;
+    let forward_trim_tid: String;
+    let single_giant_item_tid: String;
     let big_root_1_id: String;
     let big_root_2_id: String;
 
@@ -2691,6 +2694,87 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         }];
         db.upsert_thread(&gp_meta, t0 + 62).unwrap();
         giant_pending_tid = gp.id;
+
+        // 7. P1-R3-03: Dedicated workspace `sws-page-budget` exercising:
+        //    (a) near-budget pending (2.75 MiB) + 2x500 KiB items -> MUST return 413 (never an empty anchorless page);
+        //    (b) 4x1.1 MiB items -> forward `after_seq` trimming sets `has_more && has_newer` and
+        //        continues cleanly via `thread_transcript_snapshot`;
+        //    (c) single 3.2 MiB item -> `thread_transcript_snapshot` returns 413 without dropping mTLS.
+        let page_ws_dir = dir.join("ws-page-budget");
+        std::fs::create_dir_all(&page_ws_dir).unwrap();
+        let page_proj = db
+            .open_or_create_project(&page_ws_dir.to_string_lossy(), t0 + 70)
+            .unwrap();
+        db.upsert_shared_workspace(&page_proj.id, Some("sws-page-budget"), true, t0 + 71)
+            .unwrap();
+
+        let nb = db
+            .create_thread(
+                &page_proj.id,
+                "Near Budget Pending + Items",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                t0 + 72,
+            )
+            .unwrap();
+        let mut nb_meta = db.get_thread_metadata(&nb.id, t0 + 72).unwrap().unwrap();
+        nb_meta.pending_interactions = vec![PendingInteractionRef {
+            id: "pi-near-budget".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "N".repeat(2816 * 1024), // 2.75 MiB pending
+        }];
+        db.upsert_thread(&nb_meta, t0 + 72).unwrap();
+        for idx in 1..=2 {
+            let item = TranscriptItem::user(
+                format!("nb-item-{idx}"),
+                "M".repeat(500 * 1024),
+                "刚刚",
+            );
+            db.append_transcript_item(&nb.id, &item, t0 + 72 + idx).unwrap();
+        }
+        near_budget_tid = nb.id;
+
+        let fwd = db
+            .create_thread(
+                &page_proj.id,
+                "Forward Trim Transcript Thread",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                t0 + 80,
+            )
+            .unwrap();
+        for idx in 1..=4 {
+            let item = TranscriptItem::user(
+                format!("fwd-item-{idx}"),
+                format!("CHUNK-{idx}-{}", "F".repeat(1120 * 1024)),
+                "刚刚",
+            );
+            db.append_transcript_item(&fwd.id, &item, t0 + 80 + idx).unwrap();
+        }
+        forward_trim_tid = fwd.id;
+
+        let sgi = db
+            .create_thread(
+                &page_proj.id,
+                "Single Giant Transcript Item",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                t0 + 90,
+            )
+            .unwrap();
+        let giant_item = TranscriptItem::user(
+            "sgi-item-1",
+            "S".repeat(MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES + 128 * 1024),
+            "刚刚",
+        );
+        db.append_transcript_item(&sgi.id, &giant_item, t0 + 91).unwrap();
+        single_giant_item_tid = sgi.id;
     }
     {
         // 3. P1-03: Unknown harness row in SQLite inside an authorized workspace/model MUST be
@@ -2745,7 +2829,7 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         &peer_a_id,
         0,
         make_draft(
-            &["sws-hard", "sws-giant"],
+            &["sws-hard", "sws-giant", "sws-page-budget"],
             &[(HarnessKind::Codex, &["M1"])],
             PeerCapabilities::read_only(),
         ),
@@ -3143,8 +3227,14 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         assert_eq!(giant_attn_err.status_code, 413);
         assert_eq!(giant_attn_err.code, "response_too_large");
 
-        // P1-04: `subscribe_thread_view` on a >3 MiB pending interaction returns 413
-        // `response_too_large`, registers ZERO active view subscriptions, and keeps mTLS alive.
+        // P1-04 + P2-R3-01: `subscribe_thread_view` on a >3 MiB pending interaction returns 413
+        // `response_too_large`, registers ZERO active view subscriptions on the REAL running peer
+        // server metrics, and keeps mTLS alive.
+        let active_subs_before = server
+            .peer_server_metrics()
+            .expect("real peer server metrics")
+            .active_view_subscriptions();
+        assert_eq!(active_subs_before, 0);
         let giant_sub_err = client
             .subscribe_thread_view(&SubscribeThreadViewParams {
                 shared_workspace_id: Some("sws-giant".into()),
@@ -3159,13 +3249,125 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         assert_eq!(giant_sub_err.code, "response_too_large");
         assert_eq!(
             server
-                .peer_rpc_backend()
-                .expect("backend")
-                .metrics()
+                .peer_server_metrics()
+                .expect("real peer server metrics")
                 .active_view_subscriptions(),
-            0,
+            active_subs_before,
             "rejected oversized subscribe_thread_view must NOT leak an active view subscription"
         );
+
+        // P1-R3-03 (1): Near-budget pending (2.75 MiB) + 500 KiB items cannot fit even 1 item
+        // within 3 MiB -> MUST return 413 `response_too_large` (NEVER an empty anchorless page!).
+        let near_budget_err = client
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: near_budget_tid.clone(),
+                after_seq: None,
+                tail_limit: Some(20),
+                queue_capacity: None,
+            })
+            .await
+            .expect_err("near-budget pending where not even 1 item fits must return 413");
+        assert_eq!(near_budget_err.status_code, 413);
+        assert_eq!(near_budget_err.code, "response_too_large");
+        assert_eq!(
+            server
+                .peer_server_metrics()
+                .expect("real peer server metrics")
+                .active_view_subscriptions(),
+            active_subs_before
+        );
+
+        // P1-R3-03 (2): Forward `after_seq` trimming on `subscribe_thread_view` sets BOTH
+        // `has_more == true` and `has_newer == true` and advances cleanly to the next page!
+        let sub_fwd = client
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: forward_trim_tid.clone(),
+                after_seq: Some(0),
+                tail_limit: Some(10),
+                queue_capacity: None,
+            })
+            .await
+            .expect("forward-trimmed subscribe_thread_view must succeed within 3 MiB");
+        assert!(
+            serde_json::to_vec(&sub_fwd).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+        );
+        assert_eq!(sub_fwd.snapshot.items.len(), 2);
+        assert_eq!(sub_fwd.snapshot.earliest_seq, Some(1));
+        assert_eq!(sub_fwd.snapshot.latest_seq, Some(2));
+        assert!(sub_fwd.snapshot.has_more);
+        assert!(sub_fwd.snapshot.has_newer);
+        let _ = client
+            .unsubscribe_thread_view(sub_fwd.subscription_id)
+            .await
+            .expect("unsubscribe forward_trim_tid");
+
+        // P1-R3-03 (3): Ordinary continuation `thread_transcript_snapshot` reuses the exact same
+        // 3 MiB budget trimming (forward, tail, and 413 on a single oversized item) without dropping mTLS!
+        let cont_fwd = client
+            .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: forward_trim_tid.clone(),
+                after_seq: sub_fwd.snapshot.latest_seq,
+                before_seq: None,
+                limit: Some(10),
+                ack_subscription_id: None,
+            })
+            .await
+            .expect("forward continuation after_seq=2 must succeed");
+        assert!(
+            serde_json::to_vec(&cont_fwd).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+        );
+        assert_eq!(cont_fwd.items.len(), 2);
+        assert_eq!(cont_fwd.earliest_seq, Some(3));
+        assert_eq!(cont_fwd.latest_seq, Some(4));
+        assert!(!cont_fwd.has_newer);
+
+        let snap_fwd_trimmed = client
+            .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: forward_trim_tid.clone(),
+                after_seq: Some(0),
+                before_seq: None,
+                limit: Some(10),
+                ack_subscription_id: None,
+            })
+            .await
+            .expect("snapshot after_seq=0 must trim within 3 MiB");
+        assert_eq!(snap_fwd_trimmed.items.len(), 2);
+        assert!(snap_fwd_trimmed.has_more);
+        assert!(snap_fwd_trimmed.has_newer);
+
+        let snap_tail_trimmed = client
+            .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: forward_trim_tid.clone(),
+                after_seq: None,
+                before_seq: None,
+                limit: Some(10),
+                ack_subscription_id: None,
+            })
+            .await
+            .expect("snapshot tail must trim oldest from front within 3 MiB");
+        assert_eq!(snap_tail_trimmed.items.len(), 2);
+        assert_eq!(snap_tail_trimmed.earliest_seq, Some(3));
+        assert_eq!(snap_tail_trimmed.latest_seq, Some(4));
+        assert!(snap_tail_trimmed.has_more);
+
+        let snap_giant_err = client
+            .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                shared_workspace_id: Some("sws-page-budget".into()),
+                thread_id: single_giant_item_tid.clone(),
+                after_seq: None,
+                before_seq: None,
+                limit: Some(10),
+                ack_subscription_id: None,
+            })
+            .await
+            .expect_err("single >3 MiB transcript item must return 413 without dropping mTLS");
+        assert_eq!(snap_giant_err.status_code, 413);
+        assert_eq!(snap_giant_err.code, "response_too_large");
 
         // Confirm the connection is still completely alive after all 413 errors.
         let still_alive = client

@@ -64,7 +64,8 @@ use super::rpc::{
 };
 use super::scoped_fs::{
     DEFAULT_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
-    ScopedFileChunkRequest, compute_workspace_root_identity, read_scoped_file_chunk,
+    ScopedFileChunkRead, ScopedFileChunkRequest, ScopedFsError, compute_workspace_root_identity,
+    read_scoped_file_chunk,
 };
 use super::tailnet::bind_peer_tcp_listener;
 use super::view_stream::{
@@ -1010,20 +1011,30 @@ async fn dispatch_server_request(
             let root_identity = scope.root_identity.clone();
             let offset = req.offset;
 
-            let io_res = tokio::task::spawn_blocking(move || {
-                let chunk_req = ScopedFileChunkRequest {
-                    workspace_root: &root_path,
-                    relative_path: &rel_path,
-                    offset,
-                    length,
-                    expected_revision: expected_rev.as_deref(),
-                    max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
-                    grant_id: &grant_id,
-                    grant_version,
-                    root_identity: &root_identity,
-                };
-                read_scoped_file_chunk(&chunk_req)
-            })
+            // Perform ALL blocking disk I/O (scoped chunk read + post-read OS root identity
+            // verification) inside ONE bounded `spawn_blocking` task BEFORE the final CoreWorker
+            // authorization gate so zero blocking I/O ever executes after final authorization (`P1-R3-02`).
+            let io_res = tokio::task::spawn_blocking(
+                move || -> Result<ScopedFileChunkRead, ScopedFsError> {
+                    let chunk_req = ScopedFileChunkRequest {
+                        workspace_root: &root_path,
+                        relative_path: &rel_path,
+                        offset,
+                        length,
+                        expected_revision: expected_rev.as_deref(),
+                        max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+                        grant_id: &grant_id,
+                        grant_version,
+                        root_identity: &root_identity,
+                    };
+                    let chunk = read_scoped_file_chunk(&chunk_req)?;
+                    let post_root_id = compute_workspace_root_identity(&root_path)?;
+                    if !constant_time_eq_ascii(&post_root_id, &root_identity) {
+                        return Err(ScopedFsError::RootIdentityMismatch);
+                    }
+                    Ok(chunk)
+                },
+            )
             .await;
 
             let chunk = match io_res {
@@ -1044,9 +1055,9 @@ async fn dispatch_server_request(
                 }
             };
 
-            // Re-verify grant version, expiry, and DB workspace binding in CoreWorker (zero disk
-            // I/O on CoreWorker, `P2-06`), then re-confirm live OS root identity inside bounded
-            // `spawn_blocking` before releasing chunk bytes.
+            // Final authorization gate in CoreWorker (grant / version / expiry /
+            // `allow_read_file_bytes` / workspace binding) executes strictly AFTER all blocking
+            // disk I/O completes; upon approval, encode and return immediately (`P1-R3-02`).
             let verify_params = serde_json::to_value(VerifyFileBytesGrantParams {
                 shared_workspace_id: scope.shared_workspace_id.clone(),
                 grant_id: scope.grant_id.clone(),
@@ -1074,23 +1085,6 @@ async fn dispatch_server_request(
                     403,
                     "permission_denied",
                     "caller peer permission grant changed or was revoked during file read",
-                );
-            }
-
-            let root_path_post = PathBuf::from(&scope.local_root);
-            let expected_root_id_post = scope.root_identity.clone();
-            let root_still_matches = tokio::task::spawn_blocking(move || {
-                compute_workspace_root_identity(&root_path_post)
-                    .map(|live| constant_time_eq_ascii(&live, &expected_root_id_post))
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
-            if !root_still_matches {
-                return PeerRpcControlReply::err(
-                    403,
-                    "permission_denied",
-                    "workspace root binding changed; re-authorization on host is required",
                 );
             }
 
@@ -2351,5 +2345,176 @@ impl PeerRpcClient {
         params: &RemoteReadFileBytesParams,
     ) -> Result<RemoteReadFileBytesResponse, PeerRpcError> {
         self.call_typed(METHOD_READ_FILE_BYTES, params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_142a_p1_r3_02_final_auth_runs_after_all_blocking_io_and_blocks_revoked_release() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "sb-service-p1-r3-02-{}-{nanos}",
+            std::process::id()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = b"TOP-SECRET-ORIGINAL-BYTES";
+        std::fs::write(ws.join("secret.bin"), secret).unwrap();
+        let root_id = compute_workspace_root_identity(&ws).expect("compute root id");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = flume::bounded(8);
+            let control = ControlClient::new(tx);
+            let backend = Arc::new(PeerRpcBackend::new(
+                "wb-host-1",
+                control,
+                EventSubscriptionRegistry::new(),
+            ));
+
+            let allow_verify = Arc::new(AtomicBool::new(false));
+            let move_ws_during_verify = Arc::new(AtomicBool::new(false));
+            let call_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+            let ws_for_mock = ws.clone();
+            let ws_moved_for_mock = base.join("ws-moved-after-io");
+            let root_id_for_mock = root_id.clone();
+            let allow_verify_mock = Arc::clone(&allow_verify);
+            let move_ws_mock = Arc::clone(&move_ws_during_verify);
+            let call_order_mock = Arc::clone(&call_order);
+
+            let mock_core = tokio::spawn(async move {
+                while let Ok(env) = rx.recv_async().await {
+                    let ControlRequest::PeerRpcCall { method, .. } = env.request else {
+                        let _ = env.respond(Ok(ControlResponse::PeerRpcResult(
+                            PeerRpcControlReply::err(400, "unexpected", "unexpected request"),
+                        )));
+                        continue;
+                    };
+                    call_order_mock.lock().unwrap().push(method.clone());
+                    let reply = match method.as_str() {
+                        METHOD_AUTHORIZE_FILE_BYTES => PeerRpcControlReply::ok(
+                            serde_json::to_value(AuthorizedFileBytesScope {
+                                host_id: "wb-host-1".into(),
+                                shared_workspace_id: "sws-1".into(),
+                                local_root: ws_for_mock.to_string_lossy().to_string(),
+                                root_identity: root_id_for_mock.clone(),
+                                grant_id: "pgr-1".into(),
+                                grant_version: 1,
+                                grant_expires_at_ms: None,
+                            })
+                            .unwrap(),
+                        ),
+                        METHOD_VERIFY_FILE_BYTES_GRANT => {
+                            if move_ws_mock.load(Ordering::SeqCst) {
+                                // Move the directory AFTER blocking I/O finished and DURING the
+                                // final CoreWorker auth check: because zero blocking disk I/O runs
+                                // after final auth, this proves no post-auth disk check exists.
+                                let _ = std::fs::rename(&ws_for_mock, &ws_moved_for_mock);
+                            }
+                            PeerRpcControlReply::ok(
+                                serde_json::to_value(VerifyFileBytesGrantResponse {
+                                    authorized: allow_verify_mock.load(Ordering::SeqCst),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        other => PeerRpcControlReply::err(404, "unknown", other.to_string()),
+                    };
+                    let _ = env.respond(Ok(ControlResponse::PeerRpcResult(reply)));
+                }
+            });
+
+            let (out_tx, _out_rx) = mpsc::channel(8);
+            let active_subs = Arc::new(Mutex::new(HashMap::new()));
+            let active_index_sub = Arc::new(Mutex::new(None));
+            let conn_inflight = Arc::new(AtomicBool::new(false));
+            let next_sub_id = Arc::new(AtomicU64::new(1));
+            let req_params = serde_json::to_value(RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-1".into(),
+                relative_path: "secret.bin".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .unwrap();
+
+            // 1. Revoked after blocking I/O completes and before release -> 403, zero leaked bytes.
+            let denied = dispatch_server_request(
+                &backend,
+                "wb-peer-1",
+                "a".repeat(64).as_str(),
+                1,
+                METHOD_READ_FILE_BYTES,
+                req_params.clone(),
+                &out_tx,
+                &active_subs,
+                &active_index_sub,
+                &conn_inflight,
+                &next_sub_id,
+            )
+            .await;
+            assert!(!denied.ok);
+            assert_eq!(denied.status_code, 403);
+            assert_eq!(denied.error_code.as_deref(), Some("permission_denied"));
+            assert!(
+                denied.result.is_none(),
+                "revoked read_file_bytes must never leak file bytes"
+            );
+            assert_eq!(
+                *call_order.lock().unwrap(),
+                vec![
+                    METHOD_AUTHORIZE_FILE_BYTES.to_string(),
+                    METHOD_VERIFY_FILE_BYTES_GRANT.to_string()
+                ]
+            );
+
+            // 2. Final auth approved -> immediately returns encoded bytes with ZERO post-auth disk I/O.
+            call_order.lock().unwrap().clear();
+            allow_verify.store(true, Ordering::SeqCst);
+            move_ws_during_verify.store(true, Ordering::SeqCst);
+            let allowed = dispatch_server_request(
+                &backend,
+                "wb-peer-1",
+                "a".repeat(64).as_str(),
+                1,
+                METHOD_READ_FILE_BYTES,
+                req_params,
+                &out_tx,
+                &active_subs,
+                &active_index_sub,
+                &conn_inflight,
+                &next_sub_id,
+            )
+            .await;
+            assert!(
+                allowed.ok,
+                "approved read after all blocking I/O must return immediately with zero post-auth disk I/O: {allowed:?}"
+            );
+            let resp: RemoteReadFileBytesResponse =
+                serde_json::from_value(allowed.result.expect("result")).unwrap();
+            assert_eq!(STANDARD.decode(&resp.data_base64).unwrap(), secret);
+            assert_eq!(
+                *call_order.lock().unwrap(),
+                vec![
+                    METHOD_AUTHORIZE_FILE_BYTES.to_string(),
+                    METHOD_VERIFY_FILE_BYTES_GRANT.to_string()
+                ]
+            );
+
+            drop(backend);
+            let _ = mock_core.await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -10,6 +10,54 @@ use crate::peer::{
     RemoteResolveInteractionResponse, constant_time_eq_ascii,
 };
 
+/// Trims a [`crate::model::TranscriptPage`] to fit within `budget_bytes` while preserving
+/// contiguous pagination anchors (`P1-R3-03`):
+/// - Forward (`after_seq`) pages pop from the tail and mark BOTH `has_more = true` and
+///   `has_newer = true` so callers know more newer items follow `latest_seq`.
+/// - Tail / backward (`before_seq`) pages drop oldest items from the front and mark `has_more = true`.
+/// - Never collapses a non-empty page down to an anchorless empty `items` success response; if even
+///   a single item cannot fit within `budget_bytes`, fails with `Err("response_too_large: ...")`.
+fn trim_transcript_page_to_budget<F>(
+    snapshot: &mut crate::model::TranscriptPage,
+    forward_from_after_seq: bool,
+    budget_bytes: usize,
+    measure: F,
+) -> Result<(), &'static str>
+where
+    F: Fn(&crate::model::TranscriptPage) -> usize,
+{
+    let had_items = !snapshot.items.is_empty();
+    let mut encoded_len = measure(snapshot);
+    if encoded_len <= budget_bytes {
+        return Ok(());
+    }
+    while snapshot.items.len() > 1 && encoded_len > budget_bytes {
+        if forward_from_after_seq {
+            snapshot.items.pop();
+            snapshot.has_more = true;
+            snapshot.has_newer = true;
+        } else {
+            snapshot.items.remove(0);
+            snapshot.has_more = true;
+        }
+        let live_item_ids: BTreeSet<&str> = snapshot
+            .items
+            .iter()
+            .map(|entry| entry.item.id())
+            .collect();
+        snapshot
+            .payload_blobs
+            .retain(|blob| live_item_ids.contains(blob.item_id.as_str()));
+        snapshot.earliest_seq = snapshot.items.first().map(|entry| entry.item_seq);
+        snapshot.latest_seq = snapshot.items.last().map(|entry| entry.item_seq);
+        encoded_len = measure(snapshot);
+    }
+    if encoded_len > budget_bytes || (had_items && snapshot.items.is_empty()) {
+        return Err("response_too_large: transcript page exceeds frame size budget");
+    }
+    Ok(())
+}
+
 impl CoreWorker {
     // -------------------------------------------------------------------------
     // M6-04 / M6-05: Symmetric Peer RPC server/client routing, cross-host watch
@@ -2280,9 +2328,19 @@ impl CoreWorker {
                     self.db.load_transcript_tail(&meta.id, limit)
                 };
                 match page_res {
-                    Ok(page) => PeerRpcControlReply::ok(
-                        serde_json::to_value(page).unwrap_or_else(|_| serde_json::json!({})),
-                    ),
+                    Ok(mut page) => {
+                        if let Err(msg) = trim_transcript_page_to_budget(
+                            &mut page,
+                            req.after_seq.is_some(),
+                            crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
+                            |p| serde_json::to_vec(p).map(|b| b.len()).unwrap_or(usize::MAX),
+                        ) {
+                            return PeerRpcControlReply::err(413, "response_too_large", msg);
+                        }
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(page).unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
                     Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                 }
             }
@@ -2339,51 +2397,23 @@ impl CoreWorker {
                                 );
                             }
                         };
-                        let measure_view_response = |snap: &crate::model::TranscriptPage| -> usize {
-                            serde_json::to_vec(&crate::peer::SubscribeThreadViewResponse {
-                                host_id: local_host_id.clone(),
-                                subscription_id: u64::MAX,
-                                thread: summary.clone(),
-                                snapshot: snap.clone(),
-                                pending_interactions: pending_interactions.clone(),
-                            })
-                            .map(|b| b.len())
-                            .unwrap_or(usize::MAX)
-                        };
-                        let mut encoded_len = measure_view_response(&snapshot);
-                        if encoded_len > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
-                            while !snapshot.items.is_empty()
-                                && encoded_len
-                                    > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
-                            {
-                                if req.after_seq.is_some() {
-                                    snapshot.items.pop();
-                                    snapshot.has_newer = true;
-                                } else {
-                                    snapshot.items.remove(0);
-                                    snapshot.has_more = true;
-                                }
-                                let live_item_ids: BTreeSet<&str> = snapshot
-                                    .items
-                                    .iter()
-                                    .map(|entry| entry.item.id())
-                                    .collect();
-                                snapshot
-                                    .payload_blobs
-                                    .retain(|blob| live_item_ids.contains(blob.item_id.as_str()));
-                                snapshot.earliest_seq =
-                                    snapshot.items.first().map(|entry| entry.item_seq);
-                                snapshot.latest_seq =
-                                    snapshot.items.last().map(|entry| entry.item_seq);
-                                encoded_len = measure_view_response(&snapshot);
-                            }
-                            if encoded_len > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
-                                return PeerRpcControlReply::err(
-                                    413,
-                                    "response_too_large",
-                                    "response_too_large: subscribe_thread_view snapshot exceeds frame size budget",
-                                );
-                            }
+                        if let Err(msg) = trim_transcript_page_to_budget(
+                            &mut snapshot,
+                            req.after_seq.is_some(),
+                            crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
+                            |snap| {
+                                serde_json::to_vec(&crate::peer::SubscribeThreadViewResponse {
+                                    host_id: local_host_id.clone(),
+                                    subscription_id: u64::MAX,
+                                    thread: summary.clone(),
+                                    snapshot: snap.clone(),
+                                    pending_interactions: pending_interactions.clone(),
+                                })
+                                .map(|b| b.len())
+                                .unwrap_or(usize::MAX)
+                            },
+                        ) {
+                            return PeerRpcControlReply::err(413, "response_too_large", msg);
                         }
                         PeerRpcControlReply::ok(
                             serde_json::to_value(AuthorizedThreadViewSnapshot {
