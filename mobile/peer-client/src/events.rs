@@ -567,9 +567,9 @@ impl NotificationTracker {
     }
 
     /// Emits a notification for a concrete `interaction_id`, coordinating with the
-    /// `NeedsAttention` fallback so a single approval turn never emits two notifications
-    /// regardless of whether `InteractionRequested` or `ThreadStateUpdated{NeedsAttention}`
-    /// arrives first.
+    /// `NeedsAttention` fallback so a single approval turn does not duplicate the generic
+    /// `ApprovalRequired` fallback, while concrete `QuestionRequired` interactions ALWAYS break
+    /// through and emit their real question notification (`P1-05`).
     fn emit_interaction_once(
         &mut self,
         host_id: &str,
@@ -584,14 +584,13 @@ impl NotificationTracker {
         if let Some(meta) = self.threads.get_mut(&map_key) {
             meta.active_interaction_ids
                 .insert(interaction_id.to_string());
-            if matches!(
-                kind,
-                MobileNotificationKind::ApprovalRequired
-                    | MobileNotificationKind::QuestionRequired
-            ) && meta.needs_attention_notified_epoch == Some(meta.run_epoch)
-            {
+            if meta.needs_attention_notified_epoch == Some(meta.run_epoch) {
                 meta.needs_attention_notified_epoch = None;
-                covered_by_fallback = true;
+                // The generic `NeedsAttention` fallback emits `ApprovalRequired`; NEVER allow it
+                // to swallow a concrete `QuestionRequired` interaction arriving afterward (`P1-05`).
+                if kind == MobileNotificationKind::ApprovalRequired {
+                    covered_by_fallback = true;
+                }
             }
         }
 

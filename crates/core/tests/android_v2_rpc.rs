@@ -25,7 +25,8 @@ use workbench_core::command::{
 };
 use workbench_core::delegation::{
     DelegationPhase, NativeAcceptanceEvidence, RegisterDelegationOutcome,
-    RegisterDelegationRequest, mark_accepted, mark_dispatching, register_delegation,
+    RegisterDelegationRequest, mark_accepted, mark_dispatching, mark_terminal,
+    mark_unknown_dispatch, reconcile_in_flight_delegations, register_delegation,
 };
 use workbench_core::model::{
     ForkMode, HarnessKind, PendingInteractionKind, PendingInteractionRef, SubmitOrigin,
@@ -37,11 +38,14 @@ use workbench_core::peer::{
     MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
     MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, PeerCapabilities, PeerGrantDraft, PeerPermissionGrant,
     PeerPushEvent, PeerRpcClient, ReadRemoteThreadParams, RemoteCreateThreadParams,
-    RemoteGetCapabilitiesParams, RemoteReadFileBytesParams, RemoteReadFileParams, ThreadIndexView,
-    ThreadOriginGroup, ThreadStatusFilter, sha256_hex,
+    RemoteGetCapabilitiesParams, RemoteReadFileBytesParams, RemoteReadFileParams,
+    SubscribeThreadViewParams, ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter,
+    hash_pairing_secret_hex, sha256_hex,
 };
 use workbench_core::store::schema::{CURRENT_SCHEMA_VERSION, apply_migration_019_in_tx};
-use workbench_core::store::{StoreError, ThreadCreationMeta, WorkbenchDb, unix_epoch_ms};
+use workbench_core::store::{
+    RedeemPeerInviteParams, StoreError, ThreadCreationMeta, WorkbenchDb, unix_epoch_ms,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1781,7 +1785,7 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
 
         // P1-01: Updating the caller's grant terminates the server-side subscription with an
         // explicit `ThreadIndexClosed { reason: "grant_changed" }` event so clients re-subscribe.
-        let _grant_v2 = update_grant(
+        let grant_v2 = update_grant(
             &server,
             &peer_a_id,
             grant_v1.version,
@@ -1804,14 +1808,61 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
             }
         );
 
-        // Re-subscribing after `ThreadIndexClosed` works cleanly and unsubscribes cleanly.
+        // P1-01b: Re-subscribe, deterministically overflow the filtered queue so `Lagged` drops a
+        // concurrent `PeerGrantUpdated` event, and confirm `(grant_id, grant_version)` binding in
+        // Lagged recovery STILL terminates the subscription with `ThreadIndexClosed(grant_changed)`.
         let sub2 = client
             .subscribe_thread_index()
             .await
             .expect("resubscribe after ThreadIndexClosed");
         assert!(sub2.subscription_id > sub.subscription_id);
+        for idx in 0..400u64 {
+            let seq = 950_000 + idx;
+            sub_reg.publish(
+                seq,
+                &SequencedEvent {
+                    seq,
+                    event: CoreEvent::ThreadTitleUpdated {
+                        thread_id: hidden_thread.id.clone(),
+                        title: format!("Hidden Burst Before Grant Change #{idx}"),
+                    },
+                },
+            );
+        }
+        // `sub2`'s channel is now lagged (`lagged_from_seq.is_some()`), so this `UpdatePeerGrant`
+        // event is dropped by `EventSubscriptionRegistry::publish` and MUST be caught by version
+        // check during Lagged recovery!
+        let _grant_v3 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v2.version,
+            make_draft(
+                &["sws-sub"],
+                &[(HarnessKind::Codex, &["M1"])],
+                PeerCapabilities::read_only(),
+            ),
+        );
+        let closed_after_lag = tokio::time::timeout(Duration::from_secs(3), client.recv_push_event())
+            .await
+            .expect("expected ThreadIndexClosed after Lagged dropped PeerGrantUpdated")
+            .expect("push stream open");
+        assert_eq!(
+            closed_after_lag,
+            PeerPushEvent::ThreadIndexClosed {
+                subscription_id: sub2.subscription_id,
+                host_id: server_id.clone(),
+                reason: "grant_changed".into(),
+            }
+        );
+
+        // Re-subscribing a third time works cleanly and unsubscribes cleanly.
+        let sub3 = client
+            .subscribe_thread_index()
+            .await
+            .expect("resubscribe after lagged grant_changed close");
+        assert!(sub3.subscription_id > sub2.subscription_id);
         let unsub = client
-            .unsubscribe_thread_index(sub2.subscription_id)
+            .unsubscribe_thread_index(sub3.subscription_id)
             .await
             .expect("unsubscribe_thread_index");
         assert_eq!(unsub["unsubscribed"], json!(true));
@@ -1967,20 +2018,98 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         assert_eq!(bytes_only_denied.status_code, 403);
         assert_eq!(bytes_only_denied.code, "permission_denied");
 
-        // 0c. P0-02: Explicitly enabling BOTH `allow_read_files` and `allow_read_file_bytes`
-        //     advertises `file_bytes_v1` and unlocks chunked binary reads.
-        let mut full_file_caps = PeerCapabilities::read_only();
-        full_file_caps.allow_read_file_bytes = true;
-        let grant_v3 = update_grant(
+        // 0b2. P0-02: Default `PeerCapabilities::all()` (desktop unrestricted default) MUST ALSO
+        //      keep `allow_read_file_bytes == false`, omit `file_bytes_v1`, and deny 403.
+        let grant_v2b = update_grant(
             &server,
             &peer_a_id,
             grant_v2.version,
             make_draft(
                 &["sws-files"],
                 &[(HarnessKind::Codex, &["M1"])],
+                PeerCapabilities::all(),
+            ),
+        );
+        let caps_all_default = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-files".into()),
+            })
+            .await
+            .expect("get_capabilities all default");
+        assert!(
+            !caps_all_default
+                .features
+                .iter()
+                .any(|f| f == FEATURE_FILE_BYTES_V1),
+            "default PeerCapabilities::all() must NOT advertise file_bytes_v1"
+        );
+        let all_default_denied = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("default PeerCapabilities::all() must deny read_file_bytes with 403");
+        assert_eq!(all_default_denied.status_code, 403);
+        assert_eq!(all_default_denied.code, "permission_denied");
+
+        // 0c. P0-02 + P1-A: Explicitly enabling BOTH `allow_read_files` and `allow_read_file_bytes`
+        //     advertises `file_bytes_v1` in `features`, unlocks chunked binary reads, AND keeps the
+        //     wire `capabilities` JSON strictly compatible with legacy 17-field `deny_unknown_fields` clients!
+        let full_file_caps = PeerCapabilities::read_only().with_read_file_bytes(true);
+        let grant_v3 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v2b.version,
+            make_draft(
+                &["sws-files"],
+                &[(HarnessKind::Codex, &["M1"])],
                 full_file_caps,
             ),
         );
+        let raw_caps_wire = client
+            .call_raw(
+                "get_capabilities",
+                json!({ "shared_workspace_id": "sws-files" }),
+            )
+            .await
+            .expect("raw get_capabilities with file_bytes enabled");
+        assert!(
+            raw_caps_wire["capabilities"]
+                .as_object()
+                .expect("capabilities object")
+                .get("allow_read_file_bytes")
+                .is_none(),
+            "P1-A: wire capabilities JSON MUST omit allow_read_file_bytes for legacy clients: {raw_caps_wire}"
+        );
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Legacy17CapsWire {
+            allow_list_threads: bool,
+            allow_read_thread: bool,
+            allow_create_thread: bool,
+            allow_send: bool,
+            allow_steer: bool,
+            allow_stop: bool,
+            allow_change_config: bool,
+            allow_resolve_approval: bool,
+            allow_answer_question: bool,
+            allow_read_files: bool,
+            allow_read_diff: bool,
+            allow_upload: bool,
+            allow_read_attachment: bool,
+            allow_read_tool_output: bool,
+            allow_view_usage: bool,
+            allow_delegate: bool,
+            allow_watch: bool,
+        }
+        let _: Legacy17CapsWire =
+            serde_json::from_value(raw_caps_wire["capabilities"].clone())
+                .expect("strict 17-field legacy client must deserialize get_capabilities wire JSON");
         let caps_enabled = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
@@ -2280,6 +2409,7 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
     let verified_child_id: String;
     let verified_del_id: String;
     let colliding_local_id: String;
+    let hidden_parent_child_id: String;
     let proj_id: String;
     let unknown_harness_tid = "thr-unknown-harness-1".to_string();
     let multi_pending_tid: String;
@@ -2398,7 +2528,91 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
             after_outbound.delegation_phase, None,
             "outbound remote delegation must NEVER pollute colliding local delegation_phase"
         );
+        // P2 delegation journal isolation: terminal, unknown_dispatch, and reconcile_in_flight
+        // phases on outbound remote delegations MUST NEVER attach journal entries to a colliding
+        // local thread ID!
+        mark_terminal(
+            &mut db,
+            &outbound_dr.id,
+            DelegationPhase::Succeeded,
+            Some(9),
+            None,
+            t0 + 25,
+        )
+        .unwrap();
+        let RegisterDelegationOutcome::Created(outbound_dr_unk) = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:local".into(),
+                request_id: "req-outbound-remote-unk".into(),
+                payload_hash: "h-remote-unk".into(),
+                parent_thread_id: Some(verified_parent_id.clone()),
+                target_host_id: Some("wb-remote-host".into()),
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            t0 + 26,
+        )
+        .unwrap() else {
+            panic!("expected new outbound unknown delegation");
+        };
+        mark_dispatching(&mut db, &outbound_dr_unk.id, Some(&colliding_local.id), t0 + 26).unwrap();
+        mark_unknown_dispatch(&mut db, &outbound_dr_unk.id, "simulated disconnect", t0 + 27).unwrap();
+
+        let RegisterDelegationOutcome::Created(outbound_dr_rec) = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:local".into(),
+                request_id: "req-outbound-remote-rec".into(),
+                payload_hash: "h-remote-rec".into(),
+                parent_thread_id: Some(verified_parent_id.clone()),
+                target_host_id: Some("wb-remote-host".into()),
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            t0 + 28,
+        )
+        .unwrap() else {
+            panic!("expected new outbound reconcile delegation");
+        };
+        mark_dispatching(&mut db, &outbound_dr_rec.id, Some(&colliding_local.id), t0 + 28).unwrap();
+        let reconciled = reconcile_in_flight_delegations(&mut db, "crash recovery", t0 + 29).unwrap();
+        assert!(reconciled.iter().any(|r| r.id == outbound_dr_rec.id));
         colliding_local_id = colliding_local.id;
+
+        // 2b. P1-02: Visible delegated child pointing to an UNAUTHORIZED parent + unverified raw
+        //     `delegation_request_id` MUST have those hidden/unverified fields stripped in legacy
+        //     `list_threads` AND `subscribe_thread_view` too.
+        let hidden_p = db
+            .create_thread(
+                &proj.id,
+                "Unauthorized Hidden Parent",
+                HarnessKind::Codex,
+                Some("M-FORBIDDEN"),
+                None,
+                None,
+                t0 + 15,
+            )
+            .unwrap();
+        let hp_child = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Hidden Parent Child",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 16,
+            )
+            .unwrap();
+        db.set_thread_lineage(&hp_child.id, Some(&hidden_p.id), Some("forged-raw-del"), t0 + 16)
+            .unwrap();
+        hidden_parent_child_id = hp_child.id;
 
         // Capture `proj_id` so the unknown-harness row (`P1-03`) can be seeded directly via
         // `rusqlite::Connection` immediately after `WorkbenchDb` drops.
@@ -2495,6 +2709,18 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
             rusqlite::params![&unknown_harness_tid, &proj_id, t0 + 30],
         )
         .unwrap();
+        // Verify P2 delegation journal isolation: ZERO event_journal rows attached to `colliding_local_id`.
+        let colliding_journal_count: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM event_journal WHERE thread_id = ?1",
+                rusqlite::params![&colliding_local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            colliding_journal_count, 0,
+            "outbound remote delegation lifecycle events must NEVER pollute colliding local thread journal"
+        );
     }
 
     let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
@@ -2656,6 +2882,54 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
             legacy_search_unknown.threads.is_empty(),
             "unknown harness thread must remain invisible even under targeted legacy search"
         );
+
+        // P1-02: Both legacy `list_threads` and `subscribe_thread_view` strip unauthorized
+        // `parent_thread_id` and unverified `delegation_request_id` / `delegation_phase`.
+        let legacy_hp_child = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                search: Some("Hidden Parent Child".into()),
+                cursor: None,
+                limit: Some(10),
+                top_level_only: None,
+            })
+            .await
+            .expect("legacy list_threads hidden parent child");
+        assert_eq!(legacy_hp_child.threads.len(), 1);
+        assert_eq!(legacy_hp_child.threads[0].thread_id, hidden_parent_child_id);
+        assert_eq!(
+            legacy_hp_child.threads[0].parent_thread_id, None,
+            "legacy list_threads must strip unauthorized parent_thread_id"
+        );
+        assert_eq!(
+            legacy_hp_child.threads[0].delegation_request_id, None,
+            "legacy list_threads must strip unverified delegation_request_id"
+        );
+        assert_eq!(legacy_hp_child.threads[0].delegation_phase, None);
+
+        let sub_hp_child = client
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                thread_id: hidden_parent_child_id.clone(),
+                after_seq: None,
+                tail_limit: Some(20),
+                queue_capacity: None,
+            })
+            .await
+            .expect("subscribe_thread_view hidden parent child");
+        assert_eq!(
+            sub_hp_child.thread.parent_thread_id, None,
+            "subscribe_thread_view must strip unauthorized parent_thread_id"
+        );
+        assert_eq!(
+            sub_hp_child.thread.delegation_request_id, None,
+            "subscribe_thread_view must strip unverified delegation_request_id"
+        );
+        assert_eq!(sub_hp_child.thread.delegation_phase, None);
+        let _ = client
+            .unsubscribe_thread_view(sub_hp_child.subscription_id)
+            .await
+            .expect("unsubscribe hidden parent child");
         let path_unknown = client
             .get_thread_path(&GetThreadPathParams {
                 thread_id: unknown_harness_tid.clone(),
@@ -2869,7 +3143,31 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         assert_eq!(giant_attn_err.status_code, 413);
         assert_eq!(giant_attn_err.code, "response_too_large");
 
-        // Confirm the connection is still completely alive after the 413 errors.
+        // P1-04: `subscribe_thread_view` on a >3 MiB pending interaction returns 413
+        // `response_too_large`, registers ZERO active view subscriptions, and keeps mTLS alive.
+        let giant_sub_err = client
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-giant".into()),
+                thread_id: giant_pending_tid.clone(),
+                after_seq: None,
+                tail_limit: Some(20),
+                queue_capacity: None,
+            })
+            .await
+            .expect_err("oversized subscribe_thread_view must return 413 response_too_large");
+        assert_eq!(giant_sub_err.status_code, 413);
+        assert_eq!(giant_sub_err.code, "response_too_large");
+        assert_eq!(
+            server
+                .peer_rpc_backend()
+                .expect("backend")
+                .metrics()
+                .active_view_subscriptions(),
+            0,
+            "rejected oversized subscribe_thread_view must NOT leak an active view subscription"
+        );
+
+        // Confirm the connection is still completely alive after all 413 errors.
         let still_alive = client
             .get_thread_path(&GetThreadPathParams {
                 thread_id: giant_pending_tid.clone(),
@@ -2882,5 +3180,180 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
 
     peer_a.shutdown_sync();
     server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_p1_01a_sanitized_index_digest_and_p1_b_pre_upgrade_invite_redeem() {
+    let dir = temp_test_dir("p1-01a-p1-b");
+    let db_path = dir.join("store.sqlite");
+    let ws_dir = dir.join("ws-compat");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let t0 = unix_epoch_ms() - 10_000;
+
+    // 1. P1-B: Insert a hardcoded pre-upgrade 17-field invite (NO `allow_read_file_bytes` key)
+    //    with its exact pre-upgrade SHA-256 `grant_digest`, then redeem via `redeem_peer_invite_tx`.
+    let legacy_caps_json = json!({
+        "allow_list_threads": true,
+        "allow_read_thread": true,
+        "allow_create_thread": false,
+        "allow_send": false,
+        "allow_steer": false,
+        "allow_stop": false,
+        "allow_change_config": false,
+        "allow_resolve_approval": false,
+        "allow_answer_question": false,
+        "allow_read_files": true,
+        "allow_read_diff": true,
+        "allow_upload": false,
+        "allow_read_attachment": true,
+        "allow_read_tool_output": true,
+        "allow_view_usage": true,
+        "allow_delegate": false,
+        "allow_watch": false,
+    });
+    let legacy_canonical = json!({
+        "version": 1,
+        "allowed_workspace_ids": ["sws-compat"],
+        "allowed_harnesses": ["codex"],
+        "allowed_models": { "codex": ["M1"] },
+        "capabilities": legacy_caps_json,
+        "expires_at_ms": serde_json::Value::Null,
+    })
+    .to_string();
+    let pre_upgrade_digest = sha256_hex(legacy_canonical.as_bytes());
+    let legacy_snapshot_json = json!({
+        "allowed_workspace_ids": ["sws-compat"],
+        "allowed_harnesses": ["codex"],
+        "allowed_models": { "codex": ["M1"] },
+        "capabilities": legacy_caps_json,
+    })
+    .to_string();
+    let invite_secret = "a".repeat(64);
+    let secret_hash = hash_pairing_secret_hex(&invite_secret);
+
+    let proj_id: String;
+    let hidden_parent_id: String;
+    let visible_child_id: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), t0)
+            .unwrap();
+        db.upsert_shared_workspace(&proj.id, Some("sws-compat"), true, t0 + 1)
+            .unwrap();
+        proj_id = proj.id.clone();
+
+        let hp = db
+            .create_thread(
+                &proj.id,
+                "Hidden Unauthorized Parent",
+                HarnessKind::Codex,
+                Some("M-FORBIDDEN"),
+                None,
+                None,
+                t0 + 2,
+            )
+            .unwrap();
+        let vc = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Visible Delegated Child",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 3,
+            )
+            .unwrap();
+        db.set_thread_lineage(&vc.id, Some(&hp.id), Some("unverified-raw-a"), t0 + 3)
+            .unwrap();
+        hidden_parent_id = hp.id;
+        visible_child_id = vc.id;
+    }
+    let _ = proj_id;
+
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite for legacy invite");
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute(
+            "INSERT INTO peer_invites (
+                invite_id, secret_hash, issuer_host_id, issuer_fp,
+                grant_snapshot_json, grant_digest, expires_at_ms, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)",
+            rusqlite::params![
+                "inv-legacy-17",
+                &secret_hash,
+                "wb-issuer-1",
+                "1".repeat(64),
+                &legacy_snapshot_json,
+                &pre_upgrade_digest,
+                t0 + 600_000,
+                t0 + 4,
+            ],
+        )
+        .unwrap();
+    }
+
+    let grant: PeerPermissionGrant;
+    let digest_before: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("reopen db for redeem");
+        grant = db
+            .redeem_peer_invite_tx(
+                &RedeemPeerInviteParams {
+                    invite_id: "inv-legacy-17".into(),
+                    secret: invite_secret,
+                    grant_digest: pre_upgrade_digest,
+                    peer_host_id: "wb-client-legacy".into(),
+                    peer_display_name: "Legacy Mobile".into(),
+                    peer_fp: "2".repeat(64),
+                    peer_endpoints: Vec::new(),
+                    peer_relay_url: None,
+                },
+                t0 + 5,
+            )
+            .expect("pre-upgrade 17-field invite MUST redeem without grant_digest_mismatch");
+        assert_eq!(grant.capabilities, PeerCapabilities::read_only());
+        assert!(!grant.capabilities.allow_read_file_bytes);
+
+        let (ids_before, d_before) = db
+            .compute_granted_thread_index_snapshot(&grant)
+            .expect("digest before hidden mutation");
+        assert_eq!(ids_before, vec![visible_child_id.clone()]);
+        digest_before = d_before;
+    }
+
+    // 2. P1-01a: Delete the hidden unauthorized parent (`ON DELETE SET NULL` clears
+    //    `visible_child.parent_thread_id`) AND mutate `visible_child`'s unverified
+    //    `delegation_request_id` without changing anything visible to `grant` -> digest MUST NOT change!
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite for hidden mutate");
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute(
+            "DELETE FROM threads WHERE id = ?1",
+            rusqlite::params![&hidden_parent_id],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE threads SET delegation_request_id = 'unverified-raw-b' WHERE id = ?1",
+            rusqlite::params![&visible_child_id],
+        )
+        .unwrap();
+    }
+
+    {
+        let db = WorkbenchDb::open(&db_path).expect("reopen db for digest after");
+        let (ids_after, digest_after) = db
+            .compute_granted_thread_index_snapshot(&grant)
+            .expect("digest after hidden mutation");
+        assert_eq!(ids_after, vec![visible_child_id]);
+        assert_eq!(
+            digest_before, digest_after,
+            "P1-01a: hidden parent deletion and unverified delegation_request_id mutation must NOT change authorized visible digest"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

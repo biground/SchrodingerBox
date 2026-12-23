@@ -96,7 +96,9 @@ impl PeerGrantPreset {
         match self {
             Self::ReadOnly => "只读浏览会话、文件、Diff、附件、工具输出与用量",
             Self::Collaborate => "允许新建会话、发送消息、引导执行与停止运行",
-            Self::FullControl => "开放全部 17 项能力（含审批、提问、配置、上传与子任务委派）",
+            Self::FullControl => {
+                "开放全部 17 项基础能力（含审批、提问、配置、上传与子任务委派；文件原件读取需单独勾选）"
+            }
         }
     }
 
@@ -593,7 +595,8 @@ impl PeerGrantDraftState {
     }
 
     pub fn apply_preset(&mut self, preset: PeerGrantPreset) {
-        self.capabilities = preset.capabilities();
+        let keep_file_bytes = self.capabilities.allow_read_file_bytes;
+        self.capabilities = preset.capabilities().with_read_file_bytes(keep_file_bytes);
     }
 
     pub fn toggle_capability(&mut self, cap: PeerCapabilityKind) {
@@ -623,7 +626,8 @@ impl PeerGrantDraftState {
                 allowed_workspace_ids: self.selected_workspace_ids.iter().cloned().collect(),
                 allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
                 allowed_models,
-                capabilities: PeerCapabilities::all(),
+                capabilities: PeerCapabilities::all()
+                    .with_read_file_bytes(self.capabilities.allow_read_file_bytes),
                 expires_at_ms: self.expires_at_ms,
             };
         }
@@ -680,7 +684,8 @@ impl PeerGrantDraftState {
                 allowed_workspace_ids: ws_set.into_iter().collect(),
                 allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
                 allowed_models,
-                capabilities: PeerCapabilities::all(),
+                capabilities: PeerCapabilities::all()
+                    .with_read_file_bytes(self.capabilities.allow_read_file_bytes),
                 expires_at_ms: self.expires_at_ms,
             };
         }
@@ -5069,7 +5074,7 @@ fn render_grant_scope_editor(
         step2_body = step2_body.child(harness_box);
     }
 
-    // Section 3: 3-tier presets + collapsible 17 fine-grained capability bits
+    // Section 3: 3-tier presets + collapsible 18 fine-grained capability bits (17 base + opt-in file bytes)
     let active_preset = PeerGrantPreset::detect(&draft.capabilities);
     let mut step3_body = div()
         .flex()
@@ -5120,9 +5125,9 @@ fn render_grant_scope_editor(
                                 .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_muted)
                                 .child(if draft.custom_caps_expanded {
-                                    "收起 17 项细粒度权限"
+                                    "收起 18 项细粒度权限"
                                 } else {
-                                    "展开 17 项细粒度权限"
+                                    "展开 18 项细粒度权限"
                                 }),
                         ),
                 ),
@@ -6881,6 +6886,24 @@ mod tests {
             .expect("unrestricted draft with enabled shared workspace must pass");
         assert_eq!(snap_open.allowed_workspace_ids, vec!["sws-enabled-1"]);
         assert_eq!(snap_open.capabilities, PeerCapabilities::all());
+        assert!(
+            !snap_open.capabilities.allow_read_file_bytes,
+            "default desktop pairing flow MUST keep allow_read_file_bytes disabled (P0-02)"
+        );
+
+        // Opting into `ReadFileBytes` explicitly persists independently even when `restricted == false`.
+        let mut opt_in = PeerGrantDraftState::default();
+        opt_in.toggle_capability(PeerCapabilityKind::ReadFileBytes);
+        let opt_in_draft = opt_in
+            .validate_for_snapshot(&snap)
+            .expect("opt-in read_file_bytes draft must pass");
+        assert!(opt_in_draft.capabilities.allow_read_file_bytes);
+        assert!(opt_in_draft.capabilities.allow_read_files);
+
+        // Applying presets never turns `allow_read_file_bytes` on when it was off.
+        let mut preset_check = PeerGrantDraftState::default();
+        preset_check.apply_preset(PeerGrantPreset::FullControl);
+        assert!(!preset_check.capabilities.allow_read_file_bytes);
         assert_eq!(
             snap_open
                 .allowed_harnesses

@@ -87,6 +87,10 @@ impl PeerCapabilityKind {
     }
 }
 
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Fine-grained boolean capability set granted to an inbound remote peer.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +106,9 @@ pub struct PeerCapabilities {
     pub allow_answer_question: bool,
     pub allow_read_files: bool,
     /// Independent, default-off permission for chunked binary original file reads (`read_file_bytes`).
-    /// Must be combined with `allow_read_files`; legacy grants deserialize this as `false`.
-    #[serde(default)]
+    /// Must be combined with `allow_read_files`; omitted when `false` so canonical JSON and
+    /// pre-upgrade `grant_digest` remain 100% byte-identical to legacy 17-field schemas (`P1-A`/`P1-B`).
+    #[serde(default, skip_serializing_if = "is_false")]
     pub allow_read_file_bytes: bool,
     pub allow_read_diff: bool,
     pub allow_upload: bool,
@@ -164,7 +169,8 @@ impl PeerCapabilities {
         }
     }
 
-    /// Full capability preset enabling all fine-grained peer capability bits.
+    /// Full baseline capability preset enabling all 17 original fine-grained peer capability bits
+    /// while keeping `allow_read_file_bytes` strictly opt-in (`false`, `P0-02`).
     pub const fn all() -> Self {
         Self {
             allow_list_threads: true,
@@ -177,7 +183,7 @@ impl PeerCapabilities {
             allow_resolve_approval: true,
             allow_answer_question: true,
             allow_read_files: true,
-            allow_read_file_bytes: true,
+            allow_read_file_bytes: false,
             allow_read_diff: true,
             allow_upload: true,
             allow_read_attachment: true,
@@ -186,6 +192,24 @@ impl PeerCapabilities {
             allow_delegate: true,
             allow_watch: true,
         }
+    }
+
+    /// Explicitly sets the opt-in `allow_read_file_bytes` permission (`P0-02`).
+    pub const fn with_read_file_bytes(mut self, enabled: bool) -> Self {
+        self.allow_read_file_bytes = enabled;
+        self
+    }
+
+    /// Returns a wire-safe projection compatible with legacy clients whose `PeerCapabilities`
+    /// uses `#[serde(deny_unknown_fields)]` over the original 17 fields (`P1-A`).
+    ///
+    /// Because `allow_read_file_bytes` uses `skip_serializing_if = "is_false"`, clearing it here
+    /// guarantees the serialized wire JSON omits `allow_read_file_bytes`, while v2 clients discover
+    /// binary file read availability from `RemoteCapabilitiesResponse.features` (`file_bytes_v1`).
+    pub fn wire_compat_projection(&self) -> Self {
+        let mut projected = self.clone();
+        projected.allow_read_file_bytes = false;
+        projected
     }
 
     /// Full capability preset strictly intended for test fixtures.
@@ -955,6 +979,78 @@ mod tests {
         assert!(!decoded.has(PeerCapabilityKind::ReadFileBytes));
         assert_eq!(decoded, PeerCapabilities::read_only());
         assert!(!PeerCapabilities::read_only().allow_read_file_bytes);
-        assert!(PeerCapabilities::all().allow_read_file_bytes);
+        assert!(
+            !PeerCapabilities::all().allow_read_file_bytes,
+            "PeerCapabilities::all() must keep allow_read_file_bytes opt-in (false)"
+        );
+        assert!(
+            PeerCapabilities::all()
+                .with_read_file_bytes(true)
+                .allow_read_file_bytes
+        );
+
+        // P1-A: wire_compat_projection MUST omit `allow_read_file_bytes` so legacy clients with
+        // strict 17-field `#[serde(deny_unknown_fields)]` deserialize cleanly without error.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Legacy17PeerCapabilities {
+            allow_list_threads: bool,
+            allow_read_thread: bool,
+            allow_create_thread: bool,
+            allow_send: bool,
+            allow_steer: bool,
+            allow_stop: bool,
+            allow_change_config: bool,
+            allow_resolve_approval: bool,
+            allow_answer_question: bool,
+            allow_read_files: bool,
+            allow_read_diff: bool,
+            allow_upload: bool,
+            allow_read_attachment: bool,
+            allow_read_tool_output: bool,
+            allow_view_usage: bool,
+            allow_delegate: bool,
+            allow_watch: bool,
+        }
+        let opted_in = PeerCapabilities::all().with_read_file_bytes(true);
+        let wire_json =
+            serde_json::to_string(&opted_in.wire_compat_projection()).expect("serialize wire proj");
+        assert!(
+            !wire_json.contains("allow_read_file_bytes"),
+            "wire projection must omit allow_read_file_bytes: {wire_json}"
+        );
+        let _: Legacy17PeerCapabilities = serde_json::from_str(&wire_json)
+            .expect("legacy strict 17-field client must deserialize wire projection");
+
+        // P1-B: Pre-upgrade 17-field invite snapshot deserialized after upgrade MUST produce the
+        // exact same canonical `grant_digest` as pre-upgrade da1265a (no `grant_digest_mismatch`).
+        let legacy_caps_val: serde_json::Value =
+            serde_json::from_str(legacy_json).expect("legacy caps json");
+        let legacy_canonical = json!({
+            "version": 1,
+            "allowed_workspace_ids": ["sws-alpha"],
+            "allowed_harnesses": ["codex"],
+            "allowed_models": { "codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps_val,
+            "expires_at_ms": serde_json::Value::Null,
+        })
+        .to_string();
+        let pre_upgrade_digest = sha256_hex(legacy_canonical.as_bytes());
+
+        let legacy_draft_json = json!({
+            "allowed_workspace_ids": ["sws-alpha"],
+            "allowed_harnesses": ["codex"],
+            "allowed_models": { "codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps_val,
+        })
+        .to_string();
+        let upgraded_draft: PeerGrantDraft =
+            serde_json::from_str(&legacy_draft_json).expect("decode legacy draft snapshot");
+        assert_eq!(
+            upgraded_draft.digest_hex(),
+            pre_upgrade_digest,
+            "upgraded digest must remain 100% byte-identical to pre-upgrade 17-field invite digest"
+        );
     }
 }

@@ -1155,106 +1155,170 @@ impl WorkbenchDb {
     }
 
     /// Returns all currently visible non-archived thread IDs and a deterministic SHA-256 summary
-    /// digest of the authorized visible index state (`P1-01`, `P1-03`).
+    /// digest computed strictly over the **grant-sanitized** visible index projection (`P1-01a`, `P1-03`).
     ///
-    /// Used by `subscribe_thread_index` so `Lagged` recovery only emits an invalidation push when
-    /// the caller's authorized visible set or metadata actually changed (eliminating hidden-activity
-    /// side channels).
+    /// Never hashes hidden `parent_thread_id` or unverified/non-local `delegation_request_id`
+    /// values, so mutating or deleting an unauthorized parent without changing the caller's
+    /// visible index produces an identical digest and leaks zero invalidation pushes.
     pub fn compute_granted_thread_index_snapshot(
         &self,
         grant: &PeerPermissionGrant,
     ) -> Result<(Vec<String>, String), StoreError> {
         let mut hasher = Sha256Context::new(&SHA256);
-        hasher.update(b"sb-thread-index-digest-v1\0");
-        if grant.allowed_workspace_ids.is_empty() || grant.allowed_harnesses.is_empty() {
+        hasher.update(b"sb-thread-index-digest-v2\0");
+        let graph = self.build_authorized_thread_graph(grant, None)?;
+        if graph.nodes.is_empty() {
             return Ok((Vec::new(), encode_lower_hex(hasher.finish().as_ref())));
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT
-                t.id,
-                sw.shared_workspace_id,
-                t.harness,
-                t.model_id,
-                t.title,
-                t.status_kind,
-                t.pending_count,
-                t.pending_interactions_json,
-                t.updated_at_ms,
-                t.parent_thread_id,
-                t.delegation_request_id,
-                t.creation_origin,
-                t.automation_id
-             FROM threads t
-             INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
-             INNER JOIN peer_grant_workspaces pgw
-                 ON pgw.grant_id = ?1
-                AND pgw.shared_workspace_id = sw.shared_workspace_id
-                AND pgw.project_id = sw.project_id
-             WHERE t.archived_at_ms IS NULL
-             ORDER BY t.id ASC",
-        )?;
-        let rows = stmt.query_map(params![&grant.grant_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(11)?,
-                row.get::<_, Option<String>>(12)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (
-                id,
-                sw_id,
-                harness_code,
-                model_id,
-                title,
-                status_kind,
-                pending_count,
-                pending_json,
-                updated_at_ms,
-                parent_thread_id,
-                delegation_request_id,
-                creation_origin,
-                automation_id,
-            ) = row?;
-            let Some(harness) = HarnessKind::from_code(&harness_code) else {
-                continue;
+
+        let mut order: Vec<usize> = (0..graph.nodes.len()).collect();
+        order.sort_by(|&a, &b| graph.nodes[a].id.cmp(&graph.nodes[b].id));
+
+        let mut out = Vec::with_capacity(order.len());
+        for idx in order {
+            let node = &graph.nodes[idx];
+            let visible_parent_id = graph.visible_parent[idx]
+                .map(|p_idx| graph.nodes[p_idx].id.as_str())
+                .unwrap_or("");
+            let verified_del_id = node.verified_delegation_id.as_deref().unwrap_or("");
+            let verified_del_phase = node
+                .verified_delegation_phase
+                .map(|p| p.code())
+                .unwrap_or("");
+            let rollup = graph.rollup_for(idx);
+            let auto_runs = graph.automation_run_count_for(idx);
+            let pending_json = serde_json::to_string(&node.pending_refs).unwrap_or_default();
+            let category_code = match node.category {
+                ThreadNodeCategory::Main => "main",
+                ThreadNodeCategory::Delegated => "delegated",
+                ThreadNodeCategory::Automation => "automation",
+                ThreadNodeCategory::Unclassified => "unclassified",
             };
-            if grant.allows_workspace(&sw_id)
-                && grant.allows_harness_and_model(harness, model_id.as_deref())
-            {
-                let record = format!(
-                    "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
-                    id,
-                    sw_id,
-                    harness.code(),
-                    model_id.as_deref().unwrap_or(""),
-                    title,
-                    status_kind,
-                    pending_count,
-                    pending_json,
-                    updated_at_ms,
-                    parent_thread_id.as_deref().unwrap_or(""),
-                    delegation_request_id.as_deref().unwrap_or(""),
-                    creation_origin,
-                    automation_id.as_deref().unwrap_or(""),
-                );
-                hasher.update(&(record.len() as u64).to_le_bytes());
-                hasher.update(record.as_bytes());
-                out.push(id);
-            }
+            let record = format!(
+                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}:{}:{}:{}:{}\x1f{}\x1e",
+                node.id,
+                node.shared_workspace_id,
+                node.harness.code(),
+                node.model_id.as_deref().unwrap_or(""),
+                node.title,
+                node.status_kind,
+                node.pending_refs.len(),
+                pending_json,
+                node.updated_at_ms,
+                visible_parent_id,
+                verified_del_id,
+                verified_del_phase,
+                node.creation_origin.code(),
+                node.is_delegated,
+                category_code,
+                rollup.direct_child_count,
+                rollup.child_count,
+                rollup.running_child_count,
+                rollup.attention_child_count,
+                auto_runs,
+                node.clean_automation_id.as_deref().unwrap_or(""),
+            );
+            hasher.update(&(record.len() as u64).to_le_bytes());
+            hasher.update(record.as_bytes());
+            out.push(node.id.clone());
         }
         Ok((out, encode_lower_hex(hasher.finish().as_ref())))
+    }
+
+    /// Projects a local [`crate::model::ThreadSummary`] into a grant-sanitized
+    /// [`RemoteThreadSummary`] (`P1-02`, `P1-03`):
+    /// - Strips `parent_thread_id` whenever the parent is missing, archived, uses an unknown
+    ///   harness, or is outside `grant` scope.
+    /// - Exposes `delegation_request_id` / `delegation_phase` ONLY when backed by a verified
+    ///   local-target (`target_host_id IS NULL`) delegation row permitted under `grant`.
+    pub fn build_safe_remote_thread_summary(
+        &self,
+        host_id: &str,
+        grant: &PeerPermissionGrant,
+        shared_workspace_id: &str,
+        meta: &crate::model::ThreadSummary,
+    ) -> Result<RemoteThreadSummary, StoreError> {
+        let mut summary = RemoteThreadSummary::from_local_summary(host_id, shared_workspace_id, meta);
+
+        // 1. Strip `parent_thread_id` unless the parent is also visible under `grant`.
+        let clean_parent = meta
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != meta.id);
+        summary.parent_thread_id = if let Some(pid) = clean_parent {
+            let parent_row: Option<(String, String, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT sw.shared_workspace_id, t.harness, t.model_id
+                     FROM threads t
+                     INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
+                     INNER JOIN peer_grant_workspaces pgw
+                         ON pgw.grant_id = ?1
+                        AND pgw.shared_workspace_id = sw.shared_workspace_id
+                        AND pgw.project_id = sw.project_id
+                     WHERE t.id = ?2
+                       AND t.archived_at_ms IS NULL",
+                    params![&grant.grant_id, pid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match parent_row {
+                Some((parent_sw, parent_harness_code, parent_model)) => {
+                    match HarnessKind::from_code(&parent_harness_code) {
+                        Some(parent_harness)
+                            if grant.allows_workspace(&parent_sw)
+                                && grant.allows_harness_and_model(
+                                    parent_harness,
+                                    parent_model.as_deref(),
+                                ) =>
+                        {
+                            Some(pid.to_string())
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // 2. Project ONLY verified local-target delegation metadata permitted under `grant`.
+        let clean_del = meta
+            .delegation_request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let dr_row: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT dr.id, dr.phase, dr.harness
+                 FROM delegation_requests dr
+                 WHERE dr.target_host_id IS NULL
+                   AND dr.child_thread_id = ?1
+                   AND dr.workspace_id = ?2
+                   AND (?3 IS NULL OR dr.id = ?3 OR dr.request_id = ?3)
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1",
+                params![&meta.id, &meta.workspace_id, clean_del],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((dr_id, dr_phase_code, dr_harness_code)) = dr_row
+            && HarnessKind::from_code(&dr_harness_code)
+                .is_some_and(|h| grant.allowed_harnesses.contains(&h))
+        {
+            let trimmed_id = dr_id.trim();
+            summary.delegation_request_id =
+                (!trimmed_id.is_empty()).then(|| trimmed_id.to_string());
+            summary.delegation_phase = DelegationPhase::from_code(&dr_phase_code);
+        } else {
+            summary.delegation_request_id = None;
+            summary.delegation_phase = None;
+        }
+
+        Ok(summary)
     }
 
     /// Returns all currently visible non-archived thread IDs under `grant` (`WO-142A`, `P1-03`).
@@ -2309,6 +2373,7 @@ impl WorkbenchDb {
                 title,
                 harness,
                 model_id,
+                status_kind,
                 updated_at_ms,
                 clean_parent,
                 verified_delegation_id,
@@ -2464,6 +2529,7 @@ struct AuthorizedThreadNode {
     title: String,
     harness: HarnessKind,
     model_id: Option<String>,
+    status_kind: String,
     updated_at_ms: i64,
     clean_parent: Option<String>,
     verified_delegation_id: Option<String>,

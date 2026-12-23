@@ -469,7 +469,7 @@ impl CoreWorker {
                         shared_workspace_id: resolved_sw_id,
                         harnesses,
                         models_by_harness,
-                        capabilities: grant.capabilities.clone(),
+                        capabilities: grant.capabilities.wire_compat_projection(),
                         features,
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),
@@ -768,11 +768,21 @@ impl CoreWorker {
                         let mut last_primary_cursor: Option<String> = None;
 
                         for (sw_id, summary) in page.threads {
-                            let thread_dto = RemoteThreadSummary::from_local_summary(
+                            let thread_dto = match self.db.build_safe_remote_thread_summary(
                                 &local_host_id,
+                                &grant,
                                 &sw_id,
                                 &summary,
-                            );
+                            ) {
+                                Ok(dto) => dto,
+                                Err(err) => {
+                                    return PeerRpcControlReply::err(
+                                        500,
+                                        "store_error",
+                                        err.to_string(),
+                                    );
+                                }
+                            };
                             let mut thread_pending =
                                 Vec::with_capacity(summary.pending_interactions.len());
                             for pending in &summary.pending_interactions {
@@ -830,7 +840,7 @@ impl CoreWorker {
 
                             seen_ids.insert(summary.id.clone());
                             if hydrate_ancestors
-                                && let Some(pid) = summary
+                                && let Some(pid) = thread_dto
                                     .parent_thread_id
                                     .as_deref()
                                     .map(str::trim)
@@ -860,11 +870,15 @@ impl CoreWorker {
                             ) else {
                                 continue;
                             };
-                            let anc_dto = RemoteThreadSummary::from_local_summary(
+                            let anc_dto = match self.db.build_safe_remote_thread_summary(
                                 &local_host_id,
+                                &grant,
                                 &auth_ws.shared_workspace_id,
                                 &meta,
-                            );
+                            ) {
+                                Ok(dto) => dto,
+                                Err(_) => continue,
+                            };
                             let mut anc_pending =
                                 Vec::with_capacity(meta.pending_interactions.len());
                             for pending in &meta.pending_interactions {
@@ -900,7 +914,7 @@ impl CoreWorker {
                             {
                                 continue;
                             }
-                            if let Some(grandparent_id) = meta
+                            if let Some(grandparent_id) = anc_dto
                                 .parent_thread_id
                                 .as_deref()
                                 .map(str::trim)
@@ -1037,11 +1051,18 @@ impl CoreWorker {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                     else {
-                        let is_broken_delegated = self
-                            .db
-                            .is_thread_delegated_child(&cur_meta.id)
-                            .unwrap_or(false);
-                        complete = !is_broken_delegated;
+                        match self.db.is_thread_delegated_child(&cur_meta.id) {
+                            Ok(is_broken_delegated) => {
+                                complete = !is_broken_delegated;
+                            }
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        }
                         break;
                     };
                     if reversed_nodes.len() >= MAX_THREAD_PATH_DEPTH
@@ -1089,6 +1110,8 @@ impl CoreWorker {
                     Ok((visible_thread_ids, visible_digest)) => PeerRpcControlReply::ok(
                         serde_json::to_value(AuthorizedThreadIndexSnapshot {
                             host_id: local_host_id,
+                            grant_id: grant.grant_id.clone(),
+                            grant_version: grant.version,
                             grant_expires_at_ms: grant.expires_at_ms,
                             visible_thread_ids,
                             visible_digest,
@@ -1113,6 +1136,8 @@ impl CoreWorker {
                         return PeerRpcControlReply::ok(
                             serde_json::to_value(ThreadIndexVisibilityCheckResponse {
                                 authorized: false,
+                                grant_id: None,
+                                grant_version: None,
                                 grant_expires_at_ms: None,
                                 visible_thread_ids: Vec::new(),
                                 visible_digest: None,
@@ -1143,6 +1168,8 @@ impl CoreWorker {
                     Ok((visible_thread_ids, visible_digest)) => PeerRpcControlReply::ok(
                         serde_json::to_value(ThreadIndexVisibilityCheckResponse {
                             authorized: true,
+                            grant_id: Some(grant.grant_id.clone()),
+                            grant_version: Some(grant.version),
                             grant_expires_at_ms: grant.expires_at_ms,
                             visible_thread_ids,
                             visible_digest,
@@ -2295,13 +2322,69 @@ impl CoreWorker {
                     )
                 };
                 match snapshot_res {
-                    Ok(snapshot) => {
+                    Ok(mut snapshot) => {
                         let pending_interactions = meta.pending_interactions.clone();
-                        let summary = RemoteThreadSummary::from_local_summary(
+                        let summary = match self.db.build_safe_remote_thread_summary(
                             &local_host_id,
+                            &grant,
                             &ws.shared_workspace_id,
                             &meta,
-                        );
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        };
+                        let measure_view_response = |snap: &TranscriptPage| -> usize {
+                            serde_json::to_vec(&crate::peer::SubscribeThreadViewResponse {
+                                host_id: local_host_id.clone(),
+                                subscription_id: u64::MAX,
+                                thread: summary.clone(),
+                                snapshot: snap.clone(),
+                                pending_interactions: pending_interactions.clone(),
+                            })
+                            .map(|b| b.len())
+                            .unwrap_or(usize::MAX)
+                        };
+                        let mut encoded_len = measure_view_response(&snapshot);
+                        if encoded_len > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                            while !snapshot.items.is_empty()
+                                && encoded_len
+                                    > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                            {
+                                if req.after_seq.is_some() {
+                                    snapshot.items.pop();
+                                    snapshot.has_newer = true;
+                                } else {
+                                    snapshot.items.remove(0);
+                                    snapshot.has_more = true;
+                                }
+                                let live_item_ids: BTreeSet<&str> = snapshot
+                                    .items
+                                    .iter()
+                                    .map(|entry| entry.item.id())
+                                    .collect();
+                                snapshot
+                                    .payload_blobs
+                                    .retain(|blob| live_item_ids.contains(blob.item_id.as_str()));
+                                snapshot.earliest_seq =
+                                    snapshot.items.first().map(|entry| entry.item_seq);
+                                snapshot.latest_seq =
+                                    snapshot.items.last().map(|entry| entry.item_seq);
+                                encoded_len = measure_view_response(&snapshot);
+                            }
+                            if encoded_len > crate::peer::MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                                return PeerRpcControlReply::err(
+                                    413,
+                                    "response_too_large",
+                                    "response_too_large: subscribe_thread_view snapshot exceeds frame size budget",
+                                );
+                            }
+                        }
                         PeerRpcControlReply::ok(
                             serde_json::to_value(AuthorizedThreadViewSnapshot {
                                 host_id: local_host_id,
@@ -2815,23 +2898,8 @@ impl CoreWorker {
                 "workspace binding mismatch; re-authorization on host is required",
             )));
         }
-        let live_root_identity = crate::peer::compute_workspace_root_identity(
-            std::path::Path::new(&workspace.local_path),
-        )
-        .map_err(|_| {
-            Box::new(PeerRpcControlReply::err(
-                403,
-                "permission_denied",
-                "workspace root is unavailable or requires re-authorization",
-            ))
-        })?;
-        if !constant_time_eq_ascii(&live_root_identity, &stored_root_identity) {
-            return Err(Box::new(PeerRpcControlReply::err(
-                403,
-                "permission_denied",
-                "workspace root binding changed; re-authorization on host is required",
-            )));
-        }
+        // NOTE (`P2-06`): Live disk `root_identity` verification runs off CoreWorker inside the
+        // semaphore-bounded `spawn_blocking` file-I/O worker (`PeerRpcServer` + `scoped_fs`).
         Ok(AuthorizedFileBytesScope {
             host_id: local_host_id.to_string(),
             shared_workspace_id: workspace.shared_workspace_id,

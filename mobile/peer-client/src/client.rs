@@ -528,6 +528,50 @@ impl HostConnectionEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSubscriptionKind {
+    ThreadIndex,
+    ThreadView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSubscriptionHandle {
+    host_id: String,
+    kind: LocalSubscriptionKind,
+    connection_epoch: u64,
+    remote_subscription_id: u64,
+}
+
+enum ResolvedLocalSubscription {
+    Active {
+        client: PeerRpcClient,
+        remote_subscription_id: u64,
+        connection_epoch: u64,
+    },
+    Stale {
+        current_epoch: u64,
+    },
+    AlreadyInactive {
+        current_epoch: u64,
+    },
+}
+
+/// Encodes a globally monotonic, cross-reconnect-unique local subscription handle binding
+/// `(connection_epoch, remote_subscription_id)` (`P1-06`).
+fn encode_local_subscription_id(connection_epoch: u64, remote_subscription_id: u64) -> u64 {
+    (connection_epoch << 32) | (remote_subscription_id & 0xFFFF_FFFF)
+}
+
+fn decode_local_subscription_id(local_subscription_id: u64) -> Option<(u64, u64)> {
+    let epoch = local_subscription_id >> 32;
+    let remote_id = local_subscription_id & 0xFFFF_FFFF;
+    if epoch == 0 || remote_id == 0 {
+        None
+    } else {
+        Some((epoch, remote_id))
+    }
+}
+
 /// Core shared mobile peer client bridge.
 pub struct MobilePeerBridge {
     runtime: TokioRuntime,
@@ -535,6 +579,7 @@ pub struct MobilePeerBridge {
     trust_store: LivePeerTrustStore,
     hosts: Arc<Mutex<HashMap<String, HostConnectionEntry>>>,
     next_connection_epoch: Arc<AtomicU64>,
+    subscriptions: Arc<Mutex<HashMap<u64, LocalSubscriptionHandle>>>,
     events: Arc<EventQueue>,
     notifications: Arc<Mutex<NotificationTracker>>,
 }
@@ -554,6 +599,7 @@ impl MobilePeerBridge {
             trust_store: LivePeerTrustStore::new(),
             hosts: Arc::new(Mutex::new(HashMap::new())),
             next_connection_epoch: Arc::new(AtomicU64::new(1)),
+            subscriptions: Arc::new(Mutex::new(HashMap::new())),
             events: Arc::new(EventQueue::default()),
             notifications: Arc::new(Mutex::new(NotificationTracker::new())),
         })
@@ -697,6 +743,13 @@ impl MobilePeerBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(trimmed)
         };
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.retain(|_, handle| handle.host_id != trimmed);
+        }
         if let Some(mut entry) = removed {
             entry.stop_tasks();
             let display_name = entry.record.display_name.clone();
@@ -944,8 +997,33 @@ impl MobilePeerBridge {
         &self,
         host_id: &str,
     ) -> Result<MobileSubscribeThreadIndexResponse, BridgeError> {
-        let (client, connection_epoch) = self.ensure_client_with_epoch(host_id)?;
-        let resp = self.runtime.block_on(client.subscribe_thread_index())?;
+        let trimmed = host_id.trim();
+        let (client, connection_epoch) = self.ensure_client_with_epoch(trimmed)?;
+        let mut resp = self.runtime.block_on(client.subscribe_thread_index())?;
+        let remote_subscription_id = resp.subscription_id;
+        let local_subscription_id =
+            encode_local_subscription_id(connection_epoch, remote_subscription_id);
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.retain(|_, handle| {
+                !(handle.host_id == trimmed
+                    && handle.kind == LocalSubscriptionKind::ThreadIndex
+                    && handle.connection_epoch == connection_epoch)
+            });
+            subs.insert(
+                local_subscription_id,
+                LocalSubscriptionHandle {
+                    host_id: trimmed.to_string(),
+                    kind: LocalSubscriptionKind::ThreadIndex,
+                    connection_epoch,
+                    remote_subscription_id,
+                },
+            );
+        }
+        resp.subscription_id = local_subscription_id;
         Ok(MobileSubscribeThreadIndexResponse {
             inner: resp,
             connection_epoch,
@@ -958,24 +1036,47 @@ impl MobilePeerBridge {
         subscription_id: u64,
         connection_epoch: Option<u64>,
     ) -> Result<Value, BridgeError> {
-        let client = if let Some(expected_epoch) = connection_epoch {
-            match self.client_for_epoch(host_id, expected_epoch)? {
-                Ok(c) => c,
-                Err(current_epoch) => {
-                    return Ok(json!({
-                        "unsubscribed": false,
-                        "subscription_id": subscription_id,
-                        "stale_connection_epoch": true,
-                        "connection_epoch": current_epoch,
-                    }));
-                }
+        let (client, remote_sub_id, resolved_epoch) = match self.resolve_local_subscription(
+            host_id,
+            LocalSubscriptionKind::ThreadIndex,
+            subscription_id,
+            connection_epoch,
+        )? {
+            ResolvedLocalSubscription::Active {
+                client,
+                remote_subscription_id,
+                connection_epoch,
+            } => (client, remote_subscription_id, connection_epoch),
+            ResolvedLocalSubscription::Stale { current_epoch } => {
+                return Ok(json!({
+                    "unsubscribed": false,
+                    "subscription_id": subscription_id,
+                    "stale_connection_epoch": true,
+                    "connection_epoch": current_epoch,
+                }));
             }
-        } else {
-            self.ensure_client(host_id)?
+            ResolvedLocalSubscription::AlreadyInactive { current_epoch } => {
+                return Ok(json!({
+                    "unsubscribed": false,
+                    "subscription_id": subscription_id,
+                    "connection_epoch": current_epoch,
+                }));
+            }
         };
-        let resp = self
+        let mut resp = self
             .runtime
-            .block_on(client.unsubscribe_thread_index(subscription_id))?;
+            .block_on(client.unsubscribe_thread_index(remote_sub_id))?;
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.remove(&subscription_id);
+        }
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("subscription_id".into(), json!(subscription_id));
+            obj.insert("connection_epoch".into(), json!(resolved_epoch));
+        }
         Ok(resp)
     }
 
@@ -987,7 +1088,8 @@ impl MobilePeerBridge {
         after_seq: Option<i64>,
         tail_limit: Option<usize>,
     ) -> Result<MobileSubscribeThreadViewResponse, BridgeError> {
-        let (client, connection_epoch) = self.ensure_client_with_epoch(host_id)?;
+        let trimmed = host_id.trim();
+        let (client, connection_epoch) = self.ensure_client_with_epoch(trimmed)?;
         let params = SubscribeThreadViewParams {
             shared_workspace_id,
             thread_id: thread_id.to_string(),
@@ -995,8 +1097,27 @@ impl MobilePeerBridge {
             tail_limit,
             queue_capacity: None,
         };
-        let resp = self.runtime.block_on(client.subscribe_thread_view(&params))?;
-        let host_name = self.host_display_name(host_id);
+        let mut resp = self.runtime.block_on(client.subscribe_thread_view(&params))?;
+        let remote_subscription_id = resp.subscription_id;
+        let local_subscription_id =
+            encode_local_subscription_id(connection_epoch, remote_subscription_id);
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.insert(
+                local_subscription_id,
+                LocalSubscriptionHandle {
+                    host_id: trimmed.to_string(),
+                    kind: LocalSubscriptionKind::ThreadView,
+                    connection_epoch,
+                    remote_subscription_id,
+                },
+            );
+        }
+        resp.subscription_id = local_subscription_id;
+        let host_name = self.host_display_name(trimmed);
         let now_ms = current_unix_ms();
         let notifications = {
             let mut tracker = self
@@ -1004,7 +1125,7 @@ impl MobilePeerBridge {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             tracker.seed_thread_state(
-                host_id,
+                trimmed,
                 &host_name,
                 &resp.thread.thread_id,
                 &resp.thread.title,
@@ -1032,24 +1153,47 @@ impl MobilePeerBridge {
         subscription_id: u64,
         connection_epoch: Option<u64>,
     ) -> Result<Value, BridgeError> {
-        let client = if let Some(expected_epoch) = connection_epoch {
-            match self.client_for_epoch(host_id, expected_epoch)? {
-                Ok(c) => c,
-                Err(current_epoch) => {
-                    return Ok(json!({
-                        "unsubscribed": false,
-                        "subscription_id": subscription_id,
-                        "stale_connection_epoch": true,
-                        "connection_epoch": current_epoch,
-                    }));
-                }
+        let (client, remote_sub_id, resolved_epoch) = match self.resolve_local_subscription(
+            host_id,
+            LocalSubscriptionKind::ThreadView,
+            subscription_id,
+            connection_epoch,
+        )? {
+            ResolvedLocalSubscription::Active {
+                client,
+                remote_subscription_id,
+                connection_epoch,
+            } => (client, remote_subscription_id, connection_epoch),
+            ResolvedLocalSubscription::Stale { current_epoch } => {
+                return Ok(json!({
+                    "unsubscribed": false,
+                    "subscription_id": subscription_id,
+                    "stale_connection_epoch": true,
+                    "connection_epoch": current_epoch,
+                }));
             }
-        } else {
-            self.ensure_client(host_id)?
+            ResolvedLocalSubscription::AlreadyInactive { current_epoch } => {
+                return Ok(json!({
+                    "unsubscribed": false,
+                    "subscription_id": subscription_id,
+                    "connection_epoch": current_epoch,
+                }));
+            }
         };
-        let resp = self
+        let mut resp = self
             .runtime
-            .block_on(client.unsubscribe_thread_view(subscription_id))?;
+            .block_on(client.unsubscribe_thread_view(remote_sub_id))?;
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.remove(&subscription_id);
+        }
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("subscription_id".into(), json!(subscription_id));
+            obj.insert("connection_epoch".into(), json!(resolved_epoch));
+        }
         Ok(resp)
     }
 
@@ -1065,16 +1209,26 @@ impl MobilePeerBridge {
         ack_subscription_id: Option<u64>,
         connection_epoch: Option<u64>,
     ) -> Result<workbench_core::model::TranscriptPage, BridgeError> {
-        let (client, current_epoch) = self.ensure_client_with_epoch(host_id)?;
-        // Never forward a stale `ack_subscription_id` from an older connection epoch onto a
-        // reconnected channel where subscription IDs restart from 1 (`P1-06`).
-        let effective_ack_sub_id = match (ack_subscription_id, connection_epoch) {
-            (Some(sub_id), Some(expected_epoch)) if expected_epoch != current_epoch => {
-                let _ = sub_id;
-                None
+        let trimmed = host_id.trim();
+        let (client, current_epoch) = self.ensure_client_with_epoch(trimmed)?;
+        // Never forward a stale or unrecognized `ack_subscription_id` onto a reconnected channel,
+        // even when the caller omitted `connection_epoch` (`P1-06`).
+        let effective_ack_sub_id = ack_subscription_id.and_then(|local_sub_id| {
+            if connection_epoch.is_some_and(|expected| expected != current_epoch) {
+                return None;
             }
-            (ack, _) => ack,
-        };
+            let subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.get(&local_sub_id)
+                .filter(|handle| {
+                    handle.host_id == trimmed
+                        && handle.kind == LocalSubscriptionKind::ThreadView
+                        && handle.connection_epoch == current_epoch
+                })
+                .map(|handle| handle.remote_subscription_id)
+        });
         let params = ThreadTranscriptSnapshotParams {
             shared_workspace_id,
             thread_id: thread_id.to_string(),
@@ -1598,30 +1752,76 @@ impl MobilePeerBridge {
         Ok((client, new_epoch))
     }
 
-    /// Returns the live client ONLY when `host_id` is currently connected at `expected_epoch`,
-    /// otherwise returns `Ok(Err(current_epoch))` without re-dialing or touching a newer epoch (`P1-06`).
-    fn client_for_epoch(
+    /// Resolves a local monotonic subscription handle to its live `(client, remote_subscription_id)`
+    /// strictly bound to the current `connection_epoch`, rejecting stale or unowned handles even
+    /// when `explicit_epoch` is omitted (`P1-06`).
+    fn resolve_local_subscription(
         &self,
         host_id: &str,
-        expected_epoch: u64,
-    ) -> Result<Result<PeerRpcClient, u64>, BridgeError> {
+        expected_kind: LocalSubscriptionKind,
+        local_subscription_id: u64,
+        explicit_epoch: Option<u64>,
+    ) -> Result<ResolvedLocalSubscription, BridgeError> {
         let trimmed = host_id.trim();
-        let guard = self
-            .hosts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = guard.get(trimmed) else {
-            return Err(BridgeError::new(
-                "host_not_connected",
-                format!("host '{trimmed}' is not registered; call connect_host or enroll_invite first"),
-            ));
+        let (current_epoch, live_client) = {
+            let guard = self
+                .hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(trimmed) else {
+                return Err(BridgeError::new(
+                    "host_not_connected",
+                    format!(
+                        "host '{trimmed}' is not registered; call connect_host or enroll_invite first"
+                    ),
+                ));
+            };
+            let client = entry
+                .client
+                .as_ref()
+                .filter(|c| !c.is_closed())
+                .cloned();
+            (entry.connection_epoch, client)
         };
-        if entry.connection_epoch != expected_epoch {
-            return Ok(Err(entry.connection_epoch));
+
+        if let Some(expected_epoch) = explicit_epoch
+            && expected_epoch != current_epoch
+        {
+            return Ok(ResolvedLocalSubscription::Stale { current_epoch });
         }
-        match entry.client {
-            Some(ref client) if !client.is_closed() => Ok(Ok(client.clone())),
-            _ => Ok(Err(entry.connection_epoch)),
+
+        let handle_opt = {
+            let subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.get(&local_subscription_id).cloned()
+        };
+
+        if let Some(handle) = handle_opt {
+            if handle.host_id != trimmed || handle.kind != expected_kind {
+                return Ok(ResolvedLocalSubscription::Stale { current_epoch });
+            }
+            if handle.connection_epoch != current_epoch
+                || explicit_epoch.is_some_and(|e| e != handle.connection_epoch)
+            {
+                return Ok(ResolvedLocalSubscription::Stale { current_epoch });
+            }
+            return match live_client {
+                Some(client) => Ok(ResolvedLocalSubscription::Active {
+                    client,
+                    remote_subscription_id: handle.remote_subscription_id,
+                    connection_epoch: current_epoch,
+                }),
+                None => Ok(ResolvedLocalSubscription::Stale { current_epoch }),
+            };
+        }
+
+        match decode_local_subscription_id(local_subscription_id) {
+            Some((embedded_epoch, _)) if embedded_epoch == current_epoch => {
+                Ok(ResolvedLocalSubscription::AlreadyInactive { current_epoch })
+            }
+            _ => Ok(ResolvedLocalSubscription::Stale { current_epoch }),
         }
     }
 
@@ -1679,6 +1879,16 @@ impl MobilePeerBridge {
             );
         }
 
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.retain(|_, handle| {
+                !(handle.host_id == host_id && handle.connection_epoch != connection_epoch)
+            });
+        }
+
         self.events.push(MobileBridgeEvent::HostStateChanged {
             host_id,
             connected: true,
@@ -1716,6 +1926,13 @@ impl MobilePeerBridge {
                 },
             );
         }
+        {
+            let mut subs = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.retain(|_, handle| handle.host_id != host_id);
+        }
 
         self.events.push(MobileBridgeEvent::HostStateChanged {
             host_id,
@@ -1738,6 +1955,7 @@ impl MobilePeerBridge {
             host_name,
             connection_epoch,
             client,
+            Arc::clone(&self.subscriptions),
             Arc::clone(&self.events),
             Arc::clone(&self.notifications),
         )
@@ -1752,6 +1970,7 @@ impl MobilePeerBridge {
         let host_name = record.display_name.clone();
         let hosts = Arc::clone(&self.hosts);
         let next_connection_epoch = Arc::clone(&self.next_connection_epoch);
+        let subscriptions = Arc::clone(&self.subscriptions);
         let events = Arc::clone(&self.events);
         let notifications = Arc::clone(&self.notifications);
         let trust_store = self.trust_store.clone();
@@ -1839,6 +2058,7 @@ impl MobilePeerBridge {
                             host_name.clone(),
                             new_epoch,
                             new_client.clone(),
+                            Arc::clone(&subscriptions),
                             Arc::clone(&events),
                             Arc::clone(&notifications),
                         );
@@ -1857,6 +2077,15 @@ impl MobilePeerBridge {
                             entry.last_error = None;
                         }
                         drop(guard);
+                        {
+                            let mut subs = subscriptions
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            subs.retain(|_, handle| {
+                                !(handle.host_id == host_id
+                                    && handle.connection_epoch != new_epoch)
+                            });
+                        }
 
                         was_connected = true;
                         backoff_ms = RECONNECT_BASE_DELAY_MS;
@@ -1886,12 +2115,14 @@ impl MobilePeerBridge {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_push_dispatcher_task(
     rt_handle: &tokio::runtime::Handle,
     host_id: String,
     host_name: String,
     connection_epoch: u64,
     client: PeerRpcClient,
+    subscriptions: Arc<Mutex<HashMap<u64, LocalSubscriptionHandle>>>,
     events: Arc<EventQueue>,
     notifications: Arc<Mutex<NotificationTracker>>,
 ) -> JoinHandle<()> {
@@ -1904,6 +2135,8 @@ fn spawn_push_dispatcher_task(
                     thread_id,
                     update,
                 } => {
+                    let local_subscription_id =
+                        encode_local_subscription_id(connection_epoch, subscription_id);
                     let now_ms = current_unix_ms();
                     let produced = {
                         let mut tracker = notifications
@@ -1921,7 +2154,7 @@ fn spawn_push_dispatcher_task(
                     let event_json = serde_json::to_value(&update).unwrap_or_else(|_| json!({}));
                     events.push(MobileBridgeEvent::ThreadStreamEvent {
                         host_id: ev_host,
-                        subscription_id,
+                        subscription_id: local_subscription_id,
                         thread_id,
                         event_json,
                         connection_epoch,
@@ -1938,9 +2171,11 @@ fn spawn_push_dispatcher_task(
                     thread_id,
                     missed_from_seq,
                 } => {
+                    let local_subscription_id =
+                        encode_local_subscription_id(connection_epoch, subscription_id);
                     events.push(MobileBridgeEvent::ThreadStreamEvent {
                         host_id: ev_host,
-                        subscription_id,
+                        subscription_id: local_subscription_id,
                         thread_id,
                         event_json: json!({
                             "update_type": "thread_view_lagged",
@@ -1963,9 +2198,11 @@ fn spawn_push_dispatcher_task(
                     subscription_id,
                     host_id: ev_host,
                 } => {
+                    let local_subscription_id =
+                        encode_local_subscription_id(connection_epoch, subscription_id);
                     events.push(MobileBridgeEvent::ThreadIndexInvalidated {
                         host_id: ev_host,
-                        subscription_id,
+                        subscription_id: local_subscription_id,
                         connection_epoch,
                     });
                 }
@@ -1974,9 +2211,17 @@ fn spawn_push_dispatcher_task(
                     host_id: ev_host,
                     reason,
                 } => {
+                    let local_subscription_id =
+                        encode_local_subscription_id(connection_epoch, subscription_id);
+                    {
+                        let mut subs = subscriptions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        subs.remove(&local_subscription_id);
+                    }
                     events.push(MobileBridgeEvent::ThreadIndexClosed {
                         host_id: ev_host,
-                        subscription_id,
+                        subscription_id: local_subscription_id,
                         reason,
                         connection_epoch,
                     });
@@ -2087,22 +2332,29 @@ pub fn validate_read_file_bytes_response(
         ));
     }
 
+    let is_lower_hex_sha256 =
+        |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+
     if requested_offset == 0 {
         let Some(sha) = resp.content_sha256.as_deref() else {
             return Err(err(
                 "remote read_file_bytes offset=0 response missing content_sha256",
             ));
         };
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_lower_hex_sha256(sha) {
             return Err(err(
                 "remote read_file_bytes offset=0 response content_sha256 is malformed",
             ));
         }
-        if resp.eof && !sha256_hex(&decoded).eq_ignore_ascii_case(sha) {
+        if resp.eof && sha256_hex(&decoded) != sha {
             return Err(err(
                 "remote read_file_bytes single-chunk payload SHA-256 mismatch",
             ));
         }
+    } else if resp.content_sha256.is_some() {
+        return Err(err(
+            "remote read_file_bytes non-zero offset response must omit content_sha256",
+        ));
     }
 
     Ok(())

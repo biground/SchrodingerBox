@@ -1155,6 +1155,8 @@ pub(crate) struct AuthorizedThreadViewSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuthorizedThreadIndexSnapshot {
     pub host_id: String,
+    pub grant_id: String,
+    pub grant_version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_expires_at_ms: Option<i64>,
     pub visible_thread_ids: Vec<String>,
@@ -1175,6 +1177,10 @@ pub(crate) struct ThreadIndexVisibilityCheckParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ThreadIndexVisibilityCheckResponse {
     pub authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_version: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_expires_at_ms: Option<i64>,
     #[serde(default)]

@@ -22,7 +22,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
-use super::grant::{PairingV2Payload, PeerInviteRedeemRequest, PeerInviteRedeemResponse};
+use super::grant::{
+    PairingV2Payload, PeerInviteRedeemRequest, PeerInviteRedeemResponse, constant_time_eq_ascii,
+};
 use super::identity::{HostIdentity, encode_lower_hex};
 use super::mtls::{
     AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor,
@@ -34,7 +36,8 @@ use super::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
-    ListThreadIndexResponse, METHOD_AUTHORIZE_FILE_BYTES, METHOD_AUTHORIZE_THREAD_INDEX,
+    ListThreadIndexResponse, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_AUTHORIZE_FILE_BYTES,
+    METHOD_AUTHORIZE_THREAD_INDEX,
     METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD,
     METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
     METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
@@ -61,7 +64,7 @@ use super::rpc::{
 };
 use super::scoped_fs::{
     DEFAULT_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
-    ScopedFileChunkRequest, read_scoped_file_chunk,
+    ScopedFileChunkRequest, compute_workspace_root_identity, read_scoped_file_chunk,
 };
 use super::tailnet::bind_peer_tcp_listener;
 use super::view_stream::{
@@ -835,6 +838,8 @@ async fn dispatch_server_request(
                 caller_fp.to_string(),
                 conn_id,
                 host_id.clone(),
+                snap.grant_id,
+                snap.grant_version,
                 snap.grant_expires_at_ms,
                 snap.visible_thread_ids,
                 snap.visible_digest,
@@ -1039,7 +1044,9 @@ async fn dispatch_server_request(
                 }
             };
 
-            // Re-verify grant version, expiry, and workspace binding before releasing chunk bytes.
+            // Re-verify grant version, expiry, and DB workspace binding in CoreWorker (zero disk
+            // I/O on CoreWorker, `P2-06`), then re-confirm live OS root identity inside bounded
+            // `spawn_blocking` before releasing chunk bytes.
             let verify_params = serde_json::to_value(VerifyFileBytesGrantParams {
                 shared_workspace_id: scope.shared_workspace_id.clone(),
                 grant_id: scope.grant_id.clone(),
@@ -1067,6 +1074,23 @@ async fn dispatch_server_request(
                     403,
                     "permission_denied",
                     "caller peer permission grant changed or was revoked during file read",
+                );
+            }
+
+            let root_path_post = PathBuf::from(&scope.local_root);
+            let expected_root_id_post = scope.root_identity.clone();
+            let root_still_matches = tokio::task::spawn_blocking(move || {
+                compute_workspace_root_identity(&root_path_post)
+                    .map(|live| constant_time_eq_ascii(&live, &expected_root_id_post))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if !root_still_matches {
+                return PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "workspace root binding changed; re-authorization on host is required",
                 );
             }
 
@@ -1155,6 +1179,29 @@ async fn dispatch_server_request(
             let target_project_id = snapshot_bundle.project_id.clone();
             let grant_expires_at_ms = snapshot_bundle.grant_expires_at_ms;
             let host_id = snapshot_bundle.host_id.clone();
+
+            // Enforce the unified 3 MiB frame-size budget BEFORE registering the subscription or
+            // spawning the forwarder so an oversized snapshot returns `413 response_too_large`
+            // cleanly without leaking a subscription or disconnecting the mTLS stream (`P1-04`).
+            let response = SubscribeThreadViewResponse {
+                host_id: host_id.clone(),
+                subscription_id: sub_id,
+                thread: snapshot_bundle.thread,
+                snapshot: snapshot_bundle.snapshot,
+                pending_interactions: snapshot_bundle.pending_interactions,
+            };
+            let encoded_len = serde_json::to_vec(&response)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if encoded_len > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                drop(event_sub);
+                return PeerRpcControlReply::err(
+                    413,
+                    "response_too_large",
+                    "response_too_large: subscribe_thread_view response exceeds frame size budget",
+                );
+            }
+
             let (resync_tx, resync_rx) = mpsc::unbounded_channel::<()>();
 
             {
@@ -1164,7 +1211,7 @@ async fn dispatch_server_request(
                 let task = spawn_thread_view_forwarder(
                     sub_id,
                     caller_host_id.to_string(),
-                    host_id.clone(),
+                    host_id,
                     target_thread_id,
                     target_shared_workspace_id,
                     target_project_id,
@@ -1186,13 +1233,6 @@ async fn dispatch_server_request(
                     .fetch_add(1, Ordering::Relaxed);
             }
 
-            let response = SubscribeThreadViewResponse {
-                host_id,
-                subscription_id: sub_id,
-                thread: snapshot_bundle.thread,
-                snapshot: snapshot_bundle.snapshot,
-                pending_interactions: snapshot_bundle.pending_interactions,
-            };
             PeerRpcControlReply::ok(serde_json::to_value(response).unwrap_or_else(|_| json!({})))
         }
         METHOD_UNSUBSCRIBE_THREAD_VIEW => {
@@ -1269,6 +1309,8 @@ fn spawn_thread_index_forwarder(
     caller_fp: String,
     conn_id: u64,
     host_id: String,
+    initial_grant_id: String,
+    initial_grant_version: i64,
     mut grant_expires_at_ms: Option<i64>,
     initial_visible_ids: Vec<String>,
     initial_visible_digest: String,
@@ -1374,6 +1416,23 @@ fn spawn_thread_index_forwarder(
                                     subscription_id,
                                     host_id: host_id.clone(),
                                     reason: "unauthorized".to_string(),
+                                },
+                            })
+                            .await;
+                        break;
+                    }
+                    // P1-01b: Bind `(grant_id, grant_version)` so even if `SubscriberFrame::Lagged`
+                    // drops a `PeerGrantUpdated` event, the subscription still closes cleanly with
+                    // `ThreadIndexClosed(reason = "grant_changed")` and forces re-subscription.
+                    let grant_changed = check.grant_id.as_deref() != Some(initial_grant_id.as_str())
+                        || check.grant_version != Some(initial_grant_version);
+                    if grant_changed {
+                        let _ = out_tx
+                            .send(PeerRpcFrame::Event {
+                                event: PeerPushEvent::ThreadIndexClosed {
+                                    subscription_id,
+                                    host_id: host_id.clone(),
+                                    reason: "grant_changed".to_string(),
                                 },
                             })
                             .await;

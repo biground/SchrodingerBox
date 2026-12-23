@@ -453,9 +453,23 @@ mod unix_fs {
 
     use super::{ScopedFsError, constant_time_eq_ascii, sha256_hex};
 
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    #[cfg(target_os = "linux")]
+    const RESOLVE_BENEATH: u64 = 0x08;
+
     fn map_errno(errno: Option<i32>, dir_context: bool) -> ScopedFsError {
         match errno {
             Some(libc::ELOOP) => ScopedFsError::SymlinkOrReparseForbidden,
+            Some(libc::EXDEV) => ScopedFsError::PathTraversal,
             Some(libc::ENOENT) => ScopedFsError::NotFound,
             Some(libc::ENOTDIR) => ScopedFsError::NotADirectory,
             Some(libc::EISDIR) if !dir_context => ScopedFsError::NotAFile,
@@ -568,6 +582,78 @@ mod unix_fs {
         Ok(dir_file)
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_openat2_beneath(
+        root_file: &fs::File,
+        segments: &[String],
+        flags: libc::c_int,
+        dir_context: bool,
+    ) -> Result<Option<fs::File>, ScopedFsError> {
+        let rel_joined = segments.join("/");
+        let rel_cstr = CString::new(rel_joined.as_bytes()).map_err(|_| {
+            ScopedFsError::InvalidPath {
+                code: "nul_byte_forbidden",
+                reason: "path must not contain NUL bytes",
+            }
+        })?;
+        let how = OpenHow {
+            flags: flags as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+        };
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root_file.as_raw_fd() as libc::c_long,
+                rel_cstr.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if raw_fd >= 0 {
+            return Ok(Some(fs::File::from(unsafe {
+                OwnedFd::from_raw_fd(raw_fd as libc::c_int)
+            })));
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ENOSYS) {
+            return Ok(None);
+        }
+        Err(map_errno(errno, dir_context))
+    }
+
+    fn open_leaf_stepwise_from_root(
+        root_file: &fs::File,
+        segments: &[String],
+    ) -> Result<fs::File, ScopedFsError> {
+        let mut held_ancestors: Vec<fs::File> = Vec::with_capacity(segments.len().saturating_sub(1));
+        for seg in &segments[..segments.len() - 1] {
+            let parent = held_ancestors.last().unwrap_or(root_file);
+            held_ancestors.push(open_child_dir(parent, seg)?);
+        }
+
+        let leaf = &segments[segments.len() - 1];
+        let leaf_cstr = CString::new(leaf.as_bytes()).map_err(|_| ScopedFsError::InvalidPath {
+            code: "nul_byte_forbidden",
+            reason: "path must not contain NUL bytes",
+        })?;
+        let parent = held_ancestors.last().unwrap_or(root_file);
+        let raw_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return Err(map_errno(errno, false));
+        }
+        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        drop(held_ancestors);
+        Ok(file)
+    }
+
     pub fn open_scoped_regular_file(
         workspace_root: &Path,
         segments: &[String],
@@ -581,36 +667,42 @@ mod unix_fs {
             }
         }
 
-        let mut walked: Option<fs::File> = None;
-        for seg in &segments[..segments.len() - 1] {
-            let parent = walked.as_ref().unwrap_or(&root_file);
-            walked = Some(open_child_dir(parent, seg)?);
-        }
-
-        let leaf = &segments[segments.len() - 1];
-        let leaf_cstr = CString::new(leaf.as_bytes()).map_err(|_| ScopedFsError::InvalidPath {
-            code: "nul_byte_forbidden",
-            reason: "path must not contain NUL bytes",
-        })?;
-        let parent = walked.as_ref().unwrap_or(&root_file);
-        let raw_fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                leaf_cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
+        #[cfg(target_os = "linux")]
+        let (file, used_openat2) = match try_openat2_beneath(
+            &root_file,
+            segments,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            false,
+        )? {
+            Some(f) => (f, true),
+            None => (open_leaf_stepwise_from_root(&root_file, segments)?, false),
         };
-        if raw_fd < 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            return Err(map_errno(errno, false));
-        }
-        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        #[cfg(not(target_os = "linux"))]
+        let (file, used_openat2) = (open_leaf_stepwise_from_root(&root_file, segments)?, false);
+
         let opened_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
         if opened_meta.file_type().is_symlink() {
             return Err(ScopedFsError::SymlinkOrReparseForbidden);
         }
         if !opened_meta.file_type().is_file() {
             return Err(ScopedFsError::NotAFile);
+        }
+
+        // When `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` is unavailable (ENOSYS or
+        // non-Linux Unix), perform a secondary fail-closed re-walk from the pinned `root_file` to
+        // verify the opened `(dev, ino)` still resolves beneath the authorized root (`P0-01`).
+        if !used_openat2 {
+            let verify_file = open_leaf_stepwise_from_root(&root_file, segments)?;
+            let verify_meta = verify_file.metadata().map_err(|_| ScopedFsError::IoError)?;
+            if verify_meta.file_type().is_symlink() {
+                return Err(ScopedFsError::SymlinkOrReparseForbidden);
+            }
+            if !verify_meta.file_type().is_file() {
+                return Err(ScopedFsError::NotAFile);
+            }
+            if verify_meta.dev() != opened_meta.dev() || verify_meta.ino() != opened_meta.ino() {
+                return Err(ScopedFsError::FileChanged);
+            }
         }
 
         // Re-verify the pinned root directory fd identity before handing out the file handle.
@@ -625,10 +717,29 @@ mod unix_fs {
 
     pub fn verify_scoped_dir(workspace_root: &Path, segments: &[String]) -> Result<(), ScopedFsError> {
         let (root_file, _, _) = open_root_dir(workspace_root)?;
-        let mut walked: Option<fs::File> = None;
+        if segments.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(dir_file) = try_openat2_beneath(
+            &root_file,
+            segments,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            true,
+        )? {
+            let meta = dir_file.metadata().map_err(|_| ScopedFsError::IoError)?;
+            if meta.file_type().is_symlink() {
+                return Err(ScopedFsError::SymlinkOrReparseForbidden);
+            }
+            if !meta.file_type().is_dir() {
+                return Err(ScopedFsError::NotADirectory);
+            }
+            return Ok(());
+        }
+        let mut held_ancestors: Vec<fs::File> = Vec::with_capacity(segments.len());
         for seg in segments {
-            let parent = walked.as_ref().unwrap_or(&root_file);
-            walked = Some(open_child_dir(parent, seg)?);
+            let parent = held_ancestors.last().unwrap_or(&root_file);
+            held_ancestors.push(open_child_dir(parent, seg)?);
         }
         Ok(())
     }
@@ -668,7 +779,10 @@ mod win_fs {
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    /// Directory share mask omitting `FILE_SHARE_DELETE` (`0x4`) so the Windows kernel blocks
+    /// concurrent rename/move/deletion of the root and every held ancestor directory (`P0-01`).
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
+    const FILE_SHARE_ALL: u32 = FILE_SHARE_READ_WRITE | 0x0000_0004;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -863,7 +977,7 @@ mod win_fs {
             CreateFileW(
                 wide.as_ptr(),
                 FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_ALL,
+                FILE_SHARE_READ_WRITE,
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -894,6 +1008,7 @@ mod win_fs {
         parent: &OwnedHandle,
         segment: &str,
         desired_access: u32,
+        share_access: u32,
         extra_options: u32,
     ) -> Result<OwnedHandle, ScopedFsError> {
         let nt_open_file = load_nt_open_file().ok_or(ScopedFsError::IoError)?;
@@ -934,7 +1049,7 @@ mod win_fs {
                 desired_access,
                 &obj_attr,
                 &mut iosb,
-                FILE_SHARE_ALL,
+                share_access,
                 FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | extra_options,
             )
         };
@@ -966,6 +1081,7 @@ mod win_fs {
             parent,
             seg,
             FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ_WRITE,
             FILE_OPEN_FOR_BACKUP_INTENT,
         )?;
         let info = get_file_info_raw(handle.as_raw_handle())?;
@@ -978,11 +1094,15 @@ mod win_fs {
         Ok(handle)
     }
 
-    pub fn open_scoped_regular_file(
+    fn open_scoped_regular_file_inner<F>(
         workspace_root: &Path,
         segments: &[String],
         expected_root_identity: Option<&str>,
-    ) -> Result<(fs::File, String, String, u64), ScopedFsError> {
+        after_ancestors_hook: F,
+    ) -> Result<(fs::File, String, String, u64), ScopedFsError>
+    where
+        F: FnOnce(),
+    {
         let (root_handle, root_info, root_id) = open_root_dir(workspace_root)?;
         if let Some(expected) = expected_root_identity {
             let clean = expected.trim();
@@ -991,18 +1111,25 @@ mod win_fs {
             }
         }
 
-        let mut walked: Option<OwnedHandle> = None;
+        // Hold EVERY directory handle from root through the leaf's parent simultaneously (all
+        // opened without `FILE_SHARE_DELETE`) until the leaf open and root identity re-check
+        // complete, preventing concurrent directory moves/renames out of the workspace (`P0-01`).
+        let mut held_ancestors: Vec<OwnedHandle> = Vec::with_capacity(segments.len());
+        held_ancestors.push(root_handle);
         for seg in &segments[..segments.len() - 1] {
-            let parent = walked.as_ref().unwrap_or(&root_handle);
-            walked = Some(open_child_dir(parent, seg)?);
+            let parent = held_ancestors.last().expect("root handle held");
+            held_ancestors.push(open_child_dir(parent, seg)?);
         }
 
+        after_ancestors_hook();
+
         let leaf = &segments[segments.len() - 1];
-        let parent = walked.as_ref().unwrap_or(&root_handle);
+        let parent = held_ancestors.last().expect("parent handle held");
         let file_handle = nt_open_child_relative(
             parent,
             leaf,
             FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_ALL,
             0,
         )?;
         let file_info = get_file_info_raw(file_handle.as_raw_handle())?;
@@ -1019,14 +1146,15 @@ mod win_fs {
             return Err(ScopedFsError::NotAFile);
         }
 
-        // Re-verify the pinned root directory handle identity before releasing the file handle.
-        let post_root_info = get_file_info_raw(root_handle.as_raw_handle())?;
+        // Re-verify the pinned root directory handle identity while all ancestors are still held.
+        let post_root_info = get_file_info_raw(held_ancestors[0].as_raw_handle())?;
         if post_root_info.dw_volume_serial_number != root_info.dw_volume_serial_number
             || post_root_info.n_file_index_high != root_info.n_file_index_high
             || post_root_info.n_file_index_low != root_info.n_file_index_low
         {
             return Err(ScopedFsError::RootIdentityMismatch);
         }
+        drop(held_ancestors);
 
         let sig = file_signature_from_info(&file_info);
         let file_len = file_size_from_info(&file_info);
@@ -1034,13 +1162,41 @@ mod win_fs {
         Ok((file, root_id, sig, file_len))
     }
 
+    pub fn open_scoped_regular_file(
+        workspace_root: &Path,
+        segments: &[String],
+        expected_root_identity: Option<&str>,
+    ) -> Result<(fs::File, String, String, u64), ScopedFsError> {
+        open_scoped_regular_file_inner(workspace_root, segments, expected_root_identity, || {})
+    }
+
+    #[cfg(test)]
+    pub fn open_scoped_regular_file_with_hook<F>(
+        workspace_root: &Path,
+        segments: &[String],
+        expected_root_identity: Option<&str>,
+        after_ancestors_hook: F,
+    ) -> Result<(fs::File, String, String, u64), ScopedFsError>
+    where
+        F: FnOnce(),
+    {
+        open_scoped_regular_file_inner(
+            workspace_root,
+            segments,
+            expected_root_identity,
+            after_ancestors_hook,
+        )
+    }
+
     pub fn verify_scoped_dir(workspace_root: &Path, segments: &[String]) -> Result<(), ScopedFsError> {
         let (root_handle, _, _) = open_root_dir(workspace_root)?;
-        let mut walked: Option<OwnedHandle> = None;
+        let mut held_ancestors: Vec<OwnedHandle> = Vec::with_capacity(segments.len() + 1);
+        held_ancestors.push(root_handle);
         for seg in segments {
-            let parent = walked.as_ref().unwrap_or(&root_handle);
-            walked = Some(open_child_dir(parent, seg)?);
+            let parent = held_ancestors.last().expect("root handle held");
+            held_ancestors.push(open_child_dir(parent, seg)?);
         }
+        drop(held_ancestors);
         Ok(())
     }
 
@@ -1891,6 +2047,86 @@ mod tests {
         fs::remove_file(&root).unwrap();
         #[cfg(windows)]
         fs::remove_dir(&root).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wo_142a_p0_01_held_ancestors_block_concurrent_directory_move() {
+        use std::io::Read as _;
+
+        let base = temp_dir("p0-01-held-ancestors");
+        let ws = base.join("ws");
+        let nested = ws.join("a").join("b");
+        let outside = base.join("outside");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let payload = b"pinned-leaf-bytes";
+        fs::write(nested.join("leaf.txt"), payload).unwrap();
+
+        let root_id = compute_workspace_root_identity(&ws).expect("compute root identity");
+        let segments = vec!["a".to_string(), "b".to_string(), "leaf.txt".to_string()];
+
+        #[cfg(windows)]
+        {
+            let ws_move = ws.clone();
+            let a_dir = ws.join("a");
+            let b_dir = nested.clone();
+            let moved_root = outside.join("moved-root");
+            let moved_a = outside.join("moved-a");
+            let moved_b = outside.join("moved-b");
+
+            let (mut file, opened_root_id, _sig, len) = win_fs::open_scoped_regular_file_with_hook(
+                &ws,
+                &segments,
+                Some(&root_id),
+                || {
+                    assert!(
+                        fs::rename(&b_dir, &moved_b).is_err(),
+                        "held parent directory handle without FILE_SHARE_DELETE must block move"
+                    );
+                    assert!(
+                        fs::rename(&a_dir, &moved_a).is_err(),
+                        "held intermediate ancestor handle without FILE_SHARE_DELETE must block move"
+                    );
+                    assert!(
+                        fs::rename(&ws_move, &moved_root).is_err(),
+                        "held workspace root handle without FILE_SHARE_DELETE must block move"
+                    );
+                },
+            )
+            .expect("pinned open must succeed while concurrent moves are blocked");
+
+            assert_eq!(opened_root_id, root_id);
+            assert_eq!(len, payload.len() as u64);
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, payload);
+            drop(file);
+
+            // Once all handles are released, normal workspace directory renames work again.
+            fs::rename(&nested, ws.join("a").join("b-after-close"))
+                .expect("directory handles must be cleanly released after open returns");
+        }
+
+        #[cfg(unix)]
+        {
+            let (mut file, opened_root_id, _sig, len) =
+                unix_fs::open_scoped_regular_file(&ws, &segments, Some(&root_id))
+                    .expect("unix openat2/stepwise open must succeed");
+            assert_eq!(opened_root_id, root_id);
+            assert_eq!(len, payload.len() as u64);
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, payload);
+            drop(file);
+
+            fs::remove_dir_all(&nested).unwrap();
+            std::os::unix::fs::symlink(&outside, &nested).unwrap();
+            let link_err = unix_fs::open_scoped_regular_file(&ws, &segments, Some(&root_id))
+                .expect_err("symlinked intermediate directory must be rejected");
+            assert_eq!(link_err, ScopedFsError::SymlinkOrReparseForbidden);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

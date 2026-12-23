@@ -1215,12 +1215,54 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
     }));
     assert_eq!(sub_idx_e2["ok"], json!(true));
     let idx_sub_id_e2 = sub_idx_e2["data"]["subscription_id"].as_u64().unwrap();
+    assert_ne!(
+        idx_sub_id_e1, idx_sub_id_e2,
+        "local subscription handles must never be reused across reconnects (P1-06)"
+    );
     assert_eq!(
         sub_idx_e2["data"]["connection_epoch"].as_u64(),
         Some(epoch_2)
     );
 
-    // P1-06: Stale-epoch unsubscribes & snapshot acks from `epoch_1` MUST NOT affect `epoch_2`!
+    let sub_thr_e2 = call(json!({
+        "cmd": "subscribe_thread",
+        "host_id": server_id,
+        "thread_id": p_id,
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(sub_thr_e2["ok"], json!(true));
+    let thr_sub_id_e2 = sub_thr_e2["data"]["subscription_id"].as_u64().unwrap();
+    assert_ne!(
+        thr_sub_id_e1, thr_sub_id_e2,
+        "thread subscription handles must never be reused across reconnects (P1-06)"
+    );
+
+    // P1-06: Stale handles from `epoch_1` MUST be rejected BOTH when `connection_epoch` is
+    // explicitly provided AND when `connection_epoch` is OMITTED, never touching `epoch_2`!
+    let stale_unsub_idx_omitted_epoch = call(json!({
+        "cmd": "unsubscribe_thread_index",
+        "host_id": server_id,
+        "subscription_id": idx_sub_id_e1,
+    }));
+    assert_eq!(stale_unsub_idx_omitted_epoch["ok"], json!(true));
+    assert_eq!(stale_unsub_idx_omitted_epoch["data"]["unsubscribed"], json!(false));
+    assert_eq!(
+        stale_unsub_idx_omitted_epoch["data"]["stale_connection_epoch"],
+        json!(true)
+    );
+
+    let stale_unsub_thr_omitted_epoch = call(json!({
+        "cmd": "unsubscribe_thread",
+        "host_id": server_id,
+        "subscription_id": thr_sub_id_e1,
+    }));
+    assert_eq!(stale_unsub_thr_omitted_epoch["ok"], json!(true));
+    assert_eq!(stale_unsub_thr_omitted_epoch["data"]["unsubscribed"], json!(false));
+    assert_eq!(
+        stale_unsub_thr_omitted_epoch["data"]["stale_connection_epoch"],
+        json!(true)
+    );
+
     let stale_unsub_idx = call(json!({
         "cmd": "unsubscribe_thread_index",
         "host_id": server_id,
@@ -1247,6 +1289,16 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         json!(true)
     );
 
+    // Also verify `load_transcript_snapshot` drops stale `ack_subscription_id` even without `connection_epoch`.
+    let stale_ack_snap_omitted_epoch = call(json!({
+        "cmd": "load_transcript_snapshot",
+        "host_id": server_id,
+        "thread_id": p_id,
+        "shared_workspace_id": "sws-v2",
+        "ack_subscription_id": thr_sub_id_e1,
+    }));
+    assert_eq!(stale_ack_snap_omitted_epoch["ok"], json!(true));
+
     let stale_ack_snap = call(json!({
         "cmd": "load_transcript_snapshot",
         "host_id": server_id,
@@ -1256,6 +1308,15 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         "connection_epoch": epoch_1,
     }));
     assert_eq!(stale_ack_snap["ok"], json!(true));
+
+    // Confirm `thr_sub_id_e2` is STILL active (untouched by stale epoch_1 unsubscribe) and unsubscribes cleanly.
+    let unsub_thr_e2 = call(json!({
+        "cmd": "unsubscribe_thread",
+        "host_id": server_id,
+        "subscription_id": thr_sub_id_e2,
+    }));
+    assert_eq!(unsub_thr_e2["ok"], json!(true));
+    assert_eq!(unsub_thr_e2["data"]["unsubscribed"], json!(true));
 
     // Confirm `sub_idx_e2` is STILL alive (was NOT unsubscribed by stale epoch_1 request).
     server
@@ -1439,6 +1500,74 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
     assert_eq!(generic.len(), 1);
     assert_eq!(generic[0].kind, MobileNotificationKind::ApprovalRequired);
 
+    // P1-05 (out-of-order live stream): `ThreadStateUpdated(NeedsAttention)` arrives FIRST
+    // (emitting generic `ApprovalRequired` fallback), THEN concrete `InteractionRequested(Question)`
+    // arrives in the same epoch -> MUST break through `covered_by_fallback` and emit concrete
+    // `QuestionRequired` instead of being swallowed!
+    let live_fallback = tracker.on_thread_view_update(
+        "wb-h1",
+        "Desktop",
+        "thr-live-ooo",
+        "Live Out-Of-Order Question",
+        &RemoteThreadViewUpdate::ThreadStateUpdated {
+            state: ThreadRunState::NeedsAttention,
+            turn_metrics: TurnMetrics::default(),
+        },
+        1040,
+    );
+    assert_eq!(live_fallback.len(), 1);
+    assert_eq!(
+        live_fallback[0].kind,
+        MobileNotificationKind::ApprovalRequired
+    );
+    let ooo_question_card = InteractionCard {
+        id: "q-live-ooo-1".into(),
+        related_tool_id: None,
+        title: "Select region".into(),
+        summary: "Pick deployment region?".into(),
+        payload: InteractionPayload::Question(QuestionDetail {
+            prompt: "Pick deployment region?".into(),
+            multi_select: false,
+            options: Vec::new(),
+            allow_free_text: true,
+            multiline: false,
+            free_text_placeholder: None,
+            draft_selected: Vec::new(),
+            draft_free_text: String::new(),
+            prompts: Vec::new(),
+        }),
+        resolution: None,
+    };
+    let live_question = tracker.on_thread_view_update(
+        "wb-h1",
+        "Desktop",
+        "thr-live-ooo",
+        "Live Out-Of-Order Question",
+        &RemoteThreadViewUpdate::InteractionRequested {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 3,
+                item: TranscriptItem::interaction("item-q-ooo", ooo_question_card),
+            }),
+            state: ThreadRunState::NeedsAttention,
+            pending_interactions: vec![PendingInteractionRef {
+                id: "q-live-ooo-1".into(),
+                kind: PendingInteractionKind::Question,
+                summary: "Pick deployment region?".into(),
+            }],
+        },
+        1045,
+    );
+    assert_eq!(
+        live_question.len(),
+        1,
+        "concrete QuestionRequired after NeedsAttention fallback must NOT be swallowed"
+    );
+    assert_eq!(
+        live_question[0].kind,
+        MobileNotificationKind::QuestionRequired
+    );
+    assert_eq!(live_question[0].summary, "Pick deployment region?");
+
     // --- P1-07: Complete `read_file_bytes` chunk contract negative tests ---
     let valid_payload = b"hello";
     let valid_b64 = "aGVsbG8="; // standard RFC 4648 base64 of "hello" (5 bytes)
@@ -1573,6 +1702,69 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         validate_read_file_bytes_response("wb-1", "sws-1", &long_rel, 0, 64, None, &long_path)
             .unwrap_err()
             .code,
+        "integrity_failed"
+    );
+
+    // 8. P1-07: Offset 0 rejects uppercase hex `content_sha256`; non-zero offset rejects ANY
+    //    `content_sha256` (valid, garbage, or oversized) and accepts `None`.
+    let mut upper_sha = make_valid();
+    upper_sha.content_sha256 = Some(valid_sha.to_ascii_uppercase());
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &upper_sha)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    let make_chunk_offset_5 = |sha: Option<String>| RemoteReadFileBytesResponse {
+        host_id: "wb-1".into(),
+        shared_workspace_id: "sws-1".into(),
+        relative_path: "assets/preview.png".into(),
+        revision: "rev1:abc123".into(),
+        offset: 5,
+        bytes_read: valid_payload.len(),
+        total_bytes: 10,
+        eof: true,
+        mime_hint: "image/png".into(),
+        content_sha256: sha,
+        data_base64: valid_b64.into(),
+    };
+    validate_read_file_bytes_response(
+        "wb-1",
+        "sws-1",
+        "assets/preview.png",
+        5,
+        64,
+        Some("rev1:abc123"),
+        &make_chunk_offset_5(None),
+    )
+    .expect("non-zero offset chunk with content_sha256=None must pass");
+    assert_eq!(
+        validate_read_file_bytes_response(
+            "wb-1",
+            "sws-1",
+            "assets/preview.png",
+            5,
+            64,
+            Some("rev1:abc123"),
+            &make_chunk_offset_5(Some(valid_sha.clone())),
+        )
+        .unwrap_err()
+        .code,
+        "integrity_failed"
+    );
+    assert_eq!(
+        validate_read_file_bytes_response(
+            "wb-1",
+            "sws-1",
+            "assets/preview.png",
+            5,
+            64,
+            Some("rev1:abc123"),
+            &make_chunk_offset_5(Some("Z".repeat(512))),
+        )
+        .unwrap_err()
+        .code,
         "integrity_failed"
     );
 }
