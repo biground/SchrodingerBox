@@ -154,8 +154,8 @@ impl PeerCapabilities {
         }
     }
 
-    /// Full capability preset strictly intended for test fixtures.
-    pub const fn full_for_tests() -> Self {
+    /// Full capability preset enabling all 17 fine-grained peer capability bits.
+    pub const fn all() -> Self {
         Self {
             allow_list_threads: true,
             allow_read_thread: true,
@@ -175,6 +175,11 @@ impl PeerCapabilities {
             allow_delegate: true,
             allow_watch: true,
         }
+    }
+
+    /// Full capability preset strictly intended for test fixtures.
+    pub const fn full_for_tests() -> Self {
+        Self::all()
     }
 
     /// Returns `true` iff the capability bit `cap` is enabled.

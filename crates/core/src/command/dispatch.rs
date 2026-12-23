@@ -1968,7 +1968,12 @@ impl CoreWorker {
                     .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
                     .map_err(|e| e.to_string())
             }
-            UiCommand::GeneratePermissionedPairingCode { draft, ttl_ms } => {
+            UiCommand::GeneratePermissionedPairingCode {
+                draft,
+                ttl_ms,
+                endpoints_override,
+                relay_url_override,
+            } => {
                 let ttl = ttl_ms.unwrap_or(crate::peer::DEFAULT_PAIRING_TTL_MS);
                 if ttl <= 0 || ttl > 24 * 60 * 60 * 1000 {
                     Err(format!(
@@ -1989,7 +1994,14 @@ impl CoreWorker {
                             let secret_hash = crate::peer::hash_pairing_secret_hex(&secret);
                             let grant_digest = validated.digest_hex();
                             let expires_at_ms = now.saturating_add(ttl);
-                            let effective_endpoints = if self.peer_disable_direct_for_test {
+                            let effective_endpoints = if let Some(override_eps) = endpoints_override
+                            {
+                                override_eps
+                                    .into_iter()
+                                    .map(|e| e.trim().to_string())
+                                    .filter(|e| !e.is_empty())
+                                    .collect()
+                            } else if self.peer_disable_direct_for_test {
                                 Vec::new()
                             } else if let Some(addr) = self.peer_shared.server_addr() {
                                 vec![addr.to_string()]
@@ -2002,6 +2014,12 @@ impl CoreWorker {
                                         std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
                                     })
                                     .collect()
+                            };
+                            let effective_relay_url = match relay_url_override {
+                                Some(opt) => opt
+                                    .map(|u| u.trim().to_string())
+                                    .filter(|u| !u.is_empty()),
+                                None => self.peer_relay_url.clone(),
                             };
                             let issuer_display_name = std::env::var("COMPUTERNAME")
                                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -2029,7 +2047,7 @@ impl CoreWorker {
                                         issuer_display_name,
                                         issuer_fp: self.host_identity.cert_sha256().to_string(),
                                         endpoints: effective_endpoints,
-                                        relay_url: self.peer_relay_url.clone(),
+                                        relay_url: effective_relay_url,
                                         expires_at_ms,
                                         summary: crate::peer::PairingV2Summary::from_draft(
                                             &validated,
@@ -2235,6 +2253,9 @@ impl CoreWorker {
             } => self
                 .start_peer_server(addr, allow_loopback_for_test)
                 .map(|bound| {
+                    if self.peer_relay_url.is_some() {
+                        let _ = self.start_or_update_relay_registration();
+                    }
                     Some(CoreEvent::PeerServerStarted {
                         host_id: self.host_identity.host_id().to_string(),
                         listen_addr: bound.to_string(),
@@ -2243,7 +2264,12 @@ impl CoreWorker {
                 .map_err(|e| e.to_string()),
             UiCommand::StopPeerServer => {
                 self.stop_peer_server();
-                Ok(None)
+                self.stop_relay_registration();
+                Ok(Some(CoreEvent::PeerRelayStatusUpdated {
+                    relay_url: self.peer_relay_url.clone(),
+                    connected: false,
+                    message: "远程访问已暂停".into(),
+                }))
             }
             UiCommand::SetPeerRelayUrl { relay_url } => self
                 .db

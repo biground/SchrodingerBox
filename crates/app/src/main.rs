@@ -1303,6 +1303,7 @@ fn main() {
         }
 
         let watchdog_config = preferences.watchdog_config();
+        let initial_remote_access_enabled = preferences.remote_access_enabled;
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
@@ -1313,6 +1314,9 @@ fn main() {
             let _ = core.try_send(UiCommand::SetWatchdogConfig {
                 config: watchdog_config,
             });
+            if !initial_remote_access_enabled {
+                let _ = core.try_send(UiCommand::StopPeerServer);
+            }
             core
         });
 

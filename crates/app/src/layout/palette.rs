@@ -171,10 +171,10 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 23] = [
     },
     PaletteCommandSpec {
         kind: PaletteCommandKind::OpenPeers,
-        title: "打开多主机与中继",
-        description: "管理远程配对主机、Tailscale 与云端 Relay",
+        title: "打开远程访问",
+        description: "将本机安全共享给手机或其他设备，并管理互联的远程主机",
         shortcut: None,
-        keywords: "peers remote relay tailscale 多主机 配对 中继",
+        keywords: "peers remote access relay tailscale 远程访问 多主机 配对 中继",
     },
     PaletteCommandSpec {
         kind: PaletteCommandKind::OpenMonitor,

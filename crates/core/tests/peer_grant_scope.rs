@@ -755,6 +755,8 @@ fn wo_119a_wbpair2_invite_redeem_single_use_tamper_expiry_and_fp_binding() {
         .try_send(UiCommand::GeneratePermissionedPairingCode {
             draft: rt_draft.clone(),
             ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
         })
         .unwrap();
     let (gen_invite_id, gen_code, gen_digest) =
@@ -2347,6 +2349,8 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
         .try_send(UiCommand::GeneratePermissionedPairingCode {
             draft: draft.clone(),
             ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
         })
         .unwrap();
     let (inv_1_id, inv_1_code, inv_1_digest) =
@@ -2367,6 +2371,8 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
         .try_send(UiCommand::GeneratePermissionedPairingCode {
             draft: draft.clone(),
             ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
         })
         .unwrap();
     let inv_2_id = recv_matching(&server, Duration::from_secs(5), |ev| match ev {

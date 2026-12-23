@@ -135,7 +135,7 @@ impl SettingsSection {
             Self::Background => "后台与托盘",
             Self::Workspaces => "工作区",
             Self::Archived => "已归档",
-            Self::Peers => "多主机与中继",
+            Self::Peers => "远程访问",
             Self::Usage => "用量统计",
             Self::Monitor => "运行监控",
         }
@@ -148,7 +148,7 @@ impl SettingsSection {
             Self::Background => "关闭主窗策略、后台驻留与系统托盘行为",
             Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
             Self::Archived => "查看与恢复已归档的本地会话及其嵌套子会话",
-            Self::Peers => "本机身份、配对主机、共享工作区与云端 Relay",
+            Self::Peers => "将本机安全共享给手机或其他设备，并管理互联的远程主机",
             Self::Usage => "Token 消耗、费用趋势与多维明细",
             Self::Monitor => "进程内存遥测、Job Object 子进程与空闲回收状态",
         }
@@ -343,6 +343,79 @@ impl<T: Clone + PartialEq> DraftFieldGuard<T> {
             return None;
         }
         None
+    }
+}
+
+/// Top-level segmented tabs inside the redesigned Remote Access (`SettingsSection::Peers`) page (`WO-136`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum PeersSettingsTab {
+    #[default]
+    Share,
+    Remote,
+}
+
+impl PeersSettingsTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Share => "共享本机",
+            Self::Remote => "远程主机",
+        }
+    }
+}
+
+/// Share connectivity channel selectable via the 2x2 radio card grid in Tab 1 (`WO-136`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum PeerShareChannel {
+    #[default]
+    SelfHostedRelay,
+    Lan,
+    Tailscale,
+    CustomAddress,
+}
+
+impl PeerShareChannel {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 4] = [
+        Self::SelfHostedRelay,
+        Self::Lan,
+        Self::Tailscale,
+        Self::CustomAddress,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::SelfHostedRelay => "relay",
+            Self::Lan => "lan",
+            Self::Tailscale => "tailscale",
+            Self::CustomAddress => "custom",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lan" => Self::Lan,
+            "tailscale" => Self::Tailscale,
+            "custom" => Self::CustomAddress,
+            _ => Self::SelfHostedRelay,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::SelfHostedRelay => "自建加密中转",
+            Self::Lan => "同一 Wi-Fi",
+            Self::Tailscale => "Tailscale",
+            Self::CustomAddress => "自定义公网地址",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::SelfHostedRelay => "sb-relay WSS · 任意网络可达",
+            Self::Lan => "局域网直连 · 免中继最低延迟",
+            Self::Tailscale => "跨网络直连 · 需对端也登录 Tailnet",
+            Self::CustomAddress => "已有端口映射 / 公网 IP / 域名",
+        }
     }
 }
 
@@ -1439,7 +1512,7 @@ mod tests {
         assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Peers.window_title(), "远程访问 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 薛定谔的魔盒");
 

@@ -33,11 +33,11 @@ use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use state::{
-    DraftFieldGuard, DualWindowCloseTarget, SettingsEvent, SettingsGroup, SettingsOpenAction,
-    SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
-    load_project_default_harnesses, persist_project_default_harnesses, plan_dual_window_close,
-    plan_settings_open, settings_nav_indicator_y, should_run_any_pairing_countdown,
-    workspace_harness_prefs_path_for_db,
+    DraftFieldGuard, DualWindowCloseTarget, PeerShareChannel, PeersSettingsTab, SettingsEvent,
+    SettingsGroup, SettingsOpenAction, SettingsSection, SettingsSnapshot,
+    filter_core_event_for_settings, load_project_default_harnesses,
+    persist_project_default_harnesses, plan_dual_window_close, plan_settings_open,
+    settings_nav_indicator_y, should_run_any_pairing_countdown, workspace_harness_prefs_path_for_db,
 };
 
 use crate::theme::{
@@ -45,10 +45,12 @@ use crate::theme::{
     MotionPreference, NewSessionModelPolicy, PROSE_FONT_SIZE_MAX_PX, PROSE_FONT_SIZE_MIN_PX,
     ProseFontSize, SessionNavMode, UiDensity, current_ui_preferences, format_font_size_px,
     parse_font_size_input, set_code_font_size, set_code_font_size_px,
-    set_default_approval_mode_preference, set_default_harness_preference,
-    set_default_thinking_level_preference, set_harness_binary_override,
-    set_manual_default_model_preference, set_motion_preference, set_new_session_model_policy,
-    set_prose_font_size, set_prose_font_size_px, set_session_nav_mode_preference, set_ui_density,
+    set_custom_public_addr_preference, set_default_approval_mode_preference,
+    set_default_harness_preference, set_default_thinking_level_preference,
+    set_harness_binary_override, set_manual_default_model_preference, set_motion_preference,
+    set_new_session_model_policy, set_peer_share_channel_preference, set_prose_font_size,
+    set_prose_font_size_px, set_remote_access_enabled_preference,
+    set_session_nav_mode_preference, set_ui_density,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 212.0;
@@ -260,6 +262,16 @@ pub struct SettingsWindow {
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     relay_url_guard: DraftFieldGuard<String>,
+    custom_public_addr_input: Entity<InputState>,
+    custom_public_addr: Option<String>,
+    peers_tab: PeersSettingsTab,
+    peer_share_channel: PeerShareChannel,
+    remote_access_enabled: bool,
+    relay_config_expanded: bool,
+    qr_revealed: bool,
+    peers_advanced_expanded: bool,
+    pending_revoke_peer_id: Option<String>,
+    pending_inline_unpair_peer_id: Option<String>,
     codex_path_input: Entity<InputState>,
     pi_path_input: Entity<InputState>,
     agy_path_input: Entity<InputState>,
@@ -279,7 +291,6 @@ pub struct SettingsWindow {
     selected_workspace_id: Option<String>,
     issued_pairing_code: Option<IssuedPairingCode>,
     generate_pairing_expanded: bool,
-    consume_pairing_expanded: bool,
     pairing_grant_draft: pages::peers::PeerGrantDraftState,
     permissioned_invite_invalidated_notice: bool,
     grant_manual_model_inputs: BTreeMap<HarnessKind, Entity<InputState>>,
@@ -290,7 +301,6 @@ pub struct SettingsWindow {
     editing_grant_needs_version_resync: bool,
     edit_grant_manual_model_inputs: BTreeMap<HarnessKind, Entity<InputState>>,
     pairing_countdown_task: Option<Task<()>>,
-    pending_unpair_confirmation: Option<(String, String)>,
     pending_delete_template_confirmation: Option<String>,
     pending_remove_workspace_confirmation: Option<(String, String)>,
     pending_purge_archived_confirmation: Option<usize>,
@@ -393,6 +403,17 @@ impl SettingsWindow {
                 .clean_on_escape();
             if !initial_relay.is_empty() {
                 state.set_value(initial_relay.clone(), window, cx);
+            }
+            state
+        });
+        let initial_custom_addr = prefs.custom_public_addr.clone();
+        let initial_custom_addr_text = initial_custom_addr.clone().unwrap_or_default();
+        let custom_public_addr_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("主机:端口，例如 my.host.com:47821 或 [::1]:47821")
+                .clean_on_escape();
+            if !initial_custom_addr_text.is_empty() {
+                state.set_value(initial_custom_addr_text, window, cx);
             }
             state
         });
@@ -546,6 +567,17 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &custom_public_addr_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_custom_public_addr(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &codex_path_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| {
@@ -640,6 +672,7 @@ impl SettingsWindow {
 
         let monitor_live_gate = crate::layout::monitor_live_gate_arc(cx);
 
+        let initial_relay_empty = initial_relay.trim().is_empty();
         let mut me = Self {
             focus_handle,
             active_section: initial_section,
@@ -652,6 +685,16 @@ impl SettingsWindow {
             pairing_code_input,
             relay_url_input,
             relay_url_guard: DraftFieldGuard::new(initial_relay),
+            custom_public_addr_input,
+            custom_public_addr: initial_custom_addr,
+            peers_tab: PeersSettingsTab::Share,
+            peer_share_channel: PeerShareChannel::from_key(&prefs.peer_share_channel),
+            remote_access_enabled: prefs.remote_access_enabled,
+            relay_config_expanded: initial_relay_empty,
+            qr_revealed: false,
+            peers_advanced_expanded: false,
+            pending_revoke_peer_id: None,
+            pending_inline_unpair_peer_id: None,
             codex_path_input,
             pi_path_input,
             agy_path_input,
@@ -671,7 +714,6 @@ impl SettingsWindow {
             selected_workspace_id: initial_selected_ws,
             issued_pairing_code: None,
             generate_pairing_expanded: false,
-            consume_pairing_expanded: true,
             pairing_grant_draft: pages::peers::PeerGrantDraftState::default(),
             permissioned_invite_invalidated_notice: false,
             grant_manual_model_inputs,
@@ -682,7 +724,6 @@ impl SettingsWindow {
             editing_grant_needs_version_resync: false,
             edit_grant_manual_model_inputs,
             pairing_countdown_task: None,
-            pending_unpair_confirmation: None,
             pending_delete_template_confirmation: None,
             pending_remove_workspace_confirmation: None,
             pending_purge_archived_confirmation: None,
@@ -816,6 +857,46 @@ impl SettingsWindow {
         &self.relay_url_guard
     }
 
+    pub fn custom_public_addr_input(&self) -> &Entity<InputState> {
+        &self.custom_public_addr_input
+    }
+
+    pub fn custom_public_addr(&self) -> Option<&str> {
+        self.custom_public_addr.as_deref()
+    }
+
+    pub fn peers_tab(&self) -> PeersSettingsTab {
+        self.peers_tab
+    }
+
+    pub fn peer_share_channel(&self) -> PeerShareChannel {
+        self.peer_share_channel
+    }
+
+    pub fn is_remote_access_enabled(&self) -> bool {
+        self.remote_access_enabled
+    }
+
+    pub fn is_relay_config_expanded(&self) -> bool {
+        self.relay_config_expanded
+    }
+
+    pub fn is_qr_revealed(&self) -> bool {
+        self.qr_revealed
+    }
+
+    pub fn is_peers_advanced_expanded(&self) -> bool {
+        self.peers_advanced_expanded
+    }
+
+    pub fn pending_revoke_peer_id(&self) -> Option<&str> {
+        self.pending_revoke_peer_id.as_deref()
+    }
+
+    pub fn pending_inline_unpair_peer_id(&self) -> Option<&str> {
+        self.pending_inline_unpair_peer_id.as_deref()
+    }
+
     #[allow(dead_code)]
     pub fn effective_selected_workspace(&self) -> Option<&WorkspaceProject> {
         if let Some(ref sel) = self.selected_workspace_id
@@ -837,10 +918,6 @@ impl SettingsWindow {
 
     pub fn is_generate_pairing_expanded(&self) -> bool {
         self.generate_pairing_expanded
-    }
-
-    pub fn is_consume_pairing_expanded(&self) -> bool {
-        self.consume_pairing_expanded
     }
 
     pub fn pairing_grant_draft(&self) -> &pages::peers::PeerGrantDraftState {
@@ -926,7 +1003,8 @@ impl SettingsWindow {
             self.engine_probes = collect_engine_probes(cx);
         }
         if section != SettingsSection::Peers {
-            self.pending_unpair_confirmation = None;
+            self.pending_revoke_peer_id = None;
+            self.pending_inline_unpair_peer_id = None;
             self.editing_grant_peer_id = None;
             self.editing_grant_error = None;
             self.editing_grant_needs_version_resync = false;
@@ -1002,8 +1080,11 @@ impl SettingsWindow {
             self.sync_pairing_countdown_task(cx);
         } else if outcome.generated_permissioned_invite.is_some() {
             self.permissioned_invite_invalidated_notice = false;
+            self.qr_revealed = false;
             self.sync_pairing_countdown_task(cx);
         } else if outcome.cancelled_invite_id.is_some() {
+            self.permissioned_invite_invalidated_notice = false;
+            self.qr_revealed = false;
             self.sync_pairing_countdown_task(cx);
         } else if is_snapshot_replace {
             self.sync_pairing_countdown_task(cx);
@@ -1037,7 +1118,11 @@ impl SettingsWindow {
             if let Some(ref peer_id) = self.editing_grant_peer_id {
                 if let Some(fresh) = self.snapshot.peer_grant_for(peer_id).cloned() {
                     self.editing_grant_expected_version = fresh.version;
-                    self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&fresh);
+                    self.editing_grant_draft =
+                        pages::peers::PeerGrantDraftState::from_grant_for_snapshot(
+                            &fresh,
+                            &self.snapshot,
+                        );
                 } else {
                     self.editing_grant_expected_version = 0;
                 }
@@ -1561,18 +1646,228 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn select_peers_tab(&mut self, tab: PeersSettingsTab, cx: &mut Context<Self>) {
+        if self.peers_tab != tab {
+            self.peers_tab = tab;
+            if tab != PeersSettingsTab::Remote {
+                self.pending_revoke_peer_id = None;
+                self.pending_inline_unpair_peer_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn select_peer_share_channel(&mut self, channel: PeerShareChannel, cx: &mut Context<Self>) {
+        if self.peer_share_channel != channel {
+            self.peer_share_channel = channel;
+            set_peer_share_channel_preference(channel.key(), cx);
+            if channel == PeerShareChannel::Tailscale && !self.tailnet_probed_once {
+                self.probe_tailnet_status(cx);
+            }
+            if self.invalidate_active_permissioned_invite_if_any(cx) {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    format!(
+                        "已切换连接方式为「{}」，旧配对码已作废，请重新生成",
+                        channel.title()
+                    ),
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_remote_access_enabled(&mut self, cx: &mut Context<Self>) {
+        self.remote_access_enabled = !self.remote_access_enabled;
+        set_remote_access_enabled_preference(self.remote_access_enabled, cx);
+        if !self.remote_access_enabled {
+            let _ = self.invalidate_active_permissioned_invite_if_any(cx);
+            self.issued_pairing_code = None;
+            self.qr_revealed = false;
+            self.permissioned_invite_invalidated_notice = false;
+            self.sync_pairing_countdown_task(cx);
+            let _ = crate::dispatch_settings_command(UiCommand::StopPeerServer, cx);
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "已暂停本机远程访问（直连监听与中继注册已停止，既有配置保留）",
+                cx,
+            );
+        } else {
+            let bind_addr: Option<std::net::SocketAddr> = self
+                .snapshot
+                .peer_server_listen_addr
+                .as_deref()
+                .and_then(|raw| raw.parse().ok())
+                .or_else(|| {
+                    self.tailnet_ips
+                        .first()
+                        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                        .map(|ip| std::net::SocketAddr::new(ip, 41234))
+                });
+            let mut started_direct = false;
+            if let Some(addr) = bind_addr {
+                started_direct = crate::dispatch_settings_command(
+                    UiCommand::StartPeerServer {
+                        addr,
+                        allow_loopback_for_test: false,
+                    },
+                    cx,
+                );
+            }
+            let mut started_relay = false;
+            if let Some(relay_url) = self.snapshot.peer_relay_url.clone()
+                && !relay_url.trim().is_empty()
+            {
+                started_relay = crate::dispatch_settings_command(
+                    UiCommand::SetPeerRelayUrl {
+                        relay_url: Some(relay_url),
+                    },
+                    cx,
+                );
+            }
+            let toast_msg = match (started_direct, started_relay) {
+                (true, true) => "已启用本机远程访问，正在恢复直连监听与中继通路",
+                (true, false) => "已启用本机远程访问，正在恢复 Tailnet 直连监听",
+                (false, true) => "已启用本机远程访问，正在恢复中继通路（本机未检测到可用 Tailnet 直连地址）",
+                (false, false) => "已启用本机远程访问（当前未检测到可用直连监听且未配置中继，请先配置连接方式）",
+            };
+            self.show_toast(crate::theme::ToastTone::Success, toast_msg, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_relay_config_expanded(&mut self, cx: &mut Context<Self>) {
+        self.relay_config_expanded = !self.relay_config_expanded;
+        cx.notify();
+    }
+
+    pub fn save_custom_public_addr(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .custom_public_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.custom_public_addr = None;
+            set_custom_public_addr_preference(None, cx);
+            let invalidated = self.invalidate_active_permissioned_invite_if_any(cx);
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                if invalidated {
+                    "已清空自定义公网地址，旧配对码已作废"
+                } else {
+                    "已清空自定义公网地址"
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let validated = match pages::peers::validate_custom_public_addr(&raw) {
+            Ok(addr) => addr,
+            Err(err) => {
+                self.show_toast(crate::theme::ToastTone::Warning, err, cx);
+                return;
+            }
+        };
+        self.custom_public_addr = Some(validated.clone());
+        set_custom_public_addr_preference(Some(validated.clone()), cx);
+        let invalidated = self.invalidate_active_permissioned_invite_if_any(cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            if invalidated {
+                format!("已保存自定义公网地址：{validated}（旧配对码已作废，请重新生成）")
+            } else {
+                format!("已保存自定义公网地址：{validated}")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_qr_revealed(&mut self, cx: &mut Context<Self>) {
+        self.qr_revealed = !self.qr_revealed;
+        cx.notify();
+    }
+
+    pub fn toggle_peers_advanced_expanded(&mut self, cx: &mut Context<Self>) {
+        self.peers_advanced_expanded = !self.peers_advanced_expanded;
+        cx.notify();
+    }
+
+    pub fn copy_ai_relay_prompt(&mut self, cx: &mut Context<Self>) {
+        self.copy_text_to_clipboard(
+            "settings-peer-relay-ai-prompt".into(),
+            pages::peers::SELF_HOSTED_RELAY_AI_PROMPT.to_string(),
+            cx,
+        );
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制 AI 部署中转 Prompt，直接发给 VPS 上的 AI 助手即可一键部署 sb-relay",
+            cx,
+        );
+    }
+
+    pub fn toggle_pairing_grant_restricted(&mut self, cx: &mut Context<Self>) {
+        let next = !self.pairing_grant_draft.restricted;
+        self.pairing_grant_draft.set_restricted(next, &self.snapshot);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_restricted(&mut self, cx: &mut Context<Self>) {
+        let next = !self.editing_grant_draft.restricted;
+        self.editing_grant_draft.set_restricted(next, &self.snapshot);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn request_inline_revoke_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_inline_unpair_peer_id = None;
+        if self.pending_revoke_peer_id.as_deref() == Some(host_id.as_str()) {
+            self.pending_revoke_peer_id = None;
+        } else {
+            self.pending_revoke_peer_id = Some(host_id);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_inline_revoke_peer(&mut self, cx: &mut Context<Self>) {
+        if self.pending_revoke_peer_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_inline_revoke_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_revoke_peer_id = None;
+        self.set_paired_peer_revoked(host_id, true, cx);
+    }
+
+    pub fn request_inline_unpair_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_revoke_peer_id = None;
+        if self.pending_inline_unpair_peer_id.as_deref() == Some(host_id.as_str()) {
+            self.pending_inline_unpair_peer_id = None;
+        } else {
+            self.pending_inline_unpair_peer_id = Some(host_id);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_inline_unpair_peer(&mut self, cx: &mut Context<Self>) {
+        if self.pending_inline_unpair_peer_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn toggle_generate_pairing_expanded(&mut self, cx: &mut Context<Self>) {
         self.generate_pairing_expanded = !self.generate_pairing_expanded;
         self.sync_pairing_countdown_task(cx);
         cx.notify();
     }
 
-    pub fn toggle_consume_pairing_expanded(&mut self, cx: &mut Context<Self>) {
-        self.consume_pairing_expanded = !self.consume_pairing_expanded;
-        cx.notify();
-    }
-
-    fn invalidate_active_permissioned_invite_if_any(&mut self, cx: &mut Context<Self>) {
+    fn invalidate_active_permissioned_invite_if_any(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(inv) = self.snapshot.generated_permissioned_invite.take() {
             let _ = crate::dispatch_settings_command(
                 UiCommand::CancelPeerInvite {
@@ -1580,8 +1875,12 @@ impl SettingsWindow {
                 },
                 cx,
             );
+            self.qr_revealed = false;
             self.permissioned_invite_invalidated_notice = true;
             self.sync_pairing_countdown_task(cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -1592,14 +1891,14 @@ impl SettingsWindow {
     ) {
         self.pairing_grant_draft
             .toggle_workspace(&shared_workspace_id);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
         cx.notify();
     }
 
     pub fn toggle_pairing_grant_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         let catalog = self.snapshot.models_for_harness(harness);
         self.pairing_grant_draft.toggle_harness(harness, &catalog);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
         cx.notify();
     }
 
@@ -1610,7 +1909,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.toggle_model(harness, &model_id);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
         cx.notify();
     }
 
@@ -1627,7 +1926,7 @@ impl SettingsWindow {
         match self.pairing_grant_draft.add_manual_model(harness, &raw) {
             Ok(()) => {
                 input.update(cx, |st, cx| st.set_value("", window, cx));
-                self.invalidate_active_permissioned_invite_if_any(cx);
+                let _ = self.invalidate_active_permissioned_invite_if_any(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -1642,7 +1941,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.apply_preset(preset);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
         cx.notify();
     }
 
@@ -1652,7 +1951,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.toggle_capability(cap);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
         cx.notify();
     }
 
@@ -1663,13 +1962,37 @@ impl SettingsWindow {
     }
 
     pub fn generate_permissioned_pairing_code(&mut self, cx: &mut Context<Self>) {
-        match self.pairing_grant_draft.validate() {
+        if !self.remote_access_enabled {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "请先启用「设备访问」，再生成配对码",
+                cx,
+            );
+            return;
+        }
+        let (endpoints_override, relay_url_override) =
+            match pages::peers::resolve_channel_pairing_transport(
+                self.peer_share_channel,
+                &self.snapshot,
+                &self.tailnet_ips,
+                self.custom_public_addr.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.show_toast(crate::theme::ToastTone::Warning, err, cx);
+                    return;
+                }
+            };
+        match self.pairing_grant_draft.validate_for_snapshot(&self.snapshot) {
             Ok(draft) => {
                 self.permissioned_invite_invalidated_notice = false;
+                self.qr_revealed = false;
                 if !crate::dispatch_settings_command(
                     UiCommand::GeneratePermissionedPairingCode {
                         draft,
                         ttl_ms: None,
+                        endpoints_override,
+                        relay_url_override,
                     },
                     cx,
                 ) {
@@ -1728,7 +2051,8 @@ impl SettingsWindow {
         }
         if let Some(grant) = self.snapshot.peer_grant_for(&peer_id).cloned() {
             self.editing_grant_expected_version = grant.version;
-            self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&grant);
+            self.editing_grant_draft =
+                pages::peers::PeerGrantDraftState::from_grant_for_snapshot(&grant, &self.snapshot);
         } else {
             self.editing_grant_expected_version = 0;
             self.editing_grant_draft = pages::peers::PeerGrantDraftState::default();
@@ -1831,7 +2155,7 @@ impl SettingsWindow {
         let Some(peer_id) = self.editing_grant_peer_id.clone() else {
             return;
         };
-        match self.editing_grant_draft.validate() {
+        match self.editing_grant_draft.validate_for_snapshot(&self.snapshot) {
             Ok(draft) => {
                 self.editing_grant_error = None;
                 if !crate::dispatch_settings_command(
@@ -1879,13 +2203,34 @@ impl SettingsWindow {
     }
 
     pub fn generate_pairing_code(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_access_enabled {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "请先启用「设备访问」，再生成配对码",
+                cx,
+            );
+            return;
+        }
+        let (endpoints_override, relay_url_override) =
+            match pages::peers::resolve_channel_pairing_transport(
+                self.peer_share_channel,
+                &self.snapshot,
+                &self.tailnet_ips,
+                self.custom_public_addr.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.show_toast(crate::theme::ToastTone::Warning, err, cx);
+                    return;
+                }
+            };
         self.generate_pairing_expanded = true;
         let display_name = crate::local_host_label();
         if !crate::dispatch_settings_command(
             UiCommand::GeneratePairingCode {
                 display_name,
-                endpoints: Vec::new(),
-                relay_url: self.snapshot.peer_relay_url.clone(),
+                endpoints: endpoints_override.unwrap_or_default(),
+                relay_url: relay_url_override.unwrap_or_else(|| self.snapshot.peer_relay_url.clone()),
                 ttl_ms: None,
             },
             cx,
@@ -1978,22 +2323,6 @@ impl SettingsWindow {
             },
             cx,
         );
-    }
-
-    pub fn request_unpair_peer(
-        &mut self,
-        host_id: String,
-        display_name: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_unpair_confirmation = Some((host_id, display_name));
-        cx.notify();
-    }
-
-    pub fn cancel_unpair_confirmation(&mut self, cx: &mut Context<Self>) {
-        if self.pending_unpair_confirmation.take().is_some() {
-            cx.notify();
-        }
     }
 
     pub fn select_theme_mode(
@@ -2746,7 +3075,8 @@ impl SettingsWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_unpair_confirmation = None;
+        self.pending_inline_unpair_peer_id = None;
+        self.pending_revoke_peer_id = None;
         if !crate::dispatch_settings_command(
             UiCommand::RemovePairedPeer {
                 host_id: host_id.clone(),
@@ -2849,6 +3179,7 @@ impl SettingsWindow {
             || self.code_font_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
+            || self.custom_public_addr_input.read(cx).is_composing()
             || self.codex_path_input.read(cx).is_composing()
             || self.pi_path_input.read(cx).is_composing()
             || self.agy_path_input.read(cx).is_composing()
@@ -2973,7 +3304,8 @@ impl SettingsWindow {
     fn handle_settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let action = decide_settings_esc_action(
             self.is_any_input_composing(cx),
-            self.pending_unpair_confirmation.is_some()
+            self.pending_revoke_peer_id.is_some()
+                || self.pending_inline_unpair_peer_id.is_some()
                 || self.pending_delete_template_confirmation.is_some()
                 || self.pending_remove_workspace_confirmation.is_some()
                 || self.pending_purge_archived_confirmation.is_some(),
@@ -2983,7 +3315,8 @@ impl SettingsWindow {
         match action {
             SettingsEscAction::PassThroughIme => false,
             SettingsEscAction::CancelDangerousConfirm => {
-                self.pending_unpair_confirmation = None;
+                self.pending_revoke_peer_id = None;
+                self.pending_inline_unpair_peer_id = None;
                 self.pending_delete_template_confirmation = None;
                 self.pending_remove_workspace_confirmation = None;
                 self.pending_purge_archived_confirmation = None;
@@ -3298,7 +3631,6 @@ impl Render for SettingsWindow {
         let nav_col = nav_col.child(nav_inner);
 
         let feedback = self.feedback.clone();
-        let pending_unpair = self.pending_unpair_confirmation.clone();
         let pending_delete_tpl = self.pending_delete_template_confirmation.clone();
         let pending_remove_ws = self.pending_remove_workspace_confirmation.clone();
         let pending_purge_archived = self.pending_purge_archived_confirmation;
@@ -3476,140 +3808,6 @@ impl Render for SettingsWindow {
                             })
                             .child(page_content),
                     )
-                    .when_some(pending_unpair, |body, (host_id, display_name)| {
-                        let err_sig = theme.signal(SignalPriority::Error);
-                        let host_confirm = host_id.clone();
-                        body.child(
-                            div()
-                                .id("settings-unpair-confirm-backdrop")
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .bg(theme.bg.opacity(0.68))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .p(px(24.))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.cancel_unpair_confirmation(cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .id("settings-unpair-confirm-dialog")
-                                        .w(px(420.))
-                                        .max_w_full()
-                                        .p(px(16.))
-                                        .rounded(theme.r_dock)
-                                        .bg(theme.floating)
-                                        .border_1()
-                                        .border_color(err_sig.border)
-                                        .shadow(theme.sh_dock.clone())
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(12.))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(
-                                                    svg()
-                                                        .path(IconName::ShieldAlert.path())
-                                                        .size(px(16.))
-                                                        .text_color(err_sig.ink),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.ui_size))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme.text)
-                                                        .child("确认解除远程主机配对？"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .text_color(theme.text_muted)
-                                                .child(format!(
-                                                    "将永久解除与「{display_name}」（{host_id}）的双向 mTLS 信任并清理本地缓存。若主窗口当前正在查看该主机的远端会话，将立即安全退出并返回本地视图。"
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_end()
-                                                .gap(px(8.))
-                                                .child(
-                                                    div()
-                                                        .id("btn-cancel-unpair-confirm")
-                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                        .h(px(30.))
-                                                        .px(px(12.))
-                                                        .rounded(theme.r_control)
-                                                        .bg(theme.panel)
-                                                        .border_1()
-                                                        .border_color(theme.line_strong)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(theme.hover))
-                                                        .active(|s| s.bg(theme.active))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.cancel_unpair_confirmation(cx);
-                                                        }))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme.typo.caption_size))
-                                                                .text_color(theme.text)
-                                                                .child("取消"),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("btn-confirm-unpair-peer")
-                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                        .h(px(30.))
-                                                        .px(px(12.))
-                                                        .rounded(theme.r_control)
-                                                        .bg(err_sig.bg)
-                                                        .border_1()
-                                                        .border_color(err_sig.border)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.opacity(0.88))
-                                                        .active(|s| s.bg(theme.press_danger_bg()))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.unpair_peer(
-                                                                    host_confirm.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme.typo.caption_size))
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .text_color(err_sig.ink)
-                                                                .child("确认解除配对"),
-                                                        ),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    })
                     .when_some(pending_delete_tpl, |body, tpl_name| {
                         let err_sig = theme.signal(SignalPriority::Error);
                         let confirm_name = tpl_name.clone();
