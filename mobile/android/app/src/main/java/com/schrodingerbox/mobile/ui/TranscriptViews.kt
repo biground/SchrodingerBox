@@ -567,18 +567,16 @@ internal fun SystemNoticeRow(content: String) {
 
 @Composable
 internal fun ToolDetailSheet(record: ToolCallRecord, dismiss: () -> Unit) {
+    val payload = record.payload
+    if (payload is ToolPayload.Diff && payload.files.isNotEmpty()) {
+        MultiFileDiffSheet(files = payload.files, dismiss = dismiss)
+        return
+    }
     SbSheet(dismiss = dismiss, containerColor = MaterialTheme.colorScheme.surface) {
         SheetHeader(title = "${toolActionLabel(record)} · ${record.toolName}", dismiss = dismiss)
-        when (val p = record.payload) {
+        when (val p = payload) {
             is ToolPayload.Diff -> {
-                val first = p.files.firstOrNull()
-                if (first != null) {
-                    Box(Modifier.fillMaxWidth().heightIn(min = 320.dp, max = 560.dp)) {
-                        UnifiedDiffViewer(first)
-                    }
-                } else {
-                    Text("无差异内容", Modifier.padding(20.dp), color = chatSecondary())
-                }
+                Text("无差异内容", Modifier.padding(20.dp), color = chatSecondary())
             }
             is ToolPayload.Command -> {
                 Column(

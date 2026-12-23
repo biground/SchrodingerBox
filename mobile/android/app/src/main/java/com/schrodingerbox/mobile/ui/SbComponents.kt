@@ -231,7 +231,7 @@ internal fun BoxScope.AvatarStatus(state: String, size: Int, roundedSquare: Bool
 }
 
 // ---------------------------------------------------------------------------
-// Agent Marks (SB harnesses: Codex / Pi / Agy / Claude)
+// Agent Marks (SB harnesses: Codex / Pi / Agy)
 // ---------------------------------------------------------------------------
 
 internal data class SbAgentMark(
@@ -249,8 +249,6 @@ internal fun resolveAgentMark(harness: String?): SbAgentMark? {
             SbAgentMark("Pi", R.drawable.agent_pi, inkTint = false)
         key.contains("agy") || key.contains("antigravity") ->
             SbAgentMark("Agy", R.drawable.agent_antigravity, inkTint = false)
-        key.contains("claude") ->
-            SbAgentMark("Claude", R.drawable.agent_claude, inkTint = false)
         else -> null
     }
 }

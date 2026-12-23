@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -123,7 +124,7 @@ private fun ApprovalCardView(
     canApprove: Boolean,
     onResolve: (approved: Boolean, forSession: Boolean) -> Unit,
 ) {
-    var diffPreviewFile by remember { mutableStateOf<UnifiedDiffFile?>(null) }
+    var showDiffSheet by remember { mutableStateOf(false) }
     val warning = SbStyle.AttentionOrange
     val divider = chatDivider()
     val ink = chatInk()
@@ -169,11 +170,15 @@ private fun ApprovalCardView(
                 Row(
                     modifier = Modifier
                         .heightIn(min = 28.dp)
-                        .clickable(role = Role.Button) { diffPreviewFile = detail.diffFiles.first() },
+                        .clickable(role = Role.Button) { showDiffSheet = true },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text("查看 Diff", fontSize = 14.sp, color = chatSecondary())
+                    Text(
+                        text = if (detail.diffFiles.size > 1) "查看 Diff (${detail.diffFiles.size})" else "查看 Diff",
+                        fontSize = 14.sp,
+                        color = chatSecondary(),
+                    )
                     Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(16.dp), tint = chatSecondary())
                 }
             }
@@ -284,12 +289,62 @@ private fun ApprovalCardView(
         }
     }
 
-    diffPreviewFile?.let { file ->
-        SbSheet(dismiss = { diffPreviewFile = null }, containerColor = MaterialTheme.colorScheme.surface) {
-            SheetHeader(title = file.path.substringAfterLast('/'), dismiss = { diffPreviewFile = null })
-            Box(Modifier.fillMaxWidth().heightIn(min = 320.dp, max = 560.dp)) {
-                UnifiedDiffViewer(file)
+    if (showDiffSheet && detail.diffFiles.isNotEmpty()) {
+        MultiFileDiffSheet(
+            files = detail.diffFiles,
+            dismiss = { showDiffSheet = false },
+        )
+    }
+}
+
+@Composable
+internal fun MultiFileDiffSheet(
+    files: List<UnifiedDiffFile>,
+    dismiss: () -> Unit,
+) {
+    var selectedIdx by remember(files) { mutableIntStateOf(0) }
+    val current = files.getOrNull(selectedIdx) ?: files.first()
+    SbSheet(dismiss = dismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        SheetHeader(
+            title = if (files.size > 1) "变更 Diff (${selectedIdx + 1}/${files.size})" else current.path.substringAfterLast('/'),
+            dismiss = dismiss,
+        )
+        if (files.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                files.forEachIndexed { idx, file ->
+                    val chosen = idx == selectedIdx
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (chosen) SbStyle.BrandBlue.copy(alpha = 0.14f)
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                            )
+                            .clickable { selectedIdx = idx }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = file.path.substringAfterLast('/'),
+                            fontSize = 13.sp,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (chosen) SbStyle.BrandBlue else chatInk(),
+                            maxLines = 1,
+                        )
+                        FileChangeCounts(file.additions, file.deletions)
+                    }
+                }
             }
+        }
+        Box(Modifier.fillMaxWidth().heightIn(min = 320.dp, max = 560.dp)) {
+            UnifiedDiffViewer(current)
         }
     }
 }
@@ -569,17 +624,14 @@ private fun QuestionCardView(
                 TextButton(
                     onClick = {
                         focus.clearFocus()
-                        if (index < questions.lastIndex) {
-                            index++
-                        } else {
-                            submitAll(cancel = true)
-                        }
+                        validationError = null
+                        submitAll(cancel = true)
                     },
                     enabled = !isResolving && canApprove,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(if (index < questions.lastIndex) "跳过" else "取消", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(if (questions.size > 1) "跳过全部" else "取消", fontSize = 15.sp, fontWeight = FontWeight.Medium)
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(
@@ -592,9 +644,20 @@ private fun QuestionCardView(
                             return@Button
                         }
                         if (index < questions.lastIndex) {
+                            validationError = null
                             index++
                         } else {
-                            submitAll(cancel = false)
+                            // Cross-question validation before submitting to prevent incomplete 400 payload
+                            val firstUnanswered = questions.indexOfFirst { q ->
+                                selectedMap[q.id].orEmpty().isEmpty() && customMap[q.id].isNullOrBlank()
+                            }
+                            if (firstUnanswered >= 0) {
+                                index = firstUnanswered
+                                validationError = "第 ${firstUnanswered + 1} 题尚未作答，请选择选项或填写回答。"
+                            } else {
+                                validationError = null
+                                submitAll(cancel = false)
+                            }
                         }
                     },
                     enabled = !isResolving && canApprove,

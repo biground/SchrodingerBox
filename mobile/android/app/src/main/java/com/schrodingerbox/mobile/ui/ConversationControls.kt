@@ -51,6 +51,8 @@ private val controlThinkingChoices = listOf(
     "medium" to "中",
     "high" to "高",
     "xhigh" to "极高",
+    "max" to "Max",
+    "ultra" to "Ultra",
 )
 
 /**

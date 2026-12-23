@@ -3,6 +3,7 @@ package com.schrodingerbox.mobile.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -261,6 +262,8 @@ internal fun QuickConfigUpwardBar(
         "medium" to "中",
         "high" to "高",
         "xhigh" to "极高",
+        "max" to "Max",
+        "ultra" to "Ultra",
     )
     val thinkingLabel = thinkingOptions.firstOrNull { it.first.equals(currentThinking, ignoreCase = true) }?.second
         ?: currentThinking?.takeIf { it.isNotBlank() }
@@ -323,17 +326,18 @@ internal fun QuickConfigUpwardBar(
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // Thinking level segmented pills
+                        // Thinking level segmented pills (horizontally scrollable for 7 levels)
                         Text("思考档位", fontSize = 12.sp, color = chatTertiary(), fontWeight = FontWeight.Medium)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             thinkingOptions.forEach { (id, label) ->
                                 val selected = id.equals(currentThinking, ignoreCase = true)
                                 Box(
                                     modifier = Modifier
-                                        .weight(1f)
                                         .height(32.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(
@@ -343,12 +347,14 @@ internal fun QuickConfigUpwardBar(
                                         .clickable {
                                             onUpdateConfig(currentModel, id)
                                             expanded = false
-                                        },
+                                        }
+                                        .padding(horizontal = 12.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         text = label,
                                         fontSize = 12.sp,
+                                        maxLines = 1,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) SbStyle.BrandBlue else chatSecondary(),
                                     )

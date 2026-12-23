@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +63,8 @@ private val sbThinkingLevels = listOf(
     "medium" to "中",
     "high" to "高",
     "xhigh" to "极高",
+    "max" to "Max",
+    "ultra" to "Ultra",
 )
 
 /**
@@ -82,15 +85,27 @@ internal fun NewSessionSheet(
     val availableHarnesses = remember(capabilities) {
         capabilities?.harnesses?.takeIf { it.isNotEmpty() } ?: listOf("Codex", "Pi", "Agy")
     }
-    var selectedWorkspaceId by remember(workspaces, initialWorkspaceId) {
+    var selectedWorkspaceId by remember {
         mutableStateOf(
             initialWorkspaceId?.takeIf { id -> workspaces.any { it.sharedWorkspaceId == id } }
                 ?: workspaces.firstOrNull()?.sharedWorkspaceId
                 ?: ""
         )
     }
-    var selectedHarness by remember(availableHarnesses) {
+    LaunchedEffect(workspaces) {
+        if (selectedWorkspaceId.isBlank() || workspaces.none { it.sharedWorkspaceId == selectedWorkspaceId }) {
+            selectedWorkspaceId = initialWorkspaceId?.takeIf { id -> workspaces.any { it.sharedWorkspaceId == id } }
+                ?: workspaces.firstOrNull()?.sharedWorkspaceId
+                ?: ""
+        }
+    }
+    var selectedHarness by remember {
         mutableStateOf(availableHarnesses.first())
+    }
+    LaunchedEffect(availableHarnesses) {
+        if (availableHarnesses.none { it.equals(selectedHarness, ignoreCase = true) }) {
+            selectedHarness = availableHarnesses.first()
+        }
     }
     val modelsForHarness = remember(capabilities, selectedHarness) {
         capabilities?.modelsByHarness?.entries
@@ -98,8 +113,13 @@ internal fun NewSessionSheet(
             ?.value
             .orEmpty()
     }
-    var selectedModel by remember(selectedHarness, modelsForHarness) {
+    var selectedModel by remember {
         mutableStateOf(modelsForHarness.firstOrNull().orEmpty())
+    }
+    LaunchedEffect(selectedHarness, modelsForHarness) {
+        if (selectedModel.isBlank() || selectedModel !in modelsForHarness) {
+            selectedModel = modelsForHarness.firstOrNull().orEmpty()
+        }
     }
     var selectedThinking by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
