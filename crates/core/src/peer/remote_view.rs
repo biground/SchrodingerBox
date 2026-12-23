@@ -491,7 +491,9 @@ impl RemoteHostViewManager {
                     missed_from_seq: *missed_from_seq,
                 })
             }
-            PeerPushEvent::WatchTerminal { .. } => None,
+            PeerPushEvent::WatchTerminal { .. }
+            | PeerPushEvent::ThreadIndexInvalidated { .. }
+            | PeerPushEvent::ThreadIndexClosed { .. } => None,
         }
     }
 

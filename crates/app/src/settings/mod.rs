@@ -1142,10 +1142,20 @@ impl SettingsWindow {
         } else if outcome.generated_permissioned_invite.is_some() {
             self.permissioned_invite_invalidated_notice = false;
             self.qr_revealed = false;
+            self.pairing_grant_draft
+                .reset_read_file_bytes_for_next_pairing();
             self.sync_pairing_countdown_task(cx);
         } else if outcome.cancelled_invite_id.is_some() {
             self.permissioned_invite_invalidated_notice = false;
             self.qr_revealed = false;
+            self.pairing_grant_draft
+                .reset_read_file_bytes_for_next_pairing();
+            self.sync_pairing_countdown_task(cx);
+        } else if outcome.peer_paired_host_id.is_some() {
+            self.permissioned_invite_invalidated_notice = false;
+            self.qr_revealed = false;
+            self.pairing_grant_draft
+                .reset_read_file_bytes_for_next_pairing();
             self.sync_pairing_countdown_task(cx);
         } else if is_snapshot_replace {
             self.sync_pairing_countdown_task(cx);
@@ -1153,12 +1163,16 @@ impl SettingsWindow {
                 self.probe_tailnet_status(cx);
             }
         }
-        if let Some(updated_grant) = outcome.updated_peer_grant
-            && self.editing_grant_peer_id.as_deref() == Some(updated_grant.peer_id.as_str())
-        {
-            self.editing_grant_peer_id = None;
-            self.editing_grant_error = None;
-            self.editing_grant_needs_version_resync = false;
+        if let Some(updated_grant) = outcome.updated_peer_grant {
+            if self.snapshot.generated_permissioned_invite.is_none() {
+                self.pairing_grant_draft
+                    .reset_read_file_bytes_for_next_pairing();
+            }
+            if self.editing_grant_peer_id.as_deref() == Some(updated_grant.peer_id.as_str()) {
+                self.editing_grant_peer_id = None;
+                self.editing_grant_error = None;
+                self.editing_grant_needs_version_resync = false;
+            }
         }
         if let Some(revoked_id) = outcome.revoked_peer_grant_id
             && self.editing_grant_peer_id.as_deref() == Some(revoked_id.as_str())
@@ -2276,7 +2290,7 @@ impl SettingsWindow {
             Ok(draft) => {
                 self.permissioned_invite_invalidated_notice = false;
                 self.qr_revealed = false;
-                if !crate::dispatch_settings_command(
+                if crate::dispatch_settings_command(
                     UiCommand::GeneratePermissionedPairingCode {
                         draft,
                         ttl_ms: None,
@@ -2285,6 +2299,11 @@ impl SettingsWindow {
                     },
                     cx,
                 ) {
+                    // Reset opt-in `allow_read_file_bytes` immediately after submitting an invite
+                    // so clicking "重新生成" never inherits a prior binary-file-read opt-in (`P1-R4-01`).
+                    self.pairing_grant_draft
+                        .reset_read_file_bytes_for_next_pairing();
+                } else {
                     self.feedback = Some((
                         true,
                         "回放模式未连接 CoreRuntime，无法生成分权限配对码".to_string(),
@@ -3366,6 +3385,8 @@ impl SettingsWindow {
     ) {
         self.pending_inline_unpair_peer_id = None;
         self.pending_revoke_peer_id = None;
+        self.pairing_grant_draft
+            .reset_read_file_bytes_for_next_pairing();
         if !crate::dispatch_settings_command(
             UiCommand::RemovePairedPeer {
                 host_id: host_id.clone(),

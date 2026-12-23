@@ -38,8 +38,9 @@ use crate::model::{
     MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
-    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem,
+    SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo, ThreadPromptAnchor,
+    ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
+    TranscriptItem,
     TranscriptPage, TurnMetrics, UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME,
     UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
     build_prompt_anchors_from_items, compact_pinned_message_preview,
@@ -146,6 +147,77 @@ pub struct AgyRollbackTargetInfo {
     pub keep_user_turns_before: usize,
     /// Whether the target `UserMessage` itself is a `[workbench thread watch]` wake prompt.
     pub target_is_watch_wake: bool,
+}
+
+/// Creation provenance metadata written once when a new thread row is inserted (`Schema v19`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadCreationMeta {
+    pub creation_origin: ThreadCreationOrigin,
+    pub automation_id: Option<String>,
+    pub automation_run_id: Option<String>,
+}
+
+impl ThreadCreationMeta {
+    pub const fn from_origin(creation_origin: ThreadCreationOrigin) -> Self {
+        Self {
+            creation_origin,
+            automation_id: None,
+            automation_run_id: None,
+        }
+    }
+
+    pub fn inferred_from_submit_origin(origin: &SubmitOrigin) -> Self {
+        let creation_origin = match origin {
+            SubmitOrigin::User { .. } => ThreadCreationOrigin::UserLocal,
+            SubmitOrigin::Delegation {
+                request_id,
+                parent_thread_id,
+            } => {
+                if !request_id.trim().is_empty() || !parent_thread_id.trim().is_empty() {
+                    ThreadCreationOrigin::Delegated
+                } else {
+                    ThreadCreationOrigin::Unknown
+                }
+            }
+            SubmitOrigin::WatchWake { .. } => ThreadCreationOrigin::Unknown,
+        };
+        Self::from_origin(creation_origin)
+    }
+
+    pub fn automation(
+        creation_origin: ThreadCreationOrigin,
+        automation_id: Option<String>,
+        automation_run_id: Option<String>,
+    ) -> Self {
+        Self {
+            creation_origin,
+            automation_id,
+            automation_run_id,
+        }
+    }
+
+    pub fn normalized(
+        &self,
+    ) -> Result<(ThreadCreationOrigin, Option<String>, Option<String>), StoreError> {
+        let aid = self
+            .automation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let run_id = self
+            .automation_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if run_id.is_some() && aid.is_none() {
+            return Err(StoreError::InvalidInput(
+                "automation_run_id requires a non-empty automation_id".into(),
+            ));
+        }
+        Ok((self.creation_origin, aid, run_id))
+    }
 }
 
 /// Versioned draft row persisted in `drafts` since SQLite Schema v4 (`M4-02`/`M4-06`).
@@ -1149,11 +1221,44 @@ impl WorkbenchDb {
     }
 
     /// Inserts or updates a thread's metadata row (does not overwrite `transcript_items`).
+    ///
+    /// Preserves existing `creation_origin` on conflict updates so follow-up refreshes never reset
+    /// provenance back to defaults (`Schema v19`).
     pub fn upsert_thread(
         &mut self,
         thread: &ThreadSummary,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        let has_lineage = thread
+            .parent_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || thread
+                .delegation_request_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let insert_origin = if has_lineage {
+            ThreadCreationOrigin::Delegated
+        } else {
+            ThreadCreationOrigin::Unknown
+        };
+        self.upsert_thread_with_meta(
+            thread,
+            &ThreadCreationMeta::from_origin(insert_origin),
+            now_ms,
+        )
+    }
+
+    /// Inserts or updates a thread's metadata row with explicit creation provenance on initial
+    /// insert (`Schema v19`). Existing rows keep their persisted `creation_origin`,
+    /// `automation_id`, and `automation_run_id` untouched on conflict.
+    pub fn upsert_thread_with_meta(
+        &mut self,
+        thread: &ThreadSummary,
+        creation_meta: &ThreadCreationMeta,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let (creation_origin, automation_id, automation_run_id) = creation_meta.normalized()?;
         let (status_kind, status_summary) = encode_thread_run_state(&thread.state);
         let pending_json = serde_json::to_string(&thread.pending_interactions)?;
         let pending_count = thread.pending_interactions.len() as i64;
@@ -1174,7 +1279,8 @@ impl WorkbenchDb {
                 elapsed_secs, context_used_tokens, context_window_tokens,
                 created_at_ms, updated_at_ms,
                 turn_changes_json, has_unread_changes,
-                parent_thread_id, delegation_request_id, permission_mode
+                parent_thread_id, delegation_request_id, permission_mode,
+                creation_origin, automation_id, automation_run_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -1182,7 +1288,8 @@ impl WorkbenchDb {
                 ?12, ?13, ?14,
                 ?15, ?16,
                 ?17, ?18,
-                ?19, ?20, ?21
+                ?19, ?20, ?21,
+                ?22, ?23, ?24
              )
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
@@ -1229,12 +1336,75 @@ impl WorkbenchDb {
                 thread.parent_thread_id,
                 thread.delegation_request_id,
                 thread.permission_mode,
+                creation_origin.as_str(),
+                automation_id,
+                automation_run_id,
             ],
         )?;
         Ok(())
     }
 
-    /// Creates a new thread belonging to `workspace_id` and persists it in SQLite.
+    /// Reads the persisted [`ThreadCreationOrigin`] for `thread_id` (`Schema v19`).
+    pub fn get_thread_creation_origin(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ThreadCreationOrigin>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT creation_origin FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref().map(ThreadCreationOrigin::from_code))
+    }
+
+    /// Reads `(creation_origin, automation_id, automation_run_id)` for `thread_id` (`Schema v19`).
+    pub fn get_thread_creation_meta(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ThreadCreationMeta>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT creation_origin, automation_id, automation_run_id
+                 FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| {
+                    let origin_raw: String = row.get(0)?;
+                    let automation_id: Option<String> = row.get(1)?;
+                    let automation_run_id: Option<String> = row.get(2)?;
+                    Ok(ThreadCreationMeta {
+                        creation_origin: ThreadCreationOrigin::from_code(&origin_raw),
+                        automation_id,
+                        automation_run_id,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Updates a thread's creation provenance metadata (primarily for explicit automation producers
+    /// and deterministic test setup, `Schema v19`).
+    pub fn set_thread_creation_meta(
+        &mut self,
+        thread_id: &str,
+        meta: &ThreadCreationMeta,
+    ) -> Result<bool, StoreError> {
+        let (origin, automation_id, automation_run_id) = meta.normalized()?;
+        let changed = self.conn.execute(
+            "UPDATE threads
+             SET creation_origin = ?1,
+                 automation_id = ?2,
+                 automation_run_id = ?3
+             WHERE id = ?4",
+            params![origin.as_str(), automation_id, automation_run_id, thread_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Creates a new thread belonging to `workspace_id` and persists it in SQLite as `user_local`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread(
         &mut self,
@@ -1246,6 +1416,33 @@ impl WorkbenchDb {
         native_session_id: Option<&str>,
         now_ms: i64,
     ) -> Result<ThreadSummary, StoreError> {
+        self.create_thread_with_meta(
+            workspace_id,
+            title,
+            harness,
+            model_id,
+            thinking_level,
+            native_session_id,
+            &ThreadCreationMeta::from_origin(ThreadCreationOrigin::UserLocal),
+            now_ms,
+        )
+    }
+
+    /// Creates a new thread belonging to `workspace_id` with explicit creation provenance metadata
+    /// (`Schema v19`, e.g. `user_local`, `scheduled_once`, `scheduled_repeat`, `automation`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_with_meta(
+        &mut self,
+        workspace_id: &str,
+        title: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        native_session_id: Option<&str>,
+        creation_meta: &ThreadCreationMeta,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        let _ = creation_meta.normalized()?;
         let trimmed_title = title.trim();
         let final_title = if trimmed_title.is_empty() {
             "新会话".to_string()
@@ -1291,7 +1488,7 @@ impl WorkbenchDb {
             delegation_phase: None,
             permission_mode: None,
         };
-        self.upsert_thread(&thread, now_ms)?;
+        self.upsert_thread_with_meta(&thread, creation_meta, now_ms)?;
         let _ = self.touch_project(workspace_id, now_ms);
         Ok(thread)
     }
@@ -1337,9 +1534,13 @@ impl WorkbenchDb {
                     t.delegation_request_id,
                     (SELECT dr.phase
                      FROM delegation_requests dr
-                     WHERE (t.delegation_request_id IS NOT NULL
-                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                        OR dr.child_thread_id = t.id
+                     WHERE dr.target_host_id IS NULL
+                       AND (
+                           (t.delegation_request_id IS NOT NULL
+                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+                            AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+                           OR dr.child_thread_id = t.id
+                       )
                      ORDER BY dr.updated_at_ms DESC
                      LIMIT 1),
                     t.permission_mode
@@ -1350,6 +1551,78 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Fetches lightweight metadata for peer authorization with strict fail-closed harness parsing:
+    /// returns `Ok(None)` when `threads.harness` is unknown instead of defaulting to `Codex` (`P1-03`).
+    pub fn get_thread_metadata_strict_harness(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        let maybe = self
+            .conn
+            .query_row(
+                "SELECT
+                    t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                    t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                    t.pending_interactions_json, t.elapsed_secs,
+                    t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                    (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                    t.has_unread_changes,
+                    t.parent_thread_id,
+                    t.delegation_request_id,
+                    (SELECT dr.phase
+                     FROM delegation_requests dr
+                     WHERE dr.target_host_id IS NULL
+                       AND (
+                           (t.delegation_request_id IS NOT NULL
+                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+                            AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+                           OR dr.child_thread_id = t.id
+                       )
+                     ORDER BY dr.updated_at_ms DESC
+                     LIMIT 1),
+                    t.permission_mode
+                 FROM threads t
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| parse_thread_summary_row_strict(row, now_ms),
+            )
+            .optional()?;
+        Ok(maybe.flatten())
+    }
+
+    /// Returns `true` when `thread_id` is marked as a delegated child (by `creation_origin`,
+    /// `delegation_request_id`, or a local-target `delegation_requests` row), used to detect
+    /// broken ancestor chains after parent deletion (`P2-01`).
+    pub fn is_thread_delegated_child(&self, thread_id: &str) -> Result<bool, StoreError> {
+        let row: Option<(String, Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT
+                    t.creation_origin,
+                    t.delegation_request_id,
+                    EXISTS(
+                        SELECT 1 FROM delegation_requests dr
+                        WHERE dr.target_host_id IS NULL
+                          AND dr.child_thread_id = t.id
+                    )
+                 FROM threads t
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((origin_raw, del_id, has_local_dr)) = row else {
+            return Ok(false);
+        };
+        let origin = ThreadCreationOrigin::from_code(&origin_raw);
+        let has_del_id = del_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        Ok(origin.is_delegated() || has_del_id || has_local_dr != 0)
     }
 
     /// Finds a local thread ID by its persisted `native_session_id`.
@@ -1548,7 +1821,7 @@ impl WorkbenchDb {
             (pid, Some(project))
         };
 
-        // 3. Insert thread row.
+        // 3. Insert thread row with explicit `imported` provenance (`Schema v19`).
         tx.execute(
             "INSERT INTO threads (
                 id, project_id, title, harness, native_session_id, native_session_file,
@@ -1557,7 +1830,8 @@ impl WorkbenchDb {
                 elapsed_secs, context_used_tokens, context_window_tokens,
                 created_at_ms, updated_at_ms,
                 turn_changes_json, has_unread_changes,
-                parent_thread_id, delegation_request_id, permission_mode
+                parent_thread_id, delegation_request_id, permission_mode,
+                creation_origin
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, 'idle', NULL,
@@ -1565,7 +1839,8 @@ impl WorkbenchDb {
                 NULL, NULL, NULL,
                 ?9, ?10,
                 '[]', 0,
-                NULL, NULL, NULL
+                NULL, NULL, NULL,
+                'imported'
              )",
             params![
                 thread_id,
@@ -2642,7 +2917,7 @@ impl WorkbenchDb {
                 parent_thread_id, delegation_request_id,
                 worktree_path, worktree_branch, worktree_base_ref,
                 forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode,
-                permission_mode
+                permission_mode, creation_origin
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, 'idle', NULL,
@@ -2654,7 +2929,7 @@ impl WorkbenchDb {
                 NULL, NULL,
                 ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17
+                ?17, 'user_fork'
              )",
             params![
                 new_id,
@@ -5849,6 +6124,41 @@ impl WorkbenchDb {
         images: &[ImageAttachment],
         now_ms: i64,
     ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        self.submit_prompt_with_creation_meta(
+            workspace_id,
+            thread_id,
+            raw_content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            None,
+            references,
+            annotations,
+            images,
+            now_ms,
+        )
+    }
+
+    /// Atomically submits a prompt with optional explicit [`ThreadCreationMeta`] recorded once on
+    /// newly created threads (`Schema v19`). Subsequent turns on an existing `thread_id` never
+    /// mutate `creation_origin`, `automation_id`, or `automation_run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_prompt_with_creation_meta(
+        &mut self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
+        creation_meta: Option<&ThreadCreationMeta>,
+        references: &[ThreadReference],
+        annotations: &[DraftAnnotation],
+        images: &[ImageAttachment],
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
         let content = raw_content.trim();
         if content.is_empty() && annotations.is_empty() && images.is_empty() {
             return Err(StoreError::InvalidInput("prompt must not be empty".into()));
@@ -5856,6 +6166,12 @@ impl WorkbenchDb {
         if !images.is_empty() {
             validate_image_attachments_batch(images, None).map_err(StoreError::InvalidInput)?;
         }
+
+        let resolved_creation_meta = match creation_meta {
+            Some(explicit) => explicit.normalized()?,
+            None => ThreadCreationMeta::inferred_from_submit_origin(origin).normalized()?,
+        };
+        let (creation_origin, automation_id, automation_run_id) = resolved_creation_meta;
 
         let created_new;
         let target_thread_id;
@@ -5887,6 +6203,11 @@ impl WorkbenchDb {
                 (p, r)
             }
             None => (None, None),
+        };
+        let effective_creation_origin = if parent_thread_id.is_some() || delegation_request_id.is_some() {
+            ThreadCreationOrigin::Delegated
+        } else {
+            creation_origin
         };
 
         let explicit_model = model_id
@@ -5944,14 +6265,16 @@ impl WorkbenchDb {
                     pending_interactions_json, pending_count,
                     elapsed_secs, context_used_tokens, context_window_tokens,
                     created_at_ms, updated_at_ms,
-                    parent_thread_id, delegation_request_id
+                    parent_thread_id, delegation_request_id,
+                    creation_origin, automation_id, automation_run_id
                  ) VALUES (
                     ?1, ?2, ?3, ?4, NULL,
                     ?5, ?6, 'running', ?7,
                     '[]', 0,
                     0, NULL, NULL,
                     ?8, ?8,
-                    ?9, ?10
+                    ?9, ?10,
+                    ?11, ?12, ?13
                  )",
                 params![
                     target_thread_id,
@@ -5964,6 +6287,9 @@ impl WorkbenchDb {
                     now_ms,
                     parent_thread_id,
                     delegation_request_id,
+                    effective_creation_origin.as_str(),
+                    automation_id,
+                    automation_run_id,
                 ],
             )?;
         } else {
@@ -6935,6 +7261,17 @@ fn decode_thread_run_state(kind: &str, summary: Option<String>) -> ThreadRunStat
         "completed" => ThreadRunState::Completed,
         _ => ThreadRunState::Idle,
     }
+}
+
+pub(super) fn parse_thread_summary_row_strict(
+    row: &rusqlite::Row<'_>,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ThreadSummary>> {
+    let harness_code: String = row.get(3)?;
+    if HarnessKind::from_code(&harness_code).is_none() {
+        return Ok(None);
+    }
+    parse_thread_summary_row(row, now_ms).map(Some)
 }
 
 pub(super) fn parse_thread_summary_row(

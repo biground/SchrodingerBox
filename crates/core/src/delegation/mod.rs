@@ -599,18 +599,28 @@ pub fn mark_dispatching(
         ],
     )?;
 
-    bind_local_child_lineage_in_tx(
-        &tx,
-        effective_child.as_deref(),
-        existing.parent_thread_id.as_deref(),
-        delegation_id,
-        now_ms,
-    )?;
+    // Outbound remote delegations (`target_host_id.is_some()`) reference a child thread on the
+    // remote host; NEVER mutate any local `threads` row or attach local journal rows by remote ID (`P1-02`).
+    let local_child_tid = existing
+        .target_host_id
+        .is_none()
+        .then_some(effective_child.as_deref())
+        .flatten();
+    if existing.target_host_id.is_none() {
+        bind_local_child_lineage_in_tx(
+            &tx,
+            local_child_tid,
+            existing.parent_thread_id.as_deref(),
+            delegation_id,
+            now_ms,
+        )?;
+    }
 
     append_delegation_journal_in_tx(
         &tx,
+        existing.target_host_id.as_deref(),
         existing.parent_thread_id.as_deref(),
-        effective_child.as_deref(),
+        local_child_tid,
         "delegation.dispatching",
         serde_json::json!({
             "delegation_id": delegation_id,
@@ -661,18 +671,28 @@ pub fn mark_accepted(
         ],
     )?;
 
-    bind_local_child_lineage_in_tx(
-        &tx,
-        effective_child.as_deref(),
-        existing.parent_thread_id.as_deref(),
-        delegation_id,
-        now_ms,
-    )?;
+    // Outbound remote delegations (`target_host_id.is_some()`) reference a remote child thread ID
+    // and MUST NEVER overwrite a colliding local thread's `parent_thread_id` / `delegation_request_id` (`P1-02`).
+    let local_child_tid = existing
+        .target_host_id
+        .is_none()
+        .then_some(effective_child.as_deref())
+        .flatten();
+    if existing.target_host_id.is_none() {
+        bind_local_child_lineage_in_tx(
+            &tx,
+            local_child_tid,
+            existing.parent_thread_id.as_deref(),
+            delegation_id,
+            now_ms,
+        )?;
+    }
 
     append_delegation_journal_in_tx(
         &tx,
+        existing.target_host_id.as_deref(),
         existing.parent_thread_id.as_deref(),
-        effective_child.as_deref(),
+        local_child_tid,
         "delegation.accepted",
         serde_json::json!({
             "delegation_id": delegation_id,
@@ -732,8 +752,9 @@ pub fn mark_terminal(
 
     append_delegation_journal_in_tx(
         &tx,
+        existing.target_host_id.as_deref(),
         existing.parent_thread_id.as_deref(),
-        existing.child_thread_id.as_deref(),
+        local_child_thread_id(&existing),
         "delegation.terminal",
         serde_json::json!({
             "delegation_id": delegation_id,
@@ -796,8 +817,9 @@ pub fn mark_unknown_dispatch(
 
     append_delegation_journal_in_tx(
         &tx,
+        existing.target_host_id.as_deref(),
         existing.parent_thread_id.as_deref(),
-        existing.child_thread_id.as_deref(),
+        local_child_thread_id(&existing),
         "delegation.unknown_dispatch",
         serde_json::json!({
             "delegation_id": delegation_id,
@@ -860,8 +882,9 @@ pub fn reconcile_in_flight_delegations(
         if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
             append_delegation_journal_in_tx(
                 &tx,
+                rec.target_host_id.as_deref(),
                 rec.parent_thread_id.as_deref(),
-                rec.child_thread_id.as_deref(),
+                local_child_thread_id(&rec),
                 "delegation.reconciled_unknown_dispatch",
                 serde_json::json!({
                     "delegation_id": rec.id,
@@ -1035,15 +1058,24 @@ fn journal_thread_id_if_exists(
     Ok(exists.then(|| tid.to_string()))
 }
 
+fn local_child_thread_id(rec: &DelegationRecord) -> Option<&str> {
+    rec.target_host_id
+        .is_none()
+        .then_some(rec.child_thread_id.as_deref())
+        .flatten()
+}
+
 fn append_delegation_journal_in_tx(
     tx: &rusqlite::Transaction<'_>,
+    target_host_id: Option<&str>,
     parent_thread_id: Option<&str>,
     child_thread_id: Option<&str>,
     event_type: &str,
     payload: serde_json::Value,
     now_ms: i64,
 ) -> Result<(), DelegationError> {
-    let linked_tid = match journal_thread_id_if_exists(tx, child_thread_id)? {
+    let effective_local_child = target_host_id.is_none().then_some(child_thread_id).flatten();
+    let linked_tid = match journal_thread_id_if_exists(tx, effective_local_child)? {
         Some(tid) => Some(tid),
         None => journal_thread_id_if_exists(tx, parent_thread_id)?,
     };

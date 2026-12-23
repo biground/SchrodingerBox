@@ -45,8 +45,11 @@ pub use identity::{
     PEER_META_FILE_NAME, normalize_sha256_hex, peer_dns_name, sha256_hex,
 };
 pub use scoped_fs::{
-    ScopedDirEntry, ScopedDirListing, ScopedFileRead, ScopedFsError, ScopedPath,
-    list_scoped_dir_entries, read_scoped_file_bounded, resolve_scoped_workspace_path,
+    DEFAULT_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
+    ScopedDirEntry, ScopedDirListing, ScopedFileChunkRead, ScopedFileChunkRequest, ScopedFileRead,
+    ScopedFsError, ScopedPath, compute_workspace_root_identity, decode_standard_base64_strict,
+    list_scoped_dir_entries, normalize_scoped_relative_path, read_scoped_file_bounded,
+    read_scoped_file_chunk, resolve_scoped_workspace_path, sniff_mime_hint,
 };
 pub use mtls::{
     AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, LivePeerTrustStore,
@@ -76,12 +79,17 @@ pub use remote_view::{
     merge_transcript_items_by_seq,
 };
 pub use rpc::{
-    ListRemoteThreadsParams, ListRemoteThreadsResponse, ListSharedWorkspacesResponse,
-    MAX_PEER_RPC_FRAME_BYTES, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
-    METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_GET_CAPABILITIES, METHOD_LIST_CHANGES,
-    METHOD_LIST_DIR, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS, METHOD_READ_FILE,
-    METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION, METHOD_SUBSCRIBE_THREAD_VIEW,
-    METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
+    FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+    FEATURE_THREAD_INDEX_V1, GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
+    ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
+    ListThreadIndexResponse, MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
+    METHOD_CREATE_THREAD,
+    METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
+    METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
+    METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,
+    METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
+    METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
+    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_INDEX,
     METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
     METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
     ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteChangeSummary,
@@ -89,13 +97,16 @@ pub use rpc::{
     RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
     RemoteDelegateStatusParams, RemoteDirEntry, RemoteGetCapabilitiesParams,
     RemoteInteractionAction, RemoteListChangesParams, RemoteListChangesResponse,
-    RemoteListDirParams, RemoteListDirResponse, RemotePendingInteraction, RemoteReadFileParams,
+    RemoteListDirParams, RemoteListDirResponse, RemotePendingInteraction,
+    RemoteReadFileBytesParams, RemoteReadFileBytesResponse, RemoteReadFileParams,
     RemoteReadFileResponse, RemoteResolveInteractionParams, RemoteResolveInteractionResponse,
-    RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadSendParams,
-    RemoteThreadSummary, RemoteThreadViewUpdate, RemoteUpdateThreadConfigParams,
-    RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
-    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams,
-    UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
+    RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadIndexRow,
+    RemoteThreadPathNode, RemoteThreadRollup, RemoteThreadSendParams, RemoteThreadSummary,
+    RemoteThreadViewUpdate, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteWatchRegisterParams, RemoteWatchRegisterResponse, SubscribeThreadIndexParams,
+    SubscribeThreadIndexResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter, ThreadTranscriptSnapshotParams,
+    UnsubscribeThreadIndexParams, UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
     canonical_remote_delegate_payload_hash, read_rpc_frame, write_rpc_frame,
 };
 pub use runtime::{
@@ -116,7 +127,8 @@ pub use tailnet::{
 };
 pub use view_stream::{
     REMOTE_DELTA_COALESCE_MAX_BYTES, REMOTE_DELTA_COALESCE_WINDOW, RemoteDeltaChannel,
-    RemoteDeltaCoalescer, matches_remote_thread_view_filter,
+    RemoteDeltaCoalescer, ThreadIndexEventImpact, classify_thread_index_event,
+    matches_remote_thread_index_filter, matches_remote_thread_view_filter,
 };
 
 /// Persisted paired remote host record stored in SQLite `paired_peers` (`Schema v7`, `M6-01`).

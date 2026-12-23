@@ -1441,6 +1441,7 @@ fn replay_attacks_on_register_proof_and_inner_mtls_traffic_and_resumption_are_bl
                 search: None,
                 cursor: None,
                 limit: Some(10),
+                top_level_only: None,
             })
             .await;
 
@@ -1460,6 +1461,7 @@ fn replay_attacks_on_register_proof_and_inner_mtls_traffic_and_resumption_are_bl
                 search: None,
                 cursor: None,
                 limit: Some(10),
+                top_level_only: None,
             })
             .await;
         assert!(

@@ -98,39 +98,49 @@ use crate::model::{
     LongSessionPolicyConfig, MAX_INITIAL_USER_BACKFILL_ITEMS, MAX_MANUAL_EXCERPT_BYTES,
     MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
     REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel,
-    ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSummary,
-    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics, UnifiedDiffFile,
-    build_fork_excerpt_context_prefix, merge_confirmed_diff_files,
+    ThreadCreationOrigin, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
+    ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics,
+    UnifiedDiffFile, build_fork_excerpt_context_prefix, merge_confirmed_diff_files,
     validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
-    ActiveRemoteStreamHandle, HostIdentity, HostIdentitySummary, ListRemoteThreadsParams,
-    ListRemoteThreadsResponse, ListSharedWorkspacesResponse, LivePeerTrustStore,
-    METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START,
-    METHOD_DELEGATE_STATUS, METHOD_GET_CAPABILITIES, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
-    METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_THREAD,
-    METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
-    METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK,
-    PairingNonceRegistry, PeerDialTarget, PeerError, PeerMtlsAcceptor, PeerMtlsConnector,
-    PeerNetworkRuntime, PeerRpcBackend, PeerRpcClient, PeerRpcError, PeerRpcServerMetrics,
-    PeerRuntimeShared, ReadRemoteThreadParams, RelayRegistrationState, RelayTlsConfig,
-    RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteCreateThreadParams,
-    RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
-    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
-    RemoteDirEntry, RemoteGetCapabilitiesParams, RemoteHostThreadsPage, RemoteHostViewManager,
-    RemoteListChangesParams, RemoteListChangesResponse, RemoteListDirParams, RemoteListDirResponse,
+    ActiveRemoteStreamHandle, DEFAULT_REMOTE_FILE_CHUNK_BYTES, FEATURE_CREATION_INTENT_V1,
+    FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1,
+    GetThreadPathParams, GetThreadPathResponse, HostIdentity, HostIdentitySummary,
+    ListRemoteThreadsParams, ListRemoteThreadsResponse, ListSharedWorkspacesResponse,
+    ListThreadIndexParams, LivePeerTrustStore, MAX_REMOTE_FILE_BYTES_TOTAL,
+    MAX_REMOTE_FILE_CHUNK_BYTES, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
+    METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_GET_CAPABILITIES,
+    METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SHARED_WORKSPACES,
+    METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES,
+    METHOD_READ_THREAD, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
+    METHOD_WATCH_TERMINAL_CALLBACK, PairingNonceRegistry, PeerDialTarget, PeerError,
+    PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime, PeerRpcBackend, PeerRpcClient,
+    PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams,
+    RelayRegistrationState, RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary,
+    RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteDelegateReconcileParams,
+    RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
+    RemoteDelegateStatusParams, RemoteDirEntry, RemoteGetCapabilitiesParams, RemoteHostThreadsPage,
+    RemoteHostViewManager, RemoteListChangesParams, RemoteListChangesResponse, RemoteListDirParams,
+    RemoteListDirResponse, RemoteReadFileBytesParams, RemoteReadFileBytesResponse,
     RemoteReadFileParams, RemoteReadFileResponse, RemoteResyncReason, RemoteSharedWorkspaceInfo,
-    RemoteThreadCancelParams, RemoteThreadSendParams, RemoteThreadSummary,
+    RemoteThreadCancelParams, RemoteThreadPathNode, RemoteThreadSendParams,
     RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, RemoteViewPushOutcome, RemoteViewStreamSignal,
-    SubscribeThreadViewParams, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
-    audit_remote_json_value, connect_peer_with_fallback, consume_peer_pairing_code_into_db,
-    discover_local_interface_tailnet_ips, normalize_sha256_hex, send_watch_terminal_callback,
-    spawn_remote_thread_stream_task, validate_opaque_remote_id,
+    ScopedFileChunkRequest, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
+    WatchTerminalCallbackParams, audit_remote_json_value, connect_peer_with_fallback,
+    consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
+    read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_stream_task,
+    validate_opaque_remote_id,
 };
 use crate::peer::rpc::{
-    AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW,
+    AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
+    METHOD_AUTHORIZE_FILE_BYTES, METHOD_AUTHORIZE_THREAD_INDEX, METHOD_AUTHORIZE_THREAD_VIEW,
+    METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_VERIFY_FILE_BYTES_GRANT,
+    ThreadIndexVisibilityCheckParams, ThreadIndexVisibilityCheckResponse,
+    VerifyFileBytesGrantParams, VerifyFileBytesGrantResponse,
     canonical_remote_delegate_payload_hash_with_worktree,
 };
 use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
@@ -607,11 +617,14 @@ impl CoreHandle {
     /// `EventSubscriptionRegistry` (for serving Peer RPC over any generic M7 Relay stream).
     pub fn peer_rpc_backend(&self) -> Option<PeerRpcBackend> {
         let id = self.peer_shared.host_identity_summary()?;
-        Some(PeerRpcBackend::new(
-            id.host_id,
-            self.control.clone(),
-            self.subscriptions.clone(),
-        ))
+        Some(
+            PeerRpcBackend::new(
+                id.host_id,
+                self.control.clone(),
+                self.subscriptions.clone(),
+            )
+            .with_file_bytes_semaphore(self.peer_shared.file_bytes_semaphore()),
+        )
     }
 
     /// Returns the number of cached transcript items currently resident in the active remote

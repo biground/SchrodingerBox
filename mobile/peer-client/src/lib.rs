@@ -14,7 +14,9 @@ use std::sync::OnceLock;
 
 pub use client::{
     BridgeCommand, BridgeError, BridgeResponse, HostConnectionStatus, InvitePreview,
-    MobileIdentityInfo, MobilePeerBridge, PairedHostRecord, ResolutionPayloadInput,
+    MobileIdentityInfo, MobilePeerBridge, MobileSubscribeThreadIndexResponse,
+    MobileSubscribeThreadViewResponse, PairedHostRecord, ResolutionPayloadInput,
+    validate_read_file_bytes_response,
 };
 pub use events::{
     DEFAULT_EVENT_QUEUE_CAPACITY, EventQueue, MobileBridgeEvent, MobileNotificationEvent,

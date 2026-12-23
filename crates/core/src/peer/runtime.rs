@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use super::identity::{HostIdentity, HostIdentitySummary};
 use super::mtls::{LivePeerTrustStore, PeerMtlsAcceptor, PeerMtlsConnector};
@@ -24,7 +24,10 @@ use super::rpc::{
     RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewParams,
     SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
 };
-use super::service::{PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics};
+use super::service::{
+    MAX_GLOBAL_FILE_BYTES_CONCURRENCY, PeerRpcBackend, PeerRpcClient, PeerRpcServer,
+    PeerRpcServerMetrics,
+};
 use super::tailnet::is_tailnet_ip;
 use super::PeerError;
 use crate::model::{
@@ -158,6 +161,7 @@ pub struct PeerRuntimeShared {
     remote_view_cached_items: AtomicUsize,
     relay_state: RwLock<RelayRegistrationState>,
     peer_active_transports: RwLock<HashMap<String, PeerTransportKind>>,
+    file_bytes_semaphore: Arc<Semaphore>,
 }
 
 impl Default for PeerRuntimeShared {
@@ -176,7 +180,14 @@ impl PeerRuntimeShared {
             remote_view_cached_items: AtomicUsize::new(0),
             relay_state: RwLock::new(RelayRegistrationState::Disabled),
             peer_active_transports: RwLock::new(HashMap::new()),
+            file_bytes_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_FILE_BYTES_CONCURRENCY)),
         }
+    }
+
+    /// Host-wide shared concurrency semaphore for `read_file_bytes` shared across both direct TCP
+    /// and Relay WSS inbound listeners (`P2-06`).
+    pub fn file_bytes_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.file_bytes_semaphore)
     }
 
     pub fn set_host_identity(&self, identity: HostIdentity) {
@@ -815,7 +826,9 @@ where
                                 }
                             }
                         }
-                        Some(PeerPushEvent::WatchTerminal { .. }) => {}
+                        Some(PeerPushEvent::WatchTerminal { .. })
+                        | Some(PeerPushEvent::ThreadIndexInvalidated { .. })
+                        | Some(PeerPushEvent::ThreadIndexClosed { .. }) => {}
                         None => {
                             // Transport disconnected unexpectedly: reconnect & resync by `after_seq`.
                             let mut delay = REMOTE_STREAM_RECONNECT_INITIAL_DELAY;

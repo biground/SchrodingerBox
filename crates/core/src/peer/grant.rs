@@ -50,6 +50,9 @@ pub enum PeerCapabilityKind {
     ResolveApproval,
     AnswerQuestion,
     ReadFiles,
+    /// Independent opt-in permission for full binary file reads (`read_file_bytes`, `P0-02`).
+    /// Never enabled by `PeerCapabilities::read_only()` and defaults to `false` on legacy grants.
+    ReadFileBytes,
     ReadDiff,
     Upload,
     ReadAttachment,
@@ -72,6 +75,7 @@ impl PeerCapabilityKind {
             Self::ResolveApproval => "allow_resolve_approval",
             Self::AnswerQuestion => "allow_answer_question",
             Self::ReadFiles => "allow_read_files",
+            Self::ReadFileBytes => "allow_read_file_bytes",
             Self::ReadDiff => "allow_read_diff",
             Self::Upload => "allow_upload",
             Self::ReadAttachment => "allow_read_attachment",
@@ -81,6 +85,10 @@ impl PeerCapabilityKind {
             Self::Watch => "allow_watch",
         }
     }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Fine-grained boolean capability set granted to an inbound remote peer.
@@ -97,6 +105,11 @@ pub struct PeerCapabilities {
     pub allow_resolve_approval: bool,
     pub allow_answer_question: bool,
     pub allow_read_files: bool,
+    /// Independent, default-off permission for chunked binary original file reads (`read_file_bytes`).
+    /// Must be combined with `allow_read_files`; omitted when `false` so canonical JSON and
+    /// pre-upgrade `grant_digest` remain 100% byte-identical to legacy 17-field schemas (`P1-A`/`P1-B`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_read_file_bytes: bool,
     pub allow_read_diff: bool,
     pub allow_upload: bool,
     pub allow_read_attachment: bool,
@@ -120,6 +133,7 @@ impl PeerCapabilities {
             allow_resolve_approval: false,
             allow_answer_question: false,
             allow_read_files: false,
+            allow_read_file_bytes: false,
             allow_read_diff: false,
             allow_upload: false,
             allow_read_attachment: false,
@@ -144,6 +158,7 @@ impl PeerCapabilities {
             allow_resolve_approval: false,
             allow_answer_question: false,
             allow_read_files: true,
+            allow_read_file_bytes: false,
             allow_read_diff: true,
             allow_upload: false,
             allow_read_attachment: true,
@@ -154,7 +169,8 @@ impl PeerCapabilities {
         }
     }
 
-    /// Full capability preset enabling all 17 fine-grained peer capability bits.
+    /// Full baseline capability preset enabling all 17 original fine-grained peer capability bits
+    /// while keeping `allow_read_file_bytes` strictly opt-in (`false`, `P0-02`).
     pub const fn all() -> Self {
         Self {
             allow_list_threads: true,
@@ -167,6 +183,7 @@ impl PeerCapabilities {
             allow_resolve_approval: true,
             allow_answer_question: true,
             allow_read_files: true,
+            allow_read_file_bytes: false,
             allow_read_diff: true,
             allow_upload: true,
             allow_read_attachment: true,
@@ -175,6 +192,24 @@ impl PeerCapabilities {
             allow_delegate: true,
             allow_watch: true,
         }
+    }
+
+    /// Explicitly sets the opt-in `allow_read_file_bytes` permission (`P0-02`).
+    pub const fn with_read_file_bytes(mut self, enabled: bool) -> Self {
+        self.allow_read_file_bytes = enabled;
+        self
+    }
+
+    /// Returns a wire-safe projection compatible with legacy clients whose `PeerCapabilities`
+    /// uses `#[serde(deny_unknown_fields)]` over the original 17 fields (`P1-A`).
+    ///
+    /// Because `allow_read_file_bytes` uses `skip_serializing_if = "is_false"`, clearing it here
+    /// guarantees the serialized wire JSON omits `allow_read_file_bytes`, while v2 clients discover
+    /// binary file read availability from `RemoteCapabilitiesResponse.features` (`file_bytes_v1`).
+    pub fn wire_compat_projection(&self) -> Self {
+        let mut projected = self.clone();
+        projected.allow_read_file_bytes = false;
+        projected
     }
 
     /// Full capability preset strictly intended for test fixtures.
@@ -195,6 +230,7 @@ impl PeerCapabilities {
             PeerCapabilityKind::ResolveApproval => self.allow_resolve_approval,
             PeerCapabilityKind::AnswerQuestion => self.allow_answer_question,
             PeerCapabilityKind::ReadFiles => self.allow_read_files,
+            PeerCapabilityKind::ReadFileBytes => self.allow_read_file_bytes,
             PeerCapabilityKind::ReadDiff => self.allow_read_diff,
             PeerCapabilityKind::Upload => self.allow_upload,
             PeerCapabilityKind::ReadAttachment => self.allow_read_attachment,
@@ -211,6 +247,7 @@ impl PeerCapabilities {
         if self.allow_list_threads
             || self.allow_read_thread
             || self.allow_read_files
+            || self.allow_read_file_bytes
             || self.allow_read_diff
             || self.allow_read_attachment
             || self.allow_read_tool_output
@@ -910,5 +947,110 @@ mod tests {
         let raw_json = String::from_utf8(URL_SAFE_NO_PAD.decode(b64).unwrap()).unwrap();
         assert!(!raw_json.contains("sws-alpha"));
         assert!(!raw_json.contains("gpt-5.4"));
+    }
+
+    #[test]
+    fn wo_142a_p0_02_legacy_grant_capabilities_default_read_file_bytes_off() {
+        // Legacy 17-bit JSON without `allow_read_file_bytes` MUST deserialize cleanly with
+        // `allow_read_file_bytes == false` so old read-only grants are never silently escalated.
+        let legacy_json = r#"{
+            "allow_list_threads": true,
+            "allow_read_thread": true,
+            "allow_create_thread": false,
+            "allow_send": false,
+            "allow_steer": false,
+            "allow_stop": false,
+            "allow_change_config": false,
+            "allow_resolve_approval": false,
+            "allow_answer_question": false,
+            "allow_read_files": true,
+            "allow_read_diff": true,
+            "allow_upload": false,
+            "allow_read_attachment": true,
+            "allow_read_tool_output": true,
+            "allow_view_usage": true,
+            "allow_delegate": false,
+            "allow_watch": false
+        }"#;
+        let decoded: PeerCapabilities =
+            serde_json::from_str(legacy_json).expect("legacy 17-bit grant JSON must deserialize");
+        assert!(decoded.allow_read_files);
+        assert!(!decoded.allow_read_file_bytes);
+        assert!(!decoded.has(PeerCapabilityKind::ReadFileBytes));
+        assert_eq!(decoded, PeerCapabilities::read_only());
+        assert!(!PeerCapabilities::read_only().allow_read_file_bytes);
+        assert!(
+            !PeerCapabilities::all().allow_read_file_bytes,
+            "PeerCapabilities::all() must keep allow_read_file_bytes opt-in (false)"
+        );
+        assert!(
+            PeerCapabilities::all()
+                .with_read_file_bytes(true)
+                .allow_read_file_bytes
+        );
+
+        // P1-A: wire_compat_projection MUST omit `allow_read_file_bytes` so legacy clients with
+        // strict 17-field `#[serde(deny_unknown_fields)]` deserialize cleanly without error.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Legacy17PeerCapabilities {
+            allow_list_threads: bool,
+            allow_read_thread: bool,
+            allow_create_thread: bool,
+            allow_send: bool,
+            allow_steer: bool,
+            allow_stop: bool,
+            allow_change_config: bool,
+            allow_resolve_approval: bool,
+            allow_answer_question: bool,
+            allow_read_files: bool,
+            allow_read_diff: bool,
+            allow_upload: bool,
+            allow_read_attachment: bool,
+            allow_read_tool_output: bool,
+            allow_view_usage: bool,
+            allow_delegate: bool,
+            allow_watch: bool,
+        }
+        let opted_in = PeerCapabilities::all().with_read_file_bytes(true);
+        let wire_json =
+            serde_json::to_string(&opted_in.wire_compat_projection()).expect("serialize wire proj");
+        assert!(
+            !wire_json.contains("allow_read_file_bytes"),
+            "wire projection must omit allow_read_file_bytes: {wire_json}"
+        );
+        let _: Legacy17PeerCapabilities = serde_json::from_str(&wire_json)
+            .expect("legacy strict 17-field client must deserialize wire projection");
+
+        // P1-B: Pre-upgrade 17-field invite snapshot deserialized after upgrade MUST produce the
+        // exact same canonical `grant_digest` as pre-upgrade da1265a (no `grant_digest_mismatch`).
+        let legacy_caps_val: serde_json::Value =
+            serde_json::from_str(legacy_json).expect("legacy caps json");
+        let legacy_canonical = json!({
+            "version": 1,
+            "allowed_workspace_ids": ["sws-alpha"],
+            "allowed_harnesses": ["codex"],
+            "allowed_models": { "codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps_val,
+            "expires_at_ms": serde_json::Value::Null,
+        })
+        .to_string();
+        let pre_upgrade_digest = sha256_hex(legacy_canonical.as_bytes());
+
+        let legacy_draft_json = json!({
+            "allowed_workspace_ids": ["sws-alpha"],
+            "allowed_harnesses": ["Codex"],
+            "allowed_models": { "Codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps_val,
+        })
+        .to_string();
+        let upgraded_draft: PeerGrantDraft =
+            serde_json::from_str(&legacy_draft_json).expect("decode legacy draft snapshot");
+        assert_eq!(
+            upgraded_draft.digest_hex(),
+            pre_upgrade_digest,
+            "upgraded digest must remain 100% byte-identical to pre-upgrade 17-field invite digest"
+        );
     }
 }

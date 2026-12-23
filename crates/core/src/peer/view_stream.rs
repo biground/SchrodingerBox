@@ -112,6 +112,109 @@ pub fn matches_remote_thread_view_filter(
     }
 }
 
+/// Pre-enqueue predicate for a connection-scoped remote thread index subscription (`WO-142A`).
+///
+/// Accepts ONLY thread-lifecycle, metadata, pending-interaction, archive, fork, import, and
+/// authorization events. Strictly excludes high-frequency streaming deltas and transcript item
+/// appends so active sessions never flood the index invalidation queue.
+pub fn matches_remote_thread_index_filter(
+    caller_host_id: &str,
+    seq_ev: &SequencedEvent,
+) -> bool {
+    match &seq_ev.event {
+        CoreEvent::ThreadCreated { .. }
+        | CoreEvent::PromptSubmitted { .. }
+        | CoreEvent::TurnStopped { .. }
+        | CoreEvent::ThreadStateUpdated { .. }
+        | CoreEvent::ThreadTitleUpdated { .. }
+        | CoreEvent::ThreadConfigUpdated { .. }
+        | CoreEvent::InteractionRequested { .. }
+        | CoreEvent::InteractionResolved { .. }
+        | CoreEvent::ThreadForked { .. }
+        | CoreEvent::ThreadArchived { .. }
+        | CoreEvent::ThreadUnarchived { .. }
+        | CoreEvent::ArchivedThreadsPurged { .. }
+        | CoreEvent::LocalSessionsImported(_) => true,
+        CoreEvent::PeerGrantRevoked { peer_id } => peer_id == caller_host_id,
+        CoreEvent::PeerGrantUpdated { grant } => grant.peer_id == caller_host_id,
+        CoreEvent::PairedPeerRevocationUpdated {
+            host_id,
+            revoked: true,
+            ..
+        }
+        | CoreEvent::PairedPeerRemoved { host_id, .. } => host_id == caller_host_id,
+        CoreEvent::SharedWorkspaceUpdated { .. } | CoreEvent::WorkspaceRemoved { .. } => true,
+        _ => false,
+    }
+}
+
+/// Impact classification for a filtered `CoreEvent` in the thread index invalidation forwarder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadIndexEventImpact {
+    /// Specific thread IDs whose visibility/metadata changed (re-verified before emitting).
+    Threads(Vec<String>),
+    /// Bulk/workspace change requiring a visible-set diff before deciding whether to notify.
+    FullRefresh,
+    /// Caller's grant or trust was updated/revoked: notify client once and terminate subscription.
+    GrantChanged,
+    /// Unrelated event.
+    Ignore,
+}
+
+/// Classifies a `CoreEvent` into its authorization-check action for `subscribe_thread_index`.
+pub fn classify_thread_index_event(
+    caller_host_id: &str,
+    event: &CoreEvent,
+) -> ThreadIndexEventImpact {
+    match event {
+        CoreEvent::PeerGrantRevoked { peer_id } if peer_id == caller_host_id => {
+            ThreadIndexEventImpact::GrantChanged
+        }
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == caller_host_id => {
+            ThreadIndexEventImpact::GrantChanged
+        }
+        CoreEvent::PairedPeerRevocationUpdated {
+            host_id,
+            revoked: true,
+            ..
+        }
+        | CoreEvent::PairedPeerRemoved { host_id, .. }
+            if host_id == caller_host_id =>
+        {
+            ThreadIndexEventImpact::GrantChanged
+        }
+        CoreEvent::SharedWorkspaceUpdated { .. }
+        | CoreEvent::WorkspaceRemoved { .. }
+        | CoreEvent::LocalSessionsImported(_)
+        | CoreEvent::ArchivedThreadsPurged { .. } => ThreadIndexEventImpact::FullRefresh,
+        CoreEvent::ThreadCreated { thread, .. }
+        | CoreEvent::PromptSubmitted { thread, .. }
+        | CoreEvent::ThreadForked { thread, .. } => {
+            ThreadIndexEventImpact::Threads(vec![thread.id.clone()])
+        }
+        CoreEvent::TurnStopped { updated_thread, .. }
+        | CoreEvent::InteractionRequested { updated_thread, .. }
+        | CoreEvent::InteractionResolved { updated_thread, .. } => {
+            ThreadIndexEventImpact::Threads(vec![updated_thread.id.clone()])
+        }
+        CoreEvent::ThreadStateUpdated { thread_id, .. }
+        | CoreEvent::ThreadTitleUpdated { thread_id, .. }
+        | CoreEvent::ThreadConfigUpdated { thread_id, .. } => {
+            ThreadIndexEventImpact::Threads(vec![thread_id.clone()])
+        }
+        CoreEvent::ThreadArchived {
+            archived_thread_ids,
+            ..
+        } => ThreadIndexEventImpact::Threads(archived_thread_ids.clone()),
+        CoreEvent::ThreadUnarchived {
+            restored_threads, ..
+        } => ThreadIndexEventImpact::Threads(
+            restored_threads.iter().map(|t| t.id.clone()).collect(),
+        ),
+        _ => ThreadIndexEventImpact::Ignore,
+    }
+}
+
 /// Fixed-window outbound streaming delta coalescer with immediate control/commit barriers
 /// (`WO-119B`).
 ///

@@ -1522,6 +1522,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 first_prompt: "should be denied".into(),
                 client_op_id: Some("op-denied-1".into()),
                 annotations: Vec::new(),
+                creation_intent: None,
             })
             .await
             .expect_err("create_thread without allow_create_thread must fail");
@@ -1549,6 +1550,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 first_prompt: "try unauthorized model".into(),
                 client_op_id: Some("op-unauth-model".into()),
                 annotations: Vec::new(),
+                creation_intent: None,
             })
             .await
             .expect_err("unauthorized model in create_thread must return 403");
@@ -1565,6 +1567,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 first_prompt: "远端新建普通会话首条消息".into(),
                 client_op_id: Some("op-create-ok".into()),
                 annotations: Vec::new(),
+                creation_intent: None,
             })
             .await
             .expect("authorized create_thread succeeds");

@@ -77,18 +77,23 @@ void sb_mobile_free_string(char *ptr);
 | `disconnect_host` | `{ "cmd": "disconnect_host", "host_id": "wb-..." }` | `HostConnectionStatus` |
 | `host_connection_status` | `{ "cmd": "host_connection_status", "host_id": "wb-..." }` | `HostConnectionStatus` |
 | `list_shared_workspaces` | `{ "cmd": "list_shared_workspaces", "host_id": "wb-..." }` | `ListSharedWorkspacesResponse` |
-| `get_capabilities` | `{ "cmd": "get_capabilities", "host_id": "wb-...", "shared_workspace_id"?: "..." }` | `RemoteCapabilitiesResponse` |
-| `list_threads` | `{ "cmd": "list_threads", "host_id": "wb-...", "shared_workspace_id"?, "search"?, "cursor"?, "limit"? }` | `ListRemoteThreadsResponse` |
-| `subscribe_thread` | `{ "cmd": "subscribe_thread", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "after_seq"?, "tail_limit"? }` | `SubscribeThreadViewResponse` |
-| `unsubscribe_thread` | `{ "cmd": "unsubscribe_thread", "host_id": "wb-...", "subscription_id": 1 }` | `{ "unsubscribed": true\|false, "subscription_id": 1 }` |
-| `load_transcript_snapshot` | `{ "cmd": "load_transcript_snapshot", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "before_seq"?, "after_seq"?, "limit"? }` | `TranscriptPage` |
+| `get_capabilities` | `{ "cmd": "get_capabilities", "host_id": "wb-...", "shared_workspace_id"?: "..." }` | `RemoteCapabilitiesResponse`（含顶层 `features: string[]`：`thread_index_v1` / `creation_intent_v1` / `thread_index_events_v1` / `file_bytes_v1`；其中 `file_bytes_v1` 要求同时具备 `allow_read_files` 与独立的默认关闭权限 `allow_read_file_bytes`） |
+| `list_threads` | `{ "cmd": "list_threads", "host_id": "wb-...", "shared_workspace_id"?, "search"?, "cursor"?, "limit"?, "top_level_only"?: bool }` | `ListRemoteThreadsResponse`（当 `top_level_only=true` 时分页前过滤顶层用户主会话，并附带 `thread_rollups[thread_id]` 后代聚合摘要） |
+| `list_thread_index` | `{ "cmd": "list_thread_index", "host_id": "wb-...", "view": "main"\|"children"\|"attention"\|"all", "shared_workspace_id"?, "parent_thread_id"?, "search"?, "origin_group"?: "unclassified"\|"automation"\|"delegated", "status"?: "running"\|"attention", "harness"?, "cursor"?, "limit"?, "pending_cursor"? }` | `ListThreadIndexResponse`（`rows: RemoteThreadIndexRow[]`、`next_cursor`、`has_more`、`attention_thread_count`、`unclassified_count`、`automation_count`） |
+| `get_thread_path` | `{ "cmd": "get_thread_path", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"? }` | `GetThreadPathResponse`（`{ host_id, nodes: [{ thread_id, shared_workspace_id, title }], complete }`） |
+| `subscribe_thread_index` | `{ "cmd": "subscribe_thread_index", "host_id": "wb-..." }` | `MobileSubscribeThreadIndexResponse`（`{ host_id, subscription_id, connection_epoch }`） |
+| `unsubscribe_thread_index` | `{ "cmd": "unsubscribe_thread_index", "host_id": "wb-...", "subscription_id": 1, "connection_epoch"?: 1 }` | `{ "unsubscribed": true\|false, "subscription_id": 1, "stale_connection_epoch"?: true, "connection_epoch"?: 2 }` |
+| `subscribe_thread` | `{ "cmd": "subscribe_thread", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "after_seq"?, "tail_limit"? }` | `MobileSubscribeThreadViewResponse`（含 `connection_epoch`） |
+| `unsubscribe_thread` | `{ "cmd": "unsubscribe_thread", "host_id": "wb-...", "subscription_id": 1, "connection_epoch"?: 1 }` | `{ "unsubscribed": true\|false, "subscription_id": 1, "stale_connection_epoch"?: true, "connection_epoch"?: 2 }` |
+| `load_transcript_snapshot` | `{ "cmd": "load_transcript_snapshot", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "before_seq"?, "after_seq"?, "limit"?, "ack_subscription_id"?, "connection_epoch"?: 1 }` | `TranscriptPage`（旧代次 `connection_epoch` 的迟到 `ack_subscription_id` 自动剥离，不会落到新连接） |
 | `send_message` | `{ "cmd": "send_message", "host_id": "wb-...", "thread_id": "...", "message": "...", "shared_workspace_id"? }` | 服务端回包 JSON |
 | `stop_thread` | `{ "cmd": "stop_thread", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "reason"? }` | 服务端回包 JSON |
-| `create_thread` | `{ "cmd": "create_thread", "host_id": "wb-...", "shared_workspace_id": "...", "harness": "Codex"\|"codex"\|"Pi"\|"pi"\|"Agy"\|"agy", "first_prompt": "...", "model_id"?, "thinking_level"? }` | `RemoteCreateThreadResponse` |
+| `create_thread` | `{ "cmd": "create_thread", "host_id": "wb-...", "shared_workspace_id": "...", "harness": "Codex"\|"codex"\|"Pi"\|"pi"\|"Agy"\|"agy", "first_prompt": "...", "model_id"?, "thinking_level"?, "creation_intent"?: "interactive" }` | `RemoteCreateThreadResponse` |
 | `update_thread_config` | `{ "cmd": "update_thread_config", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"?, "model_id"?, "thinking_level"? }` | `RemoteUpdateThreadConfigResponse` |
 | `resolve_interaction` | `{ "cmd": "resolve_interaction", "host_id": "wb-...", "thread_id": "...", "interaction_id": "...", "resolution_json": string \| object, "shared_workspace_id"? }` | `RemoteResolveInteractionResponse` |
 | `list_dir` | `{ "cmd": "list_dir", "host_id": "wb-...", "shared_workspace_id": "...", "rel_path"?, "limit"? }` | `RemoteListDirResponse` |
 | `read_file` | `{ "cmd": "read_file", "host_id": "wb-...", "shared_workspace_id": "...", "rel_path": "...", "max_bytes"? }` | `RemoteReadFileResponse` |
+| `read_file_bytes` | `{ "cmd": "read_file_bytes", "host_id": "wb-...", "shared_workspace_id": "...", "rel_path": "...", "offset": 0, "length"?: 196608, "expected_revision"? }` | `RemoteReadFileBytesResponse`（每块上限 192 KiB，单文件上限 16 MiB，含 `revision`/`offset`/`bytes_read`/`total_bytes`/`eof`/`mime_hint`/`content_sha256`（首块）/`data_base64`） |
 | `list_changes` | `{ "cmd": "list_changes", "host_id": "wb-...", "thread_id": "...", "shared_workspace_id"? }` | `RemoteListChangesResponse` |
 | `poll_events` | `{ "cmd": "poll_events", "timeout_ms": 5000 }` | `{ "events": MobileBridgeEvent[] }` |
 
@@ -100,8 +105,10 @@ void sb_mobile_free_string(char *ptr);
 
 ### `MobileBridgeEvent` 类型（`poll_events` 返回）
 
-- `{"type":"host_state_changed","host_id":"...","connected":true,"detail":"..."}`
-- `{"type":"thread_stream_event","host_id":"...","subscription_id":1,"thread_id":"...","event_json":{...}}`
+- `{"type":"host_state_changed","host_id":"...","connected":true,"detail":"...","connection_epoch":1}`
+- `{"type":"thread_stream_event","host_id":"...","subscription_id":1,"thread_id":"...","event_json":{...},"connection_epoch":1}`
+- `{"type":"thread_index_invalidated","host_id":"...","subscription_id":2,"connection_epoch":1}`
+- `{"type":"thread_index_closed","host_id":"...","subscription_id":2,"reason":"grant_changed"|"grant_expired"|"unauthorized","connection_epoch":1}`
 - `{"type":"notification","notification_id":"...","host_id":"...","host_name":"...","thread_id":"...","thread_title":"...","kind":"task_completed"|"approval_required"|"question_required","summary":"...","created_at_ms":1750000000000}`
 
 ## 重连与重新订阅契约

@@ -929,6 +929,87 @@ pub struct ArchivedThreadRecord {
     pub hierarchy_depth: usize,
 }
 
+/// Persistent provenance classifying how a thread was originally created (`Schema v19`, `WO-142A`).
+///
+/// Written once at thread creation time and never overwritten by subsequent user turns,
+/// watch wakeups, or upsert refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadCreationOrigin {
+    /// Interactively created on the local desktop workbench.
+    UserLocal,
+    /// Interactively created by an authorized paired peer (mobile or remote desktop).
+    UserPeer,
+    /// Explicitly forked by the user from an existing thread.
+    UserFork,
+    /// Spawned as a delegated child/sub-agent thread (local or remote `delegate_start`).
+    Delegated,
+    /// Created by a one-shot scheduled task / timer.
+    ScheduledOnce,
+    /// Created by a recurring scheduled task / cron trigger.
+    ScheduledRepeat,
+    /// Created by an external automation / background workflow producer.
+    Automation,
+    /// Imported from an external local CLI session without verified interactive creation evidence.
+    Imported,
+    /// Unconfirmed or legacy provenance lacking decisive creation evidence.
+    #[default]
+    Unknown,
+}
+
+impl ThreadCreationOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserLocal => "user_local",
+            Self::UserPeer => "user_peer",
+            Self::UserFork => "user_fork",
+            Self::Delegated => "delegated",
+            Self::ScheduledOnce => "scheduled_once",
+            Self::ScheduledRepeat => "scheduled_repeat",
+            Self::Automation => "automation",
+            Self::Imported => "imported",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user_local" => Self::UserLocal,
+            "user_peer" => Self::UserPeer,
+            "user_fork" => Self::UserFork,
+            "delegated" => Self::Delegated,
+            "scheduled_once" => Self::ScheduledOnce,
+            "scheduled_repeat" => Self::ScheduledRepeat,
+            "automation" => Self::Automation,
+            "imported" => Self::Imported,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` for explicitly confirmed interactive user-initiated origins.
+    pub const fn is_user_initiated(self) -> bool {
+        matches!(self, Self::UserLocal | Self::UserPeer | Self::UserFork)
+    }
+
+    /// Returns `true` for scheduled or automated background thread origins.
+    pub const fn is_automation(self) -> bool {
+        matches!(
+            self,
+            Self::ScheduledOnce | Self::ScheduledRepeat | Self::Automation
+        )
+    }
+
+    /// Returns `true` for explicitly delegated thread origin.
+    pub const fn is_delegated(self) -> bool {
+        matches!(self, Self::Delegated)
+    }
+
+    /// Returns `true` for imported or unknown origins lacking confirmed user/delegation/automation proof.
+    pub const fn is_unclassified(self) -> bool {
+        matches!(self, Self::Imported | Self::Unknown)
+    }
+}
+
 /// Summary and virtualized transcript state for one conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {

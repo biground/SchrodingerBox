@@ -4,8 +4,9 @@
 //! (`S: AsyncRead + AsyncWrite + Unpin + Send + 'static`), so both M6 Tailscale TCP listeners
 //! and M7 cloud Relay WSS tunnels reuse this exact service and client without modification.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -17,11 +18,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
-use super::grant::{PairingV2Payload, PeerInviteRedeemRequest, PeerInviteRedeemResponse};
+use super::grant::{
+    PairingV2Payload, PeerInviteRedeemRequest, PeerInviteRedeemResponse, constant_time_eq_ascii,
+};
 use super::identity::{HostIdentity, encode_lower_hex};
 use super::mtls::{
     AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor,
@@ -30,27 +33,45 @@ use super::mtls::{
 use super::policy::audit_remote_json_value;
 use super::relay_client::{RelayTlsConfig, open_relay_dial_stream};
 use super::rpc::{
-    AuthorizedThreadViewSnapshot, ListRemoteThreadsParams, ListRemoteThreadsResponse,
-    ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CREATE_THREAD,
+    AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
+    GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
+    ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
+    ListThreadIndexResponse, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_AUTHORIZE_FILE_BYTES,
+    METHOD_AUTHORIZE_THREAD_INDEX,
+    METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD,
     METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
-    METHOD_GET_CAPABILITIES, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SHARED_WORKSPACES,
-    METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
-    METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
-    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG,
+    METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
+    METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,
+    METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
+    METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
+    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_INDEX,
+    METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG, METHOD_VERIFY_FILE_BYTES_GRANT,
     METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError,
     PeerRpcFrame, ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
     RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
     RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
     RemoteGetCapabilitiesParams, RemoteListChangesParams, RemoteListChangesResponse,
-    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileParams, RemoteReadFileResponse,
+    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileBytesParams,
+    RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
     RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
     RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteUpdateThreadConfigParams,
     RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
-    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams,
-    UnsubscribeThreadViewParams, WatchTerminalCallbackParams, read_rpc_frame, write_rpc_frame,
+    SubscribeThreadIndexParams, SubscribeThreadIndexResponse, SubscribeThreadViewParams,
+    SubscribeThreadViewResponse, ThreadIndexVisibilityCheckParams,
+    ThreadIndexVisibilityCheckResponse, ThreadTranscriptSnapshotParams,
+    UnsubscribeThreadIndexParams, UnsubscribeThreadViewParams, VerifyFileBytesGrantParams,
+    VerifyFileBytesGrantResponse, WatchTerminalCallbackParams, read_rpc_frame, write_rpc_frame,
+};
+use super::scoped_fs::{
+    DEFAULT_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
+    ScopedFileChunkRead, ScopedFileChunkRequest, ScopedFsError, compute_workspace_root_identity,
+    read_scoped_file_chunk,
 };
 use super::tailnet::bind_peer_tcp_listener;
-use super::view_stream::{RemoteDeltaCoalescer, matches_remote_thread_view_filter};
+use super::view_stream::{
+    RemoteDeltaCoalescer, ThreadIndexEventImpact, classify_thread_index_event,
+    matches_remote_thread_index_filter, matches_remote_thread_view_filter,
+};
 use super::PeerError;
 use crate::command::{CoreEvent, SequencedEvent};
 use crate::control::{
@@ -68,6 +89,9 @@ const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 64;
 const MAX_VIEW_SUBSCRIPTION_CAPACITY: usize = 1024;
 const STREAM_WRITE_QUEUE_CAPACITY: usize = 128;
 const CLIENT_PUSH_QUEUE_CAPACITY: usize = 256;
+const THREAD_INDEX_SUBSCRIPTION_CAPACITY: usize = 256;
+const THREAD_INDEX_COALESCE_WINDOW: Duration = Duration::from_millis(250);
+pub const MAX_GLOBAL_FILE_BYTES_CONCURRENCY: usize = 8;
 
 static NEXT_PEER_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -124,6 +148,7 @@ pub struct PeerRpcBackend {
     control: ControlClient,
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     metrics: Arc<PeerRpcServerMetrics>,
+    file_bytes_semaphore: Arc<Semaphore>,
 }
 
 impl PeerRpcBackend {
@@ -137,7 +162,19 @@ impl PeerRpcBackend {
             control,
             subscriptions,
             metrics: Arc::new(PeerRpcServerMetrics::default()),
+            file_bytes_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_FILE_BYTES_CONCURRENCY)),
         }
+    }
+
+    /// Overrides the concurrency semaphore so direct TCP and Relay WSS backends share one
+    /// host-wide limit (`P2-06`).
+    pub fn with_file_bytes_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.file_bytes_semaphore = semaphore;
+        self
+    }
+
+    pub fn file_bytes_semaphore(&self) -> &Arc<Semaphore> {
+        &self.file_bytes_semaphore
     }
 
     pub fn local_host_id(&self) -> &str {
@@ -563,6 +600,9 @@ where
 
     let active_subs: Arc<Mutex<HashMap<u64, ActiveRemoteViewSub>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_index_sub: Arc<Mutex<Option<(u64, JoinHandle<()>)>>> =
+        Arc::new(Mutex::new(None));
+    let conn_file_bytes_inflight = Arc::new(AtomicBool::new(false));
     let next_sub_id = Arc::new(AtomicU64::new(1));
 
     let loop_result: Result<(), PeerError> = loop {
@@ -637,6 +677,8 @@ where
                 let caller_c = caller_host_id.clone();
                 let caller_fp_c = caller_fp.clone();
                 let active_subs_c = Arc::clone(&active_subs);
+                let active_index_sub_c = Arc::clone(&active_index_sub);
+                let conn_file_bytes_inflight_c = Arc::clone(&conn_file_bytes_inflight);
                 let next_sub_id_c = Arc::clone(&next_sub_id);
 
                 tokio::spawn(async move {
@@ -649,6 +691,8 @@ where
                         params,
                         &out_tx_c,
                         &active_subs_c,
+                        &active_index_sub_c,
+                        &conn_file_bytes_inflight_c,
                         &next_sub_id_c,
                     )
                     .await;
@@ -669,7 +713,14 @@ where
         }
     };
 
-    // Connection teardown: immediately abort and release every active view subscription.
+    // Connection teardown: immediately abort and release every active view & index subscription.
+    if let Some((_, index_task)) = active_index_sub
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        index_task.abort();
+    }
     let drained: Vec<ActiveRemoteViewSub> = {
         let mut guard = active_subs
             .lock()
@@ -696,6 +747,14 @@ where
     loop_result
 }
 
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_server_request(
     backend: &Arc<PeerRpcBackend>,
@@ -706,15 +765,348 @@ async fn dispatch_server_request(
     params: Value,
     out_tx: &mpsc::Sender<PeerRpcFrame>,
     active_subs: &Arc<Mutex<HashMap<u64, ActiveRemoteViewSub>>>,
+    active_index_sub: &Arc<Mutex<Option<(u64, JoinHandle<()>)>>>,
+    conn_file_bytes_inflight: &Arc<AtomicBool>,
     next_sub_id: &Arc<AtomicU64>,
 ) -> PeerRpcControlReply {
     match method {
-        // Internal-only control method; MUST NEVER be directly reachable from the wire.
-        METHOD_AUTHORIZE_THREAD_VIEW => PeerRpcControlReply::err(
+        // Internal-only control methods; MUST NEVER be directly reachable from the wire.
+        METHOD_AUTHORIZE_THREAD_VIEW
+        | METHOD_AUTHORIZE_THREAD_INDEX
+        | METHOD_CHECK_THREAD_INDEX_VISIBILITY
+        | METHOD_AUTHORIZE_FILE_BYTES
+        | METHOD_VERIFY_FILE_BYTES_GRANT => PeerRpcControlReply::err(
             404,
             "unknown_method",
-            format!("unsupported Peer RPC method '{METHOD_AUTHORIZE_THREAD_VIEW}'"),
+            format!("unsupported Peer RPC method '{method}'"),
         ),
+        METHOD_SUBSCRIBE_THREAD_INDEX => {
+            let _parsed: SubscribeThreadIndexParams = match serde_json::from_value(params) {
+                Ok(v) => v,
+                Err(err) => {
+                    let code = if err.to_string().contains("unknown field") {
+                        "unknown_field"
+                    } else {
+                        "invalid_payload"
+                    };
+                    return PeerRpcControlReply::err(400, code, err.to_string());
+                }
+            };
+            let filter_caller = caller_host_id.to_string();
+            let event_sub = backend
+                .subscriptions
+                .subscribe_filtered(THREAD_INDEX_SUBSCRIPTION_CAPACITY, move |ev| {
+                    matches_remote_thread_index_filter(&filter_caller, ev)
+                });
+            let auth_reply = backend
+                .call_core(
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                    METHOD_AUTHORIZE_THREAD_INDEX,
+                    json!({}),
+                )
+                .await;
+            if !auth_reply.ok {
+                drop(event_sub);
+                return auth_reply;
+            }
+            let Some(result_val) = auth_reply.result else {
+                drop(event_sub);
+                return PeerRpcControlReply::err(
+                    500,
+                    "internal_error",
+                    "missing thread index authorization payload",
+                );
+            };
+            let snap: AuthorizedThreadIndexSnapshot = match serde_json::from_value(result_val) {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(event_sub);
+                    return PeerRpcControlReply::err(
+                        500,
+                        "internal_error",
+                        format!("failed to decode thread index snapshot: {err}"),
+                    );
+                }
+            };
+
+            let sub_id = next_sub_id.fetch_add(1, Ordering::Relaxed);
+            let host_id = snap.host_id.clone();
+            let task = spawn_thread_index_forwarder(
+                sub_id,
+                caller_host_id.to_string(),
+                caller_fp.to_string(),
+                conn_id,
+                host_id.clone(),
+                snap.grant_id,
+                snap.grant_version,
+                snap.grant_expires_at_ms,
+                snap.visible_thread_ids,
+                snap.visible_digest,
+                event_sub,
+                out_tx.clone(),
+                Arc::clone(backend),
+                Arc::downgrade(active_index_sub),
+            );
+            {
+                let mut guard = active_index_sub
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((_, old_task)) = guard.replace((sub_id, task)) {
+                    old_task.abort();
+                }
+            }
+            PeerRpcControlReply::ok(
+                serde_json::to_value(SubscribeThreadIndexResponse {
+                    host_id,
+                    subscription_id: sub_id,
+                })
+                .unwrap_or_else(|_| json!({})),
+            )
+        }
+        METHOD_UNSUBSCRIBE_THREAD_INDEX => {
+            let parsed: UnsubscribeThreadIndexParams = match serde_json::from_value(params) {
+                Ok(v) => v,
+                Err(err) => {
+                    return PeerRpcControlReply::err(400, "invalid_payload", err.to_string());
+                }
+            };
+            let removed = {
+                let mut guard = active_index_sub
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == parsed.subscription_id)
+                {
+                    guard.take().map(|(_, task)| task)
+                } else {
+                    None
+                }
+            };
+            if let Some(task) = removed {
+                task.abort();
+                PeerRpcControlReply::ok(json!({
+                    "unsubscribed": true,
+                    "subscription_id": parsed.subscription_id,
+                }))
+            } else {
+                PeerRpcControlReply::ok(json!({
+                    "unsubscribed": false,
+                    "subscription_id": parsed.subscription_id,
+                }))
+            }
+        }
+        METHOD_READ_FILE_BYTES => {
+            let req: RemoteReadFileBytesParams = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    let code = if err.to_string().contains("unknown field") {
+                        "unknown_field"
+                    } else {
+                        "invalid_payload"
+                    };
+                    return PeerRpcControlReply::err(400, code, err.to_string());
+                }
+            };
+            let length = req.length.unwrap_or(DEFAULT_REMOTE_FILE_CHUNK_BYTES);
+            if length == 0 || length > MAX_REMOTE_FILE_CHUNK_BYTES {
+                return PeerRpcControlReply::err(
+                    400,
+                    "invalid_range",
+                    format!(
+                        "chunk length must be between 1 and {MAX_REMOTE_FILE_CHUNK_BYTES} bytes"
+                    ),
+                );
+            }
+            if req.offset > MAX_REMOTE_FILE_BYTES_TOTAL
+                || req.offset.checked_add(length as u64).is_none()
+            {
+                return PeerRpcControlReply::err(
+                    400,
+                    "invalid_range",
+                    "requested file byte range is out of bounds",
+                );
+            }
+            if req.offset > 0
+                && req
+                    .expected_revision
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                return PeerRpcControlReply::err(
+                    400,
+                    "invalid_payload",
+                    "non-zero offset requires expected_revision",
+                );
+            }
+
+            if conn_file_bytes_inflight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return PeerRpcControlReply::err(
+                    503,
+                    "busy",
+                    "another read_file_bytes request is already in flight on this connection",
+                );
+            }
+            let _conn_slot = AtomicFlagResetGuard(Arc::clone(conn_file_bytes_inflight));
+            let Ok(_global_permit) = Arc::clone(&backend.file_bytes_semaphore).try_acquire_owned()
+            else {
+                return PeerRpcControlReply::err(
+                    503,
+                    "busy",
+                    "host file transfer concurrency limit reached; retry shortly",
+                );
+            };
+
+            let auth_reply = backend
+                .call_core(
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                    METHOD_AUTHORIZE_FILE_BYTES,
+                    params,
+                )
+                .await;
+            if !auth_reply.ok {
+                return auth_reply;
+            }
+            let Some(scope_val) = auth_reply.result else {
+                return PeerRpcControlReply::err(
+                    500,
+                    "internal_error",
+                    "missing file_bytes authorization scope",
+                );
+            };
+            let scope: AuthorizedFileBytesScope = match serde_json::from_value(scope_val) {
+                Ok(v) => v,
+                Err(err) => {
+                    return PeerRpcControlReply::err(
+                        500,
+                        "internal_error",
+                        format!("failed to decode file_bytes scope: {err}"),
+                    );
+                }
+            };
+            if scope
+                .grant_expires_at_ms
+                .is_some_and(|exp| unix_epoch_ms() >= exp)
+            {
+                return PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "caller peer permission grant has expired",
+                );
+            }
+
+            let root_path = PathBuf::from(&scope.local_root);
+            let rel_path = req.relative_path.clone();
+            let expected_rev = req.expected_revision.clone();
+            let grant_id = scope.grant_id.clone();
+            let grant_version = scope.grant_version;
+            let root_identity = scope.root_identity.clone();
+            let offset = req.offset;
+
+            // Perform ALL blocking disk I/O (scoped chunk read + post-read OS root identity
+            // verification) inside ONE bounded `spawn_blocking` task BEFORE the final CoreWorker
+            // authorization gate so zero blocking I/O ever executes after final authorization (`P1-R3-02`).
+            let io_res = tokio::task::spawn_blocking(
+                move || -> Result<ScopedFileChunkRead, ScopedFsError> {
+                    let chunk_req = ScopedFileChunkRequest {
+                        workspace_root: &root_path,
+                        relative_path: &rel_path,
+                        offset,
+                        length,
+                        expected_revision: expected_rev.as_deref(),
+                        max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+                        grant_id: &grant_id,
+                        grant_version,
+                        root_identity: &root_identity,
+                    };
+                    let chunk = read_scoped_file_chunk(&chunk_req)?;
+                    let post_root_id = compute_workspace_root_identity(&root_path)?;
+                    if !constant_time_eq_ascii(&post_root_id, &root_identity) {
+                        return Err(ScopedFsError::RootIdentityMismatch);
+                    }
+                    Ok(chunk)
+                },
+            )
+            .await;
+
+            let chunk = match io_res {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(fs_err)) => {
+                    return PeerRpcControlReply::err(
+                        fs_err.file_bytes_http_status(),
+                        fs_err.error_code(),
+                        fs_err.remote_message(),
+                    );
+                }
+                Err(_) => {
+                    return PeerRpcControlReply::err(
+                        500,
+                        "fs_io_error",
+                        "scoped file read worker failed",
+                    );
+                }
+            };
+
+            // Final authorization gate in CoreWorker (grant / version / expiry /
+            // `allow_read_file_bytes` / workspace binding) executes strictly AFTER all blocking
+            // disk I/O completes; upon approval, encode and return immediately (`P1-R3-02`).
+            let verify_params = serde_json::to_value(VerifyFileBytesGrantParams {
+                shared_workspace_id: scope.shared_workspace_id.clone(),
+                grant_id: scope.grant_id.clone(),
+                grant_version: scope.grant_version,
+                root_identity: scope.root_identity.clone(),
+            })
+            .unwrap_or_else(|_| json!({}));
+            let verify_reply = backend
+                .call_core(
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                    METHOD_VERIFY_FILE_BYTES_GRANT,
+                    verify_params,
+                )
+                .await;
+            let still_authorized = verify_reply
+                .ok
+                .then_some(verify_reply.result)
+                .flatten()
+                .and_then(|v| serde_json::from_value::<VerifyFileBytesGrantResponse>(v).ok())
+                .is_some_and(|r| r.authorized);
+            if !still_authorized {
+                return PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "caller peer permission grant changed or was revoked during file read",
+                );
+            }
+
+            let bytes_read = chunk.bytes.len();
+            let data_base64 = STANDARD.encode(&chunk.bytes);
+            PeerRpcControlReply::ok(
+                serde_json::to_value(RemoteReadFileBytesResponse {
+                    host_id: scope.host_id,
+                    shared_workspace_id: scope.shared_workspace_id,
+                    relative_path: chunk.relative_path,
+                    revision: chunk.revision,
+                    offset: chunk.offset,
+                    bytes_read,
+                    total_bytes: chunk.total_bytes,
+                    eof: chunk.eof,
+                    mime_hint: chunk.mime_hint,
+                    content_sha256: chunk.content_sha256,
+                    data_base64,
+                })
+                .unwrap_or_else(|_| json!({})),
+            )
+        }
         METHOD_SUBSCRIBE_THREAD_VIEW => {
             let parsed: SubscribeThreadViewParams = match serde_json::from_value(params.clone()) {
                 Ok(v) => v,
@@ -781,6 +1173,29 @@ async fn dispatch_server_request(
             let target_project_id = snapshot_bundle.project_id.clone();
             let grant_expires_at_ms = snapshot_bundle.grant_expires_at_ms;
             let host_id = snapshot_bundle.host_id.clone();
+
+            // Enforce the unified 3 MiB frame-size budget BEFORE registering the subscription or
+            // spawning the forwarder so an oversized snapshot returns `413 response_too_large`
+            // cleanly without leaking a subscription or disconnecting the mTLS stream (`P1-04`).
+            let response = SubscribeThreadViewResponse {
+                host_id: host_id.clone(),
+                subscription_id: sub_id,
+                thread: snapshot_bundle.thread,
+                snapshot: snapshot_bundle.snapshot,
+                pending_interactions: snapshot_bundle.pending_interactions,
+            };
+            let encoded_len = serde_json::to_vec(&response)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if encoded_len > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                drop(event_sub);
+                return PeerRpcControlReply::err(
+                    413,
+                    "response_too_large",
+                    "response_too_large: subscribe_thread_view response exceeds frame size budget",
+                );
+            }
+
             let (resync_tx, resync_rx) = mpsc::unbounded_channel::<()>();
 
             {
@@ -790,7 +1205,7 @@ async fn dispatch_server_request(
                 let task = spawn_thread_view_forwarder(
                     sub_id,
                     caller_host_id.to_string(),
-                    host_id.clone(),
+                    host_id,
                     target_thread_id,
                     target_shared_workspace_id,
                     target_project_id,
@@ -812,13 +1227,6 @@ async fn dispatch_server_request(
                     .fetch_add(1, Ordering::Relaxed);
             }
 
-            let response = SubscribeThreadViewResponse {
-                host_id,
-                subscription_id: sub_id,
-                thread: snapshot_bundle.thread,
-                snapshot: snapshot_bundle.snapshot,
-                pending_interactions: snapshot_bundle.pending_interactions,
-            };
             PeerRpcControlReply::ok(serde_json::to_value(response).unwrap_or_else(|_| json!({})))
         }
         METHOD_UNSUBSCRIBE_THREAD_VIEW => {
@@ -886,6 +1294,253 @@ async fn dispatch_server_request(
                 .await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_thread_index_forwarder(
+    subscription_id: u64,
+    caller_host_id: String,
+    caller_fp: String,
+    conn_id: u64,
+    host_id: String,
+    initial_grant_id: String,
+    initial_grant_version: i64,
+    mut grant_expires_at_ms: Option<i64>,
+    initial_visible_ids: Vec<String>,
+    initial_visible_digest: String,
+    subscription: EventSubscription<SequencedEvent>,
+    out_tx: mpsc::Sender<PeerRpcFrame>,
+    backend: Arc<PeerRpcBackend>,
+    active_index_sub: Weak<Mutex<Option<(u64, JoinHandle<()>)>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut known_visible: HashSet<String> = initial_visible_ids.into_iter().collect();
+        let mut known_visible_digest: String = initial_visible_digest;
+        let mut dirty_candidates: BTreeSet<String> = BTreeSet::new();
+        let mut pending_full_refresh = false;
+        let mut pending_lagged = false;
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                let _ = out_tx
+                    .send(PeerRpcFrame::Event {
+                        event: PeerPushEvent::ThreadIndexClosed {
+                            subscription_id,
+                            host_id: host_id.clone(),
+                            reason: "grant_expired".to_string(),
+                        },
+                    })
+                    .await;
+                break;
+            }
+            let expiry_deadline: Option<tokio::time::Instant> = grant_expires_at_ms.map(|exp_ms| {
+                let remaining_ms = exp_ms.saturating_sub(unix_epoch_ms()).max(0) as u64;
+                tokio::time::Instant::now() + Duration::from_millis(remaining_ms)
+            });
+
+            tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(deadline) = expiry_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let _ = out_tx
+                        .send(PeerRpcFrame::Event {
+                            event: PeerPushEvent::ThreadIndexClosed {
+                                subscription_id,
+                                host_id: host_id.clone(),
+                                reason: "grant_expired".to_string(),
+                            },
+                        })
+                        .await;
+                    break;
+                }
+                _ = async {
+                    if let Some(deadline) = flush_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    flush_deadline = None;
+                    let full_refresh = pending_full_refresh || pending_lagged;
+                    pending_full_refresh = false;
+                    pending_lagged = false;
+                    let candidates: Vec<String> = std::mem::take(&mut dirty_candidates)
+                        .into_iter()
+                        .collect();
+                    let any_candidate_was_known =
+                        candidates.iter().any(|tid| known_visible.contains(tid));
+
+                    let check_params = serde_json::to_value(ThreadIndexVisibilityCheckParams {
+                        candidate_thread_ids: if full_refresh {
+                            Vec::new()
+                        } else {
+                            candidates.clone()
+                        },
+                        full_refresh,
+                        include_digest: full_refresh || any_candidate_was_known,
+                    })
+                    .unwrap_or_else(|_| json!({}));
+                    let check_reply = backend
+                        .call_core(
+                            &caller_host_id,
+                            &caller_fp,
+                            conn_id,
+                            METHOD_CHECK_THREAD_INDEX_VISIBILITY,
+                            check_params,
+                        )
+                        .await;
+                    let Some(result_val) = check_reply.result.filter(|_| check_reply.ok) else {
+                        break;
+                    };
+                    let Ok(check) =
+                        serde_json::from_value::<ThreadIndexVisibilityCheckResponse>(result_val)
+                    else {
+                        break;
+                    };
+                    if !check.authorized {
+                        let _ = out_tx
+                            .send(PeerRpcFrame::Event {
+                                event: PeerPushEvent::ThreadIndexClosed {
+                                    subscription_id,
+                                    host_id: host_id.clone(),
+                                    reason: "unauthorized".to_string(),
+                                },
+                            })
+                            .await;
+                        break;
+                    }
+                    // P1-01b: Bind `(grant_id, grant_version)` so even if `SubscriberFrame::Lagged`
+                    // drops a `PeerGrantUpdated` event, the subscription still closes cleanly with
+                    // `ThreadIndexClosed(reason = "grant_changed")` and forces re-subscription.
+                    let grant_changed = check.grant_id.as_deref() != Some(initial_grant_id.as_str())
+                        || check.grant_version != Some(initial_grant_version);
+                    if grant_changed {
+                        let _ = out_tx
+                            .send(PeerRpcFrame::Event {
+                                event: PeerPushEvent::ThreadIndexClosed {
+                                    subscription_id,
+                                    host_id: host_id.clone(),
+                                    reason: "grant_changed".to_string(),
+                                },
+                            })
+                            .await;
+                        break;
+                    }
+                    grant_expires_at_ms = check.grant_expires_at_ms;
+
+                    let should_emit = if full_refresh {
+                        let next_visible: HashSet<String> =
+                            check.visible_thread_ids.into_iter().collect();
+                        let ids_changed = next_visible != known_visible;
+                        let digest_changed = check
+                            .visible_digest
+                            .as_deref()
+                            .is_some_and(|d| d != known_visible_digest);
+                        // Preserve any visible candidate events collected in the same window as a
+                        // `FullRefresh` so rapid in-place updates are never dropped (`P1-01`).
+                        let candidate_visible = candidates
+                            .iter()
+                            .any(|tid| next_visible.contains(tid) || known_visible.contains(tid));
+                        known_visible = next_visible;
+                        if let Some(d) = check.visible_digest {
+                            known_visible_digest = d;
+                        }
+                        ids_changed || digest_changed || candidate_visible
+                    } else {
+                        let now_visible: HashSet<String> =
+                            check.visible_thread_ids.into_iter().collect();
+                        let mut any_visible_impact = false;
+                        for tid in &candidates {
+                            if now_visible.contains(tid) {
+                                known_visible.insert(tid.clone());
+                                any_visible_impact = true;
+                            } else if known_visible.remove(tid) {
+                                any_visible_impact = true;
+                            }
+                        }
+                        if let Some(d) = check.visible_digest {
+                            known_visible_digest = d;
+                        }
+                        any_visible_impact
+                    };
+
+                    if should_emit {
+                        let push = PeerRpcFrame::Event {
+                            event: PeerPushEvent::ThreadIndexInvalidated {
+                                subscription_id,
+                                host_id: host_id.clone(),
+                            },
+                        };
+                        if out_tx.send(push).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                maybe_frame = subscription.recv_async() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    match frame {
+                        SubscriberFrame::Event(seq_ev) => {
+                            match classify_thread_index_event(&caller_host_id, &seq_ev.event) {
+                                ThreadIndexEventImpact::GrantChanged => {
+                                    let _ = out_tx
+                                        .send(PeerRpcFrame::Event {
+                                            event: PeerPushEvent::ThreadIndexClosed {
+                                                subscription_id,
+                                                host_id: host_id.clone(),
+                                                reason: "grant_changed".to_string(),
+                                            },
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                ThreadIndexEventImpact::FullRefresh => {
+                                    pending_full_refresh = true;
+                                    flush_deadline.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + THREAD_INDEX_COALESCE_WINDOW
+                                    });
+                                }
+                                ThreadIndexEventImpact::Threads(ids) => {
+                                    if !ids.is_empty() {
+                                        dirty_candidates.extend(ids);
+                                        flush_deadline.get_or_insert_with(|| {
+                                            tokio::time::Instant::now()
+                                                + THREAD_INDEX_COALESCE_WINDOW
+                                        });
+                                    }
+                                }
+                                ThreadIndexEventImpact::Ignore => {}
+                            }
+                        }
+                        SubscriberFrame::Lagged { .. } => {
+                            subscription.ack_resync();
+                            pending_lagged = true;
+                            flush_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + THREAD_INDEX_COALESCE_WINDOW
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(subscription);
+        if let Some(slot) = active_index_sub.upgrade() {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_ref().is_some_and(|(id, _)| *id == subscription_id) {
+                *guard = None;
+            }
+        }
+    })
 }
 
 async fn send_thread_view_updates(
@@ -1648,5 +2303,218 @@ impl PeerRpcClient {
         params: &RemoteListChangesParams,
     ) -> Result<RemoteListChangesResponse, PeerRpcError> {
         self.call_typed(METHOD_LIST_CHANGES, params).await
+    }
+
+    /// Authorized v2 thread index query (`main` / `children` / `attention` / `all`, `WO-142A`).
+    pub async fn list_thread_index(
+        &self,
+        params: &ListThreadIndexParams,
+    ) -> Result<ListThreadIndexResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_THREAD_INDEX, params).await
+    }
+
+    /// Authorized contiguous ancestor path lookup for notification deep links (`WO-142A`).
+    pub async fn get_thread_path(
+        &self,
+        params: &GetThreadPathParams,
+    ) -> Result<GetThreadPathResponse, PeerRpcError> {
+        self.call_typed(METHOD_GET_THREAD_PATH, params).await
+    }
+
+    /// Subscribes to connection-scoped thread index invalidation hints (`WO-142A`).
+    pub async fn subscribe_thread_index(
+        &self,
+    ) -> Result<SubscribeThreadIndexResponse, PeerRpcError> {
+        self.call_typed(METHOD_SUBSCRIBE_THREAD_INDEX, &SubscribeThreadIndexParams {})
+            .await
+    }
+
+    /// Unsubscribes an active thread index invalidation subscription (`WO-142A`).
+    pub async fn unsubscribe_thread_index(
+        &self,
+        subscription_id: u64,
+    ) -> Result<Value, PeerRpcError> {
+        let raw = serde_json::to_value(UnsubscribeThreadIndexParams { subscription_id })
+            .map_err(|err| PeerRpcError::new(400, "invalid_payload", err.to_string()))?;
+        self.call_raw(METHOD_UNSUBSCRIBE_THREAD_INDEX, raw).await
+    }
+
+    /// Offset-addressed chunked binary file read RPC (<= 192 KiB/chunk, <= 16 MiB total, `WO-142A`).
+    pub async fn read_file_bytes(
+        &self,
+        params: &RemoteReadFileBytesParams,
+    ) -> Result<RemoteReadFileBytesResponse, PeerRpcError> {
+        self.call_typed(METHOD_READ_FILE_BYTES, params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_142a_p1_r3_02_final_auth_runs_after_all_blocking_io_and_blocks_revoked_release() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "sb-service-p1-r3-02-{}-{nanos}",
+            std::process::id()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = b"TOP-SECRET-ORIGINAL-BYTES";
+        std::fs::write(ws.join("secret.bin"), secret).unwrap();
+        let root_id = compute_workspace_root_identity(&ws).expect("compute root id");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = flume::bounded(8);
+            let control = ControlClient::new(tx);
+            let backend = Arc::new(PeerRpcBackend::new(
+                "wb-host-1",
+                control,
+                EventSubscriptionRegistry::new(),
+            ));
+
+            let allow_verify = Arc::new(AtomicBool::new(false));
+            let move_ws_during_verify = Arc::new(AtomicBool::new(false));
+            let call_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+            let ws_for_mock = ws.clone();
+            let ws_moved_for_mock = base.join("ws-moved-after-io");
+            let root_id_for_mock = root_id.clone();
+            let allow_verify_mock = Arc::clone(&allow_verify);
+            let move_ws_mock = Arc::clone(&move_ws_during_verify);
+            let call_order_mock = Arc::clone(&call_order);
+
+            let mock_core = tokio::spawn(async move {
+                while let Ok(env) = rx.recv_async().await {
+                    let ControlRequest::PeerRpcCall { method, .. } = &env.request else {
+                        let _ = env.respond(Ok(ControlResponse::PeerRpcResult(
+                            PeerRpcControlReply::err(400, "unexpected", "unexpected request"),
+                        )));
+                        continue;
+                    };
+                    call_order_mock.lock().unwrap().push(method.clone());
+                    let reply = match method.as_str() {
+                        METHOD_AUTHORIZE_FILE_BYTES => PeerRpcControlReply::ok(
+                            serde_json::to_value(AuthorizedFileBytesScope {
+                                host_id: "wb-host-1".into(),
+                                shared_workspace_id: "sws-1".into(),
+                                local_root: ws_for_mock.to_string_lossy().to_string(),
+                                root_identity: root_id_for_mock.clone(),
+                                grant_id: "pgr-1".into(),
+                                grant_version: 1,
+                                grant_expires_at_ms: None,
+                            })
+                            .unwrap(),
+                        ),
+                        METHOD_VERIFY_FILE_BYTES_GRANT => {
+                            if move_ws_mock.load(Ordering::SeqCst) {
+                                // Move the directory AFTER blocking I/O finished and DURING the
+                                // final CoreWorker auth check: because zero blocking disk I/O runs
+                                // after final auth, this proves no post-auth disk check exists.
+                                let _ = std::fs::rename(&ws_for_mock, &ws_moved_for_mock);
+                            }
+                            PeerRpcControlReply::ok(
+                                serde_json::to_value(VerifyFileBytesGrantResponse {
+                                    authorized: allow_verify_mock.load(Ordering::SeqCst),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        other => PeerRpcControlReply::err(404, "unknown", other.to_string()),
+                    };
+                    let _ = env.respond(Ok(ControlResponse::PeerRpcResult(reply)));
+                }
+            });
+
+            let (out_tx, _out_rx) = mpsc::channel(8);
+            let active_subs = Arc::new(Mutex::new(HashMap::new()));
+            let active_index_sub = Arc::new(Mutex::new(None));
+            let conn_inflight = Arc::new(AtomicBool::new(false));
+            let next_sub_id = Arc::new(AtomicU64::new(1));
+            let req_params = serde_json::to_value(RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-1".into(),
+                relative_path: "secret.bin".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .unwrap();
+
+            // 1. Revoked after blocking I/O completes and before release -> 403, zero leaked bytes.
+            let denied = dispatch_server_request(
+                &backend,
+                "wb-peer-1",
+                "a".repeat(64).as_str(),
+                1,
+                METHOD_READ_FILE_BYTES,
+                req_params.clone(),
+                &out_tx,
+                &active_subs,
+                &active_index_sub,
+                &conn_inflight,
+                &next_sub_id,
+            )
+            .await;
+            assert!(!denied.ok);
+            assert_eq!(denied.status_code, 403);
+            assert_eq!(denied.error_code.as_deref(), Some("permission_denied"));
+            assert!(
+                denied.result.is_none(),
+                "revoked read_file_bytes must never leak file bytes"
+            );
+            assert_eq!(
+                *call_order.lock().unwrap(),
+                vec![
+                    METHOD_AUTHORIZE_FILE_BYTES.to_string(),
+                    METHOD_VERIFY_FILE_BYTES_GRANT.to_string()
+                ]
+            );
+
+            // 2. Final auth approved -> immediately returns encoded bytes with ZERO post-auth disk I/O.
+            call_order.lock().unwrap().clear();
+            allow_verify.store(true, Ordering::SeqCst);
+            move_ws_during_verify.store(true, Ordering::SeqCst);
+            let allowed = dispatch_server_request(
+                &backend,
+                "wb-peer-1",
+                "a".repeat(64).as_str(),
+                1,
+                METHOD_READ_FILE_BYTES,
+                req_params,
+                &out_tx,
+                &active_subs,
+                &active_index_sub,
+                &conn_inflight,
+                &next_sub_id,
+            )
+            .await;
+            assert!(
+                allowed.ok,
+                "approved read after all blocking I/O must return immediately with zero post-auth disk I/O: {allowed:?}"
+            );
+            let resp: RemoteReadFileBytesResponse =
+                serde_json::from_value(allowed.result.expect("result")).unwrap();
+            assert_eq!(STANDARD.decode(&resp.data_base64).unwrap(), secret);
+            assert_eq!(
+                *call_order.lock().unwrap(),
+                vec![
+                    METHOD_AUTHORIZE_FILE_BYTES.to_string(),
+                    METHOD_VERIFY_FILE_BYTES_GRANT.to_string()
+                ]
+            );
+
+            drop(backend);
+            let _ = mock_core.await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

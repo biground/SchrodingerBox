@@ -1,10 +1,10 @@
 //! SQLite schema definition, WAL/foreign-key PRAGMA configuration, and versioned migrations
 //! for M1-02 local persistence.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 18;
+pub const CURRENT_SCHEMA_VERSION: i64 = 19;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -656,5 +656,208 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 18;
     }
 
+    if current < 19 {
+        let tx = conn.transaction()?;
+        apply_migration_019_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                19_i64,
+                "019_thread_creation_origin_and_automation_keys",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 19;
+    }
+
     Ok(current)
+}
+
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Applies Schema v19 columns, indexes, and conservative historical `creation_origin` backfill
+/// idempotently inside `tx` (`WO-142A`).
+pub fn apply_migration_019_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    if !table_has_column(tx, "threads", "creation_origin")? {
+        tx.execute_batch(
+            "ALTER TABLE threads ADD COLUMN creation_origin TEXT NOT NULL DEFAULT 'unknown';",
+        )?;
+    }
+    if !table_has_column(tx, "threads", "automation_id")? {
+        tx.execute_batch("ALTER TABLE threads ADD COLUMN automation_id TEXT;")?;
+    }
+    if !table_has_column(tx, "threads", "automation_run_id")? {
+        tx.execute_batch("ALTER TABLE threads ADD COLUMN automation_run_id TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_threads_creation_origin
+            ON threads (creation_origin, updated_at_ms DESC);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_project_automation_run
+            ON threads (project_id, automation_id, automation_run_id)
+            WHERE automation_id IS NOT NULL AND automation_run_id IS NOT NULL;",
+    )?;
+    backfill_thread_creation_origins_in_tx(tx)
+}
+
+/// Conservatively backfills `threads.creation_origin` ONLY for rows currently marked `unknown`
+/// (or blank) without modifying `title`, `updated_at_ms`, `transcript_items`, `archived_at_ms`,
+/// or existing parent/delegation lineage. Safe to execute repeatedly (strictly idempotent).
+pub fn backfill_thread_creation_origins_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    struct LegacyThreadCandidate {
+        id: String,
+        parent_thread_id: Option<String>,
+        delegation_request_id: Option<String>,
+        forked_from_thread_id: Option<String>,
+        fork_mode: Option<String>,
+        has_local_delegation_child: bool,
+    }
+
+    let candidates: Vec<LegacyThreadCandidate> = {
+        let mut stmt = tx.prepare(
+            "SELECT
+                t.id,
+                t.parent_thread_id,
+                t.delegation_request_id,
+                t.forked_from_thread_id,
+                t.fork_mode,
+                EXISTS(
+                    SELECT 1 FROM delegation_requests dr
+                    WHERE dr.target_host_id IS NULL
+                      AND dr.child_thread_id = t.id
+                )
+             FROM threads t
+             WHERE TRIM(COALESCE(t.creation_origin, '')) IN ('', 'unknown')
+             ORDER BY t.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LegacyThreadCandidate {
+                id: row.get(0)?,
+                parent_thread_id: row.get(1)?,
+                delegation_request_id: row.get(2)?,
+                forked_from_thread_id: row.get(3)?,
+                fork_mode: row.get(4)?,
+                has_local_delegation_child: row.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        list
+    };
+
+    let mut journal_stmt = tx.prepare(
+        "SELECT payload_json
+         FROM event_journal
+         WHERE thread_id = ?1 AND event_type = 'prompt.submitted'
+         ORDER BY seq ASC",
+    )?;
+    let mut update_stmt = tx.prepare(
+        "UPDATE threads
+         SET creation_origin = ?1
+         WHERE id = ?2 AND TRIM(COALESCE(creation_origin, '')) IN ('', 'unknown')",
+    )?;
+
+    let mut updated = 0usize;
+    for cand in candidates {
+        let has_parent = cand
+            .parent_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_delegation_id = cand
+            .delegation_request_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        // Priority 1 & 2: Explicit local parent edge, delegation_request_id, or local child record.
+        if has_parent || has_delegation_id || cand.has_local_delegation_child {
+            updated += update_stmt.execute(rusqlite::params!["delegated", cand.id])?;
+            continue;
+        }
+
+        // Inspect unique `prompt.submitted` creation event (if unambiguous and valid JSON).
+        let mut creation_event_origin: Option<&'static str> = None;
+        let mut creation_event_count = 0usize;
+        let mut malformed_creation_evidence = false;
+        let payloads = journal_stmt.query_map(rusqlite::params![&cand.id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for raw_res in payloads {
+            let raw = raw_res?;
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                malformed_creation_evidence = true;
+                break;
+            };
+            if val.get("created_new_thread").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            creation_event_count += 1;
+            if creation_event_count > 1 {
+                malformed_creation_evidence = true;
+                break;
+            }
+            let Some(origin_obj) = val.get("origin").and_then(|v| v.as_object()) else {
+                malformed_creation_evidence = true;
+                break;
+            };
+            match origin_obj.get("kind").and_then(|v| v.as_str()) {
+                Some("user") => {
+                    creation_event_origin = Some("user_local");
+                }
+                Some("delegation") => {
+                    let req_non_empty = origin_obj
+                        .get("request_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let parent_non_empty = origin_obj
+                        .get("parent_thread_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if req_non_empty || parent_non_empty {
+                        creation_event_origin = Some("delegated");
+                    } else {
+                        // Legacy remote create_thread compatibility path (empty request_id &
+                        // empty parent_thread_id): insufficient proof, stays `unknown`.
+                        creation_event_origin = None;
+                    }
+                }
+                _ => {
+                    creation_event_origin = None;
+                }
+            }
+        }
+
+        if !malformed_creation_evidence
+            && creation_event_count == 1
+            && let Some(origin_code) = creation_event_origin
+        {
+            updated += update_stmt.execute(rusqlite::params![origin_code, cand.id])?;
+            continue;
+        }
+
+        // Priority 4 (explicit manual fork metadata).
+        let is_fork = cand
+            .forked_from_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || cand
+                .fork_mode
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if is_fork {
+            updated += update_stmt.execute(rusqlite::params!["user_fork", cand.id])?;
+        }
+    }
+
+    Ok(updated)
 }
