@@ -515,8 +515,11 @@ impl NotificationTracker {
         if let Some(meta) = self.threads.get_mut(&map_key) {
             meta.active_interaction_ids
                 .insert(interaction_id.to_string());
-            if kind == MobileNotificationKind::ApprovalRequired
-                && meta.needs_attention_notified_epoch == Some(meta.run_epoch)
+            if matches!(
+                kind,
+                MobileNotificationKind::ApprovalRequired
+                    | MobileNotificationKind::QuestionRequired
+            ) && meta.needs_attention_notified_epoch == Some(meta.run_epoch)
             {
                 meta.needs_attention_notified_epoch = None;
                 covered_by_fallback = true;

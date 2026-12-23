@@ -1,0 +1,212 @@
+package com.schrodingerbox.mobile.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.schrodingerbox.mobile.MainActivity
+import com.schrodingerbox.mobile.R
+import com.schrodingerbox.mobile.data.MobileNotificationPayload
+import com.schrodingerbox.mobile.data.NotificationKind
+
+/**
+ * Manages the 3 notification channels and deep-link PendingIntents for SchrodingerBox.
+ */
+object SbNotificationHelper {
+    const val CHANNEL_KEEPALIVE = "sb_keepalive"
+    const val CHANNEL_TASK_COMPLETED = "sb_task_completed"
+    const val CHANNEL_ACTION_REQUIRED = "sb_action_required"
+
+    const val EXTRA_HOST_ID = "com.schrodingerbox.mobile.EXTRA_HOST_ID"
+    const val EXTRA_THREAD_ID = "com.schrodingerbox.mobile.EXTRA_THREAD_ID"
+
+    const val KEEPALIVE_NOTIFICATION_ID = 1001
+
+    fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
+        Uri.Builder()
+            .scheme("sb")
+            .authority("remote")
+            .appendPath(hostId)
+            .appendPath("threads")
+            .appendPath(threadId)
+            .build()
+
+    fun ensureChannels(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+
+        val keepalive = NotificationChannel(
+            CHANNEL_KEEPALIVE,
+            "后台保活连接",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "保持与桌面端 SchrodingerBox 的实时连接"
+            setShowBadge(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+
+        val completed = NotificationChannel(
+            CHANNEL_TASK_COMPLETED,
+            "任务完成提醒",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "远端 AI 会话执行完成时提醒"
+            enableVibration(true)
+        }
+
+        val actionRequired = NotificationChannel(
+            CHANNEL_ACTION_REQUIRED,
+            "待审批与待提问提醒",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "远端会话需要权限审批或回答提问时高优先级提醒"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 220, 120, 220)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+
+        manager.createNotificationChannels(listOf(keepalive, completed, actionRequired))
+    }
+
+    fun buildKeepaliveNotification(
+        context: Context,
+        connectedCount: Int,
+        totalCount: Int,
+    ): Notification {
+        ensureChannels(context)
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            0,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val contentText = when {
+            totalCount == 0 -> "尚未配对桌面端主机"
+            connectedCount > 0 -> "已连接 $connectedCount / $totalCount 台桌面端主机"
+            else -> "正在重连桌面端主机（共 $totalCount 台）"
+        }
+        return NotificationCompat.Builder(context, CHANNEL_KEEPALIVE)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("薛定谔的魔盒 · 后台运行中")
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(pendingIntent)
+            .build()
+    }
+
+    fun buildThreadPendingIntent(
+        context: Context,
+        hostId: String,
+        threadId: String,
+        requestCode: Int,
+    ): PendingIntent {
+        val deepLink = buildThreadDeepLinkUri(hostId, threadId)
+        val intent = Intent(Intent.ACTION_VIEW, deepLink, context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_HOST_ID, hostId)
+            putExtra(EXTRA_THREAD_ID, threadId)
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    fun canPostNotifications(context: Context): Boolean {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
+    fun showEventNotification(context: Context, payload: MobileNotificationPayload) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val (channelId, badgeTitle, priority, defaults) = when (payload.kind) {
+            NotificationKind.APPROVAL_REQUIRED -> Quad(
+                CHANNEL_ACTION_REQUIRED,
+                "需要审批 · ${payload.threadTitle}",
+                NotificationCompat.PRIORITY_MAX,
+                NotificationCompat.DEFAULT_ALL,
+            )
+            NotificationKind.QUESTION_REQUIRED -> Quad(
+                CHANNEL_ACTION_REQUIRED,
+                "需要回答 · ${payload.threadTitle}",
+                NotificationCompat.PRIORITY_MAX,
+                NotificationCompat.DEFAULT_ALL,
+            )
+            NotificationKind.TASK_COMPLETED -> Quad(
+                CHANNEL_TASK_COMPLETED,
+                "任务完成 · ${payload.threadTitle}",
+                NotificationCompat.PRIORITY_HIGH,
+                NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE,
+            )
+        }
+
+        val bodyText = buildString {
+            append(payload.hostName)
+            if (payload.summary.isNotBlank()) {
+                append("：")
+                append(payload.summary)
+            }
+        }
+        val requestCode = "${payload.hostId}:${payload.threadId}:${payload.notificationId}".hashCode()
+        val pendingIntent = buildThreadPendingIntent(
+            context = context,
+            hostId = payload.hostId,
+            threadId = payload.threadId,
+            requestCode = requestCode,
+        )
+
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(badgeTitle)
+            .setContentText(bodyText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+            .setPriority(priority)
+            .setDefaults(defaults)
+            .setAutoCancel(true)
+            .setCategory(
+                if (payload.kind == NotificationKind.TASK_COMPLETED) {
+                    NotificationCompat.CATEGORY_STATUS
+                } else {
+                    NotificationCompat.CATEGORY_REMINDER
+                }
+            )
+            .setWhen(payload.createdAtMs)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        val tag = "sb:${payload.hostId}:${payload.threadId}"
+        val id = payload.kind.ordinal + 2000
+        runCatching {
+            NotificationManagerCompat.from(context).notify(tag, id, notification)
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+}
