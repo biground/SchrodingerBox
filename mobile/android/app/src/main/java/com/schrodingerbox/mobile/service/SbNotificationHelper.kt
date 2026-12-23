@@ -46,9 +46,9 @@ object SbNotificationHelper {
     const val NOTIF_ID_QUESTION_REQUIRED = 2003
 
     // Tracks the concrete interaction ID & monotonic post version per `(tag, notifId)` so delayed
-    // click-through or snapshot reconciliation NEVER wipes a newer interaction (`P1-R4-06` / `P1-R6-03`).
+    // click-through or snapshot reconciliation NEVER wipes a newer interaction (`P1-R4-06` / `P1-R6-03` / `P1-R7-03`).
     private val activeSlotInteractionIds = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private val slotPostVersions = HashMap<String, Long>()
+    private val slotPostVersions = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val slotVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
 
     // P1-R5-04: Per-tag striped locks serialize slot identity checks, map updates, notify, and cancel
@@ -267,7 +267,8 @@ object SbNotificationHelper {
         val manager = NotificationManagerCompat.from(context)
         val slotKey = "$tag#$notifId"
         val concreteId = payload.interactionId?.trim()?.takeIf { it.isNotEmpty() }
-        // P1-R5-04: Serialize fallback cancel, activeSlotInteractionIds update, and notify per thread tag!
+        // P1-R5-04 / P1-R7-03: Serialize fallback cancel, activeSlotInteractionIds/slotPostVersions
+        // updates, and notify per thread tag; track versions ONLY for action slots (2001..2003)!
         synchronized(slotLockFor(tag)) {
             // P2-R3-03 + P1-R1-18: Cancel ONLY the generic NeedsAttention fallback notification when
             // a concrete QuestionRequired or concrete ApprovalRequired notification arrives for the
@@ -275,16 +276,22 @@ object SbNotificationHelper {
             if (payload.kind == NotificationKind.QUESTION_REQUIRED ||
                 (payload.kind == NotificationKind.APPROVAL_REQUIRED && !isGenericFallback)
             ) {
+                slotPostVersions.remove("$tag#$NOTIF_ID_APPROVAL_FALLBACK")
                 runCatching {
                     manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
                 }
             }
-            if (concreteId != null) {
-                activeSlotInteractionIds[slotKey] = concreteId
-            } else {
-                activeSlotInteractionIds.remove(slotKey)
+            val isActionSlot = notifId == NOTIF_ID_APPROVAL_FALLBACK ||
+                notifId == NOTIF_ID_APPROVAL_CONCRETE ||
+                notifId == NOTIF_ID_QUESTION_REQUIRED
+            if (isActionSlot) {
+                if (concreteId != null) {
+                    activeSlotInteractionIds[slotKey] = concreteId
+                } else {
+                    activeSlotInteractionIds.remove(slotKey)
+                }
+                slotPostVersions[slotKey] = slotVersionCounter.incrementAndGet()
             }
-            slotPostVersions[slotKey] = slotVersionCounter.incrementAndGet()
             runCatching {
                 manager.notify(tag, notifId, notification)
             }
@@ -292,15 +299,25 @@ object SbNotificationHelper {
     }
 
     /**
-     * Cancels ONLY the generic NeedsAttention fallback notification for `(hostId, threadId)`,
-     * never touching concrete approval (`2002`) or concrete question (`2003`) slots (`P1-R6-03`).
+     * Cancels ONLY the generic NeedsAttention fallback notification (`2001`) for `(hostId, threadId)`,
+     * never touching concrete approval (`2002`) or concrete question (`2003`) slots, and honoring
+     * [maxVersionToCancel] so a newer `NeedsAttention` fallback round is NEVER wiped (`P1-R7-04`).
      */
-    fun cancelFallbackNotification(context: Context, hostId: String, threadId: String) {
+    fun cancelFallbackNotification(
+        context: Context,
+        hostId: String,
+        threadId: String,
+        maxVersionToCancel: Long? = null,
+    ) {
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
         synchronized(slotLockFor(tag)) {
-            slotPostVersions.remove("$tag#$NOTIF_ID_APPROVAL_FALLBACK")
-            runCatching { manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK) }
+            val fallbackKey = "$tag#$NOTIF_ID_APPROVAL_FALLBACK"
+            val fallbackVer = slotPostVersions[fallbackKey] ?: 0L
+            if (maxVersionToCancel == null || fallbackVer <= maxVersionToCancel) {
+                slotPostVersions.remove(fallbackKey)
+                runCatching { manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK) }
+            }
         }
     }
 
