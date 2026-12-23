@@ -1705,8 +1705,9 @@ impl SettingsWindow {
                         .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
                         .map(|ip| std::net::SocketAddr::new(ip, 41234))
                 });
+            let mut started_direct = false;
             if let Some(addr) = bind_addr {
-                let _ = crate::dispatch_settings_command(
+                started_direct = crate::dispatch_settings_command(
                     UiCommand::StartPeerServer {
                         addr,
                         allow_loopback_for_test: false,
@@ -1714,21 +1715,24 @@ impl SettingsWindow {
                     cx,
                 );
             }
+            let mut started_relay = false;
             if let Some(relay_url) = self.snapshot.peer_relay_url.clone()
                 && !relay_url.trim().is_empty()
             {
-                let _ = crate::dispatch_settings_command(
+                started_relay = crate::dispatch_settings_command(
                     UiCommand::SetPeerRelayUrl {
                         relay_url: Some(relay_url),
                     },
                     cx,
                 );
             }
-            self.show_toast(
-                crate::theme::ToastTone::Success,
-                "已启用本机远程访问，正在恢复直连监听与中继通路",
-                cx,
-            );
+            let toast_msg = match (started_direct, started_relay) {
+                (true, true) => "已启用本机远程访问，正在恢复直连监听与中继通路",
+                (true, false) => "已启用本机远程访问，正在恢复 Tailnet 直连监听",
+                (false, true) => "已启用本机远程访问，正在恢复中继通路（本机未检测到可用 Tailnet 直连地址）",
+                (false, false) => "已启用本机远程访问（当前未检测到可用直连监听且未配置中继，请先配置连接方式）",
+            };
+            self.show_toast(crate::theme::ToastTone::Success, toast_msg, cx);
         }
         cx.notify();
     }

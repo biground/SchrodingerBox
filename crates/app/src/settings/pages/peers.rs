@@ -342,12 +342,28 @@ pub fn resolve_channel_pairing_transport(
     match channel {
         PeerShareChannel::SelfHostedRelay => Ok((None, Some(snap.peer_relay_url.clone()))),
         PeerShareChannel::Lan => {
-            let eps = snap
+            let reachable = snap
                 .peer_server_listen_addr
-                .clone()
-                .map(|a| vec![a])
-                .unwrap_or_default();
-            Ok((Some(eps), Some(None)))
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| {
+                    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
+                        (!sock.ip().is_unspecified() && sock.port() > 0).then(|| raw.to_string())
+                    } else if raw.starts_with("0.0.0.0:") || raw.starts_with("[::]:") || raw == "::"
+                    {
+                        None
+                    } else {
+                        Some(raw.to_string())
+                    }
+                });
+            let Some(addr) = reachable else {
+                return Err(
+                    "当前未检测到可达的局域网直连监听地址（空或通配地址），无法生成「同一 Wi-Fi」配对码，请先启动可达监听或切换至自建加密中转"
+                        .to_string(),
+                );
+            };
+            Ok((Some(vec![addr]), Some(None)))
         }
         PeerShareChannel::Tailscale => {
             let eps: Vec<String> = tailnet_ips
@@ -358,6 +374,12 @@ pub fn resolve_channel_pairing_transport(
                     std::net::IpAddr::V6(v6) => format!("[{v6}]:{listen_port}"),
                 })
                 .collect();
+            if eps.is_empty() {
+                return Err(
+                    "未检测到本机 Tailscale Tailnet 地址，无法生成 Tailscale 配对码，请先登录 Tailscale 后点击「刷新检测」"
+                        .to_string(),
+                );
+            }
             Ok((Some(eps), Some(None)))
         }
         PeerShareChannel::CustomAddress => {
@@ -5669,11 +5691,30 @@ mod tests {
                 .unwrap(),
             (Some(vec!["100.64.0.8:41234".to_string()]), Some(None))
         );
+        assert!(
+            resolve_channel_pairing_transport(PeerShareChannel::Tailscale, &snap, &[], None)
+                .is_err(),
+            "Tailscale channel with no detected tailnet_ips must reject dead zero-endpoint code"
+        );
         assert_eq!(
             resolve_channel_pairing_transport(PeerShareChannel::Lan, &snap, &tailnet, None)
                 .unwrap(),
             (Some(vec!["100.64.0.8:41234".to_string()]), Some(None))
         );
+        for unroutable_lan in [None, Some("0.0.0.0:41234"), Some("[::]:41234")] {
+            let mut bad_lan_snap = snap.clone();
+            bad_lan_snap.peer_server_listen_addr = unroutable_lan.map(str::to_string);
+            assert!(
+                resolve_channel_pairing_transport(
+                    PeerShareChannel::Lan,
+                    &bad_lan_snap,
+                    &tailnet,
+                    None
+                )
+                .is_err(),
+                "Lan channel with unroutable listen addr `{unroutable_lan:?}` must be rejected"
+            );
+        }
 
         // UiPreferences persistence round-trip with backwards-compatible default `remote_access_enabled = true`.
         let legacy = crate::theme::UiPreferences::from_conf_str("prose_size=standard\n");
