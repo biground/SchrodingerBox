@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -365,6 +365,20 @@ CREATE INDEX IF NOT EXISTS idx_mcp_event_subscriptions_expires
     ON mcp_event_subscriptions (expires_at_ms ASC);
 "#;
 
+const MIGRATION_018_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS global_scratchpad_drafts (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL DEFAULT '',
+    images_json TEXT NOT NULL DEFAULT '[]',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    source_thread_title TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_global_scratchpad_drafts_updated
+    ON global_scratchpad_drafts (updated_at_ms DESC, created_at_ms DESC);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -629,6 +643,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 17;
+    }
+
+    if current < 18 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_018_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![18_i64, "018_global_scratchpad_drafts", now_ms],
+        )?;
+        tx.commit()?;
+        current = 18;
     }
 
     Ok(current)

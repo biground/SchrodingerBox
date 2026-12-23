@@ -1,15 +1,24 @@
-//! Right inspector panel (`WO-051` v7.2):
-//! - Clean 2-tab layout: `Library` (default dual-column 16:10 thumbnail gallery + list toggle)
-//!   and `上下文` (Token window distribution bar + mounted files/skills/references with one-click
-//!   removal + quick actions).
-//! - Preserves `RightPanelTab` enum compatibility and lightweight pending-approval handling without
-//!   redundant workspace file-tree / diff / child-compare / duplicate annotation or queue panels.
+//! Right inspector panel (`WO-138`):
+//! - Unified 4-tab permanent header (`审阅` · `文件` · `会话` │ `草稿纸`), zero subpage header
+//!   hijacking (`‹ 返回` removed).
+//! - Orthogonal session-scoped sub-segments:
+//!   - `审阅`: `待处理` · `改动` · `Git`
+//!   - `文件`: `会话资源库` · `工作区目录`
+//!   - `会话`: `上下文` · `/btw 旁白` · `后台`
+//! - Cross-session global `草稿纸` persisted in SQLite (`global_scratchpad_drafts`).
 
 pub mod btw;
 pub mod files;
+pub mod scratchpad;
 
 pub use btw::{
     BTW_CONCLUSION_TARGET_ID, BtwPanelMode, BtwSessionState, build_main_thread_context_snapshot,
+};
+pub use scratchpad::{
+    ComposerContentSnapshot, ScratchpadConflictResolution, ScratchpadPanelState,
+    ScratchpadRenderProps, ScratchpadSendDecision, apply_scratchpad_conflict_resolution,
+    evaluate_send_draft_to_composer, format_scratchpad_badge_label, now_epoch_ms,
+    render_scratchpad_conflict_modal, save_composer_snapshot_as_draft,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +30,9 @@ use gpui::{
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
-use workbench_core::layout::{LayoutMetrics, RightPanelTab};
+use workbench_core::layout::{
+    LayoutMetrics, RightPanelHeaderMode, RightPanelTab, right_panel_header_mode,
+};
 use workbench_core::model::{
     AgyBackgroundStatus, ApprovalDetail, DelegationBadge, HarnessKind, InteractionPayload,
     PendingInteractionKind, ThreadSummary, ToolPayload, ToolStatus, TranscriptItem, WorkbenchStore,
@@ -32,8 +43,8 @@ use workbench_core::theme::{SignalPriority, ThemeMode};
 use crate::cards::render_unified_diff_file;
 use crate::layout::WorkbenchShell;
 use crate::right_panel::files::{
-    AssetKind, GitRow, GitSnapshot, LibraryTabRenderProps, RightPanelFilesState,
-    extract_at_file_mentions, render_library_tab,
+    AssetKind, FilesTabRenderProps, GitRow, GitSnapshot, LibraryTabRenderProps,
+    RightPanelFilesState, extract_at_file_mentions, render_library_tab, render_workspace_tree_tab,
 };
 use crate::settings::SettingsSection;
 use crate::theme::{GpuiTheme, ToastTone};
@@ -163,63 +174,100 @@ pub(crate) fn requests(store: &WorkbenchStore) -> Vec<Request> {
     result
 }
 
-/// Unified right inspector page (`005` / E1, extended for `/btw` in `WO-120A`):
-/// - Permanent 2 tabs: `Library` ("文件库") and `Context` ("上下文").
-/// - Temporary subpages with `‹ 返回` header: `Changes`, `Background`, `Pending`, `Explain` (`/btw`).
+/// Sub-segment inside the `审阅` (`RightPanelTab::Review`) tab (`WO-138`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorPage {
-    #[default]
-    Library,
-    Context,
-    Changes,
-    Background,
+pub enum ReviewSubTab {
     Pending,
-    Explain,
+    #[default]
+    Diff,
+    Git,
 }
 
-impl InspectorPage {
-    pub const PERMANENT: [Self; 2] = [Self::Library, Self::Context];
-
-    pub const fn is_permanent(self) -> bool {
-        matches!(self, Self::Library | Self::Context)
-    }
+impl ReviewSubTab {
+    pub const ALL: [Self; 3] = [Self::Pending, Self::Diff, Self::Git];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Library => "文件库",
-            Self::Context => "上下文",
-            Self::Changes => "改动",
-            Self::Background => "后台任务",
             Self::Pending => "待处理",
-            Self::Explain => "侧栏解释 /btw",
-        }
-    }
-
-    pub const fn to_core_tab(self) -> RightPanelTab {
-        match self {
-            Self::Library => RightPanelTab::Files,
-            Self::Changes => RightPanelTab::Changes,
-            Self::Context | Self::Background | Self::Pending | Self::Explain => {
-                RightPanelTab::Session
-            }
-        }
-    }
-
-    pub const fn from_core_tab(tab: RightPanelTab) -> Self {
-        match tab {
-            RightPanelTab::Files => Self::Library,
-            RightPanelTab::Changes => Self::Changes,
-            RightPanelTab::Session => Self::Context,
+            Self::Diff => "改动",
+            Self::Git => "Git",
         }
     }
 }
 
-/// Source selector inside the `Changes` inspector page (`005` / E2).
+/// Sub-segment inside the `文件` (`RightPanelTab::Files`) tab (`WO-138`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChangeSource {
+pub enum FilesSubTab {
     #[default]
-    Confirmed,
-    Git,
+    Library,
+    WorkspaceTree,
+}
+
+impl FilesSubTab {
+    pub const ALL: [Self; 2] = [Self::Library, Self::WorkspaceTree];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Library => "会话资源库",
+            Self::WorkspaceTree => "工作区目录",
+        }
+    }
+}
+
+/// Sub-segment inside the `会话` (`RightPanelTab::Session`) tab (`WO-138`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionSubTab {
+    #[default]
+    Context,
+    Btw,
+    Background,
+}
+
+impl SessionSubTab {
+    pub const ALL: [Self; 3] = [Self::Context, Self::Btw, Self::Background];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Context => "上下文",
+            Self::Btw => "/btw 旁白",
+            Self::Background => "后台",
+        }
+    }
+}
+
+/// Unified navigation target for the 4-tab right panel (`WO-138`).
+/// Every target maps directly onto one of the 4 permanent tabs without hiding the top tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPanelRoute {
+    Review(ReviewSubTab),
+    Files(FilesSubTab),
+    Session(SessionSubTab),
+    Scratchpad,
+}
+
+impl RightPanelRoute {
+    pub const fn tab(self) -> RightPanelTab {
+        match self {
+            Self::Review(_) => RightPanelTab::Review,
+            Self::Files(_) => RightPanelTab::Files,
+            Self::Session(_) => RightPanelTab::Session,
+            Self::Scratchpad => RightPanelTab::Scratchpad,
+        }
+    }
+
+    pub const fn from_tab(
+        tab: RightPanelTab,
+        review_sub: ReviewSubTab,
+        files_sub: FilesSubTab,
+        session_sub: SessionSubTab,
+    ) -> Self {
+        match tab {
+            RightPanelTab::Review => Self::Review(review_sub),
+            RightPanelTab::Files => Self::Files(files_sub),
+            RightPanelTab::Session => Self::Session(session_sub),
+            RightPanelTab::Scratchpad => Self::Scratchpad,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -233,7 +281,6 @@ pub(crate) struct PanelState {
     pub pages: BTreeMap<String, Vec<TranscriptItem>>,
     pub fetching: BTreeSet<String>,
     pub older: BTreeMap<String, i64>,
-    pub change_source: ChangeSource,
     pub focus_change_path: Option<String>,
     pub git_request_gen: u64,
     pub changes_revision: u64,
@@ -296,8 +343,10 @@ pub type RightPanelViewTab = RightPanelTab;
 
 pub struct RightPanelRenderProps<'a> {
     pub metrics: &'a LayoutMetrics,
-    pub inspector_page: InspectorPage,
-    pub return_page: Option<InspectorPage>,
+    pub active_tab: RightPanelTab,
+    pub review_sub: ReviewSubTab,
+    pub files_sub: FilesSubTab,
+    pub session_sub: SessionSubTab,
     pub store: &'a WorkbenchStore,
     pub confirmed_slash: Option<&'a crate::composer::slash::ConfirmedSlashCommand>,
     pub collapsed_diff_files: &'a BTreeSet<String>,
@@ -305,6 +354,8 @@ pub struct RightPanelRenderProps<'a> {
     pub has_blocking_overlay: bool,
     pub files: &'a RightPanelFilesState,
     pub library_search_input: &'a gpui::Entity<gpui_component::input::InputState>,
+    pub scratchpad: &'a ScratchpadPanelState,
+    pub scratchpad_thumb_cache: &'a BTreeMap<String, std::sync::Arc<gpui::Image>>,
     pub copied_key: Option<&'a str>,
     pub btw_queue: &'a [crate::thread::annotations::BtwQueueItem],
     pub btw_session: Option<&'a BtwSessionState>,
@@ -1235,100 +1286,6 @@ fn action(
         .child(div().min_w(px(0.)).truncate().child(label))
 }
 
-fn render_subpage_header(
-    theme: &GpuiTheme,
-    page: InspectorPage,
-    return_page: Option<InspectorPage>,
-    subtitle: Option<String>,
-    back_fh: &gpui::FocusHandle,
-    cx: &mut Context<WorkbenchShell>,
-) -> gpui::Stateful<gpui::Div> {
-    let back_target = return_page
-        .filter(|p| p.is_permanent())
-        .unwrap_or(InspectorPage::Library);
-    let back_label = format!("‹ 返回{}", back_target.label());
-    div()
-        .id("right-panel-subpage-header")
-        .min_h(px(36.))
-        .px(px(12.))
-        .py(px(6.))
-        .flex_shrink_0()
-        .bg(theme.panel)
-        .border_b_1()
-        .border_color(theme.line)
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(crate::theme::with_neutral_focus(
-            div()
-                .id("btn-inspector-subpage-back")
-                .h(px(28.))
-                .px(px(8.))
-                .flex_shrink_0()
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                .active(|s| s.bg(theme.active))
-                .flex()
-                .items_center()
-                .text_size(theme.fonts.caption())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.return_from_inspector_subpage(window, cx);
-                }))
-                .child(back_label),
-            back_fh,
-            theme,
-        ))
-        .child(div().w(px(1.)).h(px(14.)).bg(theme.line).flex_shrink_0())
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme.fonts.caption())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(page.label()),
-                )
-                .when_some(subtitle, |col, sub| {
-                    col.child(
-                        div()
-                            .truncate()
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_muted)
-                            .child(sub),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .id("btn-close-right-panel")
-                .w(px(28.))
-                .h(px(28.))
-                .flex_shrink_0()
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, window, cx| this.close_right_panel(window, cx)))
-                .child(
-                    svg()
-                        .path(IconName::PanelRightClose.path())
-                        .size(px(15.))
-                        .text_color(theme.text_muted),
-                ),
-        )
-}
-
 fn card(theme: &GpuiTheme) -> gpui::Div {
     div()
         .flex()
@@ -1375,6 +1332,9 @@ pub fn render_right_panel(
     let store = props.store;
     let remote = store.active_remote_thread();
     let library_entity = props.files.library.clone();
+    let pending_list = requests(store);
+    let pending_count = pending_list.len();
+    let scratchpad_count = props.scratchpad.drafts.len();
 
     let mut panel = div()
         .when(props.metrics.right_panel_is_drawer, |drawer| {
@@ -1397,107 +1357,22 @@ pub fn render_right_panel(
             drawer_glass(el, theme)
         });
 
-    // Unified single-writer routing on `props.inspector_page` (`005` / E1).
-    let back_fh = props.focus_rings.handle("btn-inspector-subpage-back", cx);
-    match props.inspector_page {
-        InspectorPage::Pending => {
-            if props.files.panel.selected.is_none() {
-                return panel
-                    .child(render_subpage_header(
-                        theme,
-                        InspectorPage::Pending,
-                        props.return_page,
-                        None,
-                        &back_fh,
-                        cx,
-                    ))
-                    .child(crate::sidebar::render_pending_panel(
-                        theme, store, true, cx,
-                    ));
-            }
-            return panel.child(pending(theme, &props, cx));
-        }
-        InspectorPage::Changes => {
-            return panel
-                .child(render_subpage_header(
-                    theme,
-                    InspectorPage::Changes,
-                    props.return_page,
-                    None,
-                    &back_fh,
-                    cx,
-                ))
-                .child(render_changes_page(theme, &props, window, cx));
-        }
-        InspectorPage::Background => {
-            return panel
-                .child(render_subpage_header(
-                    theme,
-                    InspectorPage::Background,
-                    props.return_page,
-                    None,
-                    &back_fh,
-                    cx,
-                ))
-                .child(render_background_page(theme, &props, cx));
-        }
-        InspectorPage::Explain => {
-            let subtitle = match props.btw_session.map(|s| s.mode) {
-                Some(BtwPanelMode::Session) => {
-                    let snap = props
-                        .btw_session
-                        .map(|s| s.snapshot_item_count)
-                        .unwrap_or(0);
-                    Some(format!("独立只读会话 · 快照 @ 第 {snap} 条 · 不写入主历史"))
-                }
-                _ if props.btw_queue.is_empty() => {
-                    Some("不污染主会话 · 先收集片段再发送".to_string())
-                }
-                _ => Some(format!(
-                    "已收集 {} 条片段 · 尚未发送 · 不污染主会话",
-                    props.btw_queue.len()
-                )),
-            };
-            return panel
-                .child(render_subpage_header(
-                    theme,
-                    InspectorPage::Explain,
-                    props.return_page,
-                    subtitle,
-                    &back_fh,
-                    cx,
-                ))
-                .child(btw::render_btw_explain_page(
-                    theme,
-                    store,
-                    props.btw_queue,
-                    props.btw_session,
-                    cx,
-                ));
-        }
-        InspectorPage::Library | InspectorPage::Context => {}
-    }
-
-    let pending_list = requests(store);
-
-    // 1. Clean 2-tab permanent header bar (`文件库` | `上下文` + lightweight `/btw` capsule + collapse button)
-    let btw_badge_count = props.btw_queue.len();
-    let btw_session_active = props
-        .btw_session
-        .is_some_and(BtwSessionState::has_active_session);
+    // 1. Unified permanent 4-tab header (`审阅` · `文件` · `会话` │ `草稿纸`), never hidden.
     panel = panel.child(render_permanent_tab_bar(
         theme,
-        props.inspector_page,
+        props.active_tab,
+        props.metrics.right_panel_width,
         &library_entity,
-        btw_badge_count,
-        btw_session_active,
+        pending_count,
+        scratchpad_count,
         props.focus_rings,
         cx,
     ));
 
-    // 2. Non-intrusive 1-line approval strip ONLY when pending approvals exist (0px otherwise).
-    if let Some(first_req) = pending_list.first().cloned() {
-        let pending_count = pending_list.len();
+    // 2. Non-intrusive 1-line pending strip ONLY when NOT on Review tab and pending items exist.
+    if props.active_tab != RightPanelTab::Review
+        && let Some(first_req) = pending_list.first().cloned()
+    {
         let sig = theme.signal(SignalPriority::Pending);
         panel = panel.child(
             div()
@@ -1550,120 +1425,105 @@ pub fn render_right_panel(
         );
     }
 
-    // 3. Body: strictly `Library` ("文件库") or `Context` ("上下文").
-    match props.inspector_page {
-        InspectorPage::Library => {
-            let is_remote_ctx = store.is_remote_composer_target();
-            let remote_host_label = remote.map(|r| r.host_display_name.as_str()).or_else(|| {
-                store
-                    .remote_new_thread_draft
-                    .as_ref()
-                    .map(|d| d.host_display_name.as_str())
-            });
-            let ws = store.active_thread_workspace().filter(|_| !is_remote_ctx);
-            panel = panel.child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(render_library_tab(
-                        theme,
-                        LibraryTabRenderProps {
-                            store,
-                            is_remote: is_remote_ctx,
-                            remote_host_label,
-                            workspace_path: ws.map(|w| w.path.as_str()),
-                            panel_width: props.metrics.right_panel_width,
-                            files: props.files,
-                            library_search_input: props.library_search_input,
-                            shell: props.shell.clone(),
-                        },
-                        cx,
-                    )),
-            );
+    // 3. Body: 3 session-scoped orthogonal tabs + 1 global scratchpad tab.
+    match props.active_tab {
+        RightPanelTab::Review => {
+            panel = panel.child(render_review_tab(theme, &props, pending_count, window, cx));
         }
-        InspectorPage::Context => {
-            panel = panel.child(render_context_tab(
+        RightPanelTab::Files => {
+            panel = panel.child(render_files_section_tab(
                 theme,
-                store,
-                props.confirmed_slash,
-                &library_entity,
-                props.copied_key,
-                props.focus_rings,
+                &props,
+                remote.map(|r| r.host_display_name.as_str()),
                 cx,
             ));
         }
-        _ => {}
+        RightPanelTab::Session => {
+            panel = panel.child(render_session_section_tab(
+                theme,
+                &props,
+                &library_entity,
+                cx,
+            ));
+        }
+        RightPanelTab::Scratchpad => {
+            panel = panel.child(scratchpad::render_scratchpad_tab(
+                theme,
+                ScratchpadRenderProps {
+                    state: props.scratchpad,
+                    thumb_cache: props.scratchpad_thumb_cache,
+                },
+                window,
+                cx,
+            ));
+        }
     }
 
     panel
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_permanent_tab_bar(
     theme: &GpuiTheme,
-    active_page: InspectorPage,
+    active_tab: RightPanelTab,
+    panel_width: f32,
     library_entity: &Entity<files::LibraryPanelState>,
-    btw_badge_count: usize,
-    btw_session_active: bool,
+    pending_count: usize,
+    scratchpad_count: usize,
     focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let aside = theme.aside_accent();
-    let aside_soft = theme.aside_soft();
-    let aside_border = theme.aside_border();
-    let show_btw_badge = btw_badge_count > 0 || btw_session_active;
-    div()
-        .id("right-panel-v7-tabs")
-        .h(px(48.))
-        .px(px(12.))
-        .flex_shrink_0()
-        .bg(theme.panel)
-        .border_b_1()
-        .border_color(theme.line)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .children(InspectorPage::PERMANENT.into_iter().enumerate().map(|(ix, page)| {
-            let is_active = page == active_page;
-            let icon = match page {
-                InspectorPage::Library => IconName::Folder,
-                _ => IconName::Layers,
-            };
-            let lib_click = library_entity.clone();
-            let fh = focus_rings.handle(&format!("btn-right-v7-tab-{ix}"), cx);
-            let tab_el = div()
-                .id(("btn-right-v7-tab", ix))
-                .relative()
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(34.))
-                .px(px(10.))
-                .rounded(theme.r_control)
-                .bg(if is_active {
-                    theme.raised
-                } else {
-                    theme.panel.opacity(0.0)
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                .active(|s| s.bg(theme.active))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(7.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    lib_click.update(cx, |lib, cx| {
-                        lib.html_detail_key = None;
-                        cx.notify();
-                    });
-                    this.select_inspector_page(page, window, cx);
-                }))
-                .child(
+    let show_icons = right_panel_header_mode(panel_width) == RightPanelHeaderMode::IconAndText;
+    let render_tab = |ix: usize,
+                      tab: RightPanelTab,
+                      cx: &mut Context<WorkbenchShell>| {
+        let is_active = tab == active_tab;
+        let icon = match tab {
+            RightPanelTab::Review => IconName::ShieldCheck,
+            RightPanelTab::Files => IconName::Folder,
+            RightPanelTab::Session => IconName::Layers,
+            RightPanelTab::Scratchpad => IconName::FileText,
+        };
+        let badge: Option<(usize, bool)> = match tab {
+            RightPanelTab::Review if pending_count > 0 => Some((pending_count, true)),
+            RightPanelTab::Scratchpad if scratchpad_count > 0 => Some((scratchpad_count, false)),
+            _ => None,
+        };
+        let lib_click = library_entity.clone();
+        let fh = focus_rings.handle(&format!("btn-right-tab-{ix}"), cx);
+        let sig = theme.signal(SignalPriority::Pending);
+        let tab_el = div()
+            .id(("btn-right-tab", ix))
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(34.))
+            .px(px(if show_icons { 8. } else { 5. }))
+            .rounded(theme.r_control)
+            .bg(if is_active {
+                theme.raised
+            } else {
+                theme.panel.opacity(0.0)
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+            .active(|s| s.bg(theme.active))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                lib_click.update(cx, |lib, cx| {
+                    lib.html_detail_key = None;
+                    cx.notify();
+                });
+                this.select_right_tab(tab, window, cx);
+            }))
+            .when(show_icons, |el| {
+                el.child(
                     svg()
                         .path(icon.path())
-                        .size(px(15.))
+                        .size(px(14.))
                         .flex_shrink_0()
                         .text_color(if is_active {
                             theme.brand
@@ -1671,108 +1531,97 @@ fn render_permanent_tab_bar(
                             theme.text_muted
                         }),
                 )
-                .child(
+            })
+            .child(
+                div()
+                    .text_size(theme.fonts.caption())
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if is_active {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .truncate()
+                    .child(tab.label()),
+            )
+            .when_some(badge, |el, (count, is_amber)| {
+                el.child(
                     div()
-                        .text_size(theme.fonts.caption())
-                        .font_weight(if is_active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if is_active {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        })
-                        .truncate()
-                        .child(page.label()),
+                        .h(px(18.))
+                        .min_w(px(18.))
+                        .px(px(4.))
+                        .rounded_full()
+                        .bg(if is_amber { sig.bg } else { theme.active })
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_amber {
+                                    sig.ink
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(if count > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    count.to_string()
+                                }),
+                        ),
                 )
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .bottom(px(0.))
-                            .left(px(12.))
-                            .right(px(12.))
-                            .h(px(2.))
-                            .rounded_full()
-                            .bg(theme.brand),
-                    )
-                });
-            crate::theme::with_neutral_focus(tab_el, &fh, theme)
-        }))
+            })
+            .when(is_active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.brand),
+                )
+            });
+        crate::theme::with_neutral_focus(tab_el, &fh, theme)
+    };
+
+    div()
+        .id("right-panel-unified-tabs")
+        .h(px(48.))
+        .px(px(8.))
+        .flex_shrink_0()
+        .bg(theme.panel)
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .child(render_tab(0, RightPanelTab::Review, cx))
+        .child(render_tab(1, RightPanelTab::Files, cx))
+        .child(render_tab(2, RightPanelTab::Session, cx))
         .child(
             div()
-                .id("btn-right-open-btw")
-                .h(px(28.))
-                .px(px(8.))
+                .id("right-panel-scope-divider")
+                .w(px(1.))
+                .h(px(18.))
+                .mx(px(2.))
                 .flex_shrink_0()
-                .rounded(px(7.))
-                .bg(if show_btw_badge {
-                    aside_soft
-                } else {
-                    theme.panel.opacity(0.0)
-                })
-                .border_1()
-                .border_color(if show_btw_badge {
-                    aside_border
-                } else {
-                    theme.line
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(aside_soft))
-                .active(|s| s.bg(theme.active))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_btw_panel(window, cx);
-                }))
-                .child(
-                    svg()
-                        .path(IconName::Sparkles.path())
-                        .size(px(12.))
-                        .text_color(aside),
-                )
-                .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(theme.fonts.meta())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(aside)
-                        .child("/btw"),
-                )
-                .when(btw_badge_count > 0, |pill| {
-                    pill.child(
-                        div()
-                            .h(px(15.))
-                            .min_w(px(15.))
-                            .px(px(4.))
-                            .rounded_full()
-                            .bg(aside)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .font(theme.fonts.mono_font.clone())
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(gpui::Hsla::from(gpui::rgb(0x18181B)))
-                                    .child(format!("{btw_badge_count}")),
-                            ),
-                    )
-                })
-                .when(btw_badge_count == 0 && btw_session_active, |pill| {
-                    pill.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(aside))
-                }),
+                .bg(theme.line_strong),
         )
+        .child(render_tab(3, RightPanelTab::Scratchpad, cx))
         .child(
             div()
                 .id("btn-close-right-panel")
-                .w(px(29.))
-                .h(px(29.))
+                .w(px(28.))
+                .h(px(28.))
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .cursor_pointer()
@@ -1785,19 +1634,280 @@ fn render_permanent_tab_bar(
                 .child(
                     svg()
                         .path(IconName::PanelRightClose.path())
-                        .size(px(16.))
+                        .size(px(15.))
                         .text_color(theme.text_muted),
                 ),
         )
 }
 
-// ============================================================================
-// E2: Changes Subpage (`会话已确认 N` | `工作区 Git`) + Foreground Read-Mark Gate
-// ============================================================================
-
-fn render_changes_page(
+fn render_files_section_tab(
     theme: &GpuiTheme,
     props: &RightPanelRenderProps<'_>,
+    remote_host_label_opt: Option<&str>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let store = props.store;
+    let is_remote_ctx = store.is_remote_composer_target();
+    let remote_host_label = remote_host_label_opt.or_else(|| {
+        store
+            .remote_new_thread_draft
+            .as_ref()
+            .map(|d| d.host_display_name.as_str())
+    });
+    let ws = store.active_thread_workspace().filter(|_| !is_remote_ctx);
+    let active_sub = props.files_sub;
+
+    let seg = div()
+        .id("files-sub-segmented")
+        .h(px(40.))
+        .px(px(12.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .children(FilesSubTab::ALL.into_iter().enumerate().map(|(ix, sub)| {
+            let on = sub == active_sub;
+            div()
+                .id(("btn-files-sub", ix))
+                .flex_1()
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .bg(if on {
+                    theme.raised
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .border_1()
+                .border_color(if on {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_files_sub_tab(sub, window, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if on {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if on { theme.text } else { theme.text_muted })
+                        .truncate()
+                        .child(sub.label()),
+                )
+        }));
+
+    let body = match active_sub {
+        FilesSubTab::Library => render_library_tab(
+            theme,
+            LibraryTabRenderProps {
+                store,
+                is_remote: is_remote_ctx,
+                remote_host_label,
+                workspace_path: ws.map(|w| w.path.as_str()),
+                panel_width: props.metrics.right_panel_width,
+                files: props.files,
+                library_search_input: props.library_search_input,
+                shell: props.shell.clone(),
+            },
+            cx,
+        )
+        .into_any_element(),
+        FilesSubTab::WorkspaceTree => render_workspace_tree_tab(
+            theme,
+            FilesTabRenderProps {
+                is_remote: is_remote_ctx,
+                remote_host_label,
+                workspace_name: ws.map(|w| w.name.as_str()),
+                workspace_path: ws.map(|w| w.path.as_str()),
+                files: props.files,
+                shell: props.shell.clone(),
+            },
+            cx,
+        )
+        .into_any_element(),
+    };
+
+    div()
+        .id("right-panel-files-section")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(seg)
+        .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().child(body))
+        .into_any_element()
+}
+
+fn render_session_section_tab(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    library_entity: &Entity<files::LibraryPanelState>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let store = props.store;
+    let active_sub = props.session_sub;
+    let aside = theme.aside_accent();
+    let btw_count = props.btw_queue.len();
+    let btw_active = props
+        .btw_session
+        .is_some_and(BtwSessionState::has_active_session);
+    let ctx_snap = build_session_context(store);
+    let bg_running_count = ctx_snap.running_tools.len()
+        + ctx_snap
+            .agy_background
+            .as_ref()
+            .map_or(0, |bg| bg.running_subagent_count + bg.detached_task_count);
+
+    let seg = div()
+        .id("session-sub-segmented")
+        .h(px(40.))
+        .px(px(12.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .children(SessionSubTab::ALL.into_iter().enumerate().map(|(ix, sub)| {
+            let on = sub == active_sub;
+            let is_btw = sub == SessionSubTab::Btw;
+            let badge_count = match sub {
+                SessionSubTab::Btw => btw_count,
+                SessionSubTab::Background => bg_running_count,
+                SessionSubTab::Context => 0,
+            };
+            div()
+                .id(("btn-session-sub", ix))
+                .flex_1()
+                .h(px(30.))
+                .px(px(6.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .bg(if on {
+                    theme.raised
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .border_1()
+                .border_color(if on {
+                    if is_btw {
+                        theme.aside_border()
+                    } else {
+                        theme.line_strong
+                    }
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_session_sub_tab(sub, window, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if on {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if on && is_btw {
+                            aside
+                        } else if on {
+                            theme.text
+                        } else if is_btw && (btw_count > 0 || btw_active) {
+                            aside
+                        } else {
+                            theme.text_muted
+                        })
+                        .truncate()
+                        .child(sub.label()),
+                )
+                .when(badge_count > 0, |el| {
+                    el.child(
+                        div()
+                            .h(px(18.))
+                            .min_w(px(18.))
+                            .px(px(4.))
+                            .rounded_full()
+                            .bg(if is_btw {
+                                theme.aside_soft()
+                            } else {
+                                theme.active
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_btw { aside } else { theme.text_muted })
+                                    .child(badge_count.to_string()),
+                            ),
+                    )
+                })
+        }));
+
+    let body = match active_sub {
+        SessionSubTab::Context => render_context_tab(
+            theme,
+            store,
+            props.confirmed_slash,
+            library_entity,
+            props.copied_key,
+            props.focus_rings,
+            cx,
+        )
+        .into_any_element(),
+        SessionSubTab::Btw => btw::render_btw_explain_page(
+            theme,
+            store,
+            props.btw_queue,
+            props.btw_session,
+            cx,
+        )
+        .into_any_element(),
+        SessionSubTab::Background => render_background_page(theme, props, cx),
+    };
+
+    div()
+        .id("right-panel-session-section")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(seg)
+        .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().child(body))
+        .into_any_element()
+}
+
+// ============================================================================
+// Review Tab (`待处理` · `改动` · `Git`) + Foreground Read-Mark Gate
+// ============================================================================
+
+fn render_review_tab(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    pending_count: usize,
     window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -1808,17 +1918,24 @@ fn render_changes_page(
         .map(|t| t.confirmed_file_changes())
         .unwrap_or_default();
     let confirmed_len = confirmed_files.len();
-    let source = if is_remote {
-        ChangeSource::Confirmed
+    let git_len = props
+        .files
+        .panel
+        .snapshot
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map_or(0, |s| s.rows.len());
+    let active_sub = if is_remote && props.review_sub == ReviewSubTab::Git {
+        ReviewSubTab::Diff
     } else {
-        props.files.panel.change_source
+        props.review_sub
     };
 
     // Foreground post-paint read-mark gate (`005` / E2):
     // Only mark changes read after confirmed changes are actually painted in foreground
     // with no upper blocking overlay, never on Git view or remote threads.
     if !is_remote
-        && source == ChangeSource::Confirmed
+        && active_sub == ReviewSubTab::Diff
         && !props.has_blocking_overlay
         && window.is_window_active()
         && let Some(thread) = active_thread
@@ -1836,80 +1953,46 @@ fn render_changes_page(
         }
     }
 
+    let sig = theme.signal(SignalPriority::Pending);
     let segmented = div()
-        .id("changes-source-segmented")
-        .h(px(36.))
+        .id("review-sub-segmented")
+        .h(px(40.))
         .px(px(12.))
         .flex_shrink_0()
         .border_b_1()
         .border_color(theme.line)
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(
+        .gap(px(4.))
+        .children(ReviewSubTab::ALL.into_iter().enumerate().map(|(ix, sub)| {
+            let on = sub == active_sub;
+            let disabled = is_remote && sub == ReviewSubTab::Git;
+            let badge: Option<(usize, bool)> = match sub {
+                ReviewSubTab::Pending if pending_count > 0 => Some((pending_count, true)),
+                ReviewSubTab::Diff if confirmed_len > 0 => Some((confirmed_len, false)),
+                ReviewSubTab::Git if !is_remote && git_len > 0 => Some((git_len, false)),
+                _ => None,
+            };
             div()
-                .id("btn-changes-source-confirmed")
+                .id(("btn-review-sub", ix))
                 .flex_1()
-                .h(px(28.))
-                .px(px(8.))
+                .h(px(30.))
+                .px(px(6.))
                 .rounded(theme.r_control)
-                .cursor_pointer()
-                .bg(if source == ChangeSource::Confirmed {
-                    theme.raised
-                } else {
-                    theme.panel.opacity(0.0)
-                })
-                .border_1()
-                .border_color(if source == ChangeSource::Confirmed {
-                    theme.line_strong
-                } else {
-                    theme.panel.opacity(0.0)
-                })
-                .hover(|s| s.bg(theme.hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_change_source(ChangeSource::Confirmed, window, cx);
-                }))
-                .child(
-                    div()
-                        .text_size(theme.fonts.caption())
-                        .font_weight(if source == ChangeSource::Confirmed {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if source == ChangeSource::Confirmed {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(format!("会话已确认 {confirmed_len}")),
-                ),
-        )
-        .child(
-            div()
-                .id("btn-changes-source-git")
-                .flex_1()
-                .h(px(28.))
-                .px(px(8.))
-                .rounded(theme.r_control)
-                .when(!is_remote, |el| {
+                .when(!disabled, |el| {
                     el.cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_change_source(ChangeSource::Git, window, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_review_sub_tab(sub, window, cx);
                         }))
                 })
-                .bg(if source == ChangeSource::Git {
+                .bg(if on {
                     theme.raised
                 } else {
                     theme.panel.opacity(0.0)
                 })
                 .border_1()
-                .border_color(if source == ChangeSource::Git {
+                .border_color(if on {
                     theme.line_strong
                 } else {
                     theme.panel.opacity(0.0)
@@ -1917,32 +2000,61 @@ fn render_changes_page(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .child(
                     div()
                         .text_size(theme.fonts.caption())
-                        .font_weight(if source == ChangeSource::Git {
+                        .font_weight(if on {
                             gpui::FontWeight::SEMIBOLD
                         } else {
                             gpui::FontWeight::NORMAL
                         })
-                        .text_color(if is_remote {
+                        .text_color(if disabled {
                             theme.text_faint
-                        } else if source == ChangeSource::Git {
+                        } else if on {
                             theme.text
                         } else {
                             theme.text_muted
                         })
-                        .child(if is_remote {
-                            "远端不读本地 Git"
-                        } else {
-                            "工作区 Git"
-                        }),
-                ),
-        );
+                        .truncate()
+                        .child(sub.label()),
+                )
+                .when_some(badge, |el, (count, is_amber)| {
+                    el.child(
+                        div()
+                            .h(px(18.))
+                            .min_w(px(18.))
+                            .px(px(4.))
+                            .rounded_full()
+                            .bg(if is_amber { sig.bg } else { theme.active })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_amber {
+                                        sig.ink
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(count.to_string()),
+                            ),
+                    )
+                })
+        }));
 
-    let body = match source {
-        ChangeSource::Confirmed => {
+    let body = match active_sub {
+        ReviewSubTab::Pending => {
+            if props.files.panel.selected.is_some() {
+                pending(theme, props, cx)
+            } else {
+                crate::sidebar::render_pending_panel(theme, store, true, cx).into_any_element()
+            }
+        }
+        ReviewSubTab::Diff => {
             let mut list = scroll("changes-confirmed-scroll");
             if let Some(focus_path) = props.files.panel.focus_change_path.as_deref()
                 && !confirmed_files.iter().any(|f| f.path == focus_path)
@@ -1996,7 +2108,7 @@ fn render_changes_page(
                                     .border_1()
                                     .border_color(theme.line)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_change_source(ChangeSource::Git, window, cx);
+                                        this.set_review_sub_tab(ReviewSubTab::Git, window, cx);
                                     })),
                             )
                         }),
@@ -2045,7 +2157,7 @@ fn render_changes_page(
             }
             list.into_any_element()
         }
-        ChangeSource::Git => {
+        ReviewSubTab::Git => {
             let mut list = scroll("changes-git-scroll");
             list = list.child(
                 div()
@@ -2118,7 +2230,7 @@ fn render_changes_page(
                                     .border_1()
                                     .border_color(theme.line)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_change_source(ChangeSource::Confirmed, window, cx);
+                                        this.set_review_sub_tab(ReviewSubTab::Diff, window, cx);
                                     })),
                             ),
                     );
@@ -3659,19 +3771,50 @@ fn pending(
     let state = &p.files.panel;
     let selected = state.selected.as_ref().unwrap();
     let key = &selected.key;
-    let back_fh = p.focus_rings.handle("btn-inspector-subpage-back", cx);
     let mut root = div()
         .size_full()
         .flex()
         .flex_col()
-        .child(render_subpage_header(
-            theme,
-            InspectorPage::Pending,
-            p.return_page,
-            Some(selected.title.clone()),
-            &back_fh,
-            cx,
-        ));
+        .child(
+            div()
+                .id("pending-detail-inline-back")
+                .h(px(36.))
+                .px(px(12.))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("btn-pending-detail-back-list")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_pending_list(window, cx);
+                        }))
+                        .child("‹ 待处理列表"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(selected.title.clone()),
+                ),
+        );
     let list = requests(p.store);
     let mut body = scroll(format!("approval-evidence-{:?}", selected.key));
     let detail = state.detail(p.store, key);
@@ -4142,19 +4285,36 @@ mod tests {
 
     #[test]
     fn wo051_v7_tabs_default_to_library_and_context_tab_computes_tokens_and_unmount() {
-        // E1: InspectorPage is the single source of truth; Changes no longer maps to Library.
-        assert_eq!(InspectorPage::default(), InspectorPage::Library);
+        // WO-138: Unified 4-tab layout maps Review / Files / Session / Scratchpad directly.
+        assert_eq!(FilesSubTab::default(), FilesSubTab::Library);
+        assert_eq!(ReviewSubTab::default(), ReviewSubTab::Diff);
+        assert_eq!(SessionSubTab::default(), SessionSubTab::Context);
         assert_eq!(
-            InspectorPage::from_core_tab(RightPanelTab::Changes),
-            InspectorPage::Changes
+            RightPanelRoute::from_tab(
+                RightPanelTab::Review,
+                ReviewSubTab::Diff,
+                FilesSubTab::Library,
+                SessionSubTab::Context
+            ),
+            RightPanelRoute::Review(ReviewSubTab::Diff)
         );
         assert_eq!(
-            InspectorPage::from_core_tab(RightPanelTab::Files),
-            InspectorPage::Library
+            RightPanelRoute::from_tab(
+                RightPanelTab::Files,
+                ReviewSubTab::Diff,
+                FilesSubTab::Library,
+                SessionSubTab::Context
+            ),
+            RightPanelRoute::Files(FilesSubTab::Library)
         );
         assert_eq!(
-            InspectorPage::from_core_tab(RightPanelTab::Session),
-            InspectorPage::Context
+            RightPanelRoute::from_tab(
+                RightPanelTab::Session,
+                ReviewSubTab::Diff,
+                FilesSubTab::Library,
+                SessionSubTab::Context
+            ),
+            RightPanelRoute::Session(SessionSubTab::Context)
         );
 
         // E5: Draft text mentions get Locate action; history items get Hide action without
@@ -4201,13 +4361,21 @@ mod tests {
 
     #[test]
     fn wo_120b_btw_panel_queue_and_session_lifecycle_transitions() {
-        // Guardrail: Permanent right-panel tabs MUST stay exactly 2 (`Library`, `Context`).
-        assert_eq!(InspectorPage::PERMANENT.len(), 2);
+        // WO-138: Permanent right-panel tabs are unified 4-tab layout (3 session │ 1 global),
+        // and /btw lives inside Session -> SessionSubTab::Btw without hiding the top tab bar.
+        assert_eq!(RightPanelTab::ALL.len(), 4);
         assert_eq!(
-            InspectorPage::PERMANENT,
-            [InspectorPage::Library, InspectorPage::Context]
+            RightPanelTab::SESSION_TABS,
+            [
+                RightPanelTab::Review,
+                RightPanelTab::Files,
+                RightPanelTab::Session,
+            ]
         );
-        assert!(!InspectorPage::Explain.is_permanent());
+        assert_eq!(
+            RightPanelRoute::Session(SessionSubTab::Btw).tab(),
+            RightPanelTab::Session
+        );
 
         let mut store = WorkbenchStore::with_demo_data();
         let active_key = store.active_composer_draft_key();

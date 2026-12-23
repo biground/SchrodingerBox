@@ -907,8 +907,8 @@ impl WorkbenchShell {
         }
 
         TextSelection::clear(window, cx);
-        self.open_inspector(
-            crate::right_panel::InspectorPage::Explain,
+        self.open_right_route(
+            crate::right_panel::RightPanelRoute::Session(crate::right_panel::SessionSubTab::Btw),
             true,
             Some(window),
             cx,
@@ -999,8 +999,8 @@ impl WorkbenchShell {
     pub fn open_btw_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.active_btw_queue_key();
         self.ensure_btw_session_state(&key, window, cx);
-        self.open_inspector(
-            crate::right_panel::InspectorPage::Explain,
+        self.open_right_route(
+            crate::right_panel::RightPanelRoute::Session(crate::right_panel::SessionSubTab::Btw),
             true,
             Some(window),
             cx,
@@ -1653,7 +1653,14 @@ impl WorkbenchShell {
     /// and reveals the range inside the previewed Markdown/code document.
     pub fn jump_to_annotation_target(&mut self, ann: &DraftAnnotation, cx: &mut Context<Self>) {
         if ann.target_item_id == crate::right_panel::BTW_CONCLUSION_TARGET_ID {
-            self.open_inspector(crate::right_panel::InspectorPage::Explain, true, None, cx);
+            self.open_right_route(
+                crate::right_panel::RightPanelRoute::Session(
+                    crate::right_panel::SessionSubTab::Btw,
+                ),
+                true,
+                None,
+                cx,
+            );
             self.show_toast(
                 crate::theme::ToastTone::Info,
                 "该引用来自侧栏 /btw 旁白解释结论",
@@ -2410,25 +2417,31 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Expands the right inspector panel and jumps directly to the "改动" subpage (`005` / E1 + E2).
+    /// Expands the right inspector panel and jumps directly to `审阅 → 改动` (`WO-138`).
     pub fn open_right_panel_changes(
         &mut self,
         focus_diff_paths: &[String],
         cx: &mut Context<Self>,
     ) {
-        self.right_files.panel.change_source = crate::right_panel::ChangeSource::Confirmed;
         self.right_files.panel.focus_change_path = focus_diff_paths.first().cloned();
         for path in focus_diff_paths {
             self.collapsed_diff_files.remove(path);
         }
-        self.open_inspector(crate::right_panel::InspectorPage::Changes, true, None, cx);
+        self.open_right_route(
+            crate::right_panel::RightPanelRoute::Review(crate::right_panel::ReviewSubTab::Diff),
+            true,
+            None,
+            cx,
+        );
     }
 
-    /// Expands the right inspector panel and jumps directly to the "后台任务" subpage (`005` / E1 + E3).
+    /// Expands the right inspector panel and jumps directly to `会话 → 后台` (`WO-138`).
     pub fn open_right_panel_session_background(&mut self, cx: &mut Context<Self>) {
         self.agy_background_card_expanded = true;
-        self.open_inspector(
-            crate::right_panel::InspectorPage::Background,
+        self.open_right_route(
+            crate::right_panel::RightPanelRoute::Session(
+                crate::right_panel::SessionSubTab::Background,
+            ),
             true,
             None,
             cx,
@@ -3288,7 +3301,14 @@ fn wo040_watch_click_focuses_exact_approval_and_opens_child_in_main() {
                 assert_eq!(key.interaction, "req-2");
                 assert_eq!(shell.store.active_thread_id.as_ref(), Some(&parent_id));
 
-                shell.open_inspector(crate::right_panel::InspectorPage::Library, true, Some(window), cx);
+                shell.open_right_route(
+                    crate::right_panel::RightPanelRoute::Files(
+                        crate::right_panel::FilesSubTab::Library,
+                    ),
+                    true,
+                    Some(window),
+                    cx,
+                );
                 target.interaction = Some("expired".into());
                 shell.open_watch_target(&target, true, window, cx);
                 assert!(

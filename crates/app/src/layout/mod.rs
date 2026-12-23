@@ -15,6 +15,7 @@ pub(crate) use navigation::{LibraryAssetJumpPlan, resolve_library_asset_jump_pla
 mod palette;
 #[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
 mod peers;
+mod scratchpad;
 pub mod session_tabs;
 #[cfg(test)]
 mod tests;
@@ -75,7 +76,9 @@ use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
 use crate::composer::ComposerPopupMenu;
-use crate::right_panel::{InspectorPage, RightPanelViewTab};
+use crate::right_panel::{
+    FilesSubTab, ReviewSubTab, RightPanelViewTab, ScratchpadPanelState, SessionSubTab,
+};
 use crate::right_panel::files::RightPanelFilesState;
 use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
@@ -1450,9 +1453,10 @@ pub struct WorkbenchShell {
     expanded_user_messages: HashSet<String>,
     agy_background_card_expanded: bool,
     right_panel_tab: RightPanelViewTab,
-    inspector_page: InspectorPage,
-    inspector_return_page: Option<(InspectorPage, Option<String>)>,
-    inspector_permanent_pref: InspectorPage,
+    review_sub: ReviewSubTab,
+    files_sub: FilesSubTab,
+    session_sub: SessionSubTab,
+    scratchpad: ScratchpadPanelState,
     overlay_restore_focus: Option<gpui::WeakFocusHandle>,
     right_files: RightPanelFilesState,
     table_lightbox: Entity<TableLightbox>,
@@ -2449,13 +2453,10 @@ impl WorkbenchShell {
             expanded_user_messages: HashSet::new(),
             agy_background_card_expanded: false,
             right_panel_tab,
-            inspector_page: InspectorPage::from_core_tab(right_panel_tab),
-            inspector_return_page: None,
-            inspector_permanent_pref: if right_panel_tab == RightPanelViewTab::Session {
-                InspectorPage::Context
-            } else {
-                InspectorPage::Library
-            },
+            review_sub: ReviewSubTab::default(),
+            files_sub: FilesSubTab::default(),
+            session_sub: SessionSubTab::default(),
+            scratchpad: Self::init_scratchpad_state(resolved_db_path.as_ref(), window, cx),
             overlay_restore_focus: None,
             right_files,
             table_lightbox,
@@ -2717,6 +2718,8 @@ impl WorkbenchShell {
             || self.import_sessions_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.library_search_input.read(cx).is_composing()
+            || self.scratchpad.textarea.read(cx).is_composing()
+            || self.scratchpad.search_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()
             || self.rename_thread_input.read(cx).is_composing()
             || self.all_tabs_search_input.read(cx).is_composing()

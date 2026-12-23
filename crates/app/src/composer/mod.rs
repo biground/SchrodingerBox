@@ -203,8 +203,22 @@ pub const COMPOSER_THINKING_POPOVER_WIDTH: f32 = 236.0;
 pub const COMPOSER_THINKING_POPOVER_MAX_WIDTH: f32 = 280.0;
 pub const COMPOSER_THINKING_POPOVER_LIST_MAX_HEIGHT: f32 = 300.0;
 
+/// Shared per-frame global scratchpad draft count projected into the main composer toolbar (`WO-138`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComposerScratchpadState {
+    pub draft_count: usize,
+}
+
+impl Global for ComposerScratchpadState {}
+
+/// Extra horizontal width (DIP) reserved in `render_composer_card` for the two 32px
+/// scratchpad buttons (`打开草稿` + `保存到草稿`) and their 4px gaps (`WO-138`).
+pub const COMPOSER_SCRATCHPAD_BUTTONS_EXTRA_WIDTH: f32 = 72.0;
+
 /// Hover tooltip strings for the icon-only primary composer action buttons (`WO-016` / `005` D1).
 pub const COMPOSER_SEND_TOOLTIP: &str = "发送 (Enter)";
+pub const COMPOSER_SAVE_TO_SCRATCHPAD_TOOLTIP: &str = "保存到草稿";
+pub const COMPOSER_OPEN_SCRATCHPAD_TOOLTIP: &str = "打开草稿";
 pub const COMPOSER_SUBMITTING_TOOLTIP: &str = "发送中…";
 pub const COMPOSER_STOP_TOOLTIP: &str = "停止当前回合";
 #[cfg(target_os = "macos")]
@@ -1791,12 +1805,21 @@ pub fn render_composer_card(
         && cx
             .try_global::<ComposerQueueDrawerState>()
             .is_none_or(|st| st.is_expanded(&dock_status_state.thread_id));
+    let scratchpad_draft_count = cx
+        .try_global::<ComposerScratchpadState>()
+        .map(|s| s.draft_count)
+        .unwrap_or(0);
+    let scratchpad_badge_label =
+        crate::right_panel::format_scratchpad_badge_label(scratchpad_draft_count);
+    let can_save_to_scratchpad = !props.textarea.read(cx).value().trim().is_empty()
+        || !props.images.is_empty()
+        || !props.files.is_empty();
     let fixed_chrome = toolbar_fixed_chrome(
         show_queue_btn,
         false,
         !show_go_pending || show_stop,
         0.0,
-    );
+    ) + COMPOSER_SCRATCHPAD_BUTTONS_EXTRA_WIDTH;
     let harness_w = if is_empty_placement {
         measure_control(theme, window, harness_label, 156.)
     } else {
@@ -2903,6 +2926,62 @@ pub fn render_composer_card(
                                             })
                                         }),
                                 )
+                                .child(
+                                    div()
+                                        .id("btn-composer-open-scratchpad")
+                                        .relative()
+                                        .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                        .flex_shrink_0()
+                                        .rounded(theme.r_control)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(COMPOSER_OPEN_SCRATCHPAD_TOOLTIP)
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_or_toggle_scratchpad(window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::FileText.path())
+                                                .size(px(16.))
+                                                .text_color(if scratchpad_draft_count > 0 {
+                                                    theme.brand
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        )
+                                        .when_some(scratchpad_badge_label, |btn, badge| {
+                                            btn.child(
+                                                div()
+                                                    .id("composer-open-scratchpad-badge")
+                                                    .absolute()
+                                                    .top(px(-4.))
+                                                    .right(px(-5.))
+                                                    .min_w(px(18.))
+                                                    .h(px(18.))
+                                                    .px(px(4.))
+                                                    .rounded_full()
+                                                    .bg(theme.brand)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .font_features(theme.tabular_nums())
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(theme.brand_fg)
+                                                            .child(badge),
+                                                    ),
+                                            )
+                                        }),
+                                )
                                 .child(menu_button(
                                     theme,
                                     "btn-composer-more",
@@ -2912,6 +2991,40 @@ pub fn render_composer_card(
                                     more_open,
                                     cx,
                                 ))
+                                .child(
+                                    div()
+                                        .id("btn-composer-save-to-scratchpad")
+                                        .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                        .flex_shrink_0()
+                                        .rounded(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(COMPOSER_SAVE_TO_SCRATCHPAD_TOOLTIP)
+                                                .build(window, cx)
+                                        })
+                                        .when(can_save_to_scratchpad, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .active(|s| s.bg(theme.active))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_main_composer_to_scratchpad(
+                                                        window, cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(IconName::Inbox.path())
+                                                .size(px(16.))
+                                                .text_color(if can_save_to_scratchpad {
+                                                    theme.brand
+                                                } else {
+                                                    theme.text_ghost
+                                                }),
+                                        ),
+                                )
                                 .when(show_queue_btn, |bar| {
                                     bar.child(
                                         div()

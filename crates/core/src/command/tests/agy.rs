@@ -6985,6 +6985,15 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
+        mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
+        mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
+            String::new(),
+            false,
+            Vec::new(),
+            None,
+        )),
+        mcp_bridge_handle: None,
+        mcp_bridge_last_error: None,
     };
 
     // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
@@ -7286,6 +7295,15 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
+        mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
+        mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
+            String::new(),
+            false,
+            Vec::new(),
+            None,
+        )),
+        mcp_bridge_handle: None,
+        mcp_bridge_last_error: None,
     };
 
     // Simulate an older background native job already in flight (gen=1).

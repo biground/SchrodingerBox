@@ -28,10 +28,12 @@ use workbench_core::theme::ThemeMode;
 
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::composer::{
-    ComposerAgyModeState, ComposerModelSyncState, ComposerPopoverViewportState, DraggedThreadRef,
+    ComposerAgyModeState, ComposerModelSyncState, ComposerPopoverViewportState,
+    ComposerScratchpadState, DraggedThreadRef,
 };
 use crate::right_panel::{
-    ChangeSource, InspectorPage, RightPanelRenderProps, RightPanelViewTab, render_right_panel,
+    ReviewSubTab, RightPanelRenderProps, RightPanelRoute, RightPanelViewTab, SessionSubTab,
+    render_right_panel, render_scratchpad_conflict_modal,
 };
 use crate::settings::SettingsSection;
 use crate::settings::updater::{format_update_pill_label, update_status};
@@ -578,6 +580,7 @@ impl WorkbenchShell {
             || self.rename_thread_modal.is_some()
             || self.archive_thread_confirm.is_some()
             || self.pending_slash_template_delete_confirm.is_some()
+            || self.scratchpad.send_conflict.is_some()
             || self.annotation_popover.is_some()
             || self.is_lightbox_open(cx)
     }
@@ -589,8 +592,8 @@ impl WorkbenchShell {
             None => self.last_right_panel_visible,
         };
         right_visible
-            && self.inspector_page == InspectorPage::Changes
-            && self.right_files.panel.change_source == ChangeSource::Confirmed
+            && self.right_panel_tab == RightPanelViewTab::Review
+            && self.review_sub == ReviewSubTab::Diff
             && !self.has_blocking_modal_overlay(cx)
     }
 
@@ -708,7 +711,12 @@ impl WorkbenchShell {
     }
 
     pub fn open_right_panel_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_inspector(InspectorPage::Context, true, Some(window), cx);
+        self.open_right_route(
+            RightPanelRoute::Session(SessionSubTab::Context),
+            true,
+            Some(window),
+            cx,
+        );
     }
 
     pub fn switch_workspace_from_quick_menu(
@@ -788,11 +796,7 @@ impl WorkbenchShell {
     }
 
     fn right_panel_region_focus_handle(&mut self, cx: &mut Context<Self>) -> gpui::FocusHandle {
-        if self.inspector_page.is_permanent() {
-            self.focus_rings.handle("btn-right-v7-tab-0", cx)
-        } else {
-            self.focus_rings.handle("btn-inspector-subpage-back", cx)
-        }
+        self.focus_rings.handle("btn-right-tab-0", cx)
     }
 
     /// Cycles keyboard focus across visible shell landmarks (`005` / F1: `F6` / `Shift+F6`).
@@ -1068,6 +1072,18 @@ impl WorkbenchShell {
                 .editors
                 .values()
                 .any(|(_, ta)| ta.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .scratchpad
+                .textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scratchpad
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     pub fn select_right_tab(
@@ -1076,8 +1092,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let page = InspectorPage::from_core_tab(tab);
-        self.open_inspector(page, true, Some(window), cx);
+        let route =
+            RightPanelRoute::from_tab(tab, self.review_sub, self.files_sub, self.session_sub);
+        self.open_right_route(route, true, Some(window), cx);
     }
 
     fn on_shell_key_down(
@@ -1141,7 +1158,7 @@ impl WorkbenchShell {
                             .inspect_annotatable_selection(thread, window, cx)
                     })
                     .or_else(|| {
-                        if self.inspector_page == InspectorPage::Library {
+                        if self.right_panel_tab == RightPanelViewTab::Files {
                             self.right_files
                                 .preview
                                 .as_ref()
@@ -1234,6 +1251,12 @@ impl WorkbenchShell {
             {
                 self.finish_diff(false, cx);
                 cx.stop_propagation();
+                return;
+            }
+            if self.scratchpad.send_conflict.take().is_some() {
+                self.restore_overlay_focus_or_preferred(window, cx);
+                cx.stop_propagation();
+                cx.notify();
                 return;
             }
             if self.archive_thread_confirm.take().is_some() {
@@ -1565,18 +1588,17 @@ impl WorkbenchShell {
     }
 
     fn show_signal(&mut self, tab: SignalTab, window: &mut Window, cx: &mut Context<Self>) {
-        let page = match tab {
+        let route = match tab {
             SignalTab::Pending => {
                 self.right_files.panel.selected = None;
-                InspectorPage::Pending
+                RightPanelRoute::Review(ReviewSubTab::Pending)
             }
             SignalTab::Changes => {
-                self.right_files.panel.change_source = ChangeSource::Confirmed;
                 self.right_files.panel.focus_change_path = None;
-                InspectorPage::Changes
+                RightPanelRoute::Review(ReviewSubTab::Diff)
             }
         };
-        self.open_inspector(page, true, Some(window), cx);
+        self.open_right_route(route, true, Some(window), cx);
     }
 
     fn has_secondary_context_strip(&self) -> bool {
@@ -1625,15 +1647,14 @@ impl WorkbenchShell {
         let pending_count = store.pending_interaction_count();
         let selected = if !metrics.right_panel_visible {
             None
-        } else {
-            match self.inspector_page {
-                InspectorPage::Pending => Some(SignalTab::Pending),
-                InspectorPage::Changes => Some(SignalTab::Changes),
-                InspectorPage::Library
-                | InspectorPage::Context
-                | InspectorPage::Background
-                | InspectorPage::Explain => None,
+        } else if self.right_panel_tab == RightPanelViewTab::Review {
+            match self.review_sub {
+                ReviewSubTab::Pending => Some(SignalTab::Pending),
+                ReviewSubTab::Diff => Some(SignalTab::Changes),
+                ReviewSubTab::Git => None,
             }
+        } else {
+            None
         };
         let mut visible_signals = Vec::new();
         for (tab, id, label, count) in [
@@ -3378,7 +3399,8 @@ impl Render for WorkbenchShell {
             self.tree_overlay = true;
         }
         let tree_overlay = metrics.sidebar_is_drawer || self.tree_overlay;
-        self.pending_panel = self.inspector_page == InspectorPage::Pending;
+        self.pending_panel = self.right_panel_tab == RightPanelViewTab::Review
+            && self.review_sub == ReviewSubTab::Pending;
         self.last_right_panel_visible = metrics.right_panel_visible;
 
         // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
@@ -3659,7 +3681,7 @@ impl Render for WorkbenchShell {
         let floating_annotation_selection = transcript_selection.or_else(|| {
             if can_show_floating_annotate
                 && metrics.right_panel_visible
-                && self.inspector_page == InspectorPage::Library
+                && self.right_panel_tab == RightPanelViewTab::Files
                 && self.right_files.preview.is_some()
             {
                 self.right_files
@@ -3764,10 +3786,15 @@ impl Render for WorkbenchShell {
         if let Some(display_thread) = self.store.active_display_thread() {
             self.transcript.sync_with_thread(display_thread);
         }
-        if self.inspector_page == InspectorPage::Explain {
+        if self.right_panel_tab == RightPanelViewTab::Session
+            && self.session_sub == SessionSubTab::Btw
+        {
             let btw_key = self.active_btw_queue_key();
             self.ensure_btw_session_state(&btw_key, window, cx);
         }
+        cx.set_global(ComposerScratchpadState {
+            draft_count: self.scratchpad.drafts.len(),
+        });
         let (show_load_earlier, archived_pages_remaining) = self
             .store
             .active_display_thread()
@@ -3996,8 +4023,11 @@ impl Render for WorkbenchShell {
             sidebar_scroll,
             focus_rings,
         };
-        let inspector_page = self.inspector_page;
-        let inspector_return_page = self.inspector_return_page_for_ui();
+        let active_right_tab = self.right_panel_tab;
+        let review_sub = self.review_sub;
+        let files_sub = self.files_sub;
+        let session_sub = self.session_sub;
+        let scratchpad_send_conflict = self.scratchpad.send_conflict.as_ref();
         let active_confirmed_slash = self.active_confirmed_slash_command();
         let has_blocking_overlay = self.has_blocking_modal_overlay(cx);
         let right_panel = metrics.right_panel_visible.then(|| {
@@ -4005,8 +4035,10 @@ impl Render for WorkbenchShell {
                 &theme,
                 RightPanelRenderProps {
                     metrics: &metrics,
-                    inspector_page,
-                    return_page: inspector_return_page,
+                    active_tab: active_right_tab,
+                    review_sub,
+                    files_sub,
+                    session_sub,
                     store,
                     confirmed_slash: active_confirmed_slash,
                     collapsed_diff_files,
@@ -4014,6 +4046,8 @@ impl Render for WorkbenchShell {
                     has_blocking_overlay,
                     files: right_files,
                     library_search_input: &self.library_search_input,
+                    scratchpad: &self.scratchpad,
+                    scratchpad_thumb_cache: &self.draft_thumb_cache,
                     copied_key: copied_feedback_key.as_deref(),
                     btw_queue: &active_btw_queue,
                     btw_session: active_btw_session,
@@ -4463,6 +4497,10 @@ impl Render for WorkbenchShell {
             // Root-level centered archive-thread secondary confirmation dialog (`WO-007`)
             .when_some(archive_thread_confirm, |root, confirm| {
                 root.child(render_archive_thread_confirm_modal(&theme, confirm, cx))
+            })
+            // Root-level 3-way conflict modal when sending a scratchpad draft to a non-empty composer (`WO-138`)
+            .when_some(scratchpad_send_conflict, |root, conflict| {
+                root.child(render_scratchpad_conflict_modal(&theme, conflict, cx))
             })
             // Ctrl+Shift+N opens the engine picker without a permanent split button.
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {

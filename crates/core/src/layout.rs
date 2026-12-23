@@ -62,35 +62,48 @@ pub const THREAD_HEADER_HEIGHT: f32 = 48.0;
 /// Windows caption control ghost button size (DIP).
 pub const WINDOW_CONTROL_SIZE: f32 = 32.0;
 
-/// Active tab inside the right panel paper sheet (`改动` / `文件` / `会话`).
+/// Active tab inside the right panel paper sheet (`审阅` / `文件` / `会话` │ `草稿纸`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPanelTab {
-    Changes,
+    Review,
     Files,
     #[default]
     Session,
+    Scratchpad,
 }
 
 impl RightPanelTab {
+    /// Backward-compatible alias for legacy `RightPanelTab::Changes` references.
+    #[allow(non_upper_case_globals)]
+    pub const Changes: Self = Self::Review;
+
     /// Backward-compatible alias for legacy `RightPanelTab::Info` references.
     #[allow(non_upper_case_globals)]
     pub const Info: Self = Self::Session;
 
-    pub const ALL: [Self; 3] = [Self::Changes, Self::Files, Self::Session];
+    pub const SESSION_TABS: [Self; 3] = [Self::Review, Self::Files, Self::Session];
+
+    pub const ALL: [Self; 4] = [Self::Review, Self::Files, Self::Session, Self::Scratchpad];
+
+    pub const fn is_global(self) -> bool {
+        matches!(self, Self::Scratchpad)
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Changes => "改动",
+            Self::Review => "审阅",
             Self::Files => "文件",
             Self::Session => "会话",
+            Self::Scratchpad => "草稿纸",
         }
     }
 
     pub const fn index(self) -> usize {
         match self {
-            Self::Changes => 0,
+            Self::Review => 0,
             Self::Files => 1,
             Self::Session => 2,
+            Self::Scratchpad => 3,
         }
     }
 
@@ -100,9 +113,10 @@ impl RightPanelTab {
 
     pub fn from_cli_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "changes" | "diff" => Some(Self::Changes),
-            "files" | "file" => Some(Self::Files),
-            "session" | "info" => Some(Self::Session),
+            "review" | "changes" | "diff" | "pending" => Some(Self::Review),
+            "files" | "file" | "library" => Some(Self::Files),
+            "session" | "info" | "context" | "btw" | "bg" | "background" => Some(Self::Session),
+            "scratchpad" | "scratch" | "drafts" => Some(Self::Scratchpad),
             _ => None,
         }
     }
@@ -1207,20 +1221,29 @@ mod tests {
 
     #[test]
     fn v4_20_right_panel_tab_upgrade_cli_aliases_and_header_three_tier_breakpoints() {
-        assert_eq!(RightPanelTab::Changes.label(), "改动");
+        assert_eq!(RightPanelTab::Review.label(), "审阅");
+        assert_eq!(RightPanelTab::Changes, RightPanelTab::Review);
         assert_eq!(RightPanelTab::Files.label(), "文件");
         assert_eq!(RightPanelTab::Session.label(), "会话");
-        assert_eq!(RightPanelTab::Changes.index(), 0);
+        assert_eq!(RightPanelTab::Scratchpad.label(), "草稿纸");
+        assert_eq!(RightPanelTab::Review.index(), 0);
         assert_eq!(RightPanelTab::Files.index(), 1);
         assert_eq!(RightPanelTab::Session.index(), 2);
+        assert_eq!(RightPanelTab::Scratchpad.index(), 3);
+        assert!(!RightPanelTab::Review.is_global());
+        assert!(!RightPanelTab::Files.is_global());
+        assert!(!RightPanelTab::Session.is_global());
+        assert!(RightPanelTab::Scratchpad.is_global());
 
-        // Legacy `--tab info` maps smoothly to `RightPanelTab::Session`.
+        // Legacy `--tab info` / `changes` map smoothly to unified 4-tab layout.
         assert_eq!(RightPanelTab::Info, RightPanelTab::Session);
         assert_eq!(RightPanelTab::from_cli_str("info"), Some(RightPanelTab::Session));
         assert_eq!(RightPanelTab::from_cli_str("INFO"), Some(RightPanelTab::Session));
         assert_eq!(RightPanelTab::from_cli_str("session"), Some(RightPanelTab::Session));
         assert_eq!(RightPanelTab::from_cli_str("files"), Some(RightPanelTab::Files));
-        assert_eq!(RightPanelTab::from_cli_str("changes"), Some(RightPanelTab::Changes));
+        assert_eq!(RightPanelTab::from_cli_str("changes"), Some(RightPanelTab::Review));
+        assert_eq!(RightPanelTab::from_cli_str("review"), Some(RightPanelTab::Review));
+        assert_eq!(RightPanelTab::from_cli_str("scratchpad"), Some(RightPanelTab::Scratchpad));
         assert_eq!(RightPanelTab::from_cli_str("unknown"), None);
 
         // Three-tier responsive header breakpoints (P0 Red Line 10).

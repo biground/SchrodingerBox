@@ -5311,21 +5311,30 @@ fn wo_005_a2_header_plan_sheds_progressively_and_collapses_empty_context_strip()
 #[test]
 fn wo_005_e1_e2_e5_inspector_routing_and_honest_context_tokens() {
     use crate::right_panel::{
-        ChangeSource, InspectorPage, MountedContextAction, MountedContextOrigin,
-        TokenWindowSource, collect_mounted_context_items, compute_context_token_breakdown,
+        FilesSubTab, MountedContextAction, MountedContextOrigin, ReviewSubTab, RightPanelRoute,
+        SessionSubTab, TokenWindowSource, collect_mounted_context_items,
+        compute_context_token_breakdown,
     };
     use workbench_core::layout::RightPanelTab;
     use workbench_core::model::{TranscriptItem, WorkbenchStore};
 
-    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Changes), InspectorPage::Changes);
-    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Files), InspectorPage::Library);
-    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Session), InspectorPage::Context);
-    assert!(InspectorPage::Library.is_permanent());
-    assert!(InspectorPage::Context.is_permanent());
-    assert!(!InspectorPage::Changes.is_permanent());
-    assert!(!InspectorPage::Background.is_permanent());
-    assert!(!InspectorPage::Pending.is_permanent());
-    assert_eq!(ChangeSource::default(), ChangeSource::Confirmed);
+    assert_eq!(RightPanelTab::ALL.len(), 4);
+    assert_eq!(RightPanelTab::Changes, RightPanelTab::Review);
+    assert_eq!(ReviewSubTab::default(), ReviewSubTab::Diff);
+    assert_eq!(FilesSubTab::default(), FilesSubTab::Library);
+    assert_eq!(SessionSubTab::default(), SessionSubTab::Context);
+    assert_eq!(
+        RightPanelRoute::Review(ReviewSubTab::Pending).tab(),
+        RightPanelTab::Review
+    );
+    assert_eq!(
+        RightPanelRoute::Session(SessionSubTab::Background).tab(),
+        RightPanelTab::Session
+    );
+    assert_eq!(
+        RightPanelRoute::Scratchpad.tab(),
+        RightPanelTab::Scratchpad
+    );
 
     // E5: Unknown context window reports Unknown (window_tokens == 0), never fake 128K.
     let mut store = WorkbenchStore::with_demo_data();

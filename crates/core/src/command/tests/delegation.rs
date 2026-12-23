@@ -1968,6 +1968,15 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
+        mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
+        mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
+            String::new(),
+            false,
+            Vec::new(),
+            None,
+        )),
+        mcp_bridge_handle: None,
+        mcp_bridge_last_error: None,
     };
 
     worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(
