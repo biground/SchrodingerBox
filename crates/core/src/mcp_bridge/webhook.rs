@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use ring::{constant_time, hmac};
+use ring::hmac;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+use super::constant_time_eq;
 
 /// Maximum webhook HTTP response body size read into memory (256 KiB).
 const MAX_WEBHOOK_RESPONSE_BYTES: usize = 256 * 1024;
@@ -56,13 +58,19 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
 }
 
 fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, ..] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     v4.is_loopback() // 127.0.0.0/8
         || v4.is_private() // 10/8, 172.16/12, 192.168/16
         || v4.is_link_local() // 169.254.0.0/16
         || v4.is_unspecified() // 0.0.0.0
         || a == 0 // 0.0.0.0/8 ("this host on this network")
         || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT / Tailscale)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF Protocol Assignments)
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 (TEST-NET-1)
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 (6to4 Relay Anycast)
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (Benchmarking)
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2)
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 (TEST-NET-3)
         || v4.is_broadcast() // 255.255.255.255
         || v4.is_multicast() // 224.0.0.0/4
         || a >= 240 // 240.0.0.0/4 reserved
@@ -72,13 +80,26 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped_v4) = v6.to_ipv4_mapped() {
         return is_forbidden_ipv4(mapped_v4);
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
     let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    let is_site_local = (seg0 & 0xffc0) == 0xfec0; // fec0::/10 (deprecated site-local)
+    let is_ipv4_compatible = segs[0..6] == [0, 0, 0, 0, 0, 0]; // ::a.b.c.d (includes :: and ::1)
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]; // 64:ff9b::/96
+    let is_6to4 = seg0 == 0x2002; // 2002::/16
+    let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000; // 2001::/32
+    let is_documentation = seg0 == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32
     v6.is_loopback() // ::1
         || v6.is_unspecified() // ::
         || is_unique_local
         || is_link_local
+        || is_site_local
+        || is_ipv4_compatible
+        || is_nat64
+        || is_6to4
+        || is_teredo
+        || is_documentation
         || v6.is_multicast() // ff00::/8
 }
 
@@ -282,9 +303,9 @@ pub fn verify_standard_webhook_signature(
         return false;
     };
     // Standard Webhooks allows space-separated multiple signatures; accept if any matches.
-    signature_header.split_whitespace().any(|candidate| {
-        constant_time::verify_slices_are_equal(candidate.as_bytes(), expected.as_bytes()).is_ok()
-    })
+    signature_header
+        .split_whitespace()
+        .any(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
 }
 
 /// Raw HTTP response returned by [`WebhookDeliveryClient::post_json`].
@@ -340,6 +361,7 @@ impl ProductionWebhookClient {
                 "failed to load OS root certificates for webhook HTTPS client: {detail}"
             ));
         }
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

@@ -32,6 +32,18 @@ pub use webhook::{
 
 static MCP_UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Constant-time byte-slice equality helper avoiding short-circuit branches.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Generates a 256-bit high-entropy URL-safe bearer token using `ring::rand::SystemRandom`.
 pub fn generate_mcp_bearer_token() -> String {
     let mut bytes = [0u8; 32];

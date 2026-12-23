@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ring::constant_time;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,14 +27,17 @@ use super::types::{
 };
 use super::webhook::{ProductionWebhookClient, WebhookDeliveryClient};
 use super::{
-    format_rfc3339_utc_ms, generate_subscription_id, generate_verification_challenge,
-    generate_webhook_secret,
+    constant_time_eq, format_rfc3339_utc_ms, generate_subscription_id,
+    generate_verification_challenge, generate_webhook_secret,
 };
 
+const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_CHUNK_LINE_BYTES: usize = 256;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CHALLENGE_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVER_STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Live mutable runtime state shared between `CoreWorker`, the HTTP server, and the event bridge.
 pub struct McpBridgeSharedState {
@@ -124,15 +126,18 @@ impl McpBridgeSharedState {
             .unwrap_or_default()
     }
 
-    /// Constant-time Bearer token check (`ring::constant_time::verify_slices_are_equal`).
+    /// Constant-time Bearer token check with RFC 9110 case-insensitive scheme matching.
     pub fn verify_bearer_header(&self, auth_header: Option<&str>) -> bool {
         let Some(raw) = auth_header.map(str::trim) else {
             return false;
         };
-        let Some(token) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else {
+        let Some((scheme, rest)) = raw.split_once(|c: char| c.is_ascii_whitespace()) else {
             return false;
         };
-        let candidate = token.trim();
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return false;
+        }
+        let candidate = rest.trim();
         let Ok(guard) = self.bearer_token.read() else {
             return false;
         };
@@ -140,7 +145,7 @@ impl McpBridgeSharedState {
         if expected.is_empty() || candidate.is_empty() {
             return false;
         }
-        constant_time::verify_slices_are_equal(candidate.as_bytes(), expected.as_bytes()).is_ok()
+        constant_time_eq(candidate.as_bytes(), expected.as_bytes())
     }
 }
 
@@ -149,6 +154,7 @@ pub struct McpBridgeServerHandle {
     pub listen_addr: SocketAddr,
     pub shared: Arc<McpBridgeSharedState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    accept_done_rx: Option<flume::Receiver<()>>,
     event_bridge: McpBridgeEventBridge,
 }
 
@@ -157,6 +163,11 @@ impl McpBridgeServerHandle {
         self.event_bridge.stop();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        // Wait briefly for the accept task to exit and drop its `TcpListener` so an immediate
+        // hot-rebind on the same port does not hit `EADDRINUSE`.
+        if let Some(rx) = self.accept_done_rx.take() {
+            let _ = rx.recv_timeout(SERVER_STOP_WAIT_TIMEOUT);
         }
     }
 }
@@ -186,6 +197,7 @@ pub async fn start_mcp_bridge_server(
     let event_bridge =
         McpBridgeEventBridge::spawn(subscriptions, control.clone(), Arc::clone(&shared));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (accept_done_tx, accept_done_rx) = flume::bounded::<()>(1);
     let accept_shared = Arc::clone(&shared);
 
     tokio::spawn(async move {
@@ -211,12 +223,15 @@ pub async fn start_mcp_bridge_server(
                 }
             }
         }
+        drop(listener);
+        let _ = accept_done_tx.send(());
     });
 
     Ok(McpBridgeServerHandle {
         listen_addr,
         shared,
         shutdown_tx: Some(shutdown_tx),
+        accept_done_rx: Some(accept_done_rx),
         event_bridge,
     })
 }
@@ -285,18 +300,75 @@ async fn handle_http_connection(
     }
 }
 
+enum BoundedLineError {
+    TooLong,
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
+/// Reads a single `\n`-terminated line while strictly enforcing `max_bytes` during reading so an
+/// unauthenticated client sending an unbounded line without `\n` cannot exhaust memory.
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<(String, usize)>, BoundedLineError> {
+    if max_bytes == 0 {
+        return Err(BoundedLineError::TooLong);
+    }
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(BoundedLineError::Io)?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let len = buf.len();
+            let text = String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)?;
+            return Ok(Some((text, len)));
+        }
+
+        let remaining = max_bytes.saturating_sub(buf.len());
+        let scan_len = available.len().min(remaining);
+        if let Some(rel_nl) = available[..scan_len].iter().position(|&b| b == b'\n') {
+            let take = rel_nl + 1;
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let len = buf.len();
+            let text = String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)?;
+            return Ok(Some((text, len)));
+        }
+
+        buf.extend_from_slice(&available[..scan_len]);
+        reader.consume(scan_len);
+        if buf.len() >= max_bytes {
+            return Err(BoundedLineError::TooLong);
+        }
+    }
+}
+
 async fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<HttpRequest, (u16, &'static str, String)> {
     let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .await
-        .map_err(|err| (400, "Bad Request", format!("read error: {err}")))?;
-    if n == 0 {
-        return Err((400, "Bad Request", "empty request".into()));
-    }
+    let (req_line, req_line_bytes) =
+        match read_line_bounded(&mut reader, MAX_HTTP_REQUEST_LINE_BYTES).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Err((400, "Bad Request", "empty request".into())),
+            Err(BoundedLineError::TooLong) => {
+                return Err((
+                    431,
+                    "Request Header Fields Too Large",
+                    "request line exceeds 8 KiB limit".into(),
+                ));
+            }
+            Err(BoundedLineError::InvalidUtf8) => {
+                return Err((400, "Bad Request", "request line is not valid UTF-8".into()));
+            }
+            Err(BoundedLineError::Io(err)) => {
+                return Err((400, "Bad Request", format!("read error: {err}")));
+            }
+        };
+
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
@@ -308,23 +380,37 @@ async fn read_http_request(
         .to_string();
 
     let mut headers = HashMap::new();
-    let mut total_header_bytes = req_line.len();
+    let mut total_header_bytes = req_line_bytes;
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
 
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|err| (400, "Bad Request", format!("header read error: {err}")))?;
-        if read == 0 {
-            break;
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            return Err((
+                431,
+                "Request Header Fields Too Large",
+                "headers exceed 32 KiB limit".into(),
+            ));
         }
+        let (line, read) = match read_line_bounded(&mut reader, remaining).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(BoundedLineError::TooLong) => {
+                return Err((
+                    431,
+                    "Request Header Fields Too Large",
+                    "headers exceed 32 KiB limit".into(),
+                ));
+            }
+            Err(BoundedLineError::InvalidUtf8) => {
+                return Err((400, "Bad Request", "header line is not valid UTF-8".into()));
+            }
+            Err(BoundedLineError::Io(err)) => {
+                return Err((400, "Bad Request", format!("header read error: {err}")));
+            }
+        };
         total_header_bytes += read;
-        if total_header_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err((431, "Request Header Fields Too Large", "headers too large".into()));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -373,14 +459,23 @@ async fn read_chunked_request_body<R: AsyncBufReadExt + Unpin>(
 ) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let mut out = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|err| (400, "Bad Request", format!("chunk size read error: {err}")))?;
-        if n == 0 {
-            break;
-        }
+        let (line, _) = match read_line_bounded(reader, MAX_HTTP_CHUNK_LINE_BYTES).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(BoundedLineError::TooLong) => {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "chunk size line exceeds 256 bytes limit".into(),
+                ));
+            }
+            Err(BoundedLineError::InvalidUtf8) => {
+                return Err((400, "Bad Request", "chunk size line is not valid UTF-8".into()));
+            }
+            Err(BoundedLineError::Io(err)) => {
+                return Err((400, "Bad Request", format!("chunk size read error: {err}")));
+            }
+        };
         let hex = line.trim().split(';').next().unwrap_or("").trim();
         let len = usize::from_str_radix(hex, 16)
             .map_err(|_| (400, "Bad Request", format!("invalid chunk size '{hex}'")))?;
@@ -941,9 +1036,9 @@ async fn handle_events_subscribe(
     let echoed = serde_json::from_slice::<Value>(&verify_resp.body)
         .ok()
         .and_then(|v| v.get("challenge").and_then(Value::as_str).map(str::to_string));
-    let challenge_ok = echoed.as_deref().is_some_and(|c| {
-        constant_time::verify_slices_are_equal(c.as_bytes(), challenge.as_bytes()).is_ok()
-    });
+    let challenge_ok = echoed
+        .as_deref()
+        .is_some_and(|c| constant_time_eq(c.as_bytes(), challenge.as_bytes()));
     if !challenge_ok {
         return jsonrpc_err(
             id,

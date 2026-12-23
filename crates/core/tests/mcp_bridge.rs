@@ -251,11 +251,23 @@ fn mcp_bridge_ssrf_validation_blocks_insecure_and_restricted_targets() {
         "https://192.168.1.10/hook",
         "https://169.254.169.254/latest/meta-data",
         "https://0.0.0.0/hook",
+        "https://198.18.0.1/hook",
+        "https://192.0.0.1/hook",
+        "https://192.0.2.1/hook",
+        "https://198.51.100.1/hook",
+        "https://203.0.113.1/hook",
+        "https://192.88.99.1/hook",
         "https://[::1]/hook",
         "https://[::]/hook",
         "https://[fc00::1]/hook",
         "https://[fd12:3456::1]/hook",
         "https://[fe80::1]/hook",
+        "https://[fec0::1]/hook",
+        "https://[::127.0.0.1]/hook",
+        "https://[64:ff9b::1.2.3.4]/hook",
+        "https://[2002:c000:0201::1]/hook",
+        "https://[2001::1]/hook",
+        "https://[2001:db8::1]/hook",
         "https://[::ffff:127.0.0.1]/hook",
         "https://[::ffff:192.168.1.1]/hook",
         "https://localhost/hook",
@@ -965,6 +977,73 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         )
         .await;
         assert_eq!(new_code, 200);
+
+        // 16. Case-insensitive Bearer scheme (RFC 9110).
+        for scheme in ["BEARER", "bEaReR", "bearer"] {
+            let mut stream = TcpStream::connect(&listen_addr).await.unwrap();
+            let body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 18, "method": "ping" })).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {listen_addr}\r\nAuthorization: {scheme} {new_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(
+                status_line.contains("200"),
+                "expected 200 for scheme '{scheme}', got '{status_line}'"
+            );
+        }
+
+        // 17. Bounded line reading rejects oversized newline-free request line & header line with 431.
+        {
+            let mut stream = TcpStream::connect(&listen_addr).await.unwrap();
+            let oversized_req_line = "A".repeat(16 * 1024);
+            let _ = stream.write_all(oversized_req_line.as_bytes()).await;
+            let _ = stream.flush().await;
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(
+                status_line.contains("431"),
+                "expected 431 for oversized request line without newline, got '{status_line}'"
+            );
+        }
+        {
+            let mut stream = TcpStream::connect(&listen_addr).await.unwrap();
+            let req_head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {listen_addr}\r\nX-Huge: {}",
+                "B".repeat(36 * 1024)
+            );
+            let _ = stream.write_all(req_head.as_bytes()).await;
+            let _ = stream.flush().await;
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(
+                status_line.contains("431"),
+                "expected 431 for oversized header line without newline, got '{status_line}'"
+            );
+        }
+        {
+            let mut stream = TcpStream::connect(&listen_addr).await.unwrap();
+            let req_head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {listen_addr}\r\nAuthorization: Bearer {new_token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}",
+                "F".repeat(300)
+            );
+            let _ = stream.write_all(req_head.as_bytes()).await;
+            let _ = stream.flush().await;
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(
+                status_line.contains("400"),
+                "expected 400 for oversized chunk-size line without newline, got '{status_line}'"
+            );
+        }
     });
 
     handle.shutdown();
