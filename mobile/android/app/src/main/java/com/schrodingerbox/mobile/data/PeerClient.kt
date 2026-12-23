@@ -3,13 +3,20 @@ package com.schrodingerbox.mobile.data
 import android.content.Context
 import android.os.Build
 import com.schrodingerbox.mobile.bridge.NativePeerBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 /**
  * Thread-safe coroutine wrapper around [NativePeerBridge].
@@ -19,6 +26,7 @@ import java.io.File
  */
 object PeerClient {
     private val initMutex = Mutex()
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var initializedIdentity: MobileIdentityInfo? = null
 
@@ -33,7 +41,7 @@ object PeerClient {
         }
     }
 
-    private suspend fun invoke(command: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+    private fun invokeBlocking(command: JSONObject): JSONObject {
         val rawResponse = NativePeerBridge.nativeInvoke(command.toString())
             ?: throw PeerBridgeException("jni_null", "NativePeerBridge.nativeInvoke returned null")
         val envelope = runCatching { JSONObject(rawResponse) }.getOrElse {
@@ -45,7 +53,51 @@ object PeerClient {
                 message = envelope.optString("error_message", "Unknown native bridge error"),
             )
         }
-        envelope.optJSONObject("data") ?: JSONObject()
+        return envelope.optJSONObject("data") ?: JSONObject()
+    }
+
+    private suspend fun invoke(command: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        invokeBlocking(command)
+    }
+
+    fun unsubscribeThreadFireAndForget(
+        hostId: String,
+        subscriptionId: Long,
+        connectionEpoch: Long? = null,
+    ) {
+        if (subscriptionId <= 0L) return
+        cleanupScope.launch {
+            runCatching {
+                val cmd = JSONObject()
+                    .put("cmd", "unsubscribe_thread")
+                    .put("host_id", hostId)
+                    .put("subscription_id", subscriptionId)
+                if (connectionEpoch != null && connectionEpoch > 0L) {
+                    cmd.put("connection_epoch", connectionEpoch)
+                }
+                invokeBlocking(cmd)
+            }
+        }
+    }
+
+    fun unsubscribeThreadIndexFireAndForget(
+        hostId: String,
+        subscriptionId: Long,
+        connectionEpoch: Long? = null,
+    ) {
+        if (subscriptionId <= 0L) return
+        cleanupScope.launch {
+            runCatching {
+                val cmd = JSONObject()
+                    .put("cmd", "unsubscribe_thread_index")
+                    .put("host_id", hostId)
+                    .put("subscription_id", subscriptionId)
+                if (connectionEpoch != null && connectionEpoch > 0L) {
+                    cmd.put("connection_epoch", connectionEpoch)
+                }
+                invokeBlocking(cmd)
+            }
+        }
     }
 
     suspend fun init(dataDir: String): MobileIdentityInfo {
@@ -181,11 +233,35 @@ object PeerClient {
         return ModelParsers.parseThreadPath(invoke(cmd))
     }
 
-    suspend fun subscribeThreadIndex(hostId: String): SubscribeThreadIndexResult {
+    /**
+     * Cancellable atomic-handoff index subscription (`P1-R3-03`):
+     * Publishes the created subscription into [createdRef] on the IO thread BEFORE returning
+     * across `withContext` so coroutine cancellation during or right after blocking JNI NEVER
+     * leaks a registered index subscription.
+     */
+    suspend fun subscribeThreadIndex(
+        hostId: String,
+        createdRef: AtomicReference<SubscribeThreadIndexResult?>? = null,
+    ): SubscribeThreadIndexResult = withContext(Dispatchers.IO) {
         val cmd = JSONObject()
             .put("cmd", "subscribe_thread_index")
             .put("host_id", hostId)
-        return ModelParsers.parseSubscribeThreadIndex(invoke(cmd))
+        val result = ModelParsers.parseSubscribeThreadIndex(invokeBlocking(cmd))
+        if (!coroutineContext.isActive) {
+            if (result.subscriptionId > 0L) {
+                unsubscribeThreadIndexFireAndForget(hostId, result.subscriptionId, result.connectionEpoch)
+            }
+            throw CancellationException("subscribe_thread_index cancelled during JNI handoff")
+        }
+        createdRef?.set(result)
+        if (!coroutineContext.isActive) {
+            val orphan = createdRef?.getAndSet(null) ?: result
+            if (orphan.subscriptionId > 0L) {
+                unsubscribeThreadIndexFireAndForget(hostId, orphan.subscriptionId, orphan.connectionEpoch)
+            }
+            throw CancellationException("subscribe_thread_index cancelled during JNI handoff")
+        }
+        result
     }
 
     suspend fun unsubscribeThreadIndex(
@@ -204,13 +280,20 @@ object PeerClient {
         return data.optBoolean("unsubscribed", false)
     }
 
+    /**
+     * Cancellable atomic-handoff thread subscription (`P1-R3-03`):
+     * Guarantees every subscription created on the blocking JNI thread is either claimed via
+     * [createdRef] by the active caller OR immediately unsubscribed via
+     * [unsubscribeThreadFireAndForget] if the coroutine was cancelled mid-call.
+     */
     suspend fun subscribeThread(
         hostId: String,
         threadId: String,
         sharedWorkspaceId: String? = null,
         afterSeq: Long? = null,
         tailLimit: Int? = 60,
-    ): SubscribeThreadResult {
+        createdRef: AtomicReference<SubscribeThreadResult?>? = null,
+    ): SubscribeThreadResult = withContext(Dispatchers.IO) {
         val cmd = JSONObject()
             .put("cmd", "subscribe_thread")
             .put("host_id", hostId)
@@ -218,7 +301,22 @@ object PeerClient {
         if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
         if (afterSeq != null) cmd.put("after_seq", afterSeq)
         if (tailLimit != null) cmd.put("tail_limit", tailLimit)
-        return ModelParsers.parseSubscribeThread(invoke(cmd))
+        val result = ModelParsers.parseSubscribeThread(invokeBlocking(cmd))
+        if (!coroutineContext.isActive) {
+            if (result.subscriptionId > 0L) {
+                unsubscribeThreadFireAndForget(hostId, result.subscriptionId, result.connectionEpoch)
+            }
+            throw CancellationException("subscribe_thread cancelled during JNI handoff")
+        }
+        createdRef?.set(result)
+        if (!coroutineContext.isActive) {
+            val orphan = createdRef?.getAndSet(null) ?: result
+            if (orphan.subscriptionId > 0L) {
+                unsubscribeThreadFireAndForget(hostId, orphan.subscriptionId, orphan.connectionEpoch)
+            }
+            throw CancellationException("subscribe_thread cancelled during JNI handoff")
+        }
+        result
     }
 
     suspend fun unsubscribeThread(

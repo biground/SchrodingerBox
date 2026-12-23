@@ -92,6 +92,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1040,10 +1041,29 @@ private data class DecodedImageInfo(
     val sampleSize: Int,
 )
 
-private fun clampImageOffset(candidate: Offset, targetScale: Float, box: IntSize): Offset {
-    if (targetScale <= 1f || box.width <= 0 || box.height <= 0) return Offset.Zero
-    val maxX = (box.width * (targetScale - 1f)) / 2f
-    val maxY = (box.height * (targetScale - 1f)) / 2f
+/**
+ * P2-R3-10: Computes exact `ContentScale.Fit` drawn bounds inside `(box - 2 * insetPx)` using the
+ * EXIF-rotated bitmap's real pixel dimensions, clamping X and Y independently so wide/tall images
+ * can NEVER be dragged outside the visible viewport!
+ */
+private fun clampImageOffset(
+    candidate: Offset,
+    targetScale: Float,
+    box: IntSize,
+    imgWidth: Int,
+    imgHeight: Int,
+    insetPx: Float,
+): Offset {
+    if (targetScale <= 1f || box.width <= 0 || box.height <= 0 || imgWidth <= 0 || imgHeight <= 0) {
+        return Offset.Zero
+    }
+    val availW = (box.width - insetPx * 2f).coerceAtLeast(1f)
+    val availH = (box.height - insetPx * 2f).coerceAtLeast(1f)
+    val fitScale = min(availW / imgWidth.toFloat(), availH / imgHeight.toFloat())
+    val fitW = imgWidth.toFloat() * fitScale
+    val fitH = imgHeight.toFloat() * fitScale
+    val maxX = ((fitW * targetScale - box.width.toFloat()) / 2f).coerceAtLeast(0f)
+    val maxY = ((fitH * targetScale - box.height.toFloat()) / 2f).coerceAtLeast(0f)
     return Offset(
         x = candidate.x.coerceIn(-maxX, maxX),
         y = candidate.y.coerceIn(-maxY, maxY),
@@ -1055,6 +1075,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
     val sb = sbColors()
     val config = LocalConfiguration.current
     val density = LocalDensity.current
+    val imageInsetPx = with(density) { 12.dp.toPx() }
     val maxTargetPx = remember(config, density) {
         val w = with(density) { config.screenWidthDp.dp.roundToPx() }
         val h = with(density) { config.screenHeightDp.dp.roundToPx() }
@@ -1068,6 +1089,20 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
     var containerSize by remember(cached.identity) { mutableStateOf(IntSize.Zero) }
     var showCheckerboard by remember(cached.identity) { mutableStateOf(false) }
 
+    val latestDecoded by rememberUpdatedState(decoded)
+
+    fun clampForCurrent(candidate: Offset, targetScale: Float, box: IntSize = containerSize): Offset {
+        val bmp = latestDecoded?.bitmap ?: return Offset.Zero
+        return clampImageOffset(
+            candidate = candidate,
+            targetScale = targetScale,
+            box = box,
+            imgWidth = bmp.width,
+            imgHeight = bmp.height,
+            insetPx = imageInsetPx,
+        )
+    }
+
     LaunchedEffect(cached.identity, maxTargetPx) {
         decoded = null
         decodeError = null
@@ -1076,9 +1111,9 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
             .onFailure { decodeError = it.message ?: "图片解码失败" }
     }
 
-    // Re-clamp pan offset whenever viewport size or zoom scale changes so the image can never drift off-screen
-    LaunchedEffect(containerSize, scale) {
-        offset = clampImageOffset(offset, scale, containerSize)
+    // Re-clamp pan offset whenever viewport size, decoded bitmap, or zoom scale changes
+    LaunchedEffect(containerSize, scale, decoded) {
+        offset = clampForCurrent(offset, scale, containerSize)
     }
 
     DisposableEffect(cached.identity) {
@@ -1110,7 +1145,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                     offset = if (next <= 1f) {
                         Offset.Zero
                     } else {
-                        clampImageOffset(offset * (next / prev), next, containerSize)
+                        clampForCurrent(offset * (next / prev), next, containerSize)
                     }
                 })
                 ViewerToolPill(label = "100%", active = scale == 1f, onClick = {
@@ -1120,7 +1155,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                 ViewerToolPill(label = "＋", onClick = {
                     val next = (scale + 0.25f).coerceIn(1f, 5f)
                     scale = next
-                    offset = clampImageOffset(offset, next, containerSize)
+                    offset = clampForCurrent(offset, next, containerSize)
                 })
             }
         }
@@ -1138,12 +1173,12 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                                 scale = 1f
                                 offset = Offset.Zero
                             } else {
-                                // P2-R1-10: Double-tap toggles 100% <-> 175% centered on tap focal point
+                                // P2-R1-10 + P2-R3-10: Double-tap 100% <-> 175% clamped by real ContentScale.Fit bounds
                                 val nextScale = 1.75f
                                 val center = Offset(size.width / 2f, size.height / 2f)
                                 val focusDelta = (center - tapPos) * (nextScale - 1f)
                                 scale = nextScale
-                                offset = clampImageOffset(focusDelta, nextScale, size)
+                                offset = clampForCurrent(focusDelta, nextScale, size)
                             }
                         },
                     )
@@ -1156,11 +1191,11 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                         offset = if (nextScale <= 1f) {
                             Offset.Zero
                         } else {
-                            // P2-R1-10: Focal-point-aware pinch zoom preserving point under `centroid`
+                            // P2-R1-10 + P2-R3-10: Focal pinch zoom clamped by real ContentScale.Fit bounds
                             val center = Offset(size.width / 2f, size.height / 2f)
                             val scaleFactor = nextScale / prevScale
                             val focusedOffset = (offset - (centroid - center)) * scaleFactor + (centroid - center) + pan
-                            clampImageOffset(focusedOffset, nextScale, size)
+                            clampForCurrent(focusedOffset, nextScale, size)
                         }
                     }
                 },
@@ -2456,12 +2491,14 @@ private fun BinaryFileFallbackStage(
 // Shared Viewer Toolbar Primitives
 // ---------------------------------------------------------------------------
 
+// P2-R3-09: Match Demo L1649 (`x.name.split(".")[0].slice(0, 12)`) so `report.final.pdf` -> `PDF · report`
 private fun formatViewerTabLabel(path: String): String {
     val name = path.substringAfterLast('/').ifBlank { path }
-    val dot = name.lastIndexOf('.')
-    val hasExt = dot in 1 until name.lastIndex
-    val ext = if (hasExt) name.substring(dot + 1).uppercase().take(6) else "FILE"
-    val stem = (if (hasExt) name.substring(0, dot) else name).take(12)
+    val lastDot = name.lastIndexOf('.')
+    val hasExt = lastDot in 1 until name.lastIndex
+    val ext = if (hasExt) name.substring(lastDot + 1).uppercase().take(6) else "FILE"
+    val firstDot = name.indexOf('.')
+    val stem = (if (firstDot > 0) name.substring(0, firstDot) else name).take(12)
     return "$ext · $stem"
 }
 

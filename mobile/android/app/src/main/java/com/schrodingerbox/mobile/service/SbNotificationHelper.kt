@@ -36,13 +36,15 @@ object SbNotificationHelper {
 
     const val EXTRA_HOST_ID = "com.schrodingerbox.mobile.EXTRA_HOST_ID"
     const val EXTRA_THREAD_ID = "com.schrodingerbox.mobile.EXTRA_THREAD_ID"
+    const val EXTRA_INTERACTION_ID = "com.schrodingerbox.mobile.EXTRA_INTERACTION_ID"
+    const val EXTRA_NOTIFICATION_SLOT = "com.schrodingerbox.mobile.EXTRA_NOTIFICATION_SLOT"
 
     const val KEEPALIVE_NOTIFICATION_ID = 1001
 
-    private const val NOTIF_ID_TASK_COMPLETED = 2000
-    private const val NOTIF_ID_APPROVAL_FALLBACK = 2001
-    private const val NOTIF_ID_APPROVAL_CONCRETE = 2002
-    private const val NOTIF_ID_QUESTION_REQUIRED = 2003
+    const val NOTIF_ID_TASK_COMPLETED = 2000
+    const val NOTIF_ID_APPROVAL_FALLBACK = 2001
+    const val NOTIF_ID_APPROVAL_CONCRETE = 2002
+    const val NOTIF_ID_QUESTION_REQUIRED = 2003
 
     fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
         Uri.Builder()
@@ -130,6 +132,8 @@ object SbNotificationHelper {
         hostId: String,
         threadId: String,
         requestCode: Int,
+        interactionId: String? = null,
+        notifSlot: Int? = null,
     ): PendingIntent {
         val deepLink = buildThreadDeepLinkUri(hostId, threadId)
         val intent = Intent(Intent.ACTION_VIEW, deepLink, context, MainActivity::class.java).apply {
@@ -138,6 +142,12 @@ object SbNotificationHelper {
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_HOST_ID, hostId)
             putExtra(EXTRA_THREAD_ID, threadId)
+            if (!interactionId.isNullOrBlank()) {
+                putExtra(EXTRA_INTERACTION_ID, interactionId)
+            }
+            if (notifSlot != null) {
+                putExtra(EXTRA_NOTIFICATION_SLOT, notifSlot)
+            }
         }
         return PendingIntent.getActivity(
             context,
@@ -213,6 +223,8 @@ object SbNotificationHelper {
             hostId = payload.hostId,
             threadId = payload.threadId,
             requestCode = requestCode,
+            interactionId = payload.interactionId,
+            notifSlot = notifId,
         )
 
         val publicVersion = NotificationCompat.Builder(context, channelId)
@@ -256,6 +268,51 @@ object SbNotificationHelper {
         }
         runCatching {
             manager.notify(tag, notifId, notification)
+        }
+    }
+
+    /**
+     * Cancels ONLY the single clicked notification slot (plus generic fallback when applicable),
+     * preserving any concurrent concrete approval or question alert on the same thread (`P1-R3-08`).
+     */
+    fun cancelThreadNotificationSlot(
+        context: Context,
+        hostId: String,
+        threadId: String,
+        notifSlot: Int,
+    ) {
+        val tag = "sb:$hostId:$threadId"
+        val manager = NotificationManagerCompat.from(context)
+        runCatching {
+            manager.cancel(tag, notifSlot)
+            if (notifSlot == NOTIF_ID_APPROVAL_CONCRETE || notifSlot == NOTIF_ID_QUESTION_REQUIRED) {
+                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+            }
+        }
+    }
+
+    /**
+     * Reconciles thread action notifications against the authoritative pending interaction set
+     * (`P1-R3-08`): cancels generic fallback, cancels approval slot ONLY when zero approvals remain,
+     * and cancels question slot ONLY when zero questions remain.
+     */
+    fun syncThreadActionNotifications(
+        context: Context,
+        hostId: String,
+        threadId: String,
+        hasPendingApproval: Boolean,
+        hasPendingQuestion: Boolean,
+    ) {
+        val tag = "sb:$hostId:$threadId"
+        val manager = NotificationManagerCompat.from(context)
+        runCatching {
+            manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+            if (!hasPendingApproval) {
+                manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+            }
+            if (!hasPendingQuestion) {
+                manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+            }
         }
     }
 

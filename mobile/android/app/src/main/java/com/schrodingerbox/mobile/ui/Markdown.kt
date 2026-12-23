@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
@@ -53,8 +54,10 @@ import kotlin.math.min
 
 private const val MAX_MD_CODE_LINES_PER_BLOCK = 100
 private const val MAX_MD_CODE_CHARS_PER_BLOCK = 6_000
+private const val MAX_MD_LANGUAGE_CHARS = 64
 private const val MAX_MD_PARAGRAPH_CHARS_PER_BLOCK = 2_400
 private const val MAX_MD_TABLE_ROWS_PER_BLOCK = 24
+private const val MAX_MD_TABLE_RAW_ROWS = 48
 private const val MAX_MD_TABLE_CELLS_PER_BLOCK = 120
 private const val MAX_MD_FALLBACK_CHUNK_LINES = 48
 private const val MAX_MD_FALLBACK_CHUNK_CHARS = 3_200
@@ -145,6 +148,8 @@ internal fun MarkdownBlockItem(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = sb.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     HorizontalDivider(thickness = 1.dp, color = sb.line)
                 }
@@ -334,7 +339,10 @@ private fun emitBoundedCodeBlocks(
 ) {
     val totalChars = codeLines.sumOf { it.length + 1 }
     val hasUltraLongLine = codeLines.any { it.length > MAX_MD_SINGLE_LINE_CHARS }
+    // P2-R3-02: Enforce fence language header budget in addition to code body budgets!
+    val languageWithinBudget = language.length <= MAX_MD_LANGUAGE_CHARS
     if (
+        languageWithinBudget &&
         codeLines.size <= MAX_MD_CODE_LINES_PER_BLOCK &&
         totalChars <= MAX_MD_CODE_CHARS_PER_BLOCK &&
         !hasUltraLongLine
@@ -342,11 +350,15 @@ private fun emitBoundedCodeBlocks(
         out.add(MarkdownBlock("code", codeLines.joinToString("\n"), language))
         return
     }
-    val label = language.ifBlank { "code" }
+    val safeLabel = when {
+        language.isBlank() -> "code"
+        language.length > MAX_MD_LANGUAGE_CHARS -> "${language.take(32)}…"
+        else -> language
+    }
     emitBoundedPlainChunks(
         lines = codeLines,
         kind = "plain_code",
-        firstHeader = "$label · 超长代码块已分段降级展示",
+        firstHeader = "$safeLabel · 超长代码块已分段降级展示",
         out = out,
     )
 }
@@ -355,25 +367,27 @@ private fun emitBoundedTableBlocks(
     rawRows: List<String>,
     out: MutableList<MarkdownBlock>,
 ) {
+    // P2-R3-02: Budget raw row count, raw total chars, AND raw line widths BEFORE filtering separators!
+    val rawTotalChars = rawRows.sumOf { it.length + 1 }
+    val hasWideRawLine = rawRows.any { it.length > MAX_MD_SINGLE_LINE_CHARS }
     val contentRows = rawRows.filterNot { it.matches(Regex("[| :\\-]+")) }
     var totalCells = 0
-    var totalChars = 0
-    var hasWideLine = false
+    var contentChars = 0
     for (row in contentRows) {
-        totalChars += row.length + 1
-        if (row.length > MAX_MD_SINGLE_LINE_CHARS) {
-            hasWideLine = true
-        }
+        contentChars += row.length + 1
         val cells = row.trim().trim('|').split('|')
         totalCells += cells.size
     }
     if (
+        rawRows.size <= MAX_MD_TABLE_RAW_ROWS &&
+        rawTotalChars <= MAX_MD_CODE_CHARS_PER_BLOCK &&
+        !hasWideRawLine &&
         contentRows.size <= MAX_MD_TABLE_ROWS_PER_BLOCK &&
         totalCells <= MAX_MD_TABLE_CELLS_PER_BLOCK &&
-        totalChars <= MAX_MD_CODE_CHARS_PER_BLOCK &&
-        !hasWideLine
+        contentChars <= MAX_MD_CODE_CHARS_PER_BLOCK
     ) {
-        out.add(MarkdownBlock("table", rawRows.joinToString("\n")))
+        // Emit only bounded content rows (separator noise already filtered)
+        out.add(MarkdownBlock("table", contentRows.joinToString("\n")))
         return
     }
     emitBoundedPlainChunks(
@@ -513,11 +527,13 @@ internal fun MarkdownCodeBlock(text: String, language: String = "") {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = language.ifBlank { "code" },
+                text = language.ifBlank { "code" }.take(MAX_MD_LANGUAGE_CHARS),
                 modifier = Modifier.weight(1f),
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 color = sb.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             IconButton(
                 onClick = {

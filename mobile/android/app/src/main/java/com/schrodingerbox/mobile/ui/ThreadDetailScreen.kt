@@ -176,7 +176,8 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
 
     val sb = sbColors()
 
-    key(state.hostId, state.threadId) {
+    // P1-R3-01: Include `detailSessionRevision` in Compose key so revocation resets local sheets & `inspectedTool`!
+    key(state.hostId, state.threadId, state.detailSessionRevision) {
         val threadKey = remember(state.hostId, state.threadId) { ThreadKey(state.hostId, state.threadId) }
         val savedAnchor = remember(state.hostId, state.threadId) {
             viewModel.getScrollAnchor(state.hostId, state.threadId)
@@ -239,9 +240,13 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             subCount == 0
         val showSubSessionsButton = !confirmedZeroSubSessions
 
+        val showAnchorExhaustedBanner = state.anchorRestoreExhausted &&
+            !state.isLocatingPending &&
+            !state.pendingLocateExhausted
         val headerItemCount = (if (state.errorMessage != null) 1 else 0) +
             (if (state.isLocatingPending) 1 else 0) +
-            (if (state.pendingLocateExhausted && !state.isLocatingPending) 1 else 0)
+            (if (state.pendingLocateExhausted && !state.isLocatingPending) 1 else 0) +
+            (if (showAnchorExhaustedBanner) 1 else 0)
         val latestEntries by rememberUpdatedState(entries)
         val latestHeaderCount by rememberUpdatedState(headerItemCount)
 
@@ -278,11 +283,11 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                     .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
             }
             launch {
-                // P1-R2-12: Persist stable `itemSeq`-based scroll anchor when user scrolls through history
+                // P1-R2-12 / P2-R3-03: Persist stable `itemSeq`-based scroll anchor (including 0,0 top reset!)
                 snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
                     .distinctUntilChanged()
                     .collect { (idx, off) ->
-                        if (landed && (idx > 0 || off > 0)) {
+                        if (landed) {
                             val entryIdx = (idx - latestHeaderCount).coerceAtLeast(0)
                             val anchorSeq = latestEntries.getOrNull(entryIdx)?.anchorSeq
                             viewModel.saveScrollAnchor(state.hostId, state.threadId, anchorSeq, idx, off)
@@ -300,8 +305,9 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             }
         }
 
-        // P1-R2-12: Restore saved `itemSeq` anchor after older history pages finish loading
-        LaunchedEffect(state.hostId, state.threadId, state.anchorTargetSeq, entries.size) {
+        // P1-R2-12 / P1-R3-08: Restore saved `itemSeq` anchor ONLY when no pending interaction locate holds priority
+        LaunchedEffect(state.hostId, state.threadId, state.anchorTargetSeq, state.pendingLocateTargetSeq, state.isLocatingPending, entries.size) {
+            if (state.pendingLocateTargetSeq != null || state.isLocatingPending) return@LaunchedEffect
             val targetSeq = state.anchorTargetSeq ?: return@LaunchedEffect
             if (entries.isEmpty()) return@LaunchedEffect
             val entryIdx = entries.indexOfFirst { it.anchorSeq >= targetSeq }
@@ -747,6 +753,34 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = sb.brand,
+                                            )
+                                        }
+                                    }
+                                } else if (showAnchorExhaustedBanner) {
+                                    // P2-R3-03: Interactive continuation trigger when persisted scroll anchor lies deeper than 15 pages
+                                    item("restore-anchor-more") {
+                                        val bannerShape = RoundedCornerShape(8.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(bannerShape)
+                                                .background(sb.panel)
+                                                .border(1.dp, sb.lineStrong, bannerShape)
+                                                .clickable { viewModel.continueRestoringScrollAnchor() }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "上次阅读位置位于更早历史中",
+                                                fontSize = 12.sp,
+                                                color = sb.textMuted,
+                                            )
+                                            Text(
+                                                text = "继续定位 ›",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = sb.accentInk,
                                             )
                                         }
                                     }

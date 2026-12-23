@@ -153,11 +153,25 @@ class MainActivity : ComponentActivity() {
         if (!extraHost.isNullOrEmpty() && extraHost != uriHost) return
         if (!extraThread.isNullOrEmpty() && extraThread != uriThread) return
 
+        // P1-R3-08: Carry optional validated concrete interaction_id & clicked notification slot
+        val rawInteractionId = intent.getStringExtra(SbNotificationHelper.EXTRA_INTERACTION_ID)?.trim()
+        val targetInteractionId = rawInteractionId
+            ?.takeIf { it.isNotEmpty() && isValidOpaqueRemoteId(it) }
+        val clickedNotifSlot = intent.getIntExtra(SbNotificationHelper.EXTRA_NOTIFICATION_SLOT, -1)
+            .takeIf { it > 0 }
+
         // Consume validated intent before navigating
         intent.removeExtra(SbNotificationHelper.EXTRA_HOST_ID)
         intent.removeExtra(SbNotificationHelper.EXTRA_THREAD_ID)
+        intent.removeExtra(SbNotificationHelper.EXTRA_INTERACTION_ID)
+        intent.removeExtra(SbNotificationHelper.EXTRA_NOTIFICATION_SLOT)
         intent.data = null
-        viewModel.openDeepLink(hostId = uriHost, threadId = uriThread)
+        viewModel.openDeepLink(
+            hostId = uriHost,
+            threadId = uriThread,
+            targetInteractionId = targetInteractionId,
+            clickedNotifSlot = clickedNotifSlot,
+        )
     }
 
     private fun isValidOpaqueRemoteId(raw: String): Boolean {

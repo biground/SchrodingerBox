@@ -1039,9 +1039,16 @@ object RemoteFileTransfer {
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("无法在系统 Download/$DOWNLOAD_SUBDIR/ 创建文件")
 
-        recordPendingDownloadUri(context, uri)
         var published = false
+        var recorded = false
         try {
+            // P1-R3-09: Record pending URI inside try AND verify synchronous commit() succeeded;
+            // if persistence fails, abort immediately so finally deletes the newly inserted row.
+            recorded = recordPendingDownloadUri(context, uri)
+            if (!recorded) {
+                throw IllegalStateException("无法写入下载恢复记录，已中止本次保存以防止遗留未发布文件")
+            }
+
             val expectedLen = cached.totalBytes
             var copied = 0L
             onProgress(0L, expectedLen)
@@ -1089,8 +1096,11 @@ object RemoteFileTransfer {
             )
         } finally {
             if (!published) {
-                runCatching { resolver.delete(uri, null, null) }
-                removePendingDownloadUri(context, uri)
+                // P1-R3-09: ONLY remove recovery record when deletion/absence is verified!
+                val cleaned = deletePendingMediaStoreUriVerified(resolver, uri)
+                if (recorded && cleaned) {
+                    removePendingDownloadUri(context, uri)
+                }
             }
         }
     }
@@ -1180,11 +1190,24 @@ object RemoteFileTransfer {
         coroutineContext.ensureActive()
 
         val shareRoot = shareCacheDir(context)
-        // P2-R2-01: Reserve space INCLUDING incoming file size so consecutive 16 MiB shares stay <= 16 MiB budget
-        pruneShareCache(shareRoot, System.currentTimeMillis(), incomingBytes = cached.totalBytes)
-
-        val bucketName = "${shareHostPrefix(cached.hostId)}${UUID.randomUUID()}"
-        val bucket = File(shareRoot, bucketName).apply { mkdirs() }
+        val bucket = synchronized(pendingPrefsLock) {
+            // P2-R3-01: Prune ONLY non-protected entries first; verify remaining quota BEFORE copying
+            // so a recently handed-off share URI (15s protection window) is NEVER evicted prematurely.
+            val remainingBytes = pruneShareCache(
+                dir = shareRoot,
+                nowMs = System.currentTimeMillis(),
+                incomingBytes = cached.totalBytes,
+            )
+            if (remainingBytes + cached.totalBytes > MAX_SHARE_CACHE_BYTES) {
+                throw RemoteFileException(
+                    RemoteFileErrorKind.BUSY,
+                    "share_cache_protected",
+                    "上一个分享副本正处于接收应用读取保护期（15 秒），空间暂不足，请稍候几秒后再分享新文件。",
+                )
+            }
+            val bucketName = "${shareHostPrefix(cached.hostId)}${UUID.randomUUID()}"
+            File(shareRoot, bucketName).apply { mkdirs() }
+        }
         val safeName = sanitizeDownloadFileName(cached.relativePath, cached.mimeType)
         val shareFile = File(bucket, safeName)
         try {
@@ -1216,6 +1239,8 @@ object RemoteFileTransfer {
                     "主机授权已变更，已中止分享。",
                 )
             }
+            // Start the 15s delivery protection window at exact handoff completion
+            bucket.setLastModified(System.currentTimeMillis())
             FileProvider.getUriForFile(
                 context.applicationContext,
                 "${context.applicationContext.packageName}.fileprovider",
@@ -1275,12 +1300,12 @@ object RemoteFileTransfer {
         }
     }.getOrNull()
 
-    private fun recordPendingDownloadUri(context: Context, uri: Uri) {
-        synchronized(pendingPrefsLock) {
+    private fun recordPendingDownloadUri(context: Context, uri: Uri): Boolean {
+        return synchronized(pendingPrefsLock) {
             val prefs = context.applicationContext.getSharedPreferences(PENDING_PREFS_NAME, Context.MODE_PRIVATE)
             val set = prefs.getStringSet(KEY_PENDING_URIS, emptySet()).orEmpty().toMutableSet()
             set.add(uri.toString())
-            // P1-R2-09: Synchronous commit() on IO thread so crash immediately after insert never loses pending URI!
+            // P1-R3-09: Synchronous commit() with return status checked by caller
             prefs.edit().putStringSet(KEY_PENDING_URIS, set).commit()
         }
     }
@@ -1295,6 +1320,39 @@ object RemoteFileTransfer {
         }
     }
 
+    /**
+     * Attempts to delete a pending MediaStore URI and returns `true` ONLY when deletion or
+     * non-existence / published status is positively verified (`P1-R3-09`).
+     * A `null` cursor, `delete() == 0` with unresolved state, or any exception returns `false`
+     * so the pending URI remains persisted for future cleanup retry.
+     */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun deletePendingMediaStoreUriVerified(
+        resolver: android.content.ContentResolver,
+        uri: Uri,
+    ): Boolean {
+        return try {
+            val deletedRows = resolver.delete(uri, null, null)
+            if (deletedRows > 0) {
+                true
+            } else {
+                val cursor = resolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.IS_PENDING),
+                    null,
+                    null,
+                    null,
+                ) ?: return false
+                cursor.use { c ->
+                    if (!c.moveToFirst()) true
+                    else c.getInt(0) == 0
+                }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun cleanupOrphanPendingDownloadsApi29Plus(context: Context) {
         val uris = synchronized(pendingPrefsLock) {
@@ -1305,28 +1363,32 @@ object RemoteFileTransfer {
         val resolver = context.applicationContext.contentResolver
         for (raw in uris) {
             val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
-            // P1-R2-09: ONLY remove recovery record when entry is verified published, absent, or deleted cleanly!
+            // P1-R3-09: ONLY remove recovery record when entry is positively verified absent,
+            // published (`IS_PENDING == 0`), or deleted (`delete() > 0` / verified absent).
+            // Never treat a `null` cursor or `delete() == 0` as clean!
             val safeToForget = try {
-                val queryState = resolver.query(
+                val cursor = resolver.query(
                     uri,
                     arrayOf(MediaStore.MediaColumns.IS_PENDING),
                     null,
                     null,
                     null,
-                )?.use { c ->
-                    if (!c.moveToFirst()) 0 // absent -> safe to forget
-                    else if (c.getInt(0) == 1) 1 // still pending -> must delete
-                    else 2 // already published -> safe to forget
-                } ?: 0
-                when (queryState) {
-                    1 -> {
-                        resolver.delete(uri, null, null)
-                        true
+                )
+                if (cursor == null) {
+                    false
+                } else {
+                    val state = cursor.use { c ->
+                        if (!c.moveToFirst()) 0 // verified absent
+                        else if (c.getInt(0) == 1) 1 // still pending -> must delete & verify
+                        else 2 // verified published
                     }
-                    else -> true
+                    when (state) {
+                        0, 2 -> true
+                        1 -> deletePendingMediaStoreUriVerified(resolver, uri)
+                        else -> false
+                    }
                 }
             } catch (_: Throwable) {
-                // Transient MediaStore / storage error -> KEEP URI in prefs so next startup retries cleanup!
                 false
             }
             if (safeToForget) {
@@ -1392,7 +1454,7 @@ object RemoteFileTransfer {
         nowMs: Long,
         forceAll: Boolean = false,
         incomingBytes: Long = 0L,
-    ) {
+    ): Long {
         val entries = dir.listFiles()?.toList().orEmpty()
         var total = 0L
         val sized = entries.map { entry ->
@@ -1406,12 +1468,15 @@ object RemoteFileTransfer {
             val expired = nowMs - entry.lastModified() > SHARE_RETENTION_MS
             val recentlyHandedOff = nowMs - entry.lastModified() < 15_000L
             val overBudget = total > targetLimit
-            if (forceAll || expired || (overBudget && (!recentlyHandedOff || total + incomingBytes > MAX_SHARE_CACHE_BYTES))) {
+            // P2-R3-01: Respect the 15s delivery protection window strictly; only explicit revocation
+            // (`forceAll`) or TTL expiration may remove a protected share copy.
+            if (forceAll || expired || (overBudget && !recentlyHandedOff)) {
                 if (entry.deleteRecursively()) {
                     total -= size
                 }
             }
         }
+        return total
     }
 
     private fun mapBridgeError(err: PeerBridgeException, relativePath: String): RemoteFileException {

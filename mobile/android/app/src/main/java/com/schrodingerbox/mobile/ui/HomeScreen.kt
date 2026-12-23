@@ -148,6 +148,7 @@ fun HomeScreen(viewModel: SbViewModel) {
                 HomeTabBar(
                     selection = activeTab,
                     attentionCount = homeState.attentionThreadCount,
+                    attentionCountIsExact = homeState.attentionCountIsExact,
                     offlineHostCount = if (currentStatus?.connected == false) offlineHostCount else 0,
                     onSelect = { viewModel.selectHomeTab(it) },
                 )
@@ -422,27 +423,15 @@ private fun SessionsBoardPage(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            SbStatusDot(
-                                color = when {
-                                    currentStatus?.connected == true -> sb.good
-                                    currentHost != null -> sb.bad
-                                    else -> sb.textFaint
-                                },
-                                size = 5.5.dp,
-                            )
-                            Text(
-                                text = appBarSubtitle,
-                                fontSize = 11.5.sp,
-                                lineHeight = 14.sp,
-                                color = sb.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        // P2-R3-06: Clean 1:1 text subtitle without extra status dot (matches Demo L913)
+                        Text(
+                            text = appBarSubtitle,
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            color = sb.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     IconButton(onClick = onOpenSearch, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Search, contentDescription = "搜索会话", modifier = Modifier.size(19.dp), tint = sb.text)
@@ -835,12 +824,13 @@ private fun BoardFilterBar(
                             .background(if (selected) sb.panel else Color.Transparent)
                             .then(if (selected) Modifier.border(1.dp, sb.line, pillShape) else Modifier)
                             .clickable { onSelectScope(option) }
-                            .padding(horizontal = 9.dp),
+                            // P2-R3-07: Match Demo `.scope-btn` 10px horizontal padding & 12.5px font size
+                            .padding(horizontal = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = label,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (selected) sb.text else sb.textMuted,
                             maxLines = 1,

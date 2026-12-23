@@ -63,6 +63,7 @@ enum class SbHomeTab(val label: String) {
 internal fun HomeTabBar(
     selection: SbHomeTab,
     attentionCount: Int,
+    attentionCountIsExact: Boolean = true,
     offlineHostCount: Int,
     onSelect: (SbHomeTab) -> Unit,
 ) {
@@ -102,6 +103,12 @@ internal fun HomeTabBar(
                             SbHomeTab.Hosts -> offlineHostCount
                             else -> 0
                         }
+                        val badgeExact = if (tab == SbHomeTab.Sessions) attentionCountIsExact else true
+                        val badgeText = when {
+                            badgeCount > 99 -> "99+"
+                            !badgeExact -> "${badgeCount}+"
+                            else -> badgeCount.toString()
+                        }
                         val badgeBg = if (tab == SbHomeTab.Hosts) sb.bad else sb.brand
                         val icon = when (tab) {
                             SbHomeTab.Sessions -> if (chosen) Icons.Rounded.ChatBubble else Icons.Outlined.ChatBubbleOutline
@@ -114,7 +121,7 @@ internal fun HomeTabBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .semantics { if (badgeCount > 0) stateDescription = badgeCount.toString() }
+                                .semantics { if (badgeCount > 0) stateDescription = badgeText }
                                 .selectable(
                                     selected = chosen,
                                     interactionSource = remember { MutableInteractionSource() },
@@ -146,7 +153,7 @@ internal fun HomeTabBar(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
-                                            text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                                            text = badgeText,
                                             color = sb.brandFg,
                                             fontSize = 10.sp,
                                             lineHeight = 13.sp,

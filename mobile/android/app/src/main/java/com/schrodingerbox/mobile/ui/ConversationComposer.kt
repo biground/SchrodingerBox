@@ -139,12 +139,15 @@ internal fun FloatingIslandComposer(
                     )
                 }
             } else {
+                // P2-R3-08: Default brand-colored send button matching Demo L625-635 while preserving
+                // strict `canSend` click gating (empty input never submits; read-only dims to raised)
+                val showBrandStyle = enabled || isSending
                 Box(
                     modifier = Modifier
                         .padding(bottom = 1.dp)
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(if (canSend) sb.brand else sb.raised)
+                        .background(if (showBrandStyle) sb.brand else sb.raised)
                         .clickable(enabled = canSend, role = Role.Button, onClick = onSend),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -155,7 +158,7 @@ internal fun FloatingIslandComposer(
                             Icons.Rounded.ArrowUpward,
                             contentDescription = "发送",
                             modifier = Modifier.size(17.dp),
-                            tint = if (canSend) sb.brandFg else sb.textFaint,
+                            tint = if (showBrandStyle) sb.brandFg else sb.textFaint,
                         )
                     }
                 }
