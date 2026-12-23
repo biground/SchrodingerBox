@@ -290,7 +290,6 @@ pub struct SettingsWindow {
     selected_workspace_id: Option<String>,
     issued_pairing_code: Option<IssuedPairingCode>,
     generate_pairing_expanded: bool,
-    consume_pairing_expanded: bool,
     pairing_grant_draft: pages::peers::PeerGrantDraftState,
     permissioned_invite_invalidated_notice: bool,
     grant_manual_model_inputs: BTreeMap<HarnessKind, Entity<InputState>>,
@@ -726,7 +725,6 @@ impl SettingsWindow {
             selected_workspace_id: initial_selected_ws,
             issued_pairing_code: None,
             generate_pairing_expanded: false,
-            consume_pairing_expanded: true,
             pairing_grant_draft: pages::peers::PeerGrantDraftState::default(),
             permissioned_invite_invalidated_notice: false,
             grant_manual_model_inputs,
@@ -936,10 +934,6 @@ impl SettingsWindow {
 
     pub fn is_generate_pairing_expanded(&self) -> bool {
         self.generate_pairing_expanded
-    }
-
-    pub fn is_consume_pairing_expanded(&self) -> bool {
-        self.consume_pairing_expanded
     }
 
     pub fn pairing_grant_draft(&self) -> &pages::peers::PeerGrantDraftState {
@@ -1827,11 +1821,6 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    pub fn toggle_consume_pairing_expanded(&mut self, cx: &mut Context<Self>) {
-        self.consume_pairing_expanded = !self.consume_pairing_expanded;
-        cx.notify();
-    }
-
     fn mark_pairing_scope_dirty(&mut self) {
         if self.snapshot.generated_permissioned_invite.is_some() {
             self.permissioned_invite_invalidated_notice = true;
@@ -2241,16 +2230,6 @@ impl SettingsWindow {
             },
             cx,
         );
-    }
-
-    pub fn request_unpair_peer(
-        &mut self,
-        host_id: String,
-        display_name: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_unpair_confirmation = Some((host_id, display_name));
-        cx.notify();
     }
 
     pub fn cancel_unpair_confirmation(&mut self, cx: &mut Context<Self>) {

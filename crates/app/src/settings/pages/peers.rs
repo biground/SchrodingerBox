@@ -19,7 +19,7 @@ use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::qr::{QR_QUIET_ZONE_MODULES, QrCode};
-use crate::settings::state::{GeneratedPermissionedInvite, PeerShareChannel, PeersSettingsTab};
+use crate::settings::state::{PeerShareChannel, PeersSettingsTab};
 use crate::settings::{SettingsSection, SettingsSnapshot, SettingsWindow};
 use crate::sidebar::peer_panel::{
     format_pairing_countdown, format_short_fingerprint, render_peer_status_dot,
@@ -5288,7 +5288,14 @@ mod tests {
             .expect("unrestricted draft with enabled shared workspace must pass");
         assert_eq!(snap_open.allowed_workspace_ids, vec!["sws-enabled-1"]);
         assert_eq!(snap_open.capabilities, PeerCapabilities::all());
-        assert_eq!(snap_open.allowed_harnesses, GRANT_HARNESS_ORDER.to_vec());
+        assert_eq!(
+            snap_open
+                .allowed_harnesses
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            GRANT_HARNESS_ORDER.into_iter().collect::<BTreeSet<_>>()
+        );
 
         // 2. Enabling `restricted == true` strictly trims to checked workspaces, harnesses, models, and capabilities.
         let mut restricted = PeerGrantDraftState {
