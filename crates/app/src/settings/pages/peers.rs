@@ -467,19 +467,25 @@ impl PeerGrantDraftState {
                 selected_models.insert(*harness, set);
             }
         }
-        let is_full_caps = grant.capabilities == PeerCapabilities::all();
+        // Re-editing a previously revoked grant MUST clear opt-in `allow_read_file_bytes` so
+        // re-granting access requires an explicit fresh opt-in (`P1-R4-01`).
+        let mut capabilities = grant.capabilities.clone();
+        if grant.revoked_at_ms.is_some() {
+            capabilities.allow_read_file_bytes = false;
+        }
+        let is_full_caps = capabilities == PeerCapabilities::all();
         let covers_all_harnesses = GRANT_HARNESS_ORDER
             .iter()
             .all(|h| grant.allowed_harnesses.contains(h));
         let covers_all_models = covers_all_expected_models(&selected_models, None);
         let restricted = !(is_full_caps && covers_all_harnesses && covers_all_models);
-        let custom_caps_expanded = PeerGrantPreset::detect(&grant.capabilities).is_none();
+        let custom_caps_expanded = PeerGrantPreset::detect(&capabilities).is_none();
         Self {
             restricted,
             selected_workspace_ids: grant.allowed_workspace_ids.iter().cloned().collect(),
             selected_harnesses: grant.allowed_harnesses.iter().copied().collect(),
             selected_models,
-            capabilities: grant.capabilities.clone(),
+            capabilities,
             custom_caps_expanded,
             expires_at_ms: grant.expires_at_ms,
         }
@@ -497,7 +503,7 @@ impl PeerGrantDraftState {
             && enabled_ws
                 .iter()
                 .all(|id| state.selected_workspace_ids.contains(*id));
-        let is_full_caps = grant.capabilities == PeerCapabilities::all();
+        let is_full_caps = state.capabilities == PeerCapabilities::all();
         let covers_all_harnesses = GRANT_HARNESS_ORDER
             .iter()
             .all(|h| grant.allowed_harnesses.contains(h));
@@ -509,37 +515,41 @@ impl PeerGrantDraftState {
         state
     }
 
+    /// Resets opt-in `allow_read_file_bytes` after issuing an invite or completing pairing so
+    /// subsequent pairing / invite re-generation always requires explicit opt-in (`P1-R4-01`).
+    pub fn reset_read_file_bytes_for_next_pairing(&mut self) {
+        self.capabilities.allow_read_file_bytes = false;
+    }
+
     pub fn set_restricted(&mut self, restricted: bool, snap: &SettingsSnapshot) {
         self.restricted = restricted;
-        // Scope mode changes (especially expanding back to unrestricted access) MUST always reset
-        // the opt-in `allow_read_file_bytes` permission so it never silently persists (`P1-R3-01`).
+        // Scope mode changes MUST always reset opt-in `allow_read_file_bytes`, while preserving
+        // the original 17 capability bits so `restricted: true -> false -> true` round-trips
+        // never silently escalate a read-only or custom draft (`P1-R3-01` / `P1-R4-02`).
         self.capabilities.allow_read_file_bytes = false;
         if !restricted {
-            self.capabilities = PeerCapabilities::all();
             self.custom_caps_expanded = false;
             return;
         }
-        if restricted {
-            if self.selected_workspace_ids.is_empty() {
-                for rec in snap.shared_workspaces.iter().filter(|w| w.enabled) {
-                    self.selected_workspace_ids
-                        .insert(rec.shared_workspace_id.clone());
-                }
+        if self.selected_workspace_ids.is_empty() {
+            for rec in snap.shared_workspaces.iter().filter(|w| w.enabled) {
+                self.selected_workspace_ids
+                    .insert(rec.shared_workspace_id.clone());
             }
-            if self.selected_harnesses.is_empty() {
-                for harness in GRANT_HARNESS_ORDER {
-                    self.selected_harnesses.insert(harness);
-                    let entry = self.selected_models.entry(harness).or_default();
-                    if entry.is_empty() {
-                        let catalog = snap.models_for_harness(harness);
-                        if catalog.is_empty() {
-                            for id in default_models_for_harness(harness) {
-                                entry.insert(id);
-                            }
-                        } else {
-                            for model in catalog {
-                                entry.insert(model.id);
-                            }
+        }
+        if self.selected_harnesses.is_empty() {
+            for harness in GRANT_HARNESS_ORDER {
+                self.selected_harnesses.insert(harness);
+                let entry = self.selected_models.entry(harness).or_default();
+                if entry.is_empty() {
+                    let catalog = snap.models_for_harness(harness);
+                    if catalog.is_empty() {
+                        for id in default_models_for_harness(harness) {
+                            entry.insert(id);
+                        }
+                    } else {
+                        for model in catalog {
+                            entry.insert(model.id);
                         }
                     }
                 }
@@ -6967,6 +6977,90 @@ mod tests {
         assert!(
             !ws_mutated.capabilities.allow_read_file_bytes,
             "modifying workspace whitelist MUST clear allow_read_file_bytes"
+        );
+
+        // 4) P1-R4-01 Path A: Resetting after invite generation / pairing clears `allow_read_file_bytes`
+        //    so re-generating an invite requires explicit re-opt-in.
+        let mut regenerated = scoped_opt_in.clone();
+        regenerated.reset_read_file_bytes_for_next_pairing();
+        assert!(!regenerated.capabilities.allow_read_file_bytes);
+        let regen_draft = regenerated
+            .validate_for_snapshot(&snap)
+            .expect("post-submit draft must still validate");
+        assert!(!regen_draft.capabilities.allow_read_file_bytes);
+
+        // 5) P1-R4-01 Path B: Re-editing a previously revoked grant clears `allow_read_file_bytes`
+        //    while an active (unrevoked) grant preserves its explicit opt-in.
+        let mut models_map = BTreeMap::new();
+        models_map.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+        let active_grant = PeerPermissionGrant {
+            peer_id: "wb-peer-r4".into(),
+            grant_id: "pgr-r4".into(),
+            bound_fp: "b".repeat(64),
+            version: 2,
+            source_invite_id: None,
+            allowed_workspace_ids: vec!["sws-enabled-1".into()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: models_map,
+            capabilities: PeerCapabilities::read_only().with_read_file_bytes(true),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 200,
+        };
+        assert!(
+            PeerGrantDraftState::from_grant(&active_grant)
+                .capabilities
+                .allow_read_file_bytes
+        );
+        let mut revoked_grant = active_grant.clone();
+        revoked_grant.revoked_at_ms = Some(300);
+        let revoked_draft = PeerGrantDraftState::from_grant(&revoked_grant);
+        assert!(
+            !revoked_draft.capabilities.allow_read_file_bytes,
+            "from_grant on revoked grant MUST clear allow_read_file_bytes"
+        );
+        assert_eq!(revoked_draft.capabilities, PeerCapabilities::read_only());
+        let revoked_snap_draft = PeerGrantDraftState::from_grant_for_snapshot(&revoked_grant, &snap);
+        assert!(
+            !revoked_snap_draft.capabilities.allow_read_file_bytes,
+            "from_grant_for_snapshot on revoked grant MUST clear allow_read_file_bytes"
+        );
+
+        // 6) P1-R4-02: `restricted: true -> false -> true` round-trip MUST preserve the original
+        //    17 capability bits without silent escalation (both ReadOnly and custom sets), while
+        //    clearing `allow_read_file_bytes`.
+        let mut ro_roundtrip = PeerGrantDraftState::default();
+        ro_roundtrip.set_restricted(true, &snap);
+        ro_roundtrip.apply_preset(PeerGrantPreset::ReadOnly);
+        ro_roundtrip.toggle_capability(PeerCapabilityKind::ReadFileBytes);
+        assert!(ro_roundtrip.capabilities.allow_read_file_bytes);
+        ro_roundtrip.set_restricted(false, &snap);
+        assert!(!ro_roundtrip.restricted);
+        assert!(!ro_roundtrip.capabilities.allow_read_file_bytes);
+        assert_eq!(
+            ro_roundtrip.validate_for_snapshot(&snap).unwrap().capabilities,
+            PeerCapabilities::all()
+        );
+        ro_roundtrip.set_restricted(true, &snap);
+        assert!(ro_roundtrip.restricted);
+        assert_eq!(
+            ro_roundtrip.capabilities,
+            PeerCapabilities::read_only(),
+            "ReadOnly draft round-trip must preserve all 17 base bits and keep allow_read_file_bytes false"
+        );
+
+        let mut custom_roundtrip = PeerGrantDraftState::default();
+        custom_roundtrip.set_restricted(true, &snap);
+        custom_roundtrip.apply_preset(PeerGrantPreset::ReadOnly);
+        custom_roundtrip.toggle_capability(PeerCapabilityKind::Upload);
+        custom_roundtrip.toggle_capability(PeerCapabilityKind::ReadFileBytes);
+        let mut expected_custom_17 = PeerCapabilities::read_only();
+        expected_custom_17.allow_upload = true;
+        custom_roundtrip.set_restricted(false, &snap);
+        custom_roundtrip.set_restricted(true, &snap);
+        assert_eq!(
+            custom_roundtrip.capabilities, expected_custom_17,
+            "custom 17-bit draft round-trip must preserve exact custom bits and clear allow_read_file_bytes"
         );
         assert_eq!(
             snap_open

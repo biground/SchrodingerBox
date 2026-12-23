@@ -869,6 +869,9 @@ impl SettingsSnapshot {
                 self.peer_statuses
                     .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
                 self.paired_peers = peers;
+                // Consumed one-time invite is cleared once pairing succeeds (`P1-R4-01`).
+                self.generated_permissioned_invite = None;
+                out.peer_paired_host_id = Some(peer_host_id.clone());
                 out.lock_feedback_keys.push(peer_host_id);
                 out.changed = true;
             }
@@ -1039,6 +1042,7 @@ pub struct SettingsEventApplyResult {
     pub issued_pairing_code: Option<IssuedPairingCode>,
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub cancelled_invite_id: Option<String>,
+    pub peer_paired_host_id: Option<String>,
     pub peer_grants_loaded: bool,
     pub updated_peer_grant: Option<PeerPermissionGrant>,
     pub revoked_peer_grant_id: Option<String>,
@@ -2445,5 +2449,34 @@ mod tests {
             message: "sqlite busy".into(),
         };
         assert!(should_forward_core_event(&err_ev));
+    }
+
+    #[test]
+    fn wo_142a_p1_r4_01_peer_paired_clears_consumed_permissioned_invite_and_signals_reset() {
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        let invite = GeneratedPermissionedInvite {
+            invite_id: "inv-r4-01".into(),
+            code: "sbpair2:dummy".into(),
+            expires_at_ms: 9_999_999_999_999,
+            grant_digest: "a".repeat(64),
+            summary_text: "受限授权".into(),
+        };
+        let gen_res = snap.apply_event(SettingsEvent::PermissionedPairingCodeGenerated(invite));
+        assert!(gen_res.generated_permissioned_invite.is_some());
+        assert!(snap.generated_permissioned_invite.is_some());
+
+        let paired_res = snap.apply_event(SettingsEvent::PeerPaired {
+            peer_host_id: "wb-phone-1".into(),
+            peers: Vec::new(),
+        });
+        assert!(paired_res.changed);
+        assert_eq!(
+            paired_res.peer_paired_host_id.as_deref(),
+            Some("wb-phone-1")
+        );
+        assert!(
+            snap.generated_permissioned_invite.is_none(),
+            "PeerPaired must clear the redeemed permissioned invite so re-pairing starts fresh"
+        );
     }
 }
