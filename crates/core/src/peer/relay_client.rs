@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -53,6 +55,7 @@ const REGISTER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(120);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_FRAME_BYTES: usize = 256 * 1024;
+const MAX_CA_CERT_FILE_BYTES: u64 = 256 * 1024;
 
 /// Relay WebSocket application close codes aligned with `workbench-relay`.
 pub mod relay_close_codes {
@@ -98,6 +101,15 @@ impl RelayTlsConfig {
                         added += 1;
                     }
                 }
+                #[cfg(target_os = "android")]
+                {
+                    let android_ca_dirs = [
+                        Path::new("/apex/com.android.conscrypt/cacerts"),
+                        Path::new("/system/etc/security/cacerts"),
+                        Path::new("/data/misc/user/0/cacerts-added"),
+                    ];
+                    added += load_certs_from_dirs(&mut roots, &android_ca_dirs);
+                }
                 if added == 0 {
                     let detail = native
                         .errors
@@ -140,6 +152,46 @@ impl RelayTlsConfig {
             .with_no_client_auth();
         Ok(Arc::new(config))
     }
+}
+
+/// Loads X.509 CA certificates (PEM—including Android's `openssl x509 -text` header comments—and
+/// raw DER fallback) from each existing directory in `dirs` into `roots`, silently skipping
+/// unreadable, oversized (> 256 KiB), or malformed files.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn load_certs_from_dirs(roots: &mut RootCertStore, dirs: &[&Path]) -> usize {
+    let mut added = 0usize;
+    for &dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CA_CERT_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.len() as u64 > MAX_CA_CERT_FILE_BYTES {
+                continue;
+            }
+            let mut loaded_from_pem = 0usize;
+            for cert in CertificateDer::pem_slice_iter(&bytes).flatten() {
+                if roots.add(cert).is_ok() {
+                    loaded_from_pem += 1;
+                }
+            }
+            if loaded_from_pem > 0 {
+                added += loaded_from_pem;
+            } else if roots.add(CertificateDer::from(bytes)).is_ok() {
+                added += 1;
+            }
+        }
+    }
+    added
 }
 
 /// Parsed relay base URL supporting `wss://` (default port 443), `https://` (normalized to `wss://`),
@@ -1305,5 +1357,57 @@ mod tests {
         let _ = tls_client.shutdown().await;
 
         server_task.await.expect("server task completed");
+    }
+
+    #[test]
+    fn wo_135_load_certs_from_dirs_parses_android_pem_with_text_header_and_der() {
+        let make_ca = |cn: &str| {
+            let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.self_signed(&key_pair).unwrap()
+        };
+
+        let ca_pem_cert = make_ca("wo135-pem-ca.test");
+        let ca_der_cert = make_ca("wo135-der-ca.test");
+
+        let unique_suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wo_135_android_cacerts_{}_{}",
+            std::process::id(),
+            unique_suffix
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp cacerts dir");
+
+        // 1. Android system CA format: human-readable `openssl x509 -text` header followed by PEM.
+        let android_pem_contents = format!(
+            "Certificate:\n    Data:\n        Version: 3 (0x2)\n        Serial Number: 1 (0x1)\n    Subject: CN=wo135-pem-ca.test\n{}\n",
+            ca_pem_cert.pem()
+        );
+        std::fs::write(tmp_dir.join("9a5ba575.0"), android_pem_contents)
+            .expect("write android pem ca");
+
+        // 2. Raw DER certificate file.
+        std::fs::write(tmp_dir.join("raw_root.der"), ca_der_cert.der().as_ref())
+            .expect("write raw der ca");
+
+        // 3. Corrupted / garbage file that must be silently skipped.
+        std::fs::write(
+            tmp_dir.join("corrupted.0"),
+            b"Certificate:\nnot a valid pem or der payload\x00\xff\xfe",
+        )
+        .expect("write corrupted file");
+
+        let missing_dir = tmp_dir.join("nonexistent-dir");
+        let mut roots = RootCertStore::empty();
+        let loaded = load_certs_from_dirs(&mut roots, &[missing_dir.as_path(), tmp_dir.as_path()]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(loaded, 2);
+        assert_eq!(roots.len(), 2);
     }
 }
