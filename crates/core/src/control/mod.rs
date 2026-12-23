@@ -172,6 +172,8 @@ pub enum ControlRequest {
         peer_cert_fp: String,
         peer_display_name: String,
     },
+    /// Internal request dispatched from the external MCP Streamable HTTP gateway (`WO-137A`).
+    McpBridgeCall(crate::mcp_bridge::McpBridgeAction),
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -244,6 +246,7 @@ pub enum ControlResponse {
     PeerRpcResult(PeerRpcControlReply),
     HasActivePeerInvite(bool),
     PeerInviteRedeemed(PeerInviteRedeemResponse),
+    McpBridgeResult(crate::mcp_bridge::McpBridgeActionReply),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

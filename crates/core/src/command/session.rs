@@ -179,6 +179,9 @@ impl CoreWorker {
                     now,
                 ),
             )),
+            ControlRequest::McpBridgeCall(action) => Ok(ControlResponse::McpBridgeResult(
+                self.handle_mcp_bridge_action(action, now),
+            )),
         };
         let _ = reply_tx.send(response);
     }

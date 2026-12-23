@@ -2506,6 +2506,7 @@ impl WorkbenchShell {
             }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
+            | CoreEvent::McpBridgeStatusUpdated(_)
             | CoreEvent::ShutdownComplete => false,
         }
     }

@@ -180,6 +180,7 @@ pub use long_session::{
     SafePointDecision, SafePointEvalInput, ThreadMailbox, build_seamless_relay_brief,
     build_workspace_fact_snapshot, evaluate_safe_point_action,
 };
+mod mcp_bridge;
 mod peer_rpc;
 mod pi;
 mod reclaim;
@@ -499,6 +500,7 @@ pub struct CoreHandle {
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     credentials: SessionCredentialRegistry,
     peer_shared: Arc<PeerRuntimeShared>,
+    mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
     control_pipe_name: Option<String>,
     pipe_server: Mutex<Option<NamedPipeControlServer>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -616,6 +618,15 @@ impl CoreHandle {
     /// thread view (`0` on boot and immediately `0` after closing/switching away, `M6-05`).
     pub fn remote_view_cached_items(&self) -> usize {
         self.peer_shared.remote_view_cached_items()
+    }
+
+    /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
+    /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
+    pub fn set_mcp_bridge_webhook_client(
+        &self,
+        client: Arc<dyn crate::mcp_bridge::WebhookDeliveryClient>,
+    ) {
+        self.mcp_bridge_shared.set_webhook_client(client);
     }
 
     pub fn try_send(&self, command: UiCommand) -> Result<SendDisposition, CommandSendError> {
@@ -869,6 +880,13 @@ impl CoreRuntime {
         let credentials = SessionCredentialRegistry::new();
         let peer_shared = Arc::new(PeerRuntimeShared::new());
         let worker_peer_shared = Arc::clone(&peer_shared);
+        let mcp_bridge_shared = Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
+            String::new(),
+            false,
+            Vec::new(),
+            None,
+        ));
+        let worker_mcp_bridge_shared = Arc::clone(&mcp_bridge_shared);
         let pipe_server = if config.enable_control_pipe {
             NamedPipeControlServer::start(control.clone(), credentials.clone())
                 .inspect_err(|err| eprintln!("Local control unavailable: {err}"))
@@ -919,6 +937,7 @@ impl CoreRuntime {
                     peer_relay_tls,
                     peer_disable_direct_for_test,
                     worker_peer_shared,
+                    worker_mcp_bridge_shared,
                 );
             })
             .expect("failed to spawn workbench-core-runtime thread");
@@ -932,6 +951,7 @@ impl CoreRuntime {
             subscriptions,
             credentials,
             peer_shared,
+            mcp_bridge_shared,
             control_pipe_name: handle_pipe_name,
             pipe_server: Mutex::new(pipe_server),
             worker: Mutex::new(Some(worker)),
@@ -1655,6 +1675,14 @@ struct CoreWorker {
     long_session_states: HashMap<String, long_session::LongSessionRuntimeState>,
     /// Bounded non-preemptive FIFO mailbox for busy local threads (`WO-126`).
     thread_mailbox: long_session::ThreadMailbox,
+    /// Persisted external MCP gateway configuration (`WO-137A`).
+    mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig,
+    /// Shared live state between `CoreWorker`, the MCP HTTP server, and the event bridge (`WO-137A`).
+    mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
+    /// Active MCP HTTP server + sidecar event bridge handle when `enabled == true` (`WO-137A`).
+    mcp_bridge_handle: Option<crate::mcp_bridge::McpBridgeServerHandle>,
+    /// Last startup/bind/persistence error for the MCP gateway (`WO-137A`).
+    mcp_bridge_last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -849,6 +849,18 @@ pub enum UiCommand {
     CancelBtwSideExplain {
         request_id: String,
     },
+    /// Updates SchrodingerBox external MCP gateway settings and hot-reloads the listener (`WO-137A`).
+    ConfigureMcpBridge {
+        enabled: Option<bool>,
+        port: Option<u16>,
+        allow_user_turn_trigger: Option<bool>,
+    },
+    /// Rotates the MCP gateway's 256-bit CSPRNG Bearer token immediately (`WO-137A`).
+    RotateMcpBridgeToken,
+    /// Removes a persisted MCP webhook event subscription by ID (`WO-137A`).
+    RemoveMcpBridgeSubscription {
+        subscription_id: String,
+    },
     Shutdown,
 }
 
@@ -957,6 +969,9 @@ impl UiCommand {
             Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
             Self::AskBtwSideExplain { .. } => "AskBtwSideExplain",
             Self::CancelBtwSideExplain { .. } => "CancelBtwSideExplain",
+            Self::ConfigureMcpBridge { .. } => "ConfigureMcpBridge",
+            Self::RotateMcpBridgeToken => "RotateMcpBridgeToken",
+            Self::RemoveMcpBridgeSubscription { .. } => "RemoveMcpBridgeSubscription",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -1445,6 +1460,8 @@ pub enum CoreEvent {
         ok: bool,
         error: Option<String>,
     },
+    /// Live status snapshot of the external MCP gateway after startup or control-plane updates (`WO-137A`).
+    McpBridgeStatusUpdated(crate::mcp_bridge::McpBridgeStatusSnapshot),
     Error {
         operation: String,
         message: String,
