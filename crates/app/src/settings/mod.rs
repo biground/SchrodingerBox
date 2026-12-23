@@ -33,11 +33,11 @@ use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use state::{
-    DraftFieldGuard, DualWindowCloseTarget, SettingsEvent, SettingsGroup, SettingsOpenAction,
-    SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
-    load_project_default_harnesses, persist_project_default_harnesses, plan_dual_window_close,
-    plan_settings_open, settings_nav_indicator_y, should_run_any_pairing_countdown,
-    workspace_harness_prefs_path_for_db,
+    DraftFieldGuard, DualWindowCloseTarget, PeerShareChannel, PeersSettingsTab, SettingsEvent,
+    SettingsGroup, SettingsOpenAction, SettingsSection, SettingsSnapshot,
+    filter_core_event_for_settings, load_project_default_harnesses,
+    persist_project_default_harnesses, plan_dual_window_close, plan_settings_open,
+    settings_nav_indicator_y, should_run_any_pairing_countdown, workspace_harness_prefs_path_for_db,
 };
 
 use crate::theme::{
@@ -260,6 +260,17 @@ pub struct SettingsWindow {
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     relay_url_guard: DraftFieldGuard<String>,
+    relay_token_input: Entity<InputState>,
+    custom_public_addr_input: Entity<InputState>,
+    custom_public_addr: Option<String>,
+    peers_tab: PeersSettingsTab,
+    peer_share_channel: PeerShareChannel,
+    remote_access_enabled: bool,
+    relay_config_expanded: bool,
+    qr_revealed: bool,
+    peers_advanced_expanded: bool,
+    pending_revoke_peer_id: Option<String>,
+    pending_inline_unpair_peer_id: Option<String>,
     codex_path_input: Entity<InputState>,
     pi_path_input: Entity<InputState>,
     agy_path_input: Entity<InputState>,
@@ -395,6 +406,16 @@ impl SettingsWindow {
                 state.set_value(initial_relay.clone(), window, cx);
             }
             state
+        });
+        let relay_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选：前置代理鉴权 Token（sb-relay 原生走 Ed25519，可留空）")
+                .clean_on_escape()
+        });
+        let custom_public_addr_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("主机:端口，例如 my.host.com:47821")
+                .clean_on_escape()
         });
         let codex_path_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
@@ -546,6 +567,28 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &relay_token_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_relay_url(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &custom_public_addr_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_custom_public_addr(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &codex_path_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| {
@@ -640,6 +683,7 @@ impl SettingsWindow {
 
         let monitor_live_gate = crate::layout::monitor_live_gate_arc(cx);
 
+        let initial_relay_empty = initial_relay.trim().is_empty();
         let mut me = Self {
             focus_handle,
             active_section: initial_section,
@@ -652,6 +696,17 @@ impl SettingsWindow {
             pairing_code_input,
             relay_url_input,
             relay_url_guard: DraftFieldGuard::new(initial_relay),
+            relay_token_input,
+            custom_public_addr_input,
+            custom_public_addr: None,
+            peers_tab: PeersSettingsTab::Share,
+            peer_share_channel: PeerShareChannel::SelfHostedRelay,
+            remote_access_enabled: true,
+            relay_config_expanded: initial_relay_empty,
+            qr_revealed: false,
+            peers_advanced_expanded: false,
+            pending_revoke_peer_id: None,
+            pending_inline_unpair_peer_id: None,
             codex_path_input,
             pi_path_input,
             agy_path_input,
@@ -816,6 +871,50 @@ impl SettingsWindow {
         &self.relay_url_guard
     }
 
+    pub fn relay_token_input(&self) -> &Entity<InputState> {
+        &self.relay_token_input
+    }
+
+    pub fn custom_public_addr_input(&self) -> &Entity<InputState> {
+        &self.custom_public_addr_input
+    }
+
+    pub fn custom_public_addr(&self) -> Option<&str> {
+        self.custom_public_addr.as_deref()
+    }
+
+    pub fn peers_tab(&self) -> PeersSettingsTab {
+        self.peers_tab
+    }
+
+    pub fn peer_share_channel(&self) -> PeerShareChannel {
+        self.peer_share_channel
+    }
+
+    pub fn is_remote_access_enabled(&self) -> bool {
+        self.remote_access_enabled
+    }
+
+    pub fn is_relay_config_expanded(&self) -> bool {
+        self.relay_config_expanded
+    }
+
+    pub fn is_qr_revealed(&self) -> bool {
+        self.qr_revealed
+    }
+
+    pub fn is_peers_advanced_expanded(&self) -> bool {
+        self.peers_advanced_expanded
+    }
+
+    pub fn pending_revoke_peer_id(&self) -> Option<&str> {
+        self.pending_revoke_peer_id.as_deref()
+    }
+
+    pub fn pending_inline_unpair_peer_id(&self) -> Option<&str> {
+        self.pending_inline_unpair_peer_id.as_deref()
+    }
+
     #[allow(dead_code)]
     pub fn effective_selected_workspace(&self) -> Option<&WorkspaceProject> {
         if let Some(ref sel) = self.selected_workspace_id
@@ -927,6 +1026,8 @@ impl SettingsWindow {
         }
         if section != SettingsSection::Peers {
             self.pending_unpair_confirmation = None;
+            self.pending_revoke_peer_id = None;
+            self.pending_inline_unpair_peer_id = None;
             self.editing_grant_peer_id = None;
             self.editing_grant_error = None;
             self.editing_grant_needs_version_resync = false;
@@ -1002,8 +1103,11 @@ impl SettingsWindow {
             self.sync_pairing_countdown_task(cx);
         } else if outcome.generated_permissioned_invite.is_some() {
             self.permissioned_invite_invalidated_notice = false;
+            self.qr_revealed = false;
             self.sync_pairing_countdown_task(cx);
         } else if outcome.cancelled_invite_id.is_some() {
+            self.permissioned_invite_invalidated_notice = false;
+            self.qr_revealed = false;
             self.sync_pairing_countdown_task(cx);
         } else if is_snapshot_replace {
             self.sync_pairing_countdown_task(cx);
@@ -1037,7 +1141,11 @@ impl SettingsWindow {
             if let Some(ref peer_id) = self.editing_grant_peer_id {
                 if let Some(fresh) = self.snapshot.peer_grant_for(peer_id).cloned() {
                     self.editing_grant_expected_version = fresh.version;
-                    self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&fresh);
+                    self.editing_grant_draft =
+                        pages::peers::PeerGrantDraftState::from_grant_for_snapshot(
+                            &fresh,
+                            &self.snapshot,
+                        );
                 } else {
                     self.editing_grant_expected_version = 0;
                 }
@@ -1561,6 +1669,158 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn select_peers_tab(&mut self, tab: PeersSettingsTab, cx: &mut Context<Self>) {
+        if self.peers_tab != tab {
+            self.peers_tab = tab;
+            if tab != PeersSettingsTab::Remote {
+                self.pending_revoke_peer_id = None;
+                self.pending_inline_unpair_peer_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn select_peer_share_channel(&mut self, channel: PeerShareChannel, cx: &mut Context<Self>) {
+        if self.peer_share_channel != channel {
+            self.peer_share_channel = channel;
+            if channel == PeerShareChannel::Tailscale && !self.tailnet_probed_once {
+                self.probe_tailnet_status(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_remote_access_enabled(&mut self, cx: &mut Context<Self>) {
+        self.remote_access_enabled = !self.remote_access_enabled;
+        if !self.remote_access_enabled {
+            let _ = crate::dispatch_settings_command(UiCommand::StopPeerServer, cx);
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "已暂停本机远程访问（设置已保留，随时可重新开启）",
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                "已启用本机远程访问，可随时生成配对码供其他设备接入",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_relay_config_expanded(&mut self, cx: &mut Context<Self>) {
+        self.relay_config_expanded = !self.relay_config_expanded;
+        cx.notify();
+    }
+
+    pub fn save_custom_public_addr(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .custom_public_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.custom_public_addr = None;
+            self.show_toast(crate::theme::ToastTone::Info, "已清空自定义公网地址", cx);
+            cx.notify();
+            return;
+        }
+        let valid_host_port = raw
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.trim().is_empty() && port.parse::<u16>().is_ok());
+        if !valid_host_port {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "请输入「主机:端口」格式，例如 my.host.com:47821",
+                cx,
+            );
+            return;
+        }
+        self.custom_public_addr = Some(raw.clone());
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已保存自定义公网地址：{raw}"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_qr_revealed(&mut self, cx: &mut Context<Self>) {
+        self.qr_revealed = !self.qr_revealed;
+        cx.notify();
+    }
+
+    pub fn toggle_peers_advanced_expanded(&mut self, cx: &mut Context<Self>) {
+        self.peers_advanced_expanded = !self.peers_advanced_expanded;
+        cx.notify();
+    }
+
+    pub fn copy_ai_relay_prompt(&mut self, cx: &mut Context<Self>) {
+        self.copy_text_to_clipboard(
+            "settings-peer-relay-ai-prompt".into(),
+            pages::peers::SELF_HOSTED_RELAY_AI_PROMPT.to_string(),
+            cx,
+        );
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制 AI 部署中转 Prompt，直接发给 VPS 上的 AI 助手即可一键部署 sb-relay",
+            cx,
+        );
+    }
+
+    pub fn toggle_pairing_grant_restricted(&mut self, cx: &mut Context<Self>) {
+        let next = !self.pairing_grant_draft.restricted;
+        self.pairing_grant_draft.set_restricted(next, &self.snapshot);
+        self.mark_pairing_scope_dirty();
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_restricted(&mut self, cx: &mut Context<Self>) {
+        let next = !self.editing_grant_draft.restricted;
+        self.editing_grant_draft.set_restricted(next, &self.snapshot);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn request_inline_revoke_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_inline_unpair_peer_id = None;
+        if self.pending_revoke_peer_id.as_deref() == Some(host_id.as_str()) {
+            self.pending_revoke_peer_id = None;
+        } else {
+            self.pending_revoke_peer_id = Some(host_id);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_inline_revoke_peer(&mut self, cx: &mut Context<Self>) {
+        if self.pending_revoke_peer_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_inline_revoke_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_revoke_peer_id = None;
+        self.set_paired_peer_revoked(host_id, true, cx);
+    }
+
+    pub fn request_inline_unpair_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.pending_revoke_peer_id = None;
+        if self.pending_inline_unpair_peer_id.as_deref() == Some(host_id.as_str()) {
+            self.pending_inline_unpair_peer_id = None;
+        } else {
+            self.pending_inline_unpair_peer_id = Some(host_id);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_inline_unpair_peer(&mut self, cx: &mut Context<Self>) {
+        if self.pending_inline_unpair_peer_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn toggle_generate_pairing_expanded(&mut self, cx: &mut Context<Self>) {
         self.generate_pairing_expanded = !self.generate_pairing_expanded;
         self.sync_pairing_countdown_task(cx);
@@ -1572,16 +1832,9 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn invalidate_active_permissioned_invite_if_any(&mut self, cx: &mut Context<Self>) {
-        if let Some(inv) = self.snapshot.generated_permissioned_invite.take() {
-            let _ = crate::dispatch_settings_command(
-                UiCommand::CancelPeerInvite {
-                    invite_id: inv.invite_id,
-                },
-                cx,
-            );
+    fn mark_pairing_scope_dirty(&mut self) {
+        if self.snapshot.generated_permissioned_invite.is_some() {
             self.permissioned_invite_invalidated_notice = true;
-            self.sync_pairing_countdown_task(cx);
         }
     }
 
@@ -1592,14 +1845,14 @@ impl SettingsWindow {
     ) {
         self.pairing_grant_draft
             .toggle_workspace(&shared_workspace_id);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        self.mark_pairing_scope_dirty();
         cx.notify();
     }
 
     pub fn toggle_pairing_grant_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         let catalog = self.snapshot.models_for_harness(harness);
         self.pairing_grant_draft.toggle_harness(harness, &catalog);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        self.mark_pairing_scope_dirty();
         cx.notify();
     }
 
@@ -1610,7 +1863,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.toggle_model(harness, &model_id);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        self.mark_pairing_scope_dirty();
         cx.notify();
     }
 
@@ -1627,7 +1880,7 @@ impl SettingsWindow {
         match self.pairing_grant_draft.add_manual_model(harness, &raw) {
             Ok(()) => {
                 input.update(cx, |st, cx| st.set_value("", window, cx));
-                self.invalidate_active_permissioned_invite_if_any(cx);
+                self.mark_pairing_scope_dirty();
                 cx.notify();
             }
             Err(err) => {
@@ -1642,7 +1895,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.apply_preset(preset);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        self.mark_pairing_scope_dirty();
         cx.notify();
     }
 
@@ -1652,7 +1905,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pairing_grant_draft.toggle_capability(cap);
-        self.invalidate_active_permissioned_invite_if_any(cx);
+        self.mark_pairing_scope_dirty();
         cx.notify();
     }
 
@@ -1663,9 +1916,18 @@ impl SettingsWindow {
     }
 
     pub fn generate_permissioned_pairing_code(&mut self, cx: &mut Context<Self>) {
-        match self.pairing_grant_draft.validate() {
+        if !self.remote_access_enabled {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "请先启用「设备访问」，再生成配对码",
+                cx,
+            );
+            return;
+        }
+        match self.pairing_grant_draft.validate_for_snapshot(&self.snapshot) {
             Ok(draft) => {
                 self.permissioned_invite_invalidated_notice = false;
+                self.qr_revealed = false;
                 if !crate::dispatch_settings_command(
                     UiCommand::GeneratePermissionedPairingCode {
                         draft,
@@ -1728,7 +1990,8 @@ impl SettingsWindow {
         }
         if let Some(grant) = self.snapshot.peer_grant_for(&peer_id).cloned() {
             self.editing_grant_expected_version = grant.version;
-            self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&grant);
+            self.editing_grant_draft =
+                pages::peers::PeerGrantDraftState::from_grant_for_snapshot(&grant, &self.snapshot);
         } else {
             self.editing_grant_expected_version = 0;
             self.editing_grant_draft = pages::peers::PeerGrantDraftState::default();
@@ -1831,7 +2094,7 @@ impl SettingsWindow {
         let Some(peer_id) = self.editing_grant_peer_id.clone() else {
             return;
         };
-        match self.editing_grant_draft.validate() {
+        match self.editing_grant_draft.validate_for_snapshot(&self.snapshot) {
             Ok(draft) => {
                 self.editing_grant_error = None;
                 if !crate::dispatch_settings_command(
@@ -2747,6 +3010,8 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.pending_unpair_confirmation = None;
+        self.pending_inline_unpair_peer_id = None;
+        self.pending_revoke_peer_id = None;
         if !crate::dispatch_settings_command(
             UiCommand::RemovePairedPeer {
                 host_id: host_id.clone(),
@@ -2849,6 +3114,8 @@ impl SettingsWindow {
             || self.code_font_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
+            || self.relay_token_input.read(cx).is_composing()
+            || self.custom_public_addr_input.read(cx).is_composing()
             || self.codex_path_input.read(cx).is_composing()
             || self.pi_path_input.read(cx).is_composing()
             || self.agy_path_input.read(cx).is_composing()
