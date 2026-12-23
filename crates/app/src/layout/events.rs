@@ -2504,9 +2504,12 @@ impl WorkbenchShell {
                 }
                 cleared_files
             }
+            CoreEvent::McpBridgeStatusUpdated(status) => {
+                self.store.apply_mcp_bridge_status(status);
+                false
+            }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
-            | CoreEvent::McpBridgeStatusUpdated(_)
             | CoreEvent::ShutdownComplete => false,
         }
     }

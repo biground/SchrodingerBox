@@ -863,6 +863,7 @@ pub fn render_page(
     let snap = window_view.snapshot();
     let active_tab = window_view.peers_tab();
     let peer_count = snap.paired_peers.len();
+    let mcp_sub_count = snap.mcp_bridge.subscriptions.len();
 
     let tab_bar = div().flex().flex_row().items_center().child(
         div()
@@ -891,12 +892,23 @@ pub fn render_page(
                 (peer_count > 0).then_some(peer_count),
                 theme,
                 cx,
+            ))
+            .child(render_tab_button(
+                "settings-peers-tab-mcp-gateway",
+                PeersSettingsTab::McpGateway,
+                active_tab == PeersSettingsTab::McpGateway,
+                (mcp_sub_count > 0).then_some(mcp_sub_count),
+                theme,
+                cx,
             )),
     );
 
     let tab_body = match active_tab {
         PeersSettingsTab::Share => render_share_tab(theme, window_view, cx).into_any_element(),
         PeersSettingsTab::Remote => render_remote_tab(theme, window_view, cx).into_any_element(),
+        PeersSettingsTab::McpGateway => {
+            render_mcp_gateway_tab(theme, window_view, cx).into_any_element()
+        }
     };
 
     div()
@@ -5324,6 +5336,1404 @@ fn render_fixed_peer_status_badge(
         )
 }
 
+// =========================================================================
+// TAB 3 · MCP 网关 (`WO-137B`)
+// =========================================================================
+
+/// Validates a user-entered local MCP Gateway listen port (`1024..=65535`).
+pub fn validate_mcp_bridge_port(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入监听端口（1024–65535 之间的整数）".to_string());
+    }
+    let port: u16 = trimmed
+        .parse()
+        .map_err(|_| "端口格式无效，请输入 1024–65535 之间的整数".to_string())?;
+    if port < 1024 {
+        return Err("端口必须在 1024–65535 之间（禁止使用 0 或系统保留端口）".to_string());
+    }
+    Ok(port)
+}
+
+/// Formats the local loopback MCP Streamable HTTP endpoint URL for `port`.
+pub fn format_mcp_endpoint_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// Returns a redacted display mask for the MCP Bearer token so plaintext is hidden by default.
+pub fn mask_mcp_bearer_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        "尚未生成（启用或轮换后自动创建）".to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(4).collect();
+        format!("sb_mcp_{prefix}••••••••••••")
+    }
+}
+
+/// Formats the Tailscale Funnel command exposing the local MCP port over HTTPS.
+pub fn format_mcp_tailscale_funnel_command(port: u16) -> String {
+    format!("tailscale funnel {port}")
+}
+
+/// Builds a ready-to-paste ChatGPT Dot subscription setup prompt.
+///
+/// Security invariant: NEVER embeds the real Bearer token; only contains placeholder instructions.
+pub fn build_mcp_dot_subscription_prompt() -> String {
+    "\
+你现在已连接到我本机的 SchrodingerBox MCP 网关。请按以下规则配置事件监听与会话协作：
+
+1. **订阅新消息事件**：
+   - 调用 MCP 订阅接口订阅 `sb.message.created` 事件。
+   - 建议在过滤条件中设置 `mention: \"@dot\"`（仅在消息中提及 `@dot` 时触发，避免普通对话刷屏）。
+   - 鉴权 Header 请使用我在连接器设置中填写的 Bearer Token（`<YOUR_MCP_BEARER_TOKEN>`，切勿在对话中明文输出）。
+
+2. **被事件唤醒后的处理流程**：
+   - 先调用 `sb_read_thread` 读取对应 `thread_id` 的近期上下文，理解当前代码任务与问题。
+   - 组织好答复后，调用 `sb_reply_thread` 将回复写回原会话，且保持默认 `mode: \"external_reply\"`（以「外部助手回复」呈现，不会触发本地编码引擎重跑，避免死循环）。
+   - 仅当我明确要求你代替我发起新一轮本地编码执行、且我已手动开启 `send_user_turn` 权限时，才可使用 `mode: \"send_user_turn\"`。"
+        .to_string()
+}
+
+/// Builds a generic MCP client JSON configuration snippet for `port`.
+///
+/// Security invariant: NEVER embeds the real Bearer token; uses `<YOUR_TOKEN>` placeholder.
+pub fn build_mcp_generic_client_json(port: u16) -> String {
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"schrodingerbox\": {{\n      \"type\": \"streamable-http\",\n      \"url\": \"http://127.0.0.1:{port}/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <YOUR_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
+    )
+}
+
+fn format_mcp_subscription_expiry(expires_at_ms: i64, now_ms: i64) -> String {
+    let remaining_ms = expires_at_ms.saturating_sub(now_ms);
+    if remaining_ms <= 0 {
+        return "已过期".to_string();
+    }
+    let total_secs = remaining_ms / 1000;
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days} 天 {hours} 小时后到期")
+    } else if hours > 0 {
+        format!("{hours} 小时 {mins} 分钟后到期")
+    } else if mins > 0 {
+        format!("{mins} 分钟后到期")
+    } else {
+        format!("{total_secs} 秒后到期")
+    }
+}
+
+fn render_mcp_gateway_tab(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let snap = window_view.snapshot();
+    let mcp = &snap.mcp_bridge;
+    let copied_key = window_view.copied_key();
+    let now_ms = unix_epoch_ms();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(render_mcp_status_card(
+            theme,
+            mcp,
+            window_view,
+            copied_key,
+            cx,
+        ))
+        .child(render_mcp_auth_and_permission_card(
+            theme,
+            mcp,
+            window_view,
+            copied_key,
+            cx,
+        ))
+        .child(render_mcp_quick_connect_card(
+            theme,
+            mcp,
+            copied_key,
+            cx,
+        ))
+        .child(render_mcp_subscriptions_card(
+            theme,
+            mcp,
+            now_ms,
+            cx,
+        ))
+}
+
+fn render_mcp_status_card(
+    theme: &GpuiTheme,
+    mcp: &workbench_core::mcp_bridge::McpBridgeStatusSnapshot,
+    window_view: &SettingsWindow,
+    copied_key: Option<&str>,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let has_error = mcp
+        .last_error
+        .as_deref()
+        .is_some_and(|err| !err.trim().is_empty());
+    let (status_sig, status_label) = if has_error {
+        (theme.signal(SignalPriority::Error), "启动失败")
+    } else if mcp.running {
+        (theme.signal(SignalPriority::Success), "运行中")
+    } else {
+        (theme.signal(SignalPriority::Idle), "已停止")
+    };
+    let switch_sig = theme.signal(if mcp.enabled {
+        SignalPriority::Success
+    } else {
+        SignalPriority::Idle
+    });
+
+    let endpoint_url = mcp
+        .listen_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .map(|addr| format!("http://{addr}/mcp"))
+        .unwrap_or_else(|| format_mcp_endpoint_url(mcp.port));
+    let endpoint_copied = copied_key == Some("settings-mcp-endpoint");
+    let port_input = window_view.mcp_port_input();
+
+    div()
+        .w_full()
+        .p(px(18.))
+        .rounded(theme.r_dock)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(17.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("服务状态与主开关"),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .rounded_full()
+                                        .bg(status_sig.bg)
+                                        .border_1()
+                                        .border_color(status_sig.border)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .rounded_full()
+                                                .bg(status_sig.dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(status_sig.ink)
+                                                .child(status_label),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("仅监听本机回环 127.0.0.1，供 ChatGPT Dot、Claude Desktop、Cursor、n8n 等外部 MCP 客户端接入"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-mcp-enable-switch")
+                        .h(px(34.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if mcp.enabled {
+                            switch_sig.bg
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if mcp.enabled {
+                            switch_sig.border
+                        } else {
+                            theme.line_strong
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_mcp_bridge_enabled(cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(8.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(if mcp.enabled {
+                                    switch_sig.dot
+                                } else {
+                                    theme.text_faint
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if mcp.enabled {
+                                    switch_sig.ink
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(if mcp.enabled {
+                                    "停用网关"
+                                } else {
+                                    "启用网关"
+                                }),
+                        ),
+                ),
+        )
+        .when_some(
+            mcp.last_error
+                .as_deref()
+                .filter(|err| !err.trim().is_empty()),
+            |card, err_msg| {
+                let err_sig = theme.signal(SignalPriority::Error);
+                card.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(err_sig.bg)
+                        .border_1()
+                        .border_color(err_sig.border)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(
+                            svg()
+                                .path(IconName::ShieldAlert.path())
+                                .size(px(16.))
+                                .text_color(err_sig.ink),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(err_sig.ink)
+                                .child(format!("网关错误：{err_msg}")),
+                        ),
+                )
+            },
+        )
+        .child(
+            render_hairline_panel(theme)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .flex_shrink_0()
+                                        .child("本机端点"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(endpoint_url),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-mcp-copy-endpoint")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(if endpoint_copied {
+                                    theme.signal(SignalPriority::Success).bg
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if endpoint_copied {
+                                    theme.signal(SignalPriority::Success).border
+                                } else {
+                                    theme.line_strong
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_mcp_endpoint(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if endpoint_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Copy.path()
+                                        })
+                                        .size(px(13.))
+                                        .text_color(if endpoint_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if endpoint_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(if endpoint_copied {
+                                            "已复制端点"
+                                        } else {
+                                            "复制端点"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child("监听端口"),
+                        )
+                        .child(
+                            div()
+                                .w(px(180.))
+                                .child(Input::new(port_input).text_size(px(theme.typo.ui_size))),
+                        )
+                        .child(
+                            div()
+                                .id("settings-mcp-save-port")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(theme.r_control)
+                                .bg(theme.ink)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .active(|s| s.bg(theme.press_ink_bg()))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_mcp_bridge_port(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink_fg)
+                                        .child("保存端口"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child("范围 1024–65535，修改后将自动重新绑定"),
+                        ),
+                ),
+        )
+}
+
+fn render_mcp_auth_and_permission_card(
+    theme: &GpuiTheme,
+    mcp: &workbench_core::mcp_bridge::McpBridgeStatusSnapshot,
+    window_view: &SettingsWindow,
+    copied_key: Option<&str>,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let token_revealed = window_view.is_mcp_token_revealed();
+    let pending_rotate = window_view.is_pending_rotate_mcp_token();
+    let token_copied = copied_key == Some("settings-mcp-token");
+    let has_token = !mcp.bearer_token.trim().is_empty();
+    let displayed_token = if token_revealed && has_token {
+        mcp.bearer_token.clone()
+    } else {
+        mask_mcp_bearer_token(&mcp.bearer_token)
+    };
+    let warn_sig = theme.signal(SignalPriority::Pending);
+
+    div()
+        .w_full()
+        .p(px(18.))
+        .rounded(theme.r_dock)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("访问鉴权与写入权限"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("所有 MCP 请求均须携带 Bearer Token 并通过恒定时间校验；离开本页或关闭设置窗时自动隐藏明文"),
+                ),
+        )
+        .child(
+            render_hairline_panel(theme)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .child("Bearer Token"),
+                                )
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(if has_token {
+                                            theme.text
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .truncate()
+                                        .child(displayed_token),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("settings-mcp-toggle-token-visibility")
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_mcp_token_revealed(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if token_revealed {
+                                                    IconName::EyeOff.path()
+                                                } else {
+                                                    IconName::ShieldCheck.path()
+                                                })
+                                                .size(px(13.))
+                                                .text_color(theme.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(if token_revealed { "隐藏" } else { "显示" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-mcp-copy-token")
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(if token_copied {
+                                            theme.signal(SignalPriority::Success).bg
+                                        } else {
+                                            theme.panel
+                                        })
+                                        .border_1()
+                                        .border_color(if token_copied {
+                                            theme.signal(SignalPriority::Success).border
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_mcp_bearer_token(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if token_copied {
+                                                    IconName::Check.path()
+                                                } else {
+                                                    IconName::Copy.path()
+                                                })
+                                                .size(px(13.))
+                                                .text_color(if token_copied {
+                                                    theme.signal(SignalPriority::Success).ink
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if token_copied {
+                                                    theme.signal(SignalPriority::Success).ink
+                                                } else {
+                                                    theme.text
+                                                })
+                                                .child(if token_copied {
+                                                    "已复制"
+                                                } else {
+                                                    "复制 Token"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-mcp-request-rotate-token")
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_rotate_mcp_token(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::RotateCcw.path())
+                                                .size(px(13.))
+                                                .text_color(theme.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child("轮换 Token"),
+                                        ),
+                                ),
+                        ),
+                )
+                .when(pending_rotate, |panel| {
+                    panel.child(
+                        div()
+                            .mt(px(4.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(warn_sig.bg)
+                            .border_1()
+                            .border_color(warn_sig.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::ShieldAlert.path())
+                                            .size(px(15.))
+                                            .text_color(warn_sig.ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(warn_sig.ink)
+                                            .child("确认轮换 Token？生成新密钥后，所有仍在使用旧 Token 的外部客户端将立即鉴权失效。"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("settings-mcp-cancel-rotate-token")
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line_strong)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_rotate_mcp_token(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text)
+                                                    .child("取消"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-mcp-confirm-rotate-token")
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.signal(SignalPriority::Error).dot)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_rotate_mcp_token(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child("确认轮换"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("允许外部 MCP 驱动本地编码引擎（send_user_turn）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("默认关闭：关闭时外部服务（如 Dot）仅能以「外部助手回复」写回原会话，绝不触发 Codex / Agy / Pi 重跑，防止事件死循环；开启后外部客户端才可作为新用户指令触发本地引擎执行。"),
+                        ),
+                )
+                .child(
+                    render_toggle_switch_pill(
+                        "settings-mcp-toggle-user-turn",
+                        if mcp.allow_user_turn_trigger {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        },
+                        mcp.allow_user_turn_trigger,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_mcp_allow_user_turn_trigger(cx);
+                    })),
+                ),
+        )
+}
+
+fn render_mcp_quick_connect_card(
+    theme: &GpuiTheme,
+    mcp: &workbench_core::mcp_bridge::McpBridgeStatusSnapshot,
+    copied_key: Option<&str>,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let tailscale_cmd = format_mcp_tailscale_funnel_command(mcp.port);
+    let generic_json = build_mcp_generic_client_json(mcp.port);
+    let tailscale_copied = copied_key == Some("settings-mcp-tailscale-cmd");
+    let dot_copied = copied_key == Some("settings-mcp-dot-prompt");
+    let json_copied = copied_key == Some("settings-mcp-generic-json");
+
+    div()
+        .w_full()
+        .p(px(18.))
+        .rounded(theme.r_dock)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("公网穿透与快捷接入（ChatGPT Dot / 通用 MCP）"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("下方模板与 JSON 片段均不含真实 Bearer Token，可安全复制或粘贴给 AI 助手配置"),
+                ),
+        )
+        .child(
+            render_hairline_panel(theme)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Terminal.path())
+                                        .size(px(15.))
+                                        .text_color(theme.brand),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("1. Tailscale Funnel 公网 HTTPS 穿透"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-mcp-copy-tailscale-cmd")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(if tailscale_copied {
+                                    theme.signal(SignalPriority::Success).bg
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if tailscale_copied {
+                                    theme.signal(SignalPriority::Success).border
+                                } else {
+                                    theme.line_strong
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_mcp_tailscale_funnel_cmd(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if tailscale_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Copy.path()
+                                        })
+                                        .size(px(13.))
+                                        .text_color(if tailscale_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if tailscale_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(if tailscale_copied {
+                                            "已复制命令"
+                                        } else {
+                                            "复制命令"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .text_color(theme.text)
+                        .child(tailscale_cmd),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("在终端执行上述命令将本机端口暴露为公网 HTTPS 后，在 ChatGPT 自定义 MCP 中填入 https://<你的机器名>.<你的tailnet>.ts.net/mcp 与上方 Bearer Token 即可连通。"),
+                ),
+        )
+        .child(
+            render_hairline_panel(theme).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Sparkles.path())
+                                            .size(px(15.))
+                                            .text_color(theme.brand),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child("2. ChatGPT Dot 订阅配置 Prompt"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("教 Dot 订阅 sb.message.created（建议按 @dot 过滤防刷屏），被唤醒后调用 sb_read_thread 读上下文并用 sb_reply_thread（external_reply）写回原会话。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-mcp-copy-dot-prompt")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded(theme.r_control)
+                            .bg(if dot_copied {
+                                theme.signal(SignalPriority::Success).bg
+                            } else {
+                                theme.panel
+                            })
+                            .border_1()
+                            .border_color(if dot_copied {
+                                theme.signal(SignalPriority::Success).border
+                            } else {
+                                theme.brand
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_mcp_dot_prompt(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(if dot_copied {
+                                        IconName::Check.path()
+                                    } else {
+                                        IconName::Sparkles.path()
+                                    })
+                                    .size(px(13.))
+                                    .text_color(if dot_copied {
+                                        theme.signal(SignalPriority::Success).ink
+                                    } else {
+                                        theme.brand
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if dot_copied {
+                                        theme.signal(SignalPriority::Success).ink
+                                    } else {
+                                        theme.text
+                                    })
+                                    .child(if dot_copied {
+                                        "已复制 Dot Prompt"
+                                    } else {
+                                        "复制 Dot 订阅 Prompt"
+                                    }),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            render_hairline_panel(theme)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Code.path())
+                                        .size(px(15.))
+                                        .text_color(theme.brand),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("3. 通用 MCP 客户端 JSON 配置片段"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-mcp-copy-generic-json")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(if json_copied {
+                                    theme.signal(SignalPriority::Success).bg
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if json_copied {
+                                    theme.signal(SignalPriority::Success).border
+                                } else {
+                                    theme.line_strong
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_mcp_generic_json(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if json_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Copy.path()
+                                        })
+                                        .size(px(13.))
+                                        .text_color(if json_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if json_copied {
+                                            theme.signal(SignalPriority::Success).ink
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(if json_copied {
+                                            "已复制 JSON"
+                                        } else {
+                                            "复制 JSON 片段"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child(generic_json),
+                ),
+        )
+}
+
+fn render_mcp_subscriptions_card(
+    theme: &GpuiTheme,
+    mcp: &workbench_core::mcp_bridge::McpBridgeStatusSnapshot,
+    now_ms: i64,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let subs = &mcp.subscriptions;
+
+    let mut card = div()
+        .w_full()
+        .p(px(18.))
+        .rounded(theme.r_dock)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(17.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("活跃事件订阅"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("外部 MCP 客户端注册的 Webhook 回调（已脱敏展示，不含签名密钥）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(24.))
+                        .px(px(10.))
+                        .rounded_full()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child(format!("{} 条", subs.len())),
+                        ),
+                ),
+        );
+
+    if subs.is_empty() {
+        card = card.child(
+            render_hairline_panel(theme).child(
+                div()
+                    .py(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        svg()
+                            .path(IconName::Globe.path())
+                            .size(px(16.))
+                            .text_color(theme.text_faint),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child("当前尚无活跃事件订阅。连接 ChatGPT Dot 或其他 MCP 客户端并注册 sb.message.created / sb.thread.completed 后，订阅会实时显示在这里。"),
+                    ),
+            ),
+        );
+    } else {
+        let mut list = div().flex().flex_col().gap(px(8.));
+        for (idx, sub) in subs.iter().enumerate() {
+            let sub_id = sub.subscription_id.clone();
+            let expiry_label = format_mcp_subscription_expiry(sub.expires_at_ms, now_ms);
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("settings-mcp-sub-row-{idx}")))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(sub.event_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .font(theme.fonts.mono_font.clone())
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child(sub.callback_host.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_faint)
+                                    .truncate()
+                                    .child(format!(
+                                        "过滤：{} · {}",
+                                        sub.filter_summary, expiry_label
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-mcp-sub-remove-{idx}"
+                            )))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_mcp_bridge_subscription(sub_id.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::X.path())
+                                    .size(px(12.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("撤销"),
+                            ),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+
+    card
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5844,5 +7254,111 @@ mod tests {
                 other => panic!("expected Invalid for `{bad}`, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn wo_137b_mcp_bridge_port_validation() {
+        assert_eq!(validate_mcp_bridge_port("1024"), Ok(1024));
+        assert_eq!(validate_mcp_bridge_port("41235"), Ok(41235));
+        assert_eq!(validate_mcp_bridge_port(" 65535 "), Ok(65535));
+
+        for invalid in ["", "   ", "0", "80", "1023", "65536", "-1", "abc", "41235a"] {
+            assert!(
+                validate_mcp_bridge_port(invalid).is_err(),
+                "expected port `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_137b_mcp_bridge_snippets_and_prompt_never_leak_token() {
+        let fake_real_token = "super_secret_bearer_token_do_not_leak_998877";
+
+        assert_eq!(
+            format_mcp_endpoint_url(41235),
+            "http://127.0.0.1:41235/mcp"
+        );
+        assert_eq!(
+            format_mcp_tailscale_funnel_command(41235),
+            "tailscale funnel 41235"
+        );
+
+        let masked = mask_mcp_bearer_token(fake_real_token);
+        assert!(masked.starts_with("sb_mcp_"));
+        assert!(!masked.contains(fake_real_token));
+
+        let dot_prompt = build_mcp_dot_subscription_prompt();
+        assert!(dot_prompt.contains(workbench_core::mcp_bridge::MCP_EVENT_MESSAGE_CREATED));
+        assert!(dot_prompt.contains("sb_read_thread"));
+        assert!(dot_prompt.contains("sb_reply_thread"));
+        assert!(dot_prompt.contains("external_reply"));
+        assert!(dot_prompt.contains("@dot"));
+        assert!(!dot_prompt.contains(fake_real_token));
+
+        let generic_json = build_mcp_generic_client_json(41235);
+        assert!(generic_json.contains("http://127.0.0.1:41235/mcp"));
+        assert!(generic_json.contains("Authorization"));
+        assert!(generic_json.contains("Bearer <YOUR_TOKEN>"));
+        assert!(!generic_json.contains(fake_real_token));
+    }
+
+    #[test]
+    fn wo_137b_peers_settings_tab_and_live_status_sync() {
+        assert_eq!(PeersSettingsTab::ALL.len(), 3);
+        assert_eq!(
+            PeersSettingsTab::ALL,
+            [
+                PeersSettingsTab::Share,
+                PeersSettingsTab::Remote,
+                PeersSettingsTab::McpGateway,
+            ]
+        );
+        assert_eq!(PeersSettingsTab::Share.label(), "共享本机");
+        assert_eq!(PeersSettingsTab::Remote.label(), "远程主机");
+        assert_eq!(PeersSettingsTab::McpGateway.label(), "MCP 网关");
+
+        let mut store = workbench_core::model::WorkbenchStore::with_demo_data();
+        let status = workbench_core::mcp_bridge::McpBridgeStatusSnapshot {
+            enabled: true,
+            running: true,
+            listen_addr: Some("127.0.0.1:42000".into()),
+            port: 42000,
+            bearer_token: "tok_live_123456".into(),
+            allow_user_turn_trigger: false,
+            last_error: None,
+            subscriptions: vec![workbench_core::mcp_bridge::McpBridgeSubscriptionSummary {
+                subscription_id: "sub_1".into(),
+                event_name: workbench_core::mcp_bridge::MCP_EVENT_MESSAGE_CREATED.into(),
+                callback_host: "dot.example.com".into(),
+                filter_summary: "mention=@dot".into(),
+                created_at_ms: 1_000,
+                expires_at_ms: 86_401_000,
+            }],
+        };
+
+        let forwarded = crate::settings::filter_core_event_for_settings(
+            &workbench_core::command::CoreEvent::McpBridgeStatusUpdated(status.clone()),
+            &store,
+            ThemeMode::Dark,
+        );
+        let Some(crate::settings::SettingsEvent::McpBridgeStatusUpdated(ev_status)) = forwarded
+        else {
+            panic!("expected CoreEvent::McpBridgeStatusUpdated to forward to SettingsEvent");
+        };
+        assert_eq!(ev_status, status);
+
+        store.apply_mcp_bridge_status(status.clone());
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert_eq!(snap.mcp_bridge, status);
+
+        let mut updated = status.clone();
+        updated.port = 43000;
+        updated.subscriptions.clear();
+        let res = snap.apply_event(crate::settings::SettingsEvent::McpBridgeStatusUpdated(
+            updated.clone(),
+        ));
+        assert!(res.changed);
+        assert_eq!(res.mcp_bridge_port_update.as_deref(), Some("43000"));
+        assert_eq!(snap.mcp_bridge, updated);
     }
 }

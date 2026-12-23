@@ -2406,6 +2406,8 @@ pub struct WorkbenchStore {
     pub peer_relay_connected: bool,
     /// Human-readable status text for the local host's Relay registration daemon (`M7-03`).
     pub peer_relay_status_message: Option<String>,
+    /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A` / `WO-137B`).
+    pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
     /// On-demand remote sidebar state keyed by `host_id` (always empty at boot; populated only on expand).
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
@@ -2509,6 +2511,7 @@ impl WorkbenchStore {
             peer_relay_url: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
+            mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -2593,6 +2596,7 @@ impl WorkbenchStore {
             peer_relay_url: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
+            mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -3298,6 +3302,7 @@ impl WorkbenchStore {
             peer_relay_url: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
+            mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -4544,6 +4549,7 @@ impl WorkbenchStore {
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
         self.peer_relay_url = snapshot.peer_relay_url;
+        self.mcp_bridge = snapshot.mcp_bridge;
         self.agy_workspace_commands = snapshot.agy_workspace_commands;
         self.slash_templates = snapshot.slash_templates;
         self.harness_defaults = snapshot.harness_defaults;
@@ -4562,6 +4568,14 @@ impl WorkbenchStore {
     /// Replaces the cached long-session auto-maintenance policy after Core persistence (`WO-125`).
     pub fn apply_long_session_policy_updated(&mut self, policy: LongSessionPolicyConfig) {
         self.long_session_policy = policy.normalized();
+    }
+
+    /// Replaces the cached MCP Gateway status snapshot after Core updates (`WO-137B`).
+    pub fn apply_mcp_bridge_status(
+        &mut self,
+        status: crate::mcp_bridge::McpBridgeStatusSnapshot,
+    ) {
+        self.mcp_bridge = status;
     }
 
     /// Returns whether long-session auto-maintenance is enabled for `thread_id` (`WO-127`).
