@@ -32,8 +32,8 @@ use crate::composer::{
     ComposerScratchpadState, DraggedThreadRef,
 };
 use crate::right_panel::{
-    FilesSubTab, ReviewSubTab, RightPanelRenderProps, RightPanelRoute, RightPanelViewTab,
-    SessionSubTab, render_right_panel, render_scratchpad_conflict_modal,
+    ReviewSubTab, RightPanelRenderProps, RightPanelRoute, RightPanelViewTab, SessionSubTab,
+    render_right_panel, render_scratchpad_conflict_modal,
 };
 use crate::settings::SettingsSection;
 use crate::settings::updater::{format_update_pill_label, update_status};

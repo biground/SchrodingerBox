@@ -15,10 +15,9 @@ pub use btw::{
     BTW_CONCLUSION_TARGET_ID, BtwPanelMode, BtwSessionState, build_main_thread_context_snapshot,
 };
 pub use scratchpad::{
-    ComposerContentSnapshot, ScratchpadConflictOutcome, ScratchpadConflictResolution,
-    ScratchpadPanelState, ScratchpadRenderProps, ScratchpadSendConflictState,
-    ScratchpadSendDecision, apply_scratchpad_conflict_resolution, evaluate_send_draft_to_composer,
-    format_scratchpad_badge_label, format_scratchpad_relative_time, now_epoch_ms,
+    ComposerContentSnapshot, ScratchpadConflictResolution, ScratchpadPanelState,
+    ScratchpadRenderProps, ScratchpadSendDecision, apply_scratchpad_conflict_resolution,
+    evaluate_send_draft_to_composer, format_scratchpad_badge_label, now_epoch_ms,
     render_scratchpad_conflict_modal, save_composer_snapshot_as_draft,
 };
 
@@ -1770,7 +1769,7 @@ fn render_session_section_tab(
         + ctx_snap
             .agy_background
             .as_ref()
-            .map_or(0, |bg| bg.running_subagents() + bg.running_tasks());
+            .map_or(0, |bg| bg.running_subagent_count + bg.detached_task_count);
 
     let seg = div()
         .id("session-sub-segmented")
@@ -1884,7 +1883,8 @@ fn render_session_section_tab(
             props.btw_queue,
             props.btw_session,
             cx,
-        ),
+        )
+        .into_any_element(),
         SessionSubTab::Background => render_background_page(theme, props, cx),
     };
 

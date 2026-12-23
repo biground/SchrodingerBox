@@ -1138,7 +1138,7 @@ pub fn render_scratchpad_conflict_modal(
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.title_size))
+                                .text_size(px(theme.typo.prose_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child("主输入框已有未发送内容"),
