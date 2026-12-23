@@ -653,7 +653,7 @@ mod win_fs {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
     use super::{ScopedFsError, constant_time_eq_ascii, sha256_hex};
@@ -758,7 +758,7 @@ mod win_fs {
             lp_file_name: *const u16,
             dw_desired_access: u32,
             dw_share_mode: u32,
-            lp_security_attributes: *mut c_void,
+            lp_security_attributes: *const c_void,
             dw_creation_disposition: u32,
             dw_flags_and_attributes: u32,
             h_template_file: *mut c_void,
@@ -864,7 +864,7 @@ mod win_fs {
                 wide.as_ptr(),
                 FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 FILE_SHARE_ALL,
-                null_mut(),
+                null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),

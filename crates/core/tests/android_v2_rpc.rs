@@ -1347,6 +1347,7 @@ fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
     let child_under_unauth_id: String;
     let unauth_parent_id: String;
     let cyc_a_id: String;
+    let deleted_parent_id: String;
     let deleted_parent_child_id: String;
 
     {
@@ -1454,10 +1455,17 @@ fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
             .unwrap();
         db.set_thread_lineage(&del_child.id, Some(&del_parent.id), Some("d-gone"), t0 + 61)
             .unwrap();
-        db.conn()
-            .execute("DELETE FROM threads WHERE id = ?1", rusqlite::params![del_parent.id])
-            .unwrap();
+        deleted_parent_id = del_parent.id;
         deleted_parent_child_id = del_child.id;
+    }
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite for parent delete");
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute(
+            "DELETE FROM threads WHERE id = ?1",
+            rusqlite::params![&deleted_parent_id],
+        )
+        .unwrap();
     }
 
     let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
@@ -1677,7 +1685,7 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
             })
             .unwrap();
         let hidden_thread = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::ThreadCreated { thread }
+            CoreEvent::ThreadCreated { thread, .. }
                 if thread.title == "Unauthorized Secret Thread" =>
             {
                 Some(thread)
@@ -1731,7 +1739,7 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
             })
             .unwrap();
         let visible_thread = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::ThreadCreated { thread }
+            CoreEvent::ThreadCreated { thread, .. }
                 if thread.title == "Authorized Visible Thread" =>
             {
                 Some(thread)
@@ -2272,6 +2280,7 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
     let verified_child_id: String;
     let verified_del_id: String;
     let colliding_local_id: String;
+    let proj_id: String;
     let unknown_harness_tid = "thr-unknown-harness-1".to_string();
     let multi_pending_tid: String;
     let giant_pending_tid: String;
@@ -2328,6 +2337,7 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
             &NativeAcceptanceEvidence::Codex {
                 native_thread_id: "codex-thr-1".into(),
                 turn_id: "turn-1".into(),
+                connection_generation: Some(1),
             },
             t0 + 13,
         )
@@ -2390,21 +2400,9 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         );
         colliding_local_id = colliding_local.id;
 
-        // 3. P1-03: Unknown harness row in SQLite inside an authorized workspace/model MUST be
-        //    fail-closed denied everywhere (never coerced to Codex!).
-        db.conn()
-            .execute(
-                "INSERT INTO threads (
-                    id, project_id, title, harness, model_id, status_kind,
-                    pending_interactions_json, pending_count,
-                    created_at_ms, updated_at_ms, creation_origin
-                 ) VALUES (
-                    ?1, ?2, 'Unknown Engine Thread', 'mystery_future_engine', 'M1', 'idle',
-                    '[]', 0, ?3, ?3, 'user_local'
-                 )",
-                rusqlite::params![&unknown_harness_tid, &proj.id, t0 + 30],
-            )
-            .unwrap();
+        // Capture `proj_id` so the unknown-harness row (`P1-03`) can be seeded directly via
+        // `rusqlite::Connection` immediately after `WorkbenchDb` drops.
+        proj_id = proj.id.clone();
 
         // 4. P1-04: Thread with 6 pending interactions of ~650 KiB each (~3.9 MiB total) to test
         //    byte-budgeted `pending_cursor` pagination strictly <= 3 MiB per page.
@@ -2479,6 +2477,24 @@ fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
         }];
         db.upsert_thread(&gp_meta, t0 + 62).unwrap();
         giant_pending_tid = gp.id;
+    }
+    {
+        // 3. P1-03: Unknown harness row in SQLite inside an authorized workspace/model MUST be
+        //    fail-closed denied everywhere (never coerced to Codex!).
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite for unknown harness");
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, model_id, status_kind,
+                pending_interactions_json, pending_count,
+                created_at_ms, updated_at_ms, creation_origin
+             ) VALUES (
+                ?1, ?2, 'Unknown Engine Thread', 'mystery_future_engine', 'M1', 'idle',
+                '[]', 0, ?3, ?3, 'user_local'
+             )",
+            rusqlite::params![&unknown_harness_tid, &proj_id, t0 + 30],
+        )
+        .unwrap();
     }
 
     let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
