@@ -1577,10 +1577,9 @@ private fun SandboxedHtmlWebView(
     val wrappedHtml = remember(rawHtml) {
         // Strict CSP prepended BEFORE all untrusted HTML markup (Architecture Section 6.2)
         val cspMeta = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">"""
-        if (rawHtml.contains("<head", ignoreCase = true)) {
-            rawHtml.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE)) { match ->
-                "${match.value}\n$cspMeta"
-            }
+        val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(rawHtml)
+        if (headMatch != null) {
+            rawHtml.replaceRange(headMatch.range, "${headMatch.value}\n$cspMeta")
         } else {
             "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">$cspMeta</head><body>$rawHtml</body></html>"
         }
