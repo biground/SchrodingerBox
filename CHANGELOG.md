@@ -2,6 +2,23 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [0.1.9] - 2026-12-23
+
+| 简体中文 | English |
+| --- | --- |
+| **Android 客户端首版** — 采用 Jetpack Compose，通过 JNI 调用 Rust 通信库 `sb-mobile-peer-client`。扫描桌面端二维码或粘贴 `sbpair2:` 配对码即可连接。流式对话以 60 fps 为渲染目标，支持直连和 WSS 加密中继。 | **First Android client** — Built with Jetpack Compose and the Rust `sb-mobile-peer-client` library via JNI. Scan the desktop QR code or paste a `sbpair2:` code to pair. The conversation view targets 60 fps while streaming over a direct connection or an encrypted WSS relay. |
+| **Android 后台连接与通知** — 前台服务在应用退到后台后维持连接，点击任务完成或待审批的系统通知可直达对应会话。中继连接支持从 Android APEX 和系统证书目录加载根证书。 | **Android background connections & notifications** — A foreground service keeps the connection open in the background. Tap a task completion or approval notification to open the session. Relay connections now load trusted roots from Android’s APEX and system certificate directories. |
+| **外部 MCP 网关** — 在「设置 → 远程访问 → MCP 网关」启用内置 Streamable HTTP 服务，通过 Bearer Token 鉴权。可复制 ChatGPT Dot 订阅提示词、通用 MCP 配置或 Tailscale Funnel 命令，接入 Dot、Claude Desktop、Cursor、n8n 等客户端。 | **External MCP gateway** — Enable the built-in Streamable HTTP server under **Settings → Remote access → MCP gateway** and authenticate with a Bearer token. Copy the ChatGPT Dot subscription prompt, generic MCP configuration, or Tailscale Funnel command to connect clients such as Dot, Claude Desktop, Cursor, and n8n. |
+| **MCP 事件与回复** — 支持 MCP Events（SEP-3415）的客户端可订阅新消息、任务完成和待审批事件，无需轮询。网关按 Standard Webhooks 规范使用 HMAC-SHA256 签名，并对 HTTPS 回调地址执行 SSRF 检查。默认以 `external_reply` 写回原会话，不触发本地引擎或新的消息事件，避免循环回复。 | **MCP events & replies** — Clients supporting MCP Events (SEP-3415) can subscribe to new messages, task completions, and approval requests without polling. The gateway signs deliveries with HMAC-SHA256 per Standard Webhooks and checks HTTPS callback destinations for SSRF. The default `external_reply` mode prevents loops by writing to the original session without invoking the local harness or emitting another message event. |
+| **远程访问** — 设置页分为「共享本机」「远程主机」「MCP 网关」。从四张卡片中选择自建加密中转、同一 Wi-Fi、Tailscale 或自定义公网地址。自建中转可复制 AI 部署 Prompt。设备访问总开关同时控制直连与中继，重启后仍生效。 | **Remote access** — Settings now has three tabs for sharing this computer, managing remote hosts, and configuring the MCP gateway. Choose a self-hosted encrypted relay, the same Wi-Fi network, Tailscale, or a custom public address. A deployment prompt is available for setting up a relay with an AI assistant. The device access switch covers direct and relayed connections and persists across restarts. |
+| **配对与权限** — 新配对默认对全部已共享工作区开放所有引擎、模型和操作权限，可展开选项逐项调整。桌面端内置零依赖二维码生成器，配对码升级为 `sbpair2:` 和 `sbpair1:`，仍兼容 `wbpair2:` 和 `wbpair1:`。首次远程配对使用 `sb-pair/1` 握手。 | **Pairing & permissions** — New grants default to full control across all shared workspaces, harnesses, and models. Expand the options to restrict access. The desktop app includes a dependency-free QR code generator and issues `sbpair2:` and `sbpair1:` codes while still accepting `wbpair2:` and `wbpair1:`. Initial remote pairing uses the `sb-pair/1` handshake. |
+| **侧栏会话行** — 右侧独立的 14 px 状态列始终为运行指示器留出空间。悬停时，相邻区域的会话信息淡出，操作按钮原位显示，不再遮挡运行状态。 | **Sidebar session rows** — A dedicated 14 px column keeps the run status visible. On hover, adjacent metadata fades out and action buttons appear in its place, clear of the status indicator. |
+| **输入框快捷键** — 只有批注时也可按 `Enter` 提交。按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列，立即发送当前草稿或纠偏（Steer）。草稿为空时，该快捷键仍会发送全部排队消息。 | **Composer shortcuts** — Press `Enter` to submit annotations without adding body text. `Ctrl+Enter` (`Cmd+Enter` on macOS) bypasses the queue to send the current draft or steer a running turn. With an empty draft, the shortcut still sends all queued messages. |
+| **Antigravity（`agy`）** — 修复一次性定时器触发后会话一直处于 `Running`、父会话的 Watch 无法被唤醒的问题。收到服务重启通知或 `manage_task(list)` 返回空列表时，也会清理失效的任务记录。 | **Antigravity (`agy`)** — Fixed a one-shot timer leaving a session stuck in `Running` after firing and blocking the parent’s watch. Server restart notices and empty `manage_task(list)` results now clear stale task records. |
+| **macOS 字体渲染** — 启用 `gpui-platform/font-kit`，修复界面文字空白的问题。感谢社区贡献 [PR #1](https://github.com/biground/SchrodingerBox/pull/1)。 | **macOS font rendering** — Enabled `gpui-platform/font-kit` to fix missing interface text. Thanks to the community contributor behind [PR #1](https://github.com/biground/SchrodingerBox/pull/1). |
+
+[0.1.9]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9
+
 ## [0.1.8] - 2026-12-23
 
 | 简体中文 | English |

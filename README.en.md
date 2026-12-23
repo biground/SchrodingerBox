@@ -9,11 +9,11 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8"><img alt="Latest Release · v0.1.8" src="https://img.shields.io/badge/Release-v0.1.8-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.8/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9"><img alt="Latest Release · v0.1.9" src="https://img.shields.io/badge/Release-v0.1.9-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.9/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -48,11 +48,13 @@ SchrodingerBox (`sb`) is a desktop workbench that schedules coding agents throug
 ## Features
 
 - **Parallel delegation & session tree** — Child sessions can delegate further, rendered in a live parent-child tree with Git worktrees isolating concurrent edits. Register a persistent [Watch](./crates/core/src/watch) to wake the parent automatically when a child finishes.
-- **Unified composer** — Switch models, edit queued prompts, or steer an in-flight turn from one dock. Drag any other session into the composer to reference its context.
+- **Unified composer** — Switch models, edit queued messages, or drag in another session to reference its context. Press `Enter` to submit a draft containing only annotations. Use `Ctrl+Enter` (`Cmd+Enter` on macOS) to bypass the queue and send the draft immediately or steer a running turn.
 - **Quotes, annotations & side conversations** — Select text to quote it, annotate it, or ask follow-up questions in a separate read-only `/btw` session. The exchange stays out of the main session history. You can quote the conclusion back in the main session.
 - **Local search & usage ledger** — SQLite FTS5 indexes user prompts and final assistant replies locally. Track token counts and estimated spend across custom date ranges, then export to CSV.
 - **Background watchdog** — Detects stalled sessions and can ask a model for a second opinion. Sessions waiting on human approval are exempt from timeouts.
-- **Pairing with permissions** — In **Settings → Multi-host & relay** (`多主机与中继`), choose workspace directories, harnesses, models, and allowed actions. Generate a single-use `wbpair2:` code that the other host can paste to preview the permissions. Edit or revoke access at any time.
+- **Remote access** — Open **Settings → Remote access** to share this computer, connect to a remote host, or configure the MCP gateway. Limit workspaces, harnesses, models, and actions before pairing. Edit or revoke access at any time.
+- **Android client** — Scan the desktop QR code or paste a `sbpair2:` code to follow streaming output, send messages, and handle approvals. A foreground service keeps the connection open while the app is in the background. Tap a task completion or approval notification to open the corresponding session.
+- **External MCP gateway** — Connect clients such as ChatGPT Dot, Claude Desktop, Cursor, and n8n over Streamable HTTP. Clients that support MCP Events can subscribe to new messages, task completions, and approval requests without polling.
 - **Remote sessions & files** — Click `+` next to a remote workspace in the sidebar to start a session. Follow streaming output, stop a running turn, or change the model and reasoning effort for that session. The right panel offers read-only browsing, file previews, and a list of confirmed changes within authorized directories.
 - **Long-session maintenance** — Off by default. Turn on **Maintenance** (`保养`) at the far right of the usage bar below the composer for an individual local session. By default, compaction runs at a safe point once context usage reaches 75%. After three compactions, the next maintenance cycle starts a fresh native session while keeping the same session ID, history, and child watches. Click `?` to see the current thresholds and open settings.
 - **Verified in-app updates** — Checks for new releases on startup and verifies downloaded installers against published SHA-256 checksums.
@@ -68,6 +70,7 @@ flowchart LR
     end
 
     CLI["sb-cli"] <-->|"Control Pipe"| Core
+    MCP["MCP Client"] <-->|"Streamable HTTP"| Core
     Core <--> DB[("SQLite · FTS5")]
 
     subgraph Adapters["Harness Adapter Layer"]
@@ -80,10 +83,10 @@ flowchart LR
     Core <--> A
 
     subgraph Mesh["Multi-Host Mesh"]
-        Peer["Paired Peer"]
+        Peer["Paired Host or Android Device"]
         Relay["sb-relay"]
     end
-    Core <-->|"Tailscale · mTLS 1.3"| Peer
+    Core <-->|"Direct · mTLS 1.3"| Peer
     Core <-->|"WSS · Encrypted Frames"| Relay
     Relay <--> Peer
 
@@ -95,18 +98,20 @@ flowchart LR
 
 Managed sessions talk to the local control pipe through [`sb-cli`](./crates/cli) to delegate child sessions, read state, and register watches.
 
-Paired hosts can delegate tasks in both directions. They connect directly over Tailscale with mutual TLS 1.3 and fall back to an end-to-end encrypted relay when needed. [`sb-relay`](./crates/relay) can run independently and forwards only encrypted frames.
+Paired devices can connect directly over a LAN, Tailscale, or a custom public address, or use a self-hosted [`sb-relay`](./crates/relay). Initial pairing uses the `sb-pair/1` handshake. Subsequent connections use mutual TLS 1.3 (mTLS). The relay forwards only encrypted frames over WSS.
+
+The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [`sb-mobile-peer-client`](./mobile/peer-client) library through JNI to share the desktop pairing and session protocols. The conversation view targets 60 fps while streaming.
 
 ## Install
 
-| Platform | [v0.1.8 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8) | Installation |
+| Platform | [v0.1.9 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb_0.1.8_amd64.deb) | `sudo apt install ./sb_0.1.8_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-linux-x64-v0.1.8.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-windows-x64-v0.1.9-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-windows-x64-v0.1.9.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb_0.1.9_amd64.deb) | `sudo apt install ./sb_0.1.9_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-linux-x64-v0.1.9.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-macos-arm64-v0.1.9.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-macos-arm64-v0.1.9.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
@@ -119,6 +124,16 @@ xattr -dr com.apple.quarantine /Applications/SchrodingerBox.app
 1. Install and sign in to at least one supported agent CLI locally (`codex`, `agy`, or `pi`).
 2. Launch SchrodingerBox, click **Add workspace** (`添加工作区`), and select a project directory.
 3. Choose a harness from the menu next to **New session** (`新建会话`) to start working.
+
+### Remote access
+
+Open **Settings → Remote access** (`远程访问`) and choose a tab.
+
+- **Share this computer** (`共享本机`) — Choose one of four channels from the cards. Options include a self-hosted encrypted relay, the same Wi-Fi network, Tailscale, and a custom public address. For a self-hosted relay, you can copy an AI deployment prompt. New grants default to full control across all shared workspaces, harnesses, and models. Expand the options to narrow access before generating a single-use code. The device access switch controls both direct and relayed connections.
+- **Remote hosts** (`远程主机`) — On another desktop, paste the `sbpair2:` code and review the permissions before connecting. The desktop app includes a dependency-free QR code generator for mobile pairing. It issues `sbpair2:` and `sbpair1:` codes and still accepts legacy `wbpair2:` and `wbpair1:` codes.
+- **MCP gateway** (`MCP 网关`) — The gateway is off by default. Enable it and enter the local endpoint (default `http://127.0.0.1:41235/mcp`) and Bearer token in your client. The tab includes a generic MCP configuration and a ChatGPT Dot subscription prompt. For cloud clients, use Tailscale Funnel to expose a public HTTPS endpoint.
+
+The gateway pushes events to subscribers via MCP Events (SEP-3415). It signs HTTPS callbacks with HMAC-SHA256 using Standard Webhooks and checks callback destinations for SSRF. The default `external_reply` mode writes back to the original session without starting the local harness or emitting another `sb.message.created` event, preventing reply loops.
 
 ## Build from source
 
@@ -137,6 +152,8 @@ cargo build --release --workspace --bins --locked
 
 On macOS, run [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) after a full workspace build to produce a `.app` bundle.
 
+The first Android client supports ARM64 devices running Android 9 or later. On Windows, install JDK 17, Android SDK 35, the NDK, and the `aarch64-linux-android` Rust target, then run [`./scripts/build-android.ps1`](./scripts/build-android.ps1) to build a debug APK.
+
 ### Binaries & environment
 
 - **Executables:** `sb`, `sb-cli`, `sb-relay` (`sb.exe`, `sb-cli.exe`, `sb-relay.exe` on Windows)
@@ -148,7 +165,7 @@ On macOS, run [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-m
 - **In-app diff review & commits** — Review changes and commit to Git directly from the diff view.
 - **Batch task tracking** — Coordinate groups of parallel child tasks with `watch-all`.
 - **Cross-harness context handoff** — Transfer up to 16 KiB of structured context between harnesses without loss.
-- **Native notifications & lightweight control** — Add OS notifications and a lightweight messaging control channel.
+- **Native notifications & lightweight control** — Add native desktop notifications and a lightweight messaging control channel.
 
 ---
 
