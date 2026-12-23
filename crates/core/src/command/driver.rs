@@ -1081,6 +1081,7 @@ pub(super) fn run_worker_loop(
     peer_relay_tls: RelayTlsConfig,
     peer_disable_direct_for_test: bool,
     peer_shared: Arc<PeerRuntimeShared>,
+    mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
 ) {
     let seq_gen = SeqGenerator::new();
     let effective_identity_dir = peer_identity_dir.or_else(|| match source {
@@ -1161,6 +1162,14 @@ pub(super) fn run_worker_loop(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let _ = db.prune_expired_mcp_event_subscriptions(boot_now);
+    let initial_mcp_bridge_config = db.get_or_init_mcp_bridge_config(boot_now).unwrap_or_default();
+    let initial_mcp_subscriptions = db
+        .list_mcp_event_subscriptions(boot_now)
+        .unwrap_or_default();
+    mcp_bridge_shared.set_bearer_token(initial_mcp_bridge_config.bearer_token.clone());
+    mcp_bridge_shared.set_allow_user_turn_trigger(initial_mcp_bridge_config.allow_user_turn_trigger);
+    mcp_bridge_shared.replace_subscriptions(initial_mcp_subscriptions);
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
 
     let mut worker = CoreWorker {
@@ -1283,7 +1292,16 @@ pub(super) fn run_worker_loop(
         long_session_enabled_threads: initial_long_session_enabled_threads,
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
+        mcp_bridge_config: initial_mcp_bridge_config,
+        mcp_bridge_shared,
+        mcp_bridge_handle: None,
+        mcp_bridge_last_error: None,
     };
+
+    if worker.mcp_bridge_config.enabled {
+        worker.sync_mcp_bridge_server(boot_now, false);
+        worker.emit_mcp_bridge_status(boot_now);
+    }
 
     if let Some(listen_addr) = peer_listen_addr {
         match worker.start_peer_server(listen_addr, allow_loopback_peer_for_test) {
@@ -1465,6 +1483,7 @@ pub(super) fn run_worker_loop(
                     .shutdown_requested
                     .store(true, Ordering::Release);
                 worker.flush_drafts();
+                worker.stop_mcp_bridge_server();
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
                 worker.stop_peer_server();
@@ -1601,6 +1620,7 @@ pub(super) fn run_worker_loop(
 
         if worker.shared.shutdown_requested.load(Ordering::Acquire) && cmd_rx.is_empty() {
             worker.flush_drafts();
+            worker.stop_mcp_bridge_server();
             worker.close_active_remote_thread_view();
             worker.stop_relay_registration();
             worker.stop_peer_server();

@@ -71,6 +71,8 @@ pub const PREF_LONG_SESSION_POLICY_JSON: &str = "long_session_policy_json";
 /// Preference key in `app_preferences` storing sorted unique local thread IDs with long-session
 /// auto-maintenance enabled (`WO-127`).
 pub const PREF_LONG_SESSION_ENABLED_THREADS_JSON: &str = "long_session_enabled_threads_json";
+/// Preference key in `app_preferences` storing the external MCP gateway configuration (`WO-137A`).
+pub const PREF_MCP_BRIDGE_CONFIG_JSON: &str = "mcp_bridge_config_json";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -4694,6 +4696,166 @@ impl WorkbenchDb {
         Ok(enabled)
     }
 
+    /// Loads persisted MCP gateway configuration from `app_preferences`, automatically generating
+    /// and persisting a 256-bit CSPRNG `bearer_token` on first access (`WO-137A`).
+    pub fn get_or_init_mcp_bridge_config(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<crate::mcp_bridge::McpBridgeConfig, StoreError> {
+        let mut cfg = match self.get_preference(PREF_MCP_BRIDGE_CONFIG_JSON)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str::<crate::mcp_bridge::McpBridgeConfig>(raw.trim())
+                    .unwrap_or_default()
+            }
+            _ => crate::mcp_bridge::McpBridgeConfig::default(),
+        };
+        let mut dirty = false;
+        if cfg.bearer_token.trim().is_empty() {
+            cfg.bearer_token = crate::mcp_bridge::generate_mcp_bearer_token();
+            dirty = true;
+        }
+        if dirty || self.get_preference(PREF_MCP_BRIDGE_CONFIG_JSON)?.is_none() {
+            self.save_mcp_bridge_config(&cfg, now_ms)?;
+        }
+        Ok(cfg)
+    }
+
+    /// Persists MCP gateway configuration into `app_preferences` (`WO-137A`).
+    pub fn save_mcp_bridge_config(
+        &mut self,
+        config: &crate::mcp_bridge::McpBridgeConfig,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(config)?;
+        self.set_preference(PREF_MCP_BRIDGE_CONFIG_JSON, &encoded, now_ms)
+    }
+
+    /// Persists a new MCP webhook event subscription row (`Schema v17`, `WO-137A`).
+    pub fn insert_mcp_event_subscription(
+        &mut self,
+        sub: &crate::mcp_bridge::McpEventSubscriptionRecord,
+    ) -> Result<(), StoreError> {
+        if sub.subscription_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "subscription_id must not be empty".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO mcp_event_subscriptions (
+                subscription_id, event_name, filter_json, callback_url, secret, created_at_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                sub.subscription_id,
+                sub.event_name,
+                sub.filter_json,
+                sub.callback_url,
+                sub.secret,
+                sub.created_at_ms,
+                sub.expires_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all active (unexpired) MCP webhook event subscriptions ordered by creation time (`WO-137A`).
+    pub fn list_mcp_event_subscriptions(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<crate::mcp_bridge::McpEventSubscriptionRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT subscription_id, event_name, filter_json, callback_url, secret, created_at_ms, expires_at_ms
+             FROM mcp_event_subscriptions
+             WHERE expires_at_ms > ?1
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |row| {
+            Ok(crate::mcp_bridge::McpEventSubscriptionRecord {
+                subscription_id: row.get(0)?,
+                event_name: row.get(1)?,
+                filter_json: row.get(2)?,
+                callback_url: row.get(3)?,
+                secret: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                expires_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes an MCP webhook event subscription by ID, returning `true` if a row was removed (`WO-137A`).
+    pub fn delete_mcp_event_subscription(&mut self, subscription_id: &str) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM mcp_event_subscriptions WHERE subscription_id = ?1",
+            params![subscription_id.trim()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Deletes all expired MCP webhook event subscriptions (`expires_at_ms <= now_ms`) (`WO-137A`).
+    pub fn prune_expired_mcp_event_subscriptions(&mut self, now_ms: i64) -> Result<usize, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM mcp_event_subscriptions WHERE expires_at_ms <= ?1",
+            params![now_ms],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Lightweight active thread listing for the MCP `sb_list_threads` tool (`WO-137A`).
+    pub fn list_mcp_threads(
+        &self,
+        workspace_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        let effective_limit = limit.clamp(1, 200) as i64;
+        let mut out = Vec::new();
+        let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
+            let thread_id: String = row.get(0)?;
+            let project_id: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let harness: String = row.get(3)?;
+            let status_kind: String = row.get(4)?;
+            let updated_at_ms: i64 = row.get(5)?;
+            Ok(serde_json::json!({
+                "thread_id": thread_id,
+                "workspace_id": project_id,
+                "title": title,
+                "harness": harness,
+                "run_state": status_kind,
+                "updated_at_ms": updated_at_ms,
+            }))
+        };
+        if let Some(ws_id) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, project_id, title, harness, status_kind, updated_at_ms
+                 FROM threads
+                 WHERE archived_at_ms IS NULL AND project_id = ?1
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![ws_id, effective_limit], row_mapper)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, project_id, title, harness, status_kind, updated_at_ms
+                 FROM threads
+                 WHERE archived_at_ms IS NULL
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![effective_limit], row_mapper)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads the persisted long-session auto-maintenance policy from `app_preferences` (`WO-125`).
     ///
     /// Missing keys, empty strings, or corrupted JSON safely fall back to
@@ -5600,6 +5762,7 @@ impl WorkbenchDb {
             harness_defaults,
             long_session_policy,
             long_session_enabled_threads,
+            mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
         })
     }
 

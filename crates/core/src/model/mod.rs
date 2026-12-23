@@ -845,6 +845,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted local thread IDs with long-session auto-maintenance enabled (`WO-127`).
     #[serde(default)]
     pub long_session_enabled_threads: Vec<String>,
+    /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
+    #[serde(default)]
+    pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
 }
 
 /// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
@@ -11059,6 +11062,7 @@ mod tests {
             harness_defaults: BTreeMap::new(),
             long_session_policy: LongSessionPolicyConfig::default(),
             long_session_enabled_threads: Vec::new(),
+            mcp_bridge: Default::default(),
         };
 
         store.apply_initial_snapshot(snapshot);

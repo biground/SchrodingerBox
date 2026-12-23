@@ -411,7 +411,7 @@ impl CoreWorker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_submit_prompt_inner(
+    pub(super) fn handle_submit_prompt_inner(
         &mut self,
         op: &str,
         workspace_id: String,
@@ -1551,6 +1551,7 @@ impl CoreWorker {
                     if snap.peer_relay_url.is_none() {
                         snap.peer_relay_url = self.peer_relay_url.clone();
                     }
+                    snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
                 .map_err(|e| e.to_string()),
@@ -2832,6 +2833,22 @@ impl CoreWorker {
             }
             UiCommand::CancelBtwSideExplain { request_id } => {
                 self.handle_cancel_btw_side_explain(request_id);
+                Ok(None)
+            }
+            UiCommand::ConfigureMcpBridge {
+                enabled,
+                port,
+                allow_user_turn_trigger,
+            } => {
+                self.handle_configure_mcp_bridge(enabled, port, allow_user_turn_trigger, now);
+                Ok(None)
+            }
+            UiCommand::RotateMcpBridgeToken => {
+                self.handle_rotate_mcp_bridge_token(now);
+                Ok(None)
+            }
+            UiCommand::RemoveMcpBridgeSubscription { subscription_id } => {
+                self.handle_remove_mcp_bridge_subscription(&subscription_id, now);
                 Ok(None)
             }
             UiCommand::SubmitPrompt { .. }

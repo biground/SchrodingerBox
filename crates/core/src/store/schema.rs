@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 16;
+pub const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -349,6 +349,22 @@ CREATE INDEX IF NOT EXISTS idx_peer_grant_workspaces_project
     ON peer_grant_workspaces (project_id);
 "#;
 
+const MIGRATION_017_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    event_name TEXT NOT NULL,
+    filter_json TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_subscriptions_event_expires
+    ON mcp_event_subscriptions (event_name, expires_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_subscriptions_expires
+    ON mcp_event_subscriptions (expires_at_ms ASC);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -602,6 +618,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 16;
+    }
+
+    if current < 17 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_017_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![17_i64, "017_mcp_event_subscriptions", now_ms],
+        )?;
+        tx.commit()?;
+        current = 17;
     }
 
     Ok(current)

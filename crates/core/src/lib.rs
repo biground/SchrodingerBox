@@ -9,6 +9,7 @@ pub mod delegation;
 pub mod harness;
 pub mod layout;
 pub mod lifecycle;
+pub mod mcp_bridge;
 pub mod model;
 pub mod peer;
 pub mod process;
