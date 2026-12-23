@@ -138,7 +138,7 @@ import kotlin.math.roundToInt
 
 /**
  * Dynamic-MIME SAF CreateDocument contract for API 28 (`P1-R1-04`), ensuring the saved
- * file carries the verified MIME type instead of generic `*/*`.
+ * file carries the verified MIME type instead of a generic wildcard MIME type.
  */
 private class CreateDocumentWithMimeContract : ActivityResultContract<Pair<String, String>, Uri?>() {
     override fun createIntent(context: Context, input: Pair<String, String>): Intent {
