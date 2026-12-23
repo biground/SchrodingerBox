@@ -13,13 +13,20 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::json;
-use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
+use workbench_core::command::{
+    CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, SequencedEvent, UiCommand,
+};
+use workbench_core::delegation::{
+    DelegationPhase, NativeAcceptanceEvidence, RegisterDelegationOutcome,
+    RegisterDelegationRequest, mark_accepted, mark_dispatching, register_delegation,
+};
 use workbench_core::model::{
     ForkMode, HarnessKind, PendingInteractionKind, PendingInteractionRef, SubmitOrigin,
     ThreadCreationOrigin, ThreadForkInfo, ThreadRunState, TurnMetrics,
@@ -27,8 +34,9 @@ use workbench_core::model::{
 use workbench_core::peer::{
     FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
     FEATURE_THREAD_INDEX_V1, GetThreadPathParams, ListRemoteThreadsParams, ListThreadIndexParams,
-    MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES, PeerCapabilities, PeerGrantDraft,
-    PeerPermissionGrant, PeerPushEvent, PeerRpcClient, RemoteCreateThreadParams,
+    MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
+    MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, PeerCapabilities, PeerGrantDraft, PeerPermissionGrant,
+    PeerPushEvent, PeerRpcClient, ReadRemoteThreadParams, RemoteCreateThreadParams,
     RemoteGetCapabilitiesParams, RemoteReadFileBytesParams, RemoteReadFileParams, ThreadIndexView,
     ThreadOriginGroup, ThreadStatusFilter, sha256_hex,
 };
@@ -922,7 +930,8 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         .await
         .expect("connect peer_a -> server");
 
-        // 1. Capabilities advertise all 4 v2 feature flags.
+        // 1. Capabilities advertise v2 index/intent/event features; `file_bytes_v1` MUST stay off
+        //    on default `read_only()` grants until `allow_read_file_bytes` is explicitly granted (`P0-02`).
         let caps_resp = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-a".into()),
@@ -932,7 +941,8 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_V1));
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_CREATION_INTENT_V1));
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_EVENTS_V1));
-        assert!(caps_resp.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+        assert!(!caps_resp.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+        assert!(!caps_resp.capabilities.allow_read_file_bytes);
 
         // 2. Legacy list_threads (top_level_only omitted) stays 100% backward compatible.
         let legacy = client
@@ -1084,6 +1094,10 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
             .expect("children of P");
         assert_eq!(p_children.rows.len(), 1);
         assert_eq!(p_children.rows[0].summary.thread_id, c_id);
+        // P1-02: unverified `del-c` (no local `delegation_requests` row) MUST NOT leak into index summary.
+        assert_eq!(p_children.rows[0].summary.delegation_request_id, None);
+        assert_eq!(p_children.rows[0].summary.delegation_phase, None);
+        assert!(p_children.rows[0].is_delegated);
         assert_eq!(p_children.rows[0].direct_child_count, 1);
         assert_eq!(p_children.rows[0].child_count, 1);
         assert_eq!(p_children.rows[0].attention_child_count, 1);
@@ -1333,6 +1347,7 @@ fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
     let child_under_unauth_id: String;
     let unauth_parent_id: String;
     let cyc_a_id: String;
+    let deleted_parent_child_id: String;
 
     {
         let mut db = WorkbenchDb::open(&db_path).expect("open db");
@@ -1420,6 +1435,29 @@ fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
         db.set_thread_lineage(&cyc_b.id, Some(&cyc_a.id), Some("d-cb"), t0 + 51)
             .unwrap();
         cyc_a_id = cyc_a.id;
+
+        // 6. Broken delegated chain after parent deletion (`ON DELETE SET NULL`, `P2-01`).
+        let del_parent = db
+            .create_thread(&proj1.id, "Soon Deleted Parent", HarnessKind::Codex, Some("M1"), None, None, t0 + 60)
+            .unwrap();
+        let del_child = db
+            .create_thread_with_meta(
+                &proj1.id,
+                "Orphaned After Parent Delete",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 61,
+            )
+            .unwrap();
+        db.set_thread_lineage(&del_child.id, Some(&del_parent.id), Some("d-gone"), t0 + 61)
+            .unwrap();
+        db.conn()
+            .execute("DELETE FROM threads WHERE id = ?1", rusqlite::params![del_parent.id])
+            .unwrap();
+        deleted_parent_child_id = del_child.id;
     }
 
     let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
@@ -1536,6 +1574,33 @@ fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
         assert!(!cyc_path.complete);
         assert_eq!(cyc_path.nodes.len(), 2);
         assert_eq!(cyc_path.nodes.last().unwrap().thread_id, cyc_a_id);
+
+        // P2-01: Real user root `P` returns `complete = true`, whereas a delegated child whose
+        // parent was deleted (`parent_thread_id IS NULL`) MUST return `complete = false`.
+        let root_path = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: p_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("real root path");
+        assert!(root_path.complete);
+        assert_eq!(root_path.nodes.len(), 1);
+        assert_eq!(root_path.nodes[0].thread_id, p_id);
+
+        let broken_deleted_parent = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: deleted_parent_child_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("deleted-parent delegated child path");
+        assert!(
+            !broken_deleted_parent.complete,
+            "delegated child with deleted parent must report complete=false"
+        );
+        assert_eq!(broken_deleted_parent.nodes.len(), 1);
+        assert_eq!(broken_deleted_parent.nodes[0].thread_id, deleted_parent_child_id);
     });
 
     peer_a.shutdown_sync();
@@ -1553,7 +1618,7 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
         (&peer_a, &peer_a_id, peer_a_addr),
     );
     let proj_id = open_and_share_workspace(&server, &dir.join("ws-sub"), "sws-sub");
-    update_grant(
+    let grant_v1 = update_grant(
         &server,
         &peer_a_id,
         0,
@@ -1611,10 +1676,47 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
                 native_session_id: None,
             })
             .unwrap();
+        let hidden_thread = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadCreated { thread }
+                if thread.title == "Unauthorized Secret Thread" =>
+            {
+                Some(thread)
+            }
+            _ => None,
+        });
         let no_leak = tokio::time::timeout(Duration::from_millis(450), client.recv_push_event()).await;
         assert!(
             no_leak.is_err(),
             "unauthorized thread creation must NOT emit ThreadIndexInvalidated: {no_leak:?}"
+        );
+
+        // P1-01: Deterministically overflow the 256-slot filtered index subscription queue with
+        // 400 synchronous lifecycle events exclusively targeting the UNAUTHORIZED thread to force
+        // `SubscriberFrame::Lagged`. Digest-backed recovery MUST confirm zero visible change and
+        // emit ZERO push notifications (eliminating the Lagged side channel).
+        let sub_reg = server
+            .peer_rpc_backend()
+            .expect("peer_rpc_backend")
+            .subscriptions()
+            .clone();
+        for idx in 0..400u64 {
+            let seq = 900_000 + idx;
+            sub_reg.publish(
+                seq,
+                &SequencedEvent {
+                    seq,
+                    event: CoreEvent::ThreadTitleUpdated {
+                        thread_id: hidden_thread.id.clone(),
+                        title: format!("Hidden Burst #{idx}"),
+                    },
+                },
+            );
+        }
+        let no_lag_leak =
+            tokio::time::timeout(Duration::from_millis(750), client.recv_push_event()).await;
+        assert!(
+            no_lag_leak.is_err(),
+            "Lagged recovery from unauthorized burst must NOT emit push event: {no_lag_leak:?}"
         );
 
         // Create an AUTHORIZED thread -> must emit ThreadIndexInvalidated after coalesce window.
@@ -1628,6 +1730,14 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
                 native_session_id: None,
             })
             .unwrap();
+        let visible_thread = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadCreated { thread }
+                if thread.title == "Authorized Visible Thread" =>
+            {
+                Some(thread)
+            }
+            _ => None,
+        });
         let pushed = tokio::time::timeout(Duration::from_secs(3), client.recv_push_event())
             .await
             .expect("expected ThreadIndexInvalidated before timeout")
@@ -1640,8 +1750,60 @@ fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal
             }
         );
 
+        // P1-01: In-place visible thread change + FullRefresh in the SAME 250 ms coalesce window
+        // must preserve candidate visibility & digest diff and still push ThreadIndexInvalidated.
+        server
+            .try_send(UiCommand::RenameThread {
+                thread_id: visible_thread.id.clone(),
+                title: "Authorized Visible Thread Renamed".into(),
+            })
+            .unwrap();
+        server.try_send(UiCommand::PurgeAllArchivedThreads).unwrap();
+        let pushed_after_full = tokio::time::timeout(Duration::from_secs(3), client.recv_push_event())
+            .await
+            .expect("expected ThreadIndexInvalidated when candidate change shares window with FullRefresh")
+            .expect("push stream open");
+        assert_eq!(
+            pushed_after_full,
+            PeerPushEvent::ThreadIndexInvalidated {
+                subscription_id: sub.subscription_id,
+                host_id: server_id.clone(),
+            }
+        );
+
+        // P1-01: Updating the caller's grant terminates the server-side subscription with an
+        // explicit `ThreadIndexClosed { reason: "grant_changed" }` event so clients re-subscribe.
+        let _grant_v2 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v1.version,
+            make_draft(
+                &["sws-sub"],
+                &[(HarnessKind::Codex, &["M1"])],
+                PeerCapabilities::read_only(),
+            ),
+        );
+        let closed = tokio::time::timeout(Duration::from_secs(3), client.recv_push_event())
+            .await
+            .expect("expected ThreadIndexClosed on GrantChanged")
+            .expect("push stream open");
+        assert_eq!(
+            closed,
+            PeerPushEvent::ThreadIndexClosed {
+                subscription_id: sub.subscription_id,
+                host_id: server_id.clone(),
+                reason: "grant_changed".into(),
+            }
+        );
+
+        // Re-subscribing after `ThreadIndexClosed` works cleanly and unsubscribes cleanly.
+        let sub2 = client
+            .subscribe_thread_index()
+            .await
+            .expect("resubscribe after ThreadIndexClosed");
+        assert!(sub2.subscription_id > sub.subscription_id);
         let unsub = client
-            .unsubscribe_thread_index(sub.subscription_id)
+            .unsubscribe_thread_index(sub2.subscription_id)
             .await
             .expect("unsubscribe_thread_index");
         assert_eq!(unsub["unsubscribed"], json!(true));
@@ -1708,6 +1870,8 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
     std::fs::write(dir.join("secret.txt"), b"OUTSIDE_SECRET").unwrap();
 
     let _proj_id = open_and_share_workspace(&server, &ws_dir, "sws-files");
+    // P0-02: Start with legacy `PeerCapabilities::read_only()` (`allow_read_files=true`,
+    // `allow_read_file_bytes=false`) to verify original-binary reads are strictly denied by default.
     let grant_v1 = update_grant(
         &server,
         &peer_a_id,
@@ -1731,6 +1895,96 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         )
         .await
         .expect("connect");
+
+        // 0a. P0-02: Legacy `read_only()` grant omits `file_bytes_v1`, keeps legacy `read_file`
+        //     working, and denies `read_file_bytes` with 403 `permission_denied`.
+        let caps_ro = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-files".into()),
+            })
+            .await
+            .expect("get_capabilities read_only");
+        assert!(!caps_ro.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+        assert!(caps_ro.capabilities.allow_read_files);
+        assert!(!caps_ro.capabilities.allow_read_file_bytes);
+        let ro_denied = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("read_only grant without allow_read_file_bytes must fail 403");
+        assert_eq!(ro_denied.status_code, 403);
+        assert_eq!(ro_denied.code, "permission_denied");
+
+        // 0b. P0-02: `allow_read_file_bytes=true` WITHOUT `allow_read_files` must ALSO fail 403.
+        let mut bytes_only_caps = PeerCapabilities::read_only();
+        bytes_only_caps.allow_read_files = false;
+        bytes_only_caps.allow_read_file_bytes = true;
+        let grant_v2 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v1.version,
+            make_draft(
+                &["sws-files"],
+                &[(HarnessKind::Codex, &["M1"])],
+                bytes_only_caps,
+            ),
+        );
+        let caps_bytes_only = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-files".into()),
+            })
+            .await
+            .expect("get_capabilities bytes_only");
+        assert!(
+            !caps_bytes_only
+                .features
+                .iter()
+                .any(|f| f == FEATURE_FILE_BYTES_V1)
+        );
+        let bytes_only_denied = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("allow_read_file_bytes without allow_read_files must fail 403");
+        assert_eq!(bytes_only_denied.status_code, 403);
+        assert_eq!(bytes_only_denied.code, "permission_denied");
+
+        // 0c. P0-02: Explicitly enabling BOTH `allow_read_files` and `allow_read_file_bytes`
+        //     advertises `file_bytes_v1` and unlocks chunked binary reads.
+        let mut full_file_caps = PeerCapabilities::read_only();
+        full_file_caps.allow_read_file_bytes = true;
+        let grant_v3 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v2.version,
+            make_draft(
+                &["sws-files"],
+                &[(HarnessKind::Codex, &["M1"])],
+                full_file_caps,
+            ),
+        );
+        let caps_enabled = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-files".into()),
+            })
+            .await
+            .expect("get_capabilities with file_bytes enabled");
+        assert!(
+            caps_enabled
+                .features
+                .iter()
+                .any(|f| f == FEATURE_FILE_BYTES_V1)
+        );
 
         // 1. Empty file returns EOF at offset=0 with empty base64 & sha256("").
         let empty = client
@@ -1931,27 +2185,27 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         assert!(!legacy_text.is_binary);
         assert!(!legacy_text.truncated);
 
-        // 9. Revoking `allow_read_files` immediately denies `read_file_bytes` with 403 and drops `file_bytes_v1`.
-        let mut no_files_caps = PeerCapabilities::read_only();
-        no_files_caps.allow_read_files = false;
-        update_grant(
+        // 9. P0-02: Revoking `allow_read_file_bytes` (while keeping `allow_read_files = true`)
+        //    immediately drops `file_bytes_v1` and denies `read_file_bytes` with 403 while
+        //    keeping legacy UTF-8 `read_file` working.
+        let grant_v4 = update_grant(
             &server,
             &peer_a_id,
-            grant_v1.version,
+            grant_v3.version,
             make_draft(
                 &["sws-files"],
                 &[(HarnessKind::Codex, &["M1"])],
-                no_files_caps,
+                PeerCapabilities::read_only(),
             ),
         );
 
-        let caps_no_files = client
+        let caps_no_bytes = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
             })
             .await
-            .expect("get_capabilities without read_files");
-        assert!(!caps_no_files.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+            .expect("get_capabilities without allow_read_file_bytes");
+        assert!(!caps_no_bytes.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
 
         let denied = client
             .read_file_bytes(&RemoteReadFileBytesParams {
@@ -1962,9 +2216,616 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
                 expected_revision: None,
             })
             .await
-            .expect_err("read_file_bytes without allow_read_files must return 403");
+            .expect_err("read_file_bytes without allow_read_file_bytes must return 403");
         assert_eq!(denied.status_code, 403);
         assert_eq!(denied.code, "permission_denied");
+
+        // 10. P0-01 via RPC: Re-enable `allow_read_file_bytes`, then replace `ws_dir` on disk with
+        //     a brand-new directory at the exact same path -> real OS `root_identity` mismatch
+        //     MUST deny `read_file_bytes` with 403 `permission_denied`.
+        let mut reenabled = PeerCapabilities::read_only();
+        reenabled.allow_read_file_bytes = true;
+        let _grant_v5 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v4.version,
+            make_draft(
+                &["sws-files"],
+                &[(HarnessKind::Codex, &["M1"])],
+                reenabled,
+            ),
+        );
+        let ws_backup = dir.join("ws-files-backup");
+        std::fs::rename(&ws_dir, &ws_backup).unwrap();
+        std::fs::create_dir_all(ws_dir.join("docs")).unwrap();
+        std::fs::write(ws_dir.join("docs").join("spec.pdf"), b"%PDF-1.7\n").unwrap();
+        let replaced_root_err = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("replaced workspace root directory at same path must fail 403");
+        assert_eq!(replaced_root_err.status_code, 403);
+        assert_eq!(replaced_root_err.code, "permission_denied");
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_p1_02_03_04_and_p2_06_security_hardening_regressions() {
+    let dir = temp_test_dir("hardening");
+    let server_dir = dir.join("server");
+    std::fs::create_dir_all(&server_dir).unwrap();
+    let db_path = server_dir.join("server.sqlite");
+    let ws_dir = dir.join("ws-hard");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let t0 = unix_epoch_ms() - 60_000;
+    let verified_parent_id: String;
+    let verified_child_id: String;
+    let verified_del_id: String;
+    let colliding_local_id: String;
+    let unknown_harness_tid = "thr-unknown-harness-1".to_string();
+    let multi_pending_tid: String;
+    let giant_pending_tid: String;
+    let big_root_1_id: String;
+    let big_root_2_id: String;
+
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), t0)
+            .unwrap();
+        db.upsert_shared_workspace(&proj.id, Some("sws-hard"), true, t0 + 1)
+            .unwrap();
+
+        // 1. P1-02: Genuine local delegation projects verified `delegation_request_id` & `delegation_phase`.
+        let vp = db
+            .create_thread(&proj.id, "Verified Parent", HarnessKind::Codex, Some("M1"), None, None, t0 + 10)
+            .unwrap();
+        let vc = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Verified Delegated Child",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 11,
+            )
+            .unwrap();
+        let RegisterDelegationOutcome::Created(local_dr) = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:local".into(),
+                request_id: "req-local-verified".into(),
+                payload_hash: "h-local-1".into(),
+                parent_thread_id: Some(vp.id.clone()),
+                target_host_id: None,
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            t0 + 11,
+        )
+        .unwrap() else {
+            panic!("expected new local delegation");
+        };
+        mark_dispatching(&mut db, &local_dr.id, Some(&vc.id), t0 + 12).unwrap();
+        mark_accepted(
+            &mut db,
+            &local_dr.id,
+            Some(&vc.id),
+            &NativeAcceptanceEvidence::Codex {
+                native_thread_id: "codex-thr-1".into(),
+                turn_id: "turn-1".into(),
+            },
+            t0 + 13,
+        )
+        .unwrap();
+        verified_parent_id = vp.id;
+        verified_child_id = vc.id;
+        verified_del_id = local_dr.id;
+
+        // 2. P1-02: Outbound remote delegation (`target_host_id = Some(...)`) whose remote child ID
+        //    collides with an unrelated local main thread MUST NEVER mutate local lineage!
+        let colliding_local = db
+            .create_thread(&proj.id, "Unrelated Local Root", HarnessKind::Codex, Some("M1"), None, None, t0 + 20)
+            .unwrap();
+        let RegisterDelegationOutcome::Created(outbound_dr) = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:local".into(),
+                request_id: "req-outbound-remote".into(),
+                payload_hash: "h-remote-1".into(),
+                parent_thread_id: Some(verified_parent_id.clone()),
+                target_host_id: Some("wb-remote-host".into()),
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            t0 + 21,
+        )
+        .unwrap() else {
+            panic!("expected new outbound delegation");
+        };
+        mark_dispatching(&mut db, &outbound_dr.id, Some(&colliding_local.id), t0 + 22).unwrap();
+        mark_accepted(
+            &mut db,
+            &outbound_dr.id,
+            Some(&colliding_local.id),
+            &NativeAcceptanceEvidence::RemotePeer {
+                target_host_id: "wb-remote-host".into(),
+                remote_delegation_id: "rdel-99".into(),
+                remote_child_thread_id: colliding_local.id.clone(),
+            },
+            t0 + 23,
+        )
+        .unwrap();
+        let after_outbound = db
+            .get_thread_metadata(&colliding_local.id, t0 + 24)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_outbound.parent_thread_id, None,
+            "outbound remote delegation must NEVER pollute colliding local parent_thread_id"
+        );
+        assert_eq!(
+            after_outbound.delegation_request_id, None,
+            "outbound remote delegation must NEVER pollute colliding local delegation_request_id"
+        );
+        assert_eq!(
+            after_outbound.delegation_phase, None,
+            "outbound remote delegation must NEVER pollute colliding local delegation_phase"
+        );
+        colliding_local_id = colliding_local.id;
+
+        // 3. P1-03: Unknown harness row in SQLite inside an authorized workspace/model MUST be
+        //    fail-closed denied everywhere (never coerced to Codex!).
+        db.conn()
+            .execute(
+                "INSERT INTO threads (
+                    id, project_id, title, harness, model_id, status_kind,
+                    pending_interactions_json, pending_count,
+                    created_at_ms, updated_at_ms, creation_origin
+                 ) VALUES (
+                    ?1, ?2, 'Unknown Engine Thread', 'mystery_future_engine', 'M1', 'idle',
+                    '[]', 0, ?3, ?3, 'user_local'
+                 )",
+                rusqlite::params![&unknown_harness_tid, &proj.id, t0 + 30],
+            )
+            .unwrap();
+
+        // 4. P1-04: Thread with 6 pending interactions of ~650 KiB each (~3.9 MiB total) to test
+        //    byte-budgeted `pending_cursor` pagination strictly <= 3 MiB per page.
+        let mp = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Multi Pending Budget Thread",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 40,
+            )
+            .unwrap();
+        db.update_thread_state_and_metrics(&mp.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 40)
+            .unwrap();
+        let mut mp_meta = db.get_thread_metadata(&mp.id, t0 + 40).unwrap().unwrap();
+        mp_meta.pending_interactions = (1..=6)
+            .map(|i| PendingInteractionRef {
+                id: format!("pi-med-{i:02}"),
+                kind: PendingInteractionKind::Question,
+                summary: "X".repeat(650 * 1024),
+            })
+            .collect();
+        db.upsert_thread(&mp_meta, t0 + 40).unwrap();
+        multi_pending_tid = mp.id;
+
+        // 5. P1-04: Two top-level roots each having ~1.8 MiB pending interactions (~3.6 MiB combined)
+        //    to verify `list_threads(top_level_only=true)` splits cleanly across pages <= 3 MiB.
+        let br1 = db
+            .create_thread(&proj.id, "Heavy Root 1", HarnessKind::Codex, Some("M1"), None, None, t0 + 50)
+            .unwrap();
+        let mut br1_meta = db.get_thread_metadata(&br1.id, t0 + 50).unwrap().unwrap();
+        br1_meta.pending_interactions = vec![PendingInteractionRef {
+            id: "pi-br1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "A".repeat(1800 * 1024),
+        }];
+        db.upsert_thread(&br1_meta, t0 + 50).unwrap();
+        big_root_1_id = br1.id;
+
+        let br2 = db
+            .create_thread(&proj.id, "Heavy Root 2", HarnessKind::Codex, Some("M1"), None, None, t0 + 55)
+            .unwrap();
+        let mut br2_meta = db.get_thread_metadata(&br2.id, t0 + 55).unwrap().unwrap();
+        br2_meta.pending_interactions = vec![PendingInteractionRef {
+            id: "pi-br2".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "B".repeat(1800 * 1024),
+        }];
+        db.upsert_thread(&br2_meta, t0 + 55).unwrap();
+        big_root_2_id = br2.id;
+
+        // 6. P1-04: Single >3 MiB pending interaction (kept in a separate shared workspace so we can
+        //    assert exact 413 `response_too_large` cleanly without blocking the other workspace!).
+        let giant_ws_dir = dir.join("ws-giant");
+        std::fs::create_dir_all(&giant_ws_dir).unwrap();
+        let giant_proj = db
+            .open_or_create_project(&giant_ws_dir.to_string_lossy(), t0 + 60)
+            .unwrap();
+        db.upsert_shared_workspace(&giant_proj.id, Some("sws-giant"), true, t0 + 61)
+            .unwrap();
+        let gp = db
+            .create_thread(&giant_proj.id, "Giant Interaction Root", HarnessKind::Codex, Some("M1"), None, None, t0 + 62)
+            .unwrap();
+        let mut gp_meta = db.get_thread_metadata(&gp.id, t0 + 62).unwrap().unwrap();
+        gp_meta.pending_interactions = vec![PendingInteractionRef {
+            id: "pi-giant-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "G".repeat(MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES + 4096),
+        }];
+        db.upsert_thread(&gp_meta, t0 + 62).unwrap();
+        giant_pending_tid = gp.id;
+    }
+
+    let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
+
+    // P2-06: Direct and Relay backends produced by the same host runtime share ONE host-wide
+    // `file_bytes_semaphore` (8 permits total, never doubled per backend).
+    let b1 = server.peer_rpc_backend().expect("backend 1");
+    let b2 = server.peer_rpc_backend().expect("backend 2");
+    assert!(
+        Arc::ptr_eq(b1.file_bytes_semaphore(), b2.file_bytes_semaphore()),
+        "direct and relay backends must share one host-level file_bytes semaphore"
+    );
+    assert_eq!(b1.file_bytes_semaphore().available_permits(), 8);
+
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+    update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-hard", "sws-giant"],
+            &[(HarnessKind::Codex, &["M1"])],
+            PeerCapabilities::read_only(),
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect");
+
+        // P1-02: Verified local delegation projects `delegation_request_id` & `delegation_phase`,
+        // while `colliding_local_id` remains an unpolluted Main root.
+        let children = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Children,
+                shared_workspace_id: Some("sws-hard".into()),
+                parent_thread_id: Some(verified_parent_id.clone()),
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("children of verified parent");
+        assert_eq!(children.rows.len(), 1);
+        assert_eq!(children.rows[0].summary.thread_id, verified_child_id);
+        assert_eq!(
+            children.rows[0].summary.delegation_request_id.as_deref(),
+            Some(verified_del_id.as_str())
+        );
+        assert_eq!(
+            children.rows[0].summary.delegation_phase,
+            Some(DelegationPhase::Accepted)
+        );
+
+        let main_hard = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-hard".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(20),
+                pending_cursor: None,
+            })
+            .await
+            .expect("main view sws-hard");
+        let col_row = main_hard
+            .rows
+            .iter()
+            .find(|r| r.summary.thread_id == colliding_local_id)
+            .expect("colliding local root must remain in main view");
+        assert!(!col_row.is_delegated);
+        assert_eq!(col_row.summary.delegation_request_id, None);
+        assert_eq!(col_row.summary.delegation_phase, None);
+
+        // P1-03: Unknown harness thread is fail-closed invisible across ALL endpoints.
+        assert!(
+            !main_hard
+                .rows
+                .iter()
+                .any(|r| r.summary.thread_id == unknown_harness_tid)
+        );
+        let all_hard = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::All,
+                shared_workspace_id: Some("sws-hard".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(50),
+                pending_cursor: None,
+            })
+            .await
+            .expect("all view sws-hard");
+        assert!(
+            !all_hard
+                .rows
+                .iter()
+                .any(|r| r.summary.thread_id == unknown_harness_tid)
+        );
+        let legacy_hard = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                search: None,
+                cursor: None,
+                limit: Some(50),
+                top_level_only: None,
+            })
+            .await
+            .expect("legacy list_threads sws-hard");
+        assert!(
+            !legacy_hard
+                .threads
+                .iter()
+                .any(|t| t.thread_id == unknown_harness_tid)
+        );
+        let path_unknown = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: unknown_harness_tid.clone(),
+                shared_workspace_id: Some("sws-hard".into()),
+            })
+            .await
+            .expect_err("unknown harness thread must 404 on get_thread_path");
+        assert_eq!(path_unknown.status_code, 404);
+        let read_unknown = client
+            .read_thread(&ReadRemoteThreadParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                thread_id: unknown_harness_tid.clone(),
+                view: "result".into(),
+                at_seq: None,
+                cursor_seq: None,
+                expected_sha256: None,
+                before_seq: None,
+                after_seq: None,
+                limit: None,
+                max_bytes: None,
+            })
+            .await
+            .expect_err("unknown harness thread must 404 on read_thread");
+        assert_eq!(read_unknown.status_code, 404);
+
+        // P1-04: Byte-budgeted `pending_cursor` continuation on `view=attention` slices 6x650KiB
+        // interactions across <= 3 MiB pages and recovers all 6 without breaking the connection.
+        let mut seen_mp_ids = Vec::new();
+        let attn_p1 = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Attention,
+                shared_workspace_id: Some("sws-hard".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("attention page 1");
+        assert!(
+            serde_json::to_vec(&attn_p1).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+        );
+        // Locate `multi_pending_tid` across attention pages and drain its `pending_cursor`.
+        let mut next_page_cursor = attn_p1.next_cursor.clone();
+        let mut mp_row = attn_p1
+            .rows
+            .into_iter()
+            .find(|r| r.summary.thread_id == multi_pending_tid);
+        while mp_row.is_none()
+            && let Some(cur) = next_page_cursor.take()
+        {
+            let next_p = client
+                .list_thread_index(&ListThreadIndexParams {
+                    view: ThreadIndexView::Attention,
+                    shared_workspace_id: Some("sws-hard".into()),
+                    parent_thread_id: None,
+                    search: None,
+                    origin_group: None,
+                    status: None,
+                    harness: None,
+                    cursor: Some(cur),
+                    limit: Some(10),
+                    pending_cursor: None,
+                })
+                .await
+                .expect("attention next page");
+            assert!(
+                serde_json::to_vec(&next_p).unwrap().len()
+                    <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            );
+            next_page_cursor = next_p.next_cursor;
+            mp_row = next_p
+                .rows
+                .into_iter()
+                .find(|r| r.summary.thread_id == multi_pending_tid);
+        }
+        let first_mp_row = mp_row.expect("multi_pending_tid present in attention view");
+        assert!(
+            first_mp_row.pending_interactions.len() < 6,
+            "byte budget must slice 6x650KiB interactions across pages"
+        );
+        assert!(first_mp_row.pending_more);
+        let mut pending_cur = first_mp_row.pending_cursor.clone();
+        seen_mp_ids.extend(
+            first_mp_row
+                .pending_interactions
+                .into_iter()
+                .map(|i| i.interaction_id),
+        );
+        while let Some(pc) = pending_cur.take() {
+            let cont = client
+                .list_thread_index(&ListThreadIndexParams {
+                    view: ThreadIndexView::Attention,
+                    shared_workspace_id: Some("sws-hard".into()),
+                    parent_thread_id: None,
+                    search: None,
+                    origin_group: None,
+                    status: None,
+                    harness: None,
+                    cursor: None,
+                    limit: Some(10),
+                    pending_cursor: Some(pc),
+                })
+                .await
+                .expect("pending_cursor continuation");
+            assert!(
+                serde_json::to_vec(&cont).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            );
+            assert_eq!(cont.rows.len(), 1);
+            let row = &cont.rows[0];
+            seen_mp_ids.extend(
+                row.pending_interactions
+                    .iter()
+                    .map(|i| i.interaction_id.clone()),
+            );
+            pending_cur = row.pending_cursor.clone();
+        }
+        assert_eq!(
+            seen_mp_ids,
+            vec![
+                "pi-med-01",
+                "pi-med-02",
+                "pi-med-03",
+                "pi-med-04",
+                "pi-med-05",
+                "pi-med-06"
+            ]
+        );
+
+        // P1-04: `list_threads(top_level_only=true)` enforces the same 3 MiB response budget and
+        // splits `Heavy Root 2` + `Heavy Root 1` cleanly across pages instead of overflowing 4 MiB.
+        let top_p1 = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                search: None,
+                cursor: None,
+                limit: Some(10),
+                top_level_only: Some(true),
+            })
+            .await
+            .expect("top_level_only heavy page 1");
+        assert!(
+            serde_json::to_vec(&top_p1).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+        );
+        assert_eq!(top_p1.threads.len(), 1);
+        assert_eq!(top_p1.threads[0].thread_id, big_root_2_id);
+        assert!(top_p1.has_more);
+        let top_p2 = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-hard".into()),
+                search: None,
+                cursor: top_p1.next_cursor,
+                limit: Some(10),
+                top_level_only: Some(true),
+            })
+            .await
+            .expect("top_level_only heavy page 2");
+        assert!(
+            serde_json::to_vec(&top_p2).unwrap().len() <= MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+        );
+        assert!(top_p2.threads.iter().any(|t| t.thread_id == big_root_1_id));
+
+        // P1-04: Single >3 MiB interaction returns explicit `413 response_too_large` on both RPCs
+        // without disconnecting the mTLS stream.
+        let giant_top_err = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-giant".into()),
+                search: None,
+                cursor: None,
+                limit: Some(10),
+                top_level_only: Some(true),
+            })
+            .await
+            .expect_err("single >3 MiB pending interaction must return 413 response_too_large");
+        assert_eq!(giant_top_err.status_code, 413);
+        assert_eq!(giant_top_err.code, "response_too_large");
+
+        let giant_attn_err = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Attention,
+                shared_workspace_id: Some("sws-giant".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect_err("single >3 MiB interaction in attention view must return 413");
+        assert_eq!(giant_attn_err.status_code, 413);
+        assert_eq!(giant_attn_err.code, "response_too_large");
+
+        // Confirm the connection is still completely alive after the 413 errors.
+        let still_alive = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: giant_pending_tid.clone(),
+                shared_workspace_id: Some("sws-giant".into()),
+            })
+            .await
+            .expect("connection must stay alive after 413 response_too_large");
+        assert_eq!(still_alive.nodes.len(), 1);
     });
 
     peer_a.shutdown_sync();

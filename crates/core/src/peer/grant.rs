@@ -50,6 +50,9 @@ pub enum PeerCapabilityKind {
     ResolveApproval,
     AnswerQuestion,
     ReadFiles,
+    /// Independent opt-in permission for full binary file reads (`read_file_bytes`, `P0-02`).
+    /// Never enabled by `PeerCapabilities::read_only()` and defaults to `false` on legacy grants.
+    ReadFileBytes,
     ReadDiff,
     Upload,
     ReadAttachment,
@@ -72,6 +75,7 @@ impl PeerCapabilityKind {
             Self::ResolveApproval => "allow_resolve_approval",
             Self::AnswerQuestion => "allow_answer_question",
             Self::ReadFiles => "allow_read_files",
+            Self::ReadFileBytes => "allow_read_file_bytes",
             Self::ReadDiff => "allow_read_diff",
             Self::Upload => "allow_upload",
             Self::ReadAttachment => "allow_read_attachment",
@@ -97,6 +101,10 @@ pub struct PeerCapabilities {
     pub allow_resolve_approval: bool,
     pub allow_answer_question: bool,
     pub allow_read_files: bool,
+    /// Independent, default-off permission for chunked binary original file reads (`read_file_bytes`).
+    /// Must be combined with `allow_read_files`; legacy grants deserialize this as `false`.
+    #[serde(default)]
+    pub allow_read_file_bytes: bool,
     pub allow_read_diff: bool,
     pub allow_upload: bool,
     pub allow_read_attachment: bool,
@@ -120,6 +128,7 @@ impl PeerCapabilities {
             allow_resolve_approval: false,
             allow_answer_question: false,
             allow_read_files: false,
+            allow_read_file_bytes: false,
             allow_read_diff: false,
             allow_upload: false,
             allow_read_attachment: false,
@@ -144,6 +153,7 @@ impl PeerCapabilities {
             allow_resolve_approval: false,
             allow_answer_question: false,
             allow_read_files: true,
+            allow_read_file_bytes: false,
             allow_read_diff: true,
             allow_upload: false,
             allow_read_attachment: true,
@@ -154,7 +164,7 @@ impl PeerCapabilities {
         }
     }
 
-    /// Full capability preset enabling all 17 fine-grained peer capability bits.
+    /// Full capability preset enabling all fine-grained peer capability bits.
     pub const fn all() -> Self {
         Self {
             allow_list_threads: true,
@@ -167,6 +177,7 @@ impl PeerCapabilities {
             allow_resolve_approval: true,
             allow_answer_question: true,
             allow_read_files: true,
+            allow_read_file_bytes: true,
             allow_read_diff: true,
             allow_upload: true,
             allow_read_attachment: true,
@@ -195,6 +206,7 @@ impl PeerCapabilities {
             PeerCapabilityKind::ResolveApproval => self.allow_resolve_approval,
             PeerCapabilityKind::AnswerQuestion => self.allow_answer_question,
             PeerCapabilityKind::ReadFiles => self.allow_read_files,
+            PeerCapabilityKind::ReadFileBytes => self.allow_read_file_bytes,
             PeerCapabilityKind::ReadDiff => self.allow_read_diff,
             PeerCapabilityKind::Upload => self.allow_upload,
             PeerCapabilityKind::ReadAttachment => self.allow_read_attachment,
@@ -211,6 +223,7 @@ impl PeerCapabilities {
         if self.allow_list_threads
             || self.allow_read_thread
             || self.allow_read_files
+            || self.allow_read_file_bytes
             || self.allow_read_diff
             || self.allow_read_attachment
             || self.allow_read_tool_output
@@ -910,5 +923,38 @@ mod tests {
         let raw_json = String::from_utf8(URL_SAFE_NO_PAD.decode(b64).unwrap()).unwrap();
         assert!(!raw_json.contains("sws-alpha"));
         assert!(!raw_json.contains("gpt-5.4"));
+    }
+
+    #[test]
+    fn wo_142a_p0_02_legacy_grant_capabilities_default_read_file_bytes_off() {
+        // Legacy 17-bit JSON without `allow_read_file_bytes` MUST deserialize cleanly with
+        // `allow_read_file_bytes == false` so old read-only grants are never silently escalated.
+        let legacy_json = r#"{
+            "allow_list_threads": true,
+            "allow_read_thread": true,
+            "allow_create_thread": false,
+            "allow_send": false,
+            "allow_steer": false,
+            "allow_stop": false,
+            "allow_change_config": false,
+            "allow_resolve_approval": false,
+            "allow_answer_question": false,
+            "allow_read_files": true,
+            "allow_read_diff": true,
+            "allow_upload": false,
+            "allow_read_attachment": true,
+            "allow_read_tool_output": true,
+            "allow_view_usage": true,
+            "allow_delegate": false,
+            "allow_watch": false
+        }"#;
+        let decoded: PeerCapabilities =
+            serde_json::from_str(legacy_json).expect("legacy 17-bit grant JSON must deserialize");
+        assert!(decoded.allow_read_files);
+        assert!(!decoded.allow_read_file_bytes);
+        assert!(!decoded.has(PeerCapabilityKind::ReadFileBytes));
+        assert_eq!(decoded, PeerCapabilities::read_only());
+        assert!(!PeerCapabilities::read_only().allow_read_file_bytes);
+        assert!(PeerCapabilities::all().allow_read_file_bytes);
     }
 }

@@ -492,7 +492,8 @@ impl RemoteHostViewManager {
                 })
             }
             PeerPushEvent::WatchTerminal { .. }
-            | PeerPushEvent::ThreadIndexInvalidated { .. } => None,
+            | PeerPushEvent::ThreadIndexInvalidated { .. }
+            | PeerPushEvent::ThreadIndexClosed { .. } => None,
         }
     }
 

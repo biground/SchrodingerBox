@@ -47,7 +47,8 @@ pub use identity::{
 pub use scoped_fs::{
     DEFAULT_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,
     ScopedDirEntry, ScopedDirListing, ScopedFileChunkRead, ScopedFileChunkRequest, ScopedFileRead,
-    ScopedFsError, ScopedPath, list_scoped_dir_entries, read_scoped_file_bounded,
+    ScopedFsError, ScopedPath, compute_workspace_root_identity, decode_standard_base64_strict,
+    list_scoped_dir_entries, normalize_scoped_relative_path, read_scoped_file_bounded,
     read_scoped_file_chunk, resolve_scoped_workspace_path, sniff_mime_hint,
 };
 pub use mtls::{
@@ -81,7 +82,8 @@ pub use rpc::{
     FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
     FEATURE_THREAD_INDEX_V1, GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
-    ListThreadIndexResponse, MAX_PEER_RPC_FRAME_BYTES, METHOD_CREATE_THREAD,
+    ListThreadIndexResponse, MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
+    METHOD_CREATE_THREAD,
     METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
     METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
     METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,

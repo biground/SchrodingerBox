@@ -166,6 +166,9 @@ pub fn toggle_capability_bit(caps: &mut PeerCapabilities, cap: PeerCapabilityKin
             caps.allow_answer_question = !caps.allow_answer_question
         }
         PeerCapabilityKind::ReadFiles => caps.allow_read_files = !caps.allow_read_files,
+        PeerCapabilityKind::ReadFileBytes => {
+            caps.allow_read_file_bytes = !caps.allow_read_file_bytes
+        }
         PeerCapabilityKind::ReadDiff => caps.allow_read_diff = !caps.allow_read_diff,
         PeerCapabilityKind::Upload => caps.allow_upload = !caps.allow_upload,
         PeerCapabilityKind::ReadAttachment => {
@@ -187,6 +190,7 @@ const CAPABILITY_GROUPS: [(&str, &[(PeerCapabilityKind, &str)]); 3] = [
             (PeerCapabilityKind::ListThreads, "会话列表"),
             (PeerCapabilityKind::ReadThread, "读取会话"),
             (PeerCapabilityKind::ReadFiles, "读取文件"),
+            (PeerCapabilityKind::ReadFileBytes, "读取文件原件"),
             (PeerCapabilityKind::ReadDiff, "查看 Diff"),
             (PeerCapabilityKind::ReadAttachment, "读取附件"),
             (PeerCapabilityKind::ReadToolOutput, "工具输出"),

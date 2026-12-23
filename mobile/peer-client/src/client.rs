@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use workbench_core::model::{HarnessKind, PeerTransportKind, ThinkingLevel};
+use workbench_core::model::{HarnessKind, PeerTransportKind, PendingInteractionRef, ThinkingLevel};
 use workbench_core::peer::{
     GetThreadPathParams, GetThreadPathResponse, HostIdentity, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
@@ -34,7 +34,9 @@ use workbench_core::peer::{
     RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
     SubscribeThreadIndexResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
     ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter, ThreadTranscriptSnapshotParams,
-    TrustedPeer, connect_peer_with_fallback, decode_pairing_v2_code, redeem_peer_invite_over_tls,
+    TrustedPeer, connect_peer_with_fallback, decode_pairing_v2_code,
+    decode_standard_base64_strict, normalize_scoped_relative_path, redeem_peer_invite_over_tls,
+    sha256_hex,
 };
 
 use crate::events::{EventQueue, MobileBridgeEvent, NotificationTracker, current_unix_ms};
@@ -44,6 +46,27 @@ const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
 const HEALTH_POLL_INTERVAL_MS: u64 = 1_500;
 /// Exact standard padded RFC 4648 base64 length of a full 192 KiB chunk (262,144 ASCII bytes).
 const MAX_REMOTE_FILE_CHUNK_BASE64_LEN: usize = MAX_REMOTE_FILE_CHUNK_BYTES.div_ceil(3) * 4;
+const MAX_REMOTE_FILE_RELATIVE_PATH_LEN: usize = 4096;
+const MAX_REMOTE_FILE_REVISION_LEN: usize = 256;
+const MAX_REMOTE_FILE_MIME_HINT_LEN: usize = 128;
+
+/// Mobile bridge response for `subscribe_thread_index` carrying the exact `connection_epoch`
+/// on which the subscription was registered (`P1-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileSubscribeThreadIndexResponse {
+    #[serde(flatten)]
+    pub inner: SubscribeThreadIndexResponse,
+    pub connection_epoch: u64,
+}
+
+/// Mobile bridge response for `subscribe_thread` carrying the exact `connection_epoch`
+/// on which the subscription was registered (`P1-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileSubscribeThreadViewResponse {
+    #[serde(flatten)]
+    pub inner: SubscribeThreadViewResponse,
+    pub connection_epoch: u64,
+}
 
 /// Public identity info returned by `init(data_dir)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +367,8 @@ pub enum BridgeCommand {
     UnsubscribeThreadIndex {
         host_id: String,
         subscription_id: u64,
+        #[serde(default)]
+        connection_epoch: Option<u64>,
     },
     SubscribeThread {
         host_id: String,
@@ -358,6 +383,8 @@ pub enum BridgeCommand {
     UnsubscribeThread {
         host_id: String,
         subscription_id: u64,
+        #[serde(default)]
+        connection_epoch: Option<u64>,
     },
     LoadTranscriptSnapshot {
         host_id: String,
@@ -372,6 +399,8 @@ pub enum BridgeCommand {
         limit: Option<usize>,
         #[serde(default)]
         ack_subscription_id: Option<u64>,
+        #[serde(default)]
+        connection_epoch: Option<u64>,
     },
     SendMessage {
         host_id: String,
@@ -760,7 +789,22 @@ impl MobilePeerBridge {
         let host_name = self.host_display_name(host_id);
         let now_ms = current_unix_ms();
 
-        // Feed thread states and pending interactions into NotificationTracker idempotently.
+        // Feed thread states and pending interactions into NotificationTracker idempotently,
+        // passing each thread's concrete pending interactions FIRST so `QuestionRequired` is
+        // never swallowed by a generic `NeedsAttention` fallback (`P1-05`).
+        let mut pending_by_thread: HashMap<&str, Vec<PendingInteractionRef>> = HashMap::new();
+        for p in &resp.pending_interactions {
+            pending_by_thread
+                .entry(p.thread_id.as_str())
+                .or_default()
+                .push(PendingInteractionRef {
+                    id: p.interaction_id.clone(),
+                    kind: p.kind,
+                    summary: p.summary.clone(),
+                });
+        }
+        let mut seeded_thread_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(resp.threads.len());
         let notifications = {
             let mut tracker = self
                 .notifications
@@ -768,22 +812,38 @@ impl MobilePeerBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut produced = Vec::new();
             for summary in &resp.threads {
-                produced.extend(tracker.seed_thread_state(
+                seeded_thread_ids.insert(summary.thread_id.as_str());
+                let concrete = pending_by_thread
+                    .get(summary.thread_id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let suppress_fallback =
+                    !concrete.is_empty() || summary.pending_interaction_count > 0;
+                produced.extend(tracker.seed_thread_state_with_options(
                     host_id,
                     &host_name,
                     &summary.thread_id,
                     &summary.title,
                     &summary.state,
-                    &[],
+                    concrete,
+                    suppress_fallback,
                     now_ms,
                 ));
             }
-            produced.extend(tracker.on_remote_pending_interactions(
-                host_id,
-                &host_name,
-                &resp.pending_interactions,
-                now_ms,
-            ));
+            let remaining_pending: Vec<_> = resp
+                .pending_interactions
+                .iter()
+                .filter(|p| !seeded_thread_ids.contains(p.thread_id.as_str()))
+                .cloned()
+                .collect();
+            if !remaining_pending.is_empty() {
+                produced.extend(tracker.on_remote_pending_interactions(
+                    host_id,
+                    &host_name,
+                    &remaining_pending,
+                    now_ms,
+                ));
+            }
             produced
         };
         if !notifications.is_empty() {
@@ -814,20 +874,41 @@ impl MobilePeerBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut produced = Vec::new();
             for row in &resp.rows {
-                produced.extend(tracker.seed_thread_state(
-                    host_id,
-                    &host_name,
-                    &row.summary.thread_id,
-                    &row.summary.title,
-                    &row.summary.state,
-                    &[],
-                    now_ms,
-                ));
-                if view == ThreadIndexView::Attention && !row.pending_interactions.is_empty() {
-                    produced.extend(tracker.on_remote_pending_interactions(
+                if view == ThreadIndexView::Attention {
+                    let concrete: Vec<PendingInteractionRef> = row
+                        .pending_interactions
+                        .iter()
+                        .map(|p| PendingInteractionRef {
+                            id: p.interaction_id.clone(),
+                            kind: p.kind,
+                            summary: p.summary.clone(),
+                        })
+                        .collect();
+                    let suppress_fallback =
+                        !concrete.is_empty() || row.summary.pending_interaction_count > 0;
+                    produced.extend(tracker.seed_thread_state_with_options(
                         host_id,
                         &host_name,
-                        &row.pending_interactions,
+                        &row.summary.thread_id,
+                        &row.summary.title,
+                        &row.summary.state,
+                        &concrete,
+                        suppress_fallback,
+                        now_ms,
+                    ));
+                } else {
+                    // Non-attention views intentionally omit `pending_interactions`; suppress
+                    // generic fallback when concrete interactions exist so a subsequent
+                    // `view=attention` poll delivers exact `QuestionRequired` / `ApprovalRequired` (`P1-05`).
+                    let suppress_fallback = row.summary.pending_interaction_count > 0;
+                    produced.extend(tracker.seed_thread_state_with_options(
+                        host_id,
+                        &host_name,
+                        &row.summary.thread_id,
+                        &row.summary.title,
+                        &row.summary.state,
+                        &[],
+                        suppress_fallback,
                         now_ms,
                     ));
                 }
@@ -862,18 +943,36 @@ impl MobilePeerBridge {
     pub fn subscribe_thread_index(
         &self,
         host_id: &str,
-    ) -> Result<SubscribeThreadIndexResponse, BridgeError> {
-        let client = self.ensure_client(host_id)?;
+    ) -> Result<MobileSubscribeThreadIndexResponse, BridgeError> {
+        let (client, connection_epoch) = self.ensure_client_with_epoch(host_id)?;
         let resp = self.runtime.block_on(client.subscribe_thread_index())?;
-        Ok(resp)
+        Ok(MobileSubscribeThreadIndexResponse {
+            inner: resp,
+            connection_epoch,
+        })
     }
 
     pub fn unsubscribe_thread_index(
         &self,
         host_id: &str,
         subscription_id: u64,
+        connection_epoch: Option<u64>,
     ) -> Result<Value, BridgeError> {
-        let client = self.ensure_client(host_id)?;
+        let client = if let Some(expected_epoch) = connection_epoch {
+            match self.client_for_epoch(host_id, expected_epoch)? {
+                Ok(c) => c,
+                Err(current_epoch) => {
+                    return Ok(json!({
+                        "unsubscribed": false,
+                        "subscription_id": subscription_id,
+                        "stale_connection_epoch": true,
+                        "connection_epoch": current_epoch,
+                    }));
+                }
+            }
+        } else {
+            self.ensure_client(host_id)?
+        };
         let resp = self
             .runtime
             .block_on(client.unsubscribe_thread_index(subscription_id))?;
@@ -887,8 +986,8 @@ impl MobilePeerBridge {
         shared_workspace_id: Option<String>,
         after_seq: Option<i64>,
         tail_limit: Option<usize>,
-    ) -> Result<SubscribeThreadViewResponse, BridgeError> {
-        let client = self.ensure_client(host_id)?;
+    ) -> Result<MobileSubscribeThreadViewResponse, BridgeError> {
+        let (client, connection_epoch) = self.ensure_client_with_epoch(host_id)?;
         let params = SubscribeThreadViewParams {
             shared_workspace_id,
             thread_id: thread_id.to_string(),
@@ -921,15 +1020,33 @@ impl MobilePeerBridge {
                     .map(MobileBridgeEvent::Notification),
             );
         }
-        Ok(resp)
+        Ok(MobileSubscribeThreadViewResponse {
+            inner: resp,
+            connection_epoch,
+        })
     }
 
     pub fn unsubscribe_thread(
         &self,
         host_id: &str,
         subscription_id: u64,
+        connection_epoch: Option<u64>,
     ) -> Result<Value, BridgeError> {
-        let client = self.ensure_client(host_id)?;
+        let client = if let Some(expected_epoch) = connection_epoch {
+            match self.client_for_epoch(host_id, expected_epoch)? {
+                Ok(c) => c,
+                Err(current_epoch) => {
+                    return Ok(json!({
+                        "unsubscribed": false,
+                        "subscription_id": subscription_id,
+                        "stale_connection_epoch": true,
+                        "connection_epoch": current_epoch,
+                    }));
+                }
+            }
+        } else {
+            self.ensure_client(host_id)?
+        };
         let resp = self
             .runtime
             .block_on(client.unsubscribe_thread_view(subscription_id))?;
@@ -946,15 +1063,25 @@ impl MobilePeerBridge {
         after_seq: Option<i64>,
         limit: Option<usize>,
         ack_subscription_id: Option<u64>,
+        connection_epoch: Option<u64>,
     ) -> Result<workbench_core::model::TranscriptPage, BridgeError> {
-        let client = self.ensure_client(host_id)?;
+        let (client, current_epoch) = self.ensure_client_with_epoch(host_id)?;
+        // Never forward a stale `ack_subscription_id` from an older connection epoch onto a
+        // reconnected channel where subscription IDs restart from 1 (`P1-06`).
+        let effective_ack_sub_id = match (ack_subscription_id, connection_epoch) {
+            (Some(sub_id), Some(expected_epoch)) if expected_epoch != current_epoch => {
+                let _ = sub_id;
+                None
+            }
+            (ack, _) => ack,
+        };
         let params = ThreadTranscriptSnapshotParams {
             shared_workspace_id,
             thread_id: thread_id.to_string(),
             after_seq,
             before_seq,
             limit,
-            ack_subscription_id,
+            ack_subscription_id: effective_ack_sub_id,
         };
         let page = self
             .runtime
@@ -1137,73 +1264,25 @@ impl MobilePeerBridge {
                 "non-zero offset requires expected_revision",
             ));
         }
+        let effective_length = length.unwrap_or(MAX_REMOTE_FILE_CHUNK_BYTES);
         let client = self.ensure_client(trimmed_host)?;
         let params = RemoteReadFileBytesParams {
             shared_workspace_id: trimmed_ws.to_string(),
             relative_path: rel_path.to_string(),
             offset,
             length,
-            expected_revision,
+            expected_revision: expected_revision.clone(),
         };
         let resp = self.runtime.block_on(client.read_file_bytes(&params))?;
-
-        // Enforce strict wire-response bounds before returning over JNI string bridge.
-        if resp.host_id != trimmed_host
-            || resp.shared_workspace_id != trimmed_ws
-            || resp.offset != offset
-            || resp.total_bytes > MAX_REMOTE_FILE_BYTES_TOTAL
-            || resp.bytes_read > MAX_REMOTE_FILE_CHUNK_BYTES
-            || resp.data_base64.len() > MAX_REMOTE_FILE_CHUNK_BASE64_LEN
-            || resp.revision.trim().is_empty()
-        {
-            return Err(BridgeError::new(
-                "integrity_failed",
-                "remote read_file_bytes chunk failed metadata or size bounds validation",
-            ));
-        }
-        let Some(end_offset) = resp.offset.checked_add(resp.bytes_read as u64) else {
-            return Err(BridgeError::new(
-                "integrity_failed",
-                "remote read_file_bytes offset overflow",
-            ));
-        };
-        if end_offset > resp.total_bytes || (end_offset == resp.total_bytes) != resp.eof {
-            return Err(BridgeError::new(
-                "integrity_failed",
-                "remote read_file_bytes EOF/range mismatch",
-            ));
-        }
-        if !resp.eof && resp.bytes_read == 0 {
-            return Err(BridgeError::new(
-                "integrity_failed",
-                "remote read_file_bytes returned zero bytes before EOF",
-            ));
-        }
-        let expected_b64_len = resp.bytes_read.div_ceil(3) * 4;
-        if resp.data_base64.len() != expected_b64_len
-            || resp
-                .data_base64
-                .bytes()
-                .any(|b| b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
-        {
-            return Err(BridgeError::new(
-                "integrity_failed",
-                "remote read_file_bytes data_base64 length or formatting is invalid",
-            ));
-        }
-        if offset == 0 {
-            let valid_sha = resp
-                .content_sha256
-                .as_deref()
-                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-            if !valid_sha {
-                return Err(BridgeError::new(
-                    "integrity_failed",
-                    "remote read_file_bytes offset=0 response missing valid content_sha256",
-                ));
-            }
-        }
-
+        validate_read_file_bytes_response(
+            trimmed_host,
+            trimmed_ws,
+            rel_path,
+            offset,
+            effective_length,
+            expected_revision.as_deref(),
+            &resp,
+        )?;
         Ok(resp)
     }
 
@@ -1308,7 +1387,12 @@ impl MobilePeerBridge {
             BridgeCommand::UnsubscribeThreadIndex {
                 host_id,
                 subscription_id,
-            } => wrap_res(self.unsubscribe_thread_index(&host_id, subscription_id)),
+                connection_epoch,
+            } => wrap_res(self.unsubscribe_thread_index(
+                &host_id,
+                subscription_id,
+                connection_epoch,
+            )),
             BridgeCommand::SubscribeThread {
                 host_id,
                 thread_id,
@@ -1325,7 +1409,8 @@ impl MobilePeerBridge {
             BridgeCommand::UnsubscribeThread {
                 host_id,
                 subscription_id,
-            } => wrap_res(self.unsubscribe_thread(&host_id, subscription_id)),
+                connection_epoch,
+            } => wrap_res(self.unsubscribe_thread(&host_id, subscription_id, connection_epoch)),
             BridgeCommand::LoadTranscriptSnapshot {
                 host_id,
                 thread_id,
@@ -1334,6 +1419,7 @@ impl MobilePeerBridge {
                 after_seq,
                 limit,
                 ack_subscription_id,
+                connection_epoch,
             } => wrap_res(self.load_transcript_snapshot(
                 &host_id,
                 &thread_id,
@@ -1342,6 +1428,7 @@ impl MobilePeerBridge {
                 after_seq,
                 limit,
                 ack_subscription_id,
+                connection_epoch,
             )),
             BridgeCommand::SendMessage {
                 host_id,
@@ -1477,6 +1564,11 @@ impl MobilePeerBridge {
     }
 
     fn ensure_client(&self, host_id: &str) -> Result<PeerRpcClient, BridgeError> {
+        let (client, _) = self.ensure_client_with_epoch(host_id)?;
+        Ok(client)
+    }
+
+    fn ensure_client_with_epoch(&self, host_id: &str) -> Result<(PeerRpcClient, u64), BridgeError> {
         let trimmed = host_id.trim();
         let existing_record = {
             let guard = self
@@ -1491,7 +1583,7 @@ impl MobilePeerBridge {
             };
             if let Some(ref client) = entry.client {
                 if !client.is_closed() {
-                    return Ok(client.clone());
+                    return Ok((client.clone(), entry.connection_epoch));
                 }
             }
             entry.record.clone()
@@ -1501,8 +1593,36 @@ impl MobilePeerBridge {
         let identity = self.require_identity()?;
         let connected = self.dial_host_sync(&identity, &existing_record)?;
         let client = connected.client.clone();
-        self.install_connected_host(existing_record, connected.client, connected.transport);
-        Ok(client)
+        let new_epoch =
+            self.install_connected_host(existing_record, connected.client, connected.transport);
+        Ok((client, new_epoch))
+    }
+
+    /// Returns the live client ONLY when `host_id` is currently connected at `expected_epoch`,
+    /// otherwise returns `Ok(Err(current_epoch))` without re-dialing or touching a newer epoch (`P1-06`).
+    fn client_for_epoch(
+        &self,
+        host_id: &str,
+        expected_epoch: u64,
+    ) -> Result<Result<PeerRpcClient, u64>, BridgeError> {
+        let trimmed = host_id.trim();
+        let guard = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(trimmed) else {
+            return Err(BridgeError::new(
+                "host_not_connected",
+                format!("host '{trimmed}' is not registered; call connect_host or enroll_invite first"),
+            ));
+        };
+        if entry.connection_epoch != expected_epoch {
+            return Ok(Err(entry.connection_epoch));
+        }
+        match entry.client {
+            Some(ref client) if !client.is_closed() => Ok(Ok(client.clone())),
+            _ => Ok(Err(entry.connection_epoch)),
+        }
     }
 
     fn host_display_name(&self, host_id: &str) -> String {
@@ -1521,7 +1641,7 @@ impl MobilePeerBridge {
         record: PairedHostRecord,
         client: PeerRpcClient,
         transport: PeerTransportKind,
-    ) {
+    ) -> u64 {
         let host_id = record.host_id.clone();
         let host_name = record.display_name.clone();
         let connection_epoch = self.next_connection_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1565,6 +1685,7 @@ impl MobilePeerBridge {
             detail: format!("connected via {}", transport_label(transport)),
             connection_epoch,
         });
+        connection_epoch
     }
 
     fn install_disconnected_host_with_supervisor(&self, record: PairedHostRecord, error: String) {
@@ -1848,9 +1969,143 @@ fn spawn_push_dispatcher_task(
                         connection_epoch,
                     });
                 }
+                PeerPushEvent::ThreadIndexClosed {
+                    subscription_id,
+                    host_id: ev_host,
+                    reason,
+                } => {
+                    events.push(MobileBridgeEvent::ThreadIndexClosed {
+                        host_id: ev_host,
+                        subscription_id,
+                        reason,
+                        connection_epoch,
+                    });
+                }
             }
         }
     })
+}
+
+/// Validates every single wire invariant of a `read_file_bytes` chunk response before returning it
+/// across FFI / Android JNI (`P1-07`). Any violation fails closed with `integrity_failed`.
+pub fn validate_read_file_bytes_response(
+    expected_host_id: &str,
+    expected_shared_workspace_id: &str,
+    requested_rel_path: &str,
+    requested_offset: u64,
+    requested_length: usize,
+    expected_revision: Option<&str>,
+    resp: &RemoteReadFileBytesResponse,
+) -> Result<(), BridgeError> {
+    let err = |msg: &str| BridgeError::new("integrity_failed", msg);
+
+    if resp.host_id != expected_host_id || resp.shared_workspace_id != expected_shared_workspace_id
+    {
+        return Err(err(
+            "remote read_file_bytes chunk host_id or shared_workspace_id mismatch",
+        ));
+    }
+    if resp.relative_path.is_empty()
+        || resp.relative_path.len() > MAX_REMOTE_FILE_RELATIVE_PATH_LEN
+        || resp
+            .relative_path
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(err(
+            "remote read_file_bytes relative_path is empty, oversized, or contains control chars",
+        ));
+    }
+    let canonical_req_path = normalize_scoped_relative_path(requested_rel_path)
+        .map_err(|_| err("requested read_file_bytes relative_path failed canonicalization"))?;
+    if canonical_req_path.is_empty() || resp.relative_path != canonical_req_path {
+        return Err(err(
+            "remote read_file_bytes response relative_path does not match requested canonical path",
+        ));
+    }
+
+    if resp.revision.is_empty()
+        || resp.revision.len() > MAX_REMOTE_FILE_REVISION_LEN
+        || resp.revision.trim() != resp.revision
+        || resp.revision.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(err(
+            "remote read_file_bytes revision is empty, oversized, or malformed",
+        ));
+    }
+    if let Some(exp_rev) = expected_revision.map(str::trim).filter(|s| !s.is_empty())
+        && resp.revision != exp_rev
+    {
+        return Err(err(
+            "remote read_file_bytes revision does not match requested expected_revision",
+        ));
+    }
+
+    if resp.mime_hint.is_empty()
+        || resp.mime_hint.len() > MAX_REMOTE_FILE_MIME_HINT_LEN
+        || resp.mime_hint.trim() != resp.mime_hint
+        || resp.mime_hint.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(err(
+            "remote read_file_bytes mime_hint is empty, oversized, or malformed",
+        ));
+    }
+
+    if resp.offset != requested_offset
+        || resp.total_bytes > MAX_REMOTE_FILE_BYTES_TOTAL
+        || resp.bytes_read > requested_length
+        || resp.bytes_read > MAX_REMOTE_FILE_CHUNK_BYTES
+        || resp.data_base64.len() > MAX_REMOTE_FILE_CHUNK_BASE64_LEN
+    {
+        return Err(err(
+            "remote read_file_bytes chunk failed offset, length, or size bounds validation",
+        ));
+    }
+    let Some(end_offset) = resp.offset.checked_add(resp.bytes_read as u64) else {
+        return Err(err("remote read_file_bytes offset overflow"));
+    };
+    if end_offset > resp.total_bytes || (end_offset == resp.total_bytes) != resp.eof {
+        return Err(err("remote read_file_bytes EOF/range mismatch"));
+    }
+    if !resp.eof && resp.bytes_read == 0 {
+        return Err(err(
+            "remote read_file_bytes returned zero bytes before EOF",
+        ));
+    }
+
+    let expected_b64_len = resp.bytes_read.div_ceil(3) * 4;
+    if resp.data_base64.len() != expected_b64_len {
+        return Err(err(
+            "remote read_file_bytes data_base64 length does not match bytes_read",
+        ));
+    }
+    let decoded = decode_standard_base64_strict(&resp.data_base64)
+        .map_err(|_| err("remote read_file_bytes data_base64 failed strict standard decoding"))?;
+    if decoded.len() != resp.bytes_read {
+        return Err(err(
+            "remote read_file_bytes decoded byte length does not equal bytes_read",
+        ));
+    }
+
+    if requested_offset == 0 {
+        let Some(sha) = resp.content_sha256.as_deref() else {
+            return Err(err(
+                "remote read_file_bytes offset=0 response missing content_sha256",
+            ));
+        };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(err(
+                "remote read_file_bytes offset=0 response content_sha256 is malformed",
+            ));
+        }
+        if resp.eof && !sha256_hex(&decoded).eq_ignore_ascii_case(sha) {
+            return Err(err(
+                "remote read_file_bytes single-chunk payload SHA-256 mismatch",
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 impl Drop for MobilePeerBridge {

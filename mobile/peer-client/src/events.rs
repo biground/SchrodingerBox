@@ -63,6 +63,15 @@ pub enum MobileBridgeEvent {
         #[serde(default)]
         connection_epoch: u64,
     },
+    /// Server-side thread index subscription was explicitly terminated (e.g. `grant_changed`,
+    /// `grant_expired`, `unauthorized`); mobile UI must re-subscribe if still authorized (`P1-01`).
+    ThreadIndexClosed {
+        host_id: String,
+        subscription_id: u64,
+        reason: String,
+        #[serde(default)]
+        connection_epoch: u64,
+    },
     Notification(MobileNotificationEvent),
 }
 
@@ -213,6 +222,32 @@ impl NotificationTracker {
         pending_interactions: &[PendingInteractionRef],
         now_ms: i64,
     ) -> Vec<MobileNotificationEvent> {
+        self.seed_thread_state_with_options(
+            host_id,
+            host_name,
+            thread_id,
+            thread_title,
+            state,
+            pending_interactions,
+            false,
+            now_ms,
+        )
+    }
+
+    /// Seeds or refreshes baseline metadata for a thread while controlling whether a generic
+    /// `ApprovalRequired` fallback may be emitted when `pending_interactions` is empty (`P1-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_thread_state_with_options(
+        &mut self,
+        host_id: &str,
+        host_name: &str,
+        thread_id: &str,
+        thread_title: &str,
+        state: &ThreadRunState,
+        pending_interactions: &[PendingInteractionRef],
+        suppress_generic_attention_fallback: bool,
+        now_ms: i64,
+    ) -> Vec<MobileNotificationEvent> {
         let map_key = (host_id.to_string(), thread_id.to_string());
         if let Some(meta) = self.threads.get_mut(&map_key) {
             if !host_name.trim().is_empty() {
@@ -221,8 +256,17 @@ impl NotificationTracker {
             if !thread_title.trim().is_empty() {
                 meta.thread_title = thread_title.to_string();
             }
-            // If we already knew this thread was running and now see it completed, emit completion.
-            let mut out = self.apply_state_transition(host_id, thread_id, state, now_ms);
+            // Suppress the generic `NeedsAttention` fallback whenever concrete pending interactions
+            // are provided (or known to exist via `view=attention`) so a specific `QuestionRequired`
+            // / `ApprovalRequired` notification is never swallowed (`P1-05`).
+            let suppress = suppress_generic_attention_fallback || !pending_interactions.is_empty();
+            let mut out = self.apply_state_transition_inner(
+                host_id,
+                thread_id,
+                state,
+                suppress,
+                now_ms,
+            );
             out.extend(self.observe_pending_refs(host_id, thread_id, pending_interactions, now_ms));
             return out;
         }
@@ -244,7 +288,10 @@ impl NotificationTracker {
         );
 
         let mut out = self.observe_pending_refs(host_id, thread_id, pending_interactions, now_ms);
-        if matches!(state, ThreadRunState::NeedsAttention) && pending_interactions.is_empty() {
+        if matches!(state, ThreadRunState::NeedsAttention)
+            && pending_interactions.is_empty()
+            && !suppress_generic_attention_fallback
+        {
             if let Some(ev) = self.emit_once(
                 host_id,
                 thread_id,
@@ -429,6 +476,17 @@ impl NotificationTracker {
         next_state: &ThreadRunState,
         now_ms: i64,
     ) -> Vec<MobileNotificationEvent> {
+        self.apply_state_transition_inner(host_id, thread_id, next_state, false, now_ms)
+    }
+
+    fn apply_state_transition_inner(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        next_state: &ThreadRunState,
+        suppress_generic_attention_fallback: bool,
+        now_ms: i64,
+    ) -> Vec<MobileNotificationEvent> {
         let key = (host_id.to_string(), thread_id.to_string());
         let Some(meta) = self.threads.get_mut(&key) else {
             return Vec::new();
@@ -462,6 +520,7 @@ impl NotificationTracker {
         } else if matches!(next_state, ThreadRunState::NeedsAttention)
             && !matches!(prev_state, ThreadRunState::NeedsAttention)
             && !has_active_interactions
+            && !suppress_generic_attention_fallback
         {
             if let Some(ev) = self.emit_once(
                 host_id,

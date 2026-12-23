@@ -7,21 +7,25 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::digest::{Context as Sha256Context, SHA256};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::search::escape_like_pattern;
 use super::{
-    SharedWorkspaceThreadsPage, StoreError, WorkbenchDb, next_unique_id, parse_thread_summary_row,
+    SharedWorkspaceThreadsPage, StoreError, WorkbenchDb, next_unique_id,
+    parse_thread_summary_row_strict,
 };
+use crate::delegation::DelegationPhase;
 use crate::model::{HarnessKind, PendingInteractionRef, ThreadCreationOrigin};
-use crate::peer::identity::validate_host_id;
+use crate::peer::identity::{encode_lower_hex, validate_host_id};
 use crate::peer::{
-    ListRemoteThreadsResponse, ListThreadIndexParams, ListThreadIndexResponse, PeerCapabilities,
-    PeerGrantDraft, PeerPermissionGrant, RemotePendingInteraction, RemoteThreadIndexRow,
-    RemoteThreadRollup, RemoteThreadSummary, ThreadIndexView, ThreadOriginGroup,
-    ThreadStatusFilter, constant_time_eq_ascii, hash_pairing_secret_hex, normalize_sha256_hex,
-    sha256_hex, validate_grant_draft, validate_opaque_remote_id,
+    ListRemoteThreadsResponse, ListThreadIndexParams, ListThreadIndexResponse,
+    MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, PeerCapabilities, PeerGrantDraft, PeerPermissionGrant,
+    RemotePendingInteraction, RemoteThreadIndexRow, RemoteThreadRollup, RemoteThreadSummary,
+    ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter, constant_time_eq_ascii,
+    hash_pairing_secret_hex, normalize_sha256_hex, sha256_hex, validate_grant_draft,
+    validate_opaque_remote_id,
 };
 
 /// Lifecycle status of a persisted one-time permissioned pairing invite (`peer_invites.status`).
@@ -120,14 +124,11 @@ struct ResolvedWorkspaceBinding {
     root_identity: String,
 }
 
-/// Computes an opaque server-side root identity digest for a local project directory.
-/// Never transmitted to remote peers.
+/// Computes an opaque OS handle-backed root identity digest for a local project directory (`P0-01`).
+/// Never transmitted to remote peers. Returns an empty sentinel when the directory does not exist
+/// or cannot be verified, which `authorize_file_bytes_scope` and `read_scoped_file_chunk` fail-closed reject.
 fn compute_root_identity(local_path: &str) -> String {
-    let p = Path::new(local_path);
-    let canonical = std::fs::canonicalize(p)
-        .map(|cp| cp.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| local_path.trim().to_string());
-    sha256_hex(canonical.as_bytes())
+    crate::peer::compute_workspace_root_identity(Path::new(local_path)).unwrap_or_default()
 }
 
 fn resolve_enabled_workspace_bindings_in_conn(
@@ -1063,9 +1064,13 @@ impl WorkbenchDb {
                 t.delegation_request_id,
                 (SELECT dr.phase
                  FROM delegation_requests dr
-                 WHERE (t.delegation_request_id IS NOT NULL
-                        AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                    OR dr.child_thread_id = t.id
+                 WHERE dr.target_host_id IS NULL
+                   AND (
+                       (t.delegation_request_id IS NOT NULL
+                        AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+                        AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+                       OR dr.child_thread_id = t.id
+                   )
                  ORDER BY dr.updated_at_ms DESC
                  LIMIT 1),
                 t.permission_mode,
@@ -1086,16 +1091,18 @@ impl WorkbenchDb {
         let rows = stmt.query_map(
             params![&grant.grant_id, sw_filter, like_pattern, cursor_ts, cursor_id],
             |row| {
-                let summary = parse_thread_summary_row(row, now_ms)?;
+                let summary_opt = parse_thread_summary_row_strict(row, now_ms)?;
                 let shared_ws_id: String = row.get(20)?;
-                Ok((shared_ws_id, summary))
+                Ok(summary_opt.map(|summary| (shared_ws_id, summary)))
             },
         )?;
 
         let mut items = Vec::with_capacity(limit);
         let mut has_more = false;
         for row in rows {
-            let (sw_id, summary) = row?;
+            let Some((sw_id, summary)) = row? else {
+                continue;
+            };
             if !grant.allows_workspace(&sw_id)
                 || !grant.allows_harness_and_model(summary.harness, summary.model_id.as_deref())
             {
@@ -1147,16 +1154,36 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
-    /// Returns all currently visible non-archived thread IDs under `grant` (`WO-142A`).
-    pub fn list_granted_visible_thread_ids(
+    /// Returns all currently visible non-archived thread IDs and a deterministic SHA-256 summary
+    /// digest of the authorized visible index state (`P1-01`, `P1-03`).
+    ///
+    /// Used by `subscribe_thread_index` so `Lagged` recovery only emits an invalidation push when
+    /// the caller's authorized visible set or metadata actually changed (eliminating hidden-activity
+    /// side channels).
+    pub fn compute_granted_thread_index_snapshot(
         &self,
         grant: &PeerPermissionGrant,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<(Vec<String>, String), StoreError> {
+        let mut hasher = Sha256Context::new(&SHA256);
+        hasher.update(b"sb-thread-index-digest-v1\0");
         if grant.allowed_workspace_ids.is_empty() || grant.allowed_harnesses.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), encode_lower_hex(hasher.finish().as_ref())));
         }
         let mut stmt = self.conn.prepare(
-            "SELECT t.id, sw.shared_workspace_id, t.harness, t.model_id
+            "SELECT
+                t.id,
+                sw.shared_workspace_id,
+                t.harness,
+                t.model_id,
+                t.title,
+                t.status_kind,
+                t.pending_count,
+                t.pending_interactions_json,
+                t.updated_at_ms,
+                t.parent_thread_id,
+                t.delegation_request_id,
+                t.creation_origin,
+                t.automation_id
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
              INNER JOIN peer_grant_workspaces pgw
@@ -1172,22 +1199,74 @@ impl WorkbenchDb {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(12)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, sw_id, harness_code, model_id) = row?;
-            let harness = HarnessKind::from_code(&harness_code).unwrap_or_default();
+            let (
+                id,
+                sw_id,
+                harness_code,
+                model_id,
+                title,
+                status_kind,
+                pending_count,
+                pending_json,
+                updated_at_ms,
+                parent_thread_id,
+                delegation_request_id,
+                creation_origin,
+                automation_id,
+            ) = row?;
+            let Some(harness) = HarnessKind::from_code(&harness_code) else {
+                continue;
+            };
             if grant.allows_workspace(&sw_id)
                 && grant.allows_harness_and_model(harness, model_id.as_deref())
             {
+                let record = format!(
+                    "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
+                    id,
+                    sw_id,
+                    harness.code(),
+                    model_id.as_deref().unwrap_or(""),
+                    title,
+                    status_kind,
+                    pending_count,
+                    pending_json,
+                    updated_at_ms,
+                    parent_thread_id.as_deref().unwrap_or(""),
+                    delegation_request_id.as_deref().unwrap_or(""),
+                    creation_origin,
+                    automation_id.as_deref().unwrap_or(""),
+                );
+                hasher.update(&(record.len() as u64).to_le_bytes());
+                hasher.update(record.as_bytes());
                 out.push(id);
             }
         }
-        Ok(out)
+        Ok((out, encode_lower_hex(hasher.finish().as_ref())))
     }
 
-    /// Re-verifies visibility of a bounded batch of candidate thread IDs under `grant` (`WO-142A`).
+    /// Returns all currently visible non-archived thread IDs under `grant` (`WO-142A`, `P1-03`).
+    pub fn list_granted_visible_thread_ids(
+        &self,
+        grant: &PeerPermissionGrant,
+    ) -> Result<Vec<String>, StoreError> {
+        let (ids, _) = self.compute_granted_thread_index_snapshot(grant)?;
+        Ok(ids)
+    }
+
+    /// Re-verifies visibility of a bounded batch of candidate thread IDs under `grant` (`WO-142A`, `P1-03`).
     pub fn filter_granted_visible_thread_ids(
         &self,
         grant: &PeerPermissionGrant,
@@ -1223,7 +1302,9 @@ impl WorkbenchDb {
                 })
                 .optional()?;
             if let Some((sw_id, harness_code, model_id)) = row {
-                let harness = HarnessKind::from_code(&harness_code).unwrap_or_default();
+                let Some(harness) = HarnessKind::from_code(&harness_code) else {
+                    continue;
+                };
                 if grant.allows_workspace(&sw_id)
                     && grant.allows_harness_and_model(harness, model_id.as_deref())
                 {
@@ -1332,48 +1413,49 @@ impl WorkbenchDb {
             eligible
         };
 
-        let has_more = after_cursor.len() > limit;
-        let selected = &after_cursor[..after_cursor.len().min(limit)];
+        const RESPONSE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
 
-        let mut threads = Vec::with_capacity(selected.len());
+        let mut threads = Vec::with_capacity(limit.min(after_cursor.len()));
         let mut thread_rollups = BTreeMap::new();
         let mut pending_interactions = Vec::new();
         let mut seen_pending = BTreeSet::new();
+        let mut approx_bytes = RESPONSE_ENVELOPE_OVERHEAD_BYTES;
+        let mut has_more = false;
 
-        for &idx in selected {
+        for (pos, &idx) in after_cursor.iter().enumerate() {
+            if threads.len() >= limit {
+                has_more = true;
+                break;
+            }
             let node = &graph.nodes[idx];
-            let Some(meta) = self.get_thread_metadata(&node.id, now_ms)? else {
+            let Some(meta) = self.get_thread_metadata_strict_harness(&node.id, now_ms)? else {
                 continue;
             };
-            let mut summary =
-                RemoteThreadSummary::from_local_summary(host_id, &node.shared_workspace_id, &meta);
-            if graph.visible_parent[idx].is_none() {
-                summary.parent_thread_id = None;
-            }
+            let summary = build_safe_remote_summary(host_id, &graph, idx, &meta);
             let rollup = graph.rollup_for(idx);
-            thread_rollups.insert(
-                node.id.clone(),
-                RemoteThreadRollup {
-                    creation_origin: node.creation_origin,
-                    is_delegated: node.is_delegated,
-                    direct_child_count: rollup.direct_child_count,
-                    child_count: rollup.child_count,
-                    running_child_count: rollup.running_child_count,
-                    attention_child_count: rollup.attention_child_count,
-                    automation_run_count: graph.automation_run_count_for(idx),
-                },
-            );
-            threads.push(summary);
+            let rollup_dto = RemoteThreadRollup {
+                creation_origin: node.creation_origin,
+                is_delegated: node.is_delegated,
+                direct_child_count: rollup.direct_child_count,
+                child_count: rollup.child_count,
+                running_child_count: rollup.running_child_count,
+                attention_child_count: rollup.attention_child_count,
+                automation_run_count: graph.automation_run_count_for(idx),
+            };
 
             // Preserve pending approvals/questions across the root and all its visible descendants,
-            // strictly attributing each interaction to its actual `thread_id`.
+            // strictly attributing each interaction to its actual `thread_id`, under the unified
+            // 3 MiB response frame budget (`P1-04`).
+            let mut root_pending = Vec::new();
+            let mut candidate_seen = BTreeSet::new();
             let mut bfs = VecDeque::new();
             bfs.push_back(idx);
             while let Some(cur) = bfs.pop_front() {
                 let cur_node = &graph.nodes[cur];
                 for pending in &cur_node.pending_refs {
-                    if seen_pending.insert((cur_node.id.clone(), pending.id.clone())) {
-                        pending_interactions.push(RemotePendingInteraction {
+                    let key = (cur_node.id.clone(), pending.id.clone());
+                    if !seen_pending.contains(&key) && candidate_seen.insert(key) {
+                        root_pending.push(RemotePendingInteraction {
                             host_id: host_id.to_string(),
                             shared_workspace_id: cur_node.shared_workspace_id.clone(),
                             thread_id: cur_node.id.clone(),
@@ -1390,6 +1472,62 @@ impl WorkbenchDb {
                     bfs.push_back(child);
                 }
             }
+            root_pending.sort_by(|a, b| {
+                a.thread_id
+                    .cmp(&b.thread_id)
+                    .then_with(|| a.interaction_id.cmp(&b.interaction_id))
+            });
+
+            let summary_bytes = serde_json::to_vec(&summary).map(|b| b.len()).unwrap_or(512);
+            let rollup_bytes = serde_json::to_vec(&rollup_dto)
+                .map(|b| b.len())
+                .unwrap_or(256)
+                + node.id.len()
+                + 8;
+            let base_entry_bytes = summary_bytes.saturating_add(rollup_bytes).saturating_add(4);
+            let mut pending_bytes = 0usize;
+            for item in &root_pending {
+                let item_bytes = serde_json::to_vec(item)
+                    .map(|b| b.len())
+                    .unwrap_or(512)
+                    .saturating_add(2);
+                if RESPONSE_ENVELOPE_OVERHEAD_BYTES
+                    .saturating_add(base_entry_bytes)
+                    .saturating_add(item_bytes)
+                    > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                {
+                    return Err(StoreError::InvalidInput(
+                        "response_too_large: single pending interaction exceeds frame size budget"
+                            .into(),
+                    ));
+                }
+                pending_bytes = pending_bytes.saturating_add(item_bytes);
+            }
+
+            let entry_total_bytes = base_entry_bytes.saturating_add(pending_bytes);
+            if approx_bytes.saturating_add(entry_total_bytes)
+                > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            {
+                if threads.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "response_too_large: top-level thread and descendant pending interactions exceed frame size budget"
+                            .into(),
+                    ));
+                }
+                has_more = true;
+                break;
+            }
+
+            seen_pending.extend(candidate_seen);
+            thread_rollups.insert(node.id.clone(), rollup_dto);
+            threads.push(summary);
+            pending_interactions.extend(root_pending);
+            approx_bytes = approx_bytes.saturating_add(entry_total_bytes);
+
+            if pos + 1 < after_cursor.len() && threads.len() >= limit {
+                has_more = true;
+                break;
+            }
         }
 
         let next_cursor = if has_more {
@@ -1400,14 +1538,22 @@ impl WorkbenchDb {
             None
         };
 
-        Ok(ListRemoteThreadsResponse {
+        let resp = ListRemoteThreadsResponse {
             host_id: host_id.to_string(),
             threads,
             next_cursor,
             has_more,
             pending_interactions,
             thread_rollups,
-        })
+        };
+        let encoded_len = serde_json::to_vec(&resp).map(|b| b.len()).unwrap_or(0);
+        if encoded_len > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+            return Err(StoreError::InvalidInput(
+                "response_too_large: top-level threads response exceeds frame size budget".into(),
+            ));
+        }
+
+        Ok(resp)
     }
 
     /// Executes Peer RPC `list_thread_index` (`view = main | children | attention | all`, `WO-142A`).
@@ -1421,7 +1567,7 @@ impl WorkbenchDb {
         now_ms: i64,
     ) -> Result<ListThreadIndexResponse, StoreError> {
         const MAX_PENDING_INTERACTIONS_PER_PAGE: usize = 64;
-        const MAX_THREAD_INDEX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+        const RESPONSE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
 
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
         let sw_filter = req
@@ -1546,7 +1692,7 @@ impl WorkbenchDb {
                     automation_count: None,
                 });
             }
-            let Some(meta) = self.get_thread_metadata(&node.id, now_ms)? else {
+            let Some(meta) = self.get_thread_metadata_strict_harness(&node.id, now_ms)? else {
                 return Ok(ListThreadIndexResponse {
                     host_id: host_id.to_string(),
                     rows: Vec::new(),
@@ -1557,14 +1703,39 @@ impl WorkbenchDb {
                     automation_count: None,
                 });
             };
-            let (slice, pending_more, next_pending_cursor) = slice_pending_interactions(
+            let base_row = build_index_row(
                 host_id,
-                node,
-                &meta.pending_interactions,
-                Some(&pc.after_interaction_id),
-                MAX_PENDING_INTERACTIONS_PER_PAGE,
-                &scope_hash,
+                grant,
+                &graph,
+                idx,
+                &meta,
+                Vec::new(),
+                false,
+                None,
             );
+            let base_row_bytes = serde_json::to_vec(&base_row)
+                .map(|b| b.len())
+                .unwrap_or(1024);
+            let pending_budget = MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                .saturating_sub(RESPONSE_ENVELOPE_OVERHEAD_BYTES)
+                .saturating_sub(base_row_bytes)
+                .saturating_sub(256);
+            if pending_budget == 0 {
+                return Err(StoreError::InvalidInput(
+                    "response_too_large: single thread index row exceeds frame size budget".into(),
+                ));
+            }
+            let (slice, pending_more, next_pending_cursor, _) =
+                slice_pending_interactions_budgeted(
+                    host_id,
+                    node,
+                    &meta.pending_interactions,
+                    Some(&pc.after_interaction_id),
+                    MAX_PENDING_INTERACTIONS_PER_PAGE,
+                    pending_budget,
+                    &scope_hash,
+                    true,
+                )?;
             let row = build_index_row(
                 host_id,
                 grant,
@@ -1575,7 +1746,7 @@ impl WorkbenchDb {
                 pending_more,
                 next_pending_cursor,
             );
-            return Ok(ListThreadIndexResponse {
+            let resp = ListThreadIndexResponse {
                 host_id: host_id.to_string(),
                 rows: vec![row],
                 next_cursor: None,
@@ -1583,7 +1754,14 @@ impl WorkbenchDb {
                 attention_thread_count: None,
                 unclassified_count: None,
                 automation_count: None,
-            });
+            };
+            let encoded_len = serde_json::to_vec(&resp).map(|b| b.len()).unwrap_or(0);
+            if encoded_len > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+                return Err(StoreError::InvalidInput(
+                    "response_too_large: pending_cursor response exceeds frame size budget".into(),
+                ));
+            }
+            return Ok(resp);
         }
 
         let decoded_cursor = match cursor_trimmed {
@@ -1793,7 +1971,7 @@ impl WorkbenchDb {
         };
 
         let mut rows = Vec::with_capacity(limit.min(after_cursor.len()));
-        let mut approx_bytes = 256usize;
+        let mut approx_bytes = RESPONSE_ENVELOPE_OVERHEAD_BYTES;
         let mut has_more = false;
 
         for (pos, &idx) in after_cursor.iter().enumerate() {
@@ -1802,22 +1980,70 @@ impl WorkbenchDb {
                 break;
             }
             let node = &graph.nodes[idx];
-            let Some(meta) = self.get_thread_metadata(&node.id, now_ms)? else {
+            let Some(meta) = self.get_thread_metadata_strict_harness(&node.id, now_ms)? else {
                 continue;
             };
+            let base_row = build_index_row(
+                host_id,
+                grant,
+                &graph,
+                idx,
+                &meta,
+                Vec::new(),
+                false,
+                None,
+            );
+            let base_row_bytes = serde_json::to_vec(&base_row)
+                .map(|b| b.len())
+                .unwrap_or(1024)
+                .saturating_add(4);
+            if approx_bytes.saturating_add(base_row_bytes) > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            {
+                if rows.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "response_too_large: single thread index row exceeds frame size budget"
+                            .into(),
+                    ));
+                }
+                has_more = true;
+                break;
+            }
+
             let (pending_slice, pending_more, pending_cursor) =
-                if req.view == ThreadIndexView::Attention {
-                    slice_pending_interactions(
+                if req.view == ThreadIndexView::Attention && !meta.pending_interactions.is_empty() {
+                    let pending_budget = MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+                        .saturating_sub(approx_bytes)
+                        .saturating_sub(base_row_bytes)
+                        .saturating_sub(256);
+                    if pending_budget == 0 {
+                        if rows.is_empty() {
+                            return Err(StoreError::InvalidInput(
+                                "response_too_large: single pending interaction exceeds frame size budget"
+                                    .into(),
+                            ));
+                        }
+                        has_more = true;
+                        break;
+                    }
+                    let (slice, more, p_cursor, _) = slice_pending_interactions_budgeted(
                         host_id,
                         node,
                         &meta.pending_interactions,
                         None,
                         MAX_PENDING_INTERACTIONS_PER_PAGE,
+                        pending_budget,
                         &scope_hash,
-                    )
+                        rows.is_empty(),
+                    )?;
+                    if !rows.is_empty() && slice.is_empty() && more {
+                        has_more = true;
+                        break;
+                    }
+                    (slice, more, p_cursor)
                 } else {
                     (Vec::new(), false, None)
                 };
+
             let row = build_index_row(
                 host_id,
                 grant,
@@ -1828,13 +2054,20 @@ impl WorkbenchDb {
                 pending_more,
                 pending_cursor,
             );
-            let row_bytes = serde_json::to_vec(&row).map(|b| b.len()).unwrap_or(1024);
-            if rows.is_empty() && approx_bytes.saturating_add(row_bytes) > MAX_THREAD_INDEX_RESPONSE_BYTES {
+            let row_bytes = serde_json::to_vec(&row)
+                .map(|b| b.len())
+                .unwrap_or(1024)
+                .saturating_add(2);
+            if rows.is_empty()
+                && approx_bytes.saturating_add(row_bytes) > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            {
                 return Err(StoreError::InvalidInput(
                     "response_too_large: single thread index row exceeds frame size budget".into(),
                 ));
             }
-            if !rows.is_empty() && approx_bytes.saturating_add(row_bytes) > MAX_THREAD_INDEX_RESPONSE_BYTES {
+            if !rows.is_empty()
+                && approx_bytes.saturating_add(row_bytes) > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES
+            {
                 has_more = true;
                 break;
             }
@@ -1860,7 +2093,7 @@ impl WorkbenchDb {
             None
         };
 
-        Ok(ListThreadIndexResponse {
+        let resp = ListThreadIndexResponse {
             host_id: host_id.to_string(),
             rows,
             next_cursor,
@@ -1868,7 +2101,15 @@ impl WorkbenchDb {
             attention_thread_count,
             unclassified_count,
             automation_count,
-        })
+        };
+        let encoded_len = serde_json::to_vec(&resp).map(|b| b.len()).unwrap_or(0);
+        if encoded_len > MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES {
+            return Err(StoreError::InvalidInput(
+                "response_too_large: thread index response exceeds frame size budget".into(),
+            ));
+        }
+
+        Ok(resp)
     }
 
     fn build_authorized_thread_graph(
@@ -1900,7 +2141,40 @@ impl WorkbenchDb {
                     SELECT 1 FROM delegation_requests dr
                     WHERE dr.target_host_id IS NULL
                       AND dr.child_thread_id = t.id
-                )
+                ),
+                (SELECT dr.id
+                 FROM delegation_requests dr
+                 WHERE dr.target_host_id IS NULL
+                   AND dr.child_thread_id = t.id
+                   AND dr.workspace_id = t.project_id
+                   AND (t.delegation_request_id IS NULL
+                        OR TRIM(t.delegation_request_id) = ''
+                        OR dr.id = t.delegation_request_id
+                        OR dr.request_id = t.delegation_request_id)
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1),
+                (SELECT dr.phase
+                 FROM delegation_requests dr
+                 WHERE dr.target_host_id IS NULL
+                   AND dr.child_thread_id = t.id
+                   AND dr.workspace_id = t.project_id
+                   AND (t.delegation_request_id IS NULL
+                        OR TRIM(t.delegation_request_id) = ''
+                        OR dr.id = t.delegation_request_id
+                        OR dr.request_id = t.delegation_request_id)
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1),
+                (SELECT dr.harness
+                 FROM delegation_requests dr
+                 WHERE dr.target_host_id IS NULL
+                   AND dr.child_thread_id = t.id
+                   AND dr.workspace_id = t.project_id
+                   AND (t.delegation_request_id IS NULL
+                        OR TRIM(t.delegation_request_id) = ''
+                        OR dr.id = t.delegation_request_id
+                        OR dr.request_id = t.delegation_request_id)
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1)
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
              INNER JOIN projects p ON p.id = t.project_id
@@ -1930,6 +2204,9 @@ impl WorkbenchDb {
                 row.get::<_, String>(13)?,
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, i64>(15)? != 0,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<String>>(18)?,
             ))
         })?;
 
@@ -1952,9 +2229,14 @@ impl WorkbenchDb {
                 creation_origin_raw,
                 automation_id,
                 has_local_delegation_child,
+                local_dr_id,
+                local_dr_phase_code,
+                local_dr_harness_code,
             ) = row?;
 
-            let harness = HarnessKind::from_code(&harness_code).unwrap_or_default();
+            let Some(harness) = HarnessKind::from_code(&harness_code) else {
+                continue;
+            };
             if !grant.allows_workspace(&shared_workspace_id)
                 || !grant.allows_harness_and_model(harness, model_id.as_deref())
             {
@@ -1976,6 +2258,26 @@ impl WorkbenchDb {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            // Project ONLY verified local-target delegation records permitted under `grant` (`P1-02`).
+            let dr_harness_allowed = local_dr_harness_code
+                .as_deref()
+                .and_then(HarnessKind::from_code)
+                .is_some_and(|h| grant.allowed_harnesses.contains(&h));
+            let (verified_delegation_id, verified_delegation_phase) = if dr_harness_allowed {
+                (
+                    local_dr_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    local_dr_phase_code
+                        .as_deref()
+                        .and_then(DelegationPhase::from_code),
+                )
+            } else {
+                (None, None)
+            };
 
             let creation_origin = ThreadCreationOrigin::from_code(&creation_origin_raw);
             let is_delegated = clean_parent.is_some()
@@ -2009,6 +2311,8 @@ impl WorkbenchDb {
                 model_id,
                 updated_at_ms,
                 clean_parent,
+                verified_delegation_id,
+                verified_delegation_phase,
                 creation_origin,
                 clean_automation_id,
                 is_delegated,
@@ -2162,6 +2466,8 @@ struct AuthorizedThreadNode {
     model_id: Option<String>,
     updated_at_ms: i64,
     clean_parent: Option<String>,
+    verified_delegation_id: Option<String>,
+    verified_delegation_phase: Option<DelegationPhase>,
     creation_origin: ThreadCreationOrigin,
     clean_automation_id: Option<String>,
     is_delegated: bool,
@@ -2304,14 +2610,17 @@ fn decode_pending_cursor(
     Ok(parsed)
 }
 
-fn slice_pending_interactions(
+#[allow(clippy::too_many_arguments)]
+fn slice_pending_interactions_budgeted(
     host_id: &str,
     node: &AuthorizedThreadNode,
     pending_refs: &[PendingInteractionRef],
     after_interaction_id: Option<&str>,
     max_items: usize,
+    byte_budget: usize,
     scope_hash: &str,
-) -> (Vec<RemotePendingInteraction>, bool, Option<String>) {
+    fail_if_first_exceeds: bool,
+) -> Result<(Vec<RemotePendingInteraction>, bool, Option<String>, usize), StoreError> {
     let mut sorted: Vec<&PendingInteractionRef> = pending_refs.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let filtered: Vec<&PendingInteractionRef> = match after_interaction_id {
@@ -2321,11 +2630,13 @@ fn slice_pending_interactions(
             .collect(),
         None => sorted,
     };
-    let pending_more = filtered.len() > max_items;
-    let take_slice = &filtered[..filtered.len().min(max_items)];
-    let items: Vec<RemotePendingInteraction> = take_slice
-        .iter()
-        .map(|pending| RemotePendingInteraction {
+
+    let mut items = Vec::with_capacity(filtered.len().min(max_items));
+    let mut used_bytes = 0usize;
+    let mut truncated_by_budget = false;
+
+    for pending in filtered.iter().take(max_items) {
+        let item = RemotePendingInteraction {
             host_id: host_id.to_string(),
             shared_workspace_id: node.shared_workspace_id.clone(),
             thread_id: node.id.clone(),
@@ -2335,8 +2646,29 @@ fn slice_pending_interactions(
             kind: pending.kind,
             summary: pending.summary.clone(),
             updated_at_ms: node.updated_at_ms,
-        })
-        .collect();
+        };
+        let item_bytes = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(512)
+            .saturating_add(2);
+        if used_bytes.saturating_add(item_bytes) > byte_budget {
+            if items.is_empty() {
+                if fail_if_first_exceeds {
+                    return Err(StoreError::InvalidInput(
+                        "response_too_large: single pending interaction exceeds frame size budget"
+                            .into(),
+                    ));
+                }
+                return Ok((Vec::new(), true, None, 0));
+            }
+            truncated_by_budget = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
+        items.push(item);
+    }
+
+    let pending_more = truncated_by_budget || filtered.len() > items.len();
     let next_cursor = if pending_more {
         items.last().map(|last| {
             encode_pending_cursor(&PendingInteractionsCursorPayload {
@@ -2349,7 +2681,25 @@ fn slice_pending_interactions(
     } else {
         None
     };
-    (items, pending_more, next_cursor)
+    Ok((items, pending_more, next_cursor, used_bytes))
+}
+
+fn build_safe_remote_summary(
+    host_id: &str,
+    graph: &AuthorizedThreadGraph,
+    idx: usize,
+    meta: &crate::model::ThreadSummary,
+) -> RemoteThreadSummary {
+    let node = &graph.nodes[idx];
+    let mut summary =
+        RemoteThreadSummary::from_local_summary(host_id, &node.shared_workspace_id, meta);
+    if graph.visible_parent[idx].is_none() {
+        summary.parent_thread_id = None;
+    }
+    // Hide unverified or non-local delegation metadata (`P1-02`).
+    summary.delegation_request_id = node.verified_delegation_id.clone();
+    summary.delegation_phase = node.verified_delegation_phase;
+    summary
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2364,11 +2714,7 @@ fn build_index_row(
     pending_cursor: Option<String>,
 ) -> RemoteThreadIndexRow {
     let node = &graph.nodes[idx];
-    let mut summary =
-        RemoteThreadSummary::from_local_summary(host_id, &node.shared_workspace_id, meta);
-    if graph.visible_parent[idx].is_none() {
-        summary.parent_thread_id = None;
-    }
+    let summary = build_safe_remote_summary(host_id, graph, idx, meta);
     let rollup = graph.rollup_for(idx);
     let automation_group_key = node.clean_automation_id.as_ref().map(|aid| {
         let digest = sha256_hex(format!("{}:{}:{}", grant.grant_id, node.project_id, aid).as_bytes());

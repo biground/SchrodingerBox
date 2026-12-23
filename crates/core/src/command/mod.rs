@@ -617,11 +617,14 @@ impl CoreHandle {
     /// `EventSubscriptionRegistry` (for serving Peer RPC over any generic M7 Relay stream).
     pub fn peer_rpc_backend(&self) -> Option<PeerRpcBackend> {
         let id = self.peer_shared.host_identity_summary()?;
-        Some(PeerRpcBackend::new(
-            id.host_id,
-            self.control.clone(),
-            self.subscriptions.clone(),
-        ))
+        Some(
+            PeerRpcBackend::new(
+                id.host_id,
+                self.control.clone(),
+                self.subscriptions.clone(),
+            )
+            .with_file_bytes_semaphore(self.peer_shared.file_bytes_semaphore()),
+        )
     }
 
     /// Returns the number of cached transcript items currently resident in the active remote

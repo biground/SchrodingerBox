@@ -205,9 +205,13 @@ const THREAD_SUMMARY_SELECT_COLUMNS: &str = "
     t.delegation_request_id,
     (SELECT dr.phase
      FROM delegation_requests dr
-     WHERE (t.delegation_request_id IS NOT NULL
-            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-        OR dr.child_thread_id = t.id
+     WHERE dr.target_host_id IS NULL
+       AND (
+           (t.delegation_request_id IS NOT NULL
+            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+            AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+           OR dr.child_thread_id = t.id
+       )
      ORDER BY dr.updated_at_ms DESC
      LIMIT 1),
     t.permission_mode

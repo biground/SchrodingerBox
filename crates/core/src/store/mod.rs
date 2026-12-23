@@ -1534,9 +1534,13 @@ impl WorkbenchDb {
                     t.delegation_request_id,
                     (SELECT dr.phase
                      FROM delegation_requests dr
-                     WHERE (t.delegation_request_id IS NOT NULL
-                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                        OR dr.child_thread_id = t.id
+                     WHERE dr.target_host_id IS NULL
+                       AND (
+                           (t.delegation_request_id IS NOT NULL
+                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+                            AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+                           OR dr.child_thread_id = t.id
+                       )
                      ORDER BY dr.updated_at_ms DESC
                      LIMIT 1),
                     t.permission_mode
@@ -1547,6 +1551,78 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Fetches lightweight metadata for peer authorization with strict fail-closed harness parsing:
+    /// returns `Ok(None)` when `threads.harness` is unknown instead of defaulting to `Codex` (`P1-03`).
+    pub fn get_thread_metadata_strict_harness(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        let maybe = self
+            .conn
+            .query_row(
+                "SELECT
+                    t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                    t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                    t.pending_interactions_json, t.elapsed_secs,
+                    t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                    (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                    t.has_unread_changes,
+                    t.parent_thread_id,
+                    t.delegation_request_id,
+                    (SELECT dr.phase
+                     FROM delegation_requests dr
+                     WHERE dr.target_host_id IS NULL
+                       AND (
+                           (t.delegation_request_id IS NOT NULL
+                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id)
+                            AND (dr.child_thread_id IS NULL OR dr.child_thread_id = t.id))
+                           OR dr.child_thread_id = t.id
+                       )
+                     ORDER BY dr.updated_at_ms DESC
+                     LIMIT 1),
+                    t.permission_mode
+                 FROM threads t
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| parse_thread_summary_row_strict(row, now_ms),
+            )
+            .optional()?;
+        Ok(maybe.flatten())
+    }
+
+    /// Returns `true` when `thread_id` is marked as a delegated child (by `creation_origin`,
+    /// `delegation_request_id`, or a local-target `delegation_requests` row), used to detect
+    /// broken ancestor chains after parent deletion (`P2-01`).
+    pub fn is_thread_delegated_child(&self, thread_id: &str) -> Result<bool, StoreError> {
+        let row: Option<(String, Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT
+                    t.creation_origin,
+                    t.delegation_request_id,
+                    EXISTS(
+                        SELECT 1 FROM delegation_requests dr
+                        WHERE dr.target_host_id IS NULL
+                          AND dr.child_thread_id = t.id
+                    )
+                 FROM threads t
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((origin_raw, del_id, has_local_dr)) = row else {
+            return Ok(false);
+        };
+        let origin = ThreadCreationOrigin::from_code(&origin_raw);
+        let has_del_id = del_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        Ok(origin.is_delegated() || has_del_id || has_local_dr != 0)
     }
 
     /// Finds a local thread ID by its persisted `native_session_id`.
@@ -7185,6 +7261,17 @@ fn decode_thread_run_state(kind: &str, summary: Option<String>) -> ThreadRunStat
         "completed" => ThreadRunState::Completed,
         _ => ThreadRunState::Idle,
     }
+}
+
+pub(super) fn parse_thread_summary_row_strict(
+    row: &rusqlite::Row<'_>,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ThreadSummary>> {
+    let harness_code: String = row.get(3)?;
+    if HarnessKind::from_code(&harness_code).is_none() {
+        return Ok(None);
+    }
+    parse_thread_summary_row(row, now_ms).map(Some)
 }
 
 pub(super) fn parse_thread_summary_row(

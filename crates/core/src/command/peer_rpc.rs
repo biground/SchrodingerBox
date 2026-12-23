@@ -25,11 +25,14 @@ impl CoreWorker {
             &self.host_identity,
             Arc::new(self.peer_trust_store.clone()),
         )?;
-        let backend = Arc::new(PeerRpcBackend::new(
-            self.host_identity.host_id().to_string(),
-            self.peer_control_client.clone(),
-            self.subscriptions.clone(),
-        ));
+        let backend = Arc::new(
+            PeerRpcBackend::new(
+                self.host_identity.host_id().to_string(),
+                self.peer_control_client.clone(),
+                self.subscriptions.clone(),
+            )
+            .with_file_bytes_semaphore(self.peer_shared.file_bytes_semaphore()),
+        );
         let (bound_addr, metrics) =
             self.peer_net
                 .start_server(addr, allow_loopback_for_test, acceptor, backend)?;
@@ -69,11 +72,14 @@ impl CoreWorker {
             &self.host_identity,
             Arc::new(self.peer_trust_store.clone()),
         )?;
-        let backend = Arc::new(PeerRpcBackend::new(
-            self.host_identity.host_id().to_string(),
-            self.peer_control_client.clone(),
-            self.subscriptions.clone(),
-        ));
+        let backend = Arc::new(
+            PeerRpcBackend::new(
+                self.host_identity.host_id().to_string(),
+                self.peer_control_client.clone(),
+                self.subscriptions.clone(),
+            )
+            .with_file_bytes_semaphore(self.peer_shared.file_bytes_semaphore()),
+        );
         if self.peer_shared.server_metrics().is_none() {
             self.peer_shared
                 .set_server_state(self.peer_shared.server_addr(), Some(Arc::clone(backend.metrics())));
@@ -276,7 +282,7 @@ impl CoreWorker {
         } else {
             None
         };
-        let meta = match self.db.get_thread_metadata(&tid, now) {
+        let meta = match self.db.get_thread_metadata_strict_harness(&tid, now) {
             Ok(Some(m)) => m,
             Ok(None) => {
                 return Err(Box::new(PeerRpcControlReply::err(
@@ -452,7 +458,9 @@ impl CoreWorker {
                 {
                     features.push(FEATURE_CREATION_INTENT_V1.to_string());
                 }
-                if grant.has_capability(PeerCapabilityKind::ReadFiles) {
+                if grant.has_capability(PeerCapabilityKind::ReadFiles)
+                    && grant.has_capability(PeerCapabilityKind::ReadFileBytes)
+                {
                     features.push(FEATURE_FILE_BYTES_V1.to_string());
                 }
                 PeerRpcControlReply::ok(
@@ -724,6 +732,11 @@ impl CoreWorker {
                         Err(StoreError::InvalidInput(msg)) if msg.starts_with("invalid_cursor:") => {
                             PeerRpcControlReply::err(400, "invalid_cursor", msg)
                         }
+                        Err(StoreError::InvalidInput(msg))
+                            if msg.starts_with("response_too_large:") =>
+                        {
+                            PeerRpcControlReply::err(413, "response_too_large", msg)
+                        }
                         Err(err) => {
                             PeerRpcControlReply::err(400, "invalid_payload", err.to_string())
                         }
@@ -931,7 +944,11 @@ impl CoreWorker {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                     else {
-                        complete = true;
+                        let is_broken_delegated = self
+                            .db
+                            .is_thread_delegated_child(&cur_meta.id)
+                            .unwrap_or(false);
+                        complete = !is_broken_delegated;
                         break;
                     };
                     if reversed_nodes.len() >= MAX_THREAD_PATH_DEPTH
@@ -975,12 +992,13 @@ impl CoreWorker {
                     Ok(g) => g,
                     Err(reply) => return *reply,
                 };
-                match self.db.list_granted_visible_thread_ids(&grant) {
-                    Ok(visible_thread_ids) => PeerRpcControlReply::ok(
+                match self.db.compute_granted_thread_index_snapshot(&grant) {
+                    Ok((visible_thread_ids, visible_digest)) => PeerRpcControlReply::ok(
                         serde_json::to_value(AuthorizedThreadIndexSnapshot {
                             host_id: local_host_id,
                             grant_expires_at_ms: grant.expires_at_ms,
                             visible_thread_ids,
+                            visible_digest,
                         })
                         .unwrap_or_else(|_| serde_json::json!({})),
                     ),
@@ -1004,23 +1022,37 @@ impl CoreWorker {
                                 authorized: false,
                                 grant_expires_at_ms: None,
                                 visible_thread_ids: Vec::new(),
+                                visible_digest: None,
                             })
                             .unwrap_or_else(|_| serde_json::json!({})),
                         );
                     }
                 };
-                let visible_res = if req.full_refresh {
-                    self.db.list_granted_visible_thread_ids(&grant)
-                } else {
-                    self.db
-                        .filter_granted_visible_thread_ids(&grant, &req.candidate_thread_ids)
-                };
-                match visible_res {
-                    Ok(visible_thread_ids) => PeerRpcControlReply::ok(
+                let check_res: Result<(Vec<String>, Option<String>), crate::store::StoreError> =
+                    if req.full_refresh {
+                        self.db
+                            .compute_granted_thread_index_snapshot(&grant)
+                            .map(|(ids, digest)| (ids, Some(digest)))
+                    } else {
+                        self.db
+                            .filter_granted_visible_thread_ids(&grant, &req.candidate_thread_ids)
+                            .and_then(|ids| {
+                                if req.include_digest || !ids.is_empty() {
+                                    let (_, digest) =
+                                        self.db.compute_granted_thread_index_snapshot(&grant)?;
+                                    Ok((ids, Some(digest)))
+                                } else {
+                                    Ok((ids, None))
+                                }
+                            })
+                    };
+                match check_res {
+                    Ok((visible_thread_ids, visible_digest)) => PeerRpcControlReply::ok(
                         serde_json::to_value(ThreadIndexVisibilityCheckResponse {
                             authorized: true,
                             grant_expires_at_ms: grant.expires_at_ms,
                             visible_thread_ids,
+                            visible_digest,
                         })
                         .unwrap_or_else(|_| serde_json::json!({})),
                     ),
@@ -2475,7 +2507,10 @@ impl CoreWorker {
             METHOD_AUTHORIZE_FILE_BYTES => {
                 let grant = match self.authorize_peer_request(
                     ctx,
-                    &[PeerCapabilityKind::ReadFiles],
+                    &[
+                        PeerCapabilityKind::ReadFiles,
+                        PeerCapabilityKind::ReadFileBytes,
+                    ],
                     now,
                 ) {
                     Ok(g) => g,
@@ -2498,7 +2533,14 @@ impl CoreWorker {
                     Err(reply) => return *reply,
                 };
                 let authorized = self
-                    .authorize_peer_request(ctx, &[PeerCapabilityKind::ReadFiles], now)
+                    .authorize_peer_request(
+                        ctx,
+                        &[
+                            PeerCapabilityKind::ReadFiles,
+                            PeerCapabilityKind::ReadFileBytes,
+                        ],
+                        now,
+                    )
                     .ok()
                     .filter(|g| g.grant_id == req.grant_id && g.version == req.grant_version)
                     .and_then(|g| {
@@ -2514,7 +2556,10 @@ impl CoreWorker {
             METHOD_READ_FILE_BYTES => {
                 let grant = match self.authorize_peer_request(
                     ctx,
-                    &[PeerCapabilityKind::ReadFiles],
+                    &[
+                        PeerCapabilityKind::ReadFiles,
+                        PeerCapabilityKind::ReadFileBytes,
+                    ],
                     now,
                 ) {
                     Ok(g) => g,
@@ -2670,23 +2715,23 @@ impl CoreWorker {
             }
         };
         let (bound_project_id, stored_root_identity) = binding;
-        if bound_project_id != workspace.project_id {
+        if bound_project_id != workspace.project_id || stored_root_identity.trim().is_empty() {
             return Err(Box::new(PeerRpcControlReply::err(
                 403,
                 "permission_denied",
                 "workspace binding mismatch; re-authorization on host is required",
             )));
         }
-        let canonical_root =
-            std::fs::canonicalize(std::path::Path::new(&workspace.local_path)).map_err(|_| {
-                Box::new(PeerRpcControlReply::err(
-                    403,
-                    "permission_denied",
-                    "workspace root is unavailable or requires re-authorization",
-                ))
-            })?;
-        let live_root_identity =
-            crate::peer::sha256_hex(canonical_root.to_string_lossy().as_bytes());
+        let live_root_identity = crate::peer::compute_workspace_root_identity(
+            std::path::Path::new(&workspace.local_path),
+        )
+        .map_err(|_| {
+            Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "workspace root is unavailable or requires re-authorization",
+            ))
+        })?;
         if !constant_time_eq_ascii(&live_root_identity, &stored_root_identity) {
             return Err(Box::new(PeerRpcControlReply::err(
                 403,
@@ -2697,7 +2742,7 @@ impl CoreWorker {
         Ok(AuthorizedFileBytesScope {
             host_id: local_host_id.to_string(),
             shared_workspace_id: workspace.shared_workspace_id,
-            local_root: canonical_root.to_string_lossy().into_owned(),
+            local_root: workspace.local_path,
             root_identity: stored_root_identity,
             grant_id: grant.grant_id.clone(),
             grant_version: grant.version,
@@ -2905,6 +2950,7 @@ fn scoped_fs_error_reply(err: crate::peer::ScopedFsError) -> PeerRpcControlReply
     let status = match &err {
         crate::peer::ScopedFsError::NotFound => 404,
         crate::peer::ScopedFsError::PathEscapesRoot
+        | crate::peer::ScopedFsError::RootIdentityMismatch
         | crate::peer::ScopedFsError::SymlinkOrReparseForbidden => 403,
         crate::peer::ScopedFsError::InvalidPath { .. }
         | crate::peer::ScopedFsError::InvalidRange { .. }

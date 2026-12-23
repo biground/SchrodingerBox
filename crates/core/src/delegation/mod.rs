@@ -599,18 +599,27 @@ pub fn mark_dispatching(
         ],
     )?;
 
-    bind_local_child_lineage_in_tx(
-        &tx,
-        effective_child.as_deref(),
-        existing.parent_thread_id.as_deref(),
-        delegation_id,
-        now_ms,
-    )?;
+    // Outbound remote delegations (`target_host_id.is_some()`) reference a child thread on the
+    // remote host; NEVER mutate any local `threads` row or attach local journal rows by remote ID (`P1-02`).
+    let local_child_tid = existing
+        .target_host_id
+        .is_none()
+        .then_some(effective_child.as_deref())
+        .flatten();
+    if existing.target_host_id.is_none() {
+        bind_local_child_lineage_in_tx(
+            &tx,
+            local_child_tid,
+            existing.parent_thread_id.as_deref(),
+            delegation_id,
+            now_ms,
+        )?;
+    }
 
     append_delegation_journal_in_tx(
         &tx,
         existing.parent_thread_id.as_deref(),
-        effective_child.as_deref(),
+        local_child_tid,
         "delegation.dispatching",
         serde_json::json!({
             "delegation_id": delegation_id,
@@ -661,18 +670,27 @@ pub fn mark_accepted(
         ],
     )?;
 
-    bind_local_child_lineage_in_tx(
-        &tx,
-        effective_child.as_deref(),
-        existing.parent_thread_id.as_deref(),
-        delegation_id,
-        now_ms,
-    )?;
+    // Outbound remote delegations (`target_host_id.is_some()`) reference a remote child thread ID
+    // and MUST NEVER overwrite a colliding local thread's `parent_thread_id` / `delegation_request_id` (`P1-02`).
+    let local_child_tid = existing
+        .target_host_id
+        .is_none()
+        .then_some(effective_child.as_deref())
+        .flatten();
+    if existing.target_host_id.is_none() {
+        bind_local_child_lineage_in_tx(
+            &tx,
+            local_child_tid,
+            existing.parent_thread_id.as_deref(),
+            delegation_id,
+            now_ms,
+        )?;
+    }
 
     append_delegation_journal_in_tx(
         &tx,
         existing.parent_thread_id.as_deref(),
-        effective_child.as_deref(),
+        local_child_tid,
         "delegation.accepted",
         serde_json::json!({
             "delegation_id": delegation_id,

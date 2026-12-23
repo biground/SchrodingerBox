@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sb_mobile_peer_client::{
     BridgeCommand, MobileNotificationKind, MobilePeerBridge, NotificationTracker,
-    dispatch_command_json,
+    dispatch_command_json, validate_read_file_bytes_response,
 };
 use serde_json::{Value, json};
 use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
@@ -905,6 +905,15 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
             .unwrap();
         db.update_thread_state_and_metrics(&g.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 30)
             .unwrap();
+        // Attach a concrete Question interaction to G so we verify P1-05 (`QuestionRequired` is
+        // emitted first and NEVER swallowed by the generic `ApprovalRequired` fallback).
+        let mut g_meta = db.get_thread_metadata(&g.id, t0 + 30).unwrap().unwrap();
+        g_meta.pending_interactions = vec![PendingInteractionRef {
+            id: "q-deploy-1".into(),
+            kind: PendingInteractionKind::Question,
+            summary: "Deploy staging?".into(),
+        }];
+        db.upsert_thread(&g_meta, t0 + 30).unwrap();
         p_id = p.id;
         c_id = c.id;
         g_id = g.id;
@@ -985,8 +994,17 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         "device_name": "Pixel 9 V2",
     }));
     assert_eq!(enroll["ok"], json!(true), "enroll failed: {enroll}");
+    let paired_record = enroll["data"].clone();
+    let mobile_host_id = call(json!({
+        "cmd": "init",
+        "data_dir": mobile_dir.to_string_lossy(),
+    }))["data"]["mobile_host_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    // 1. Capabilities expose all 4 v2 feature flags.
+    // 1. P0-02: Default `read_only()` grant exposes index/intent/event features but MUST omit
+    //    `file_bytes_v1` and deny `read_file_bytes` with 403 `permission_denied`.
     let caps_resp = call(json!({
         "cmd": "get_capabilities",
         "host_id": server_id,
@@ -1000,15 +1018,69 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         FEATURE_THREAD_INDEX_V1,
         FEATURE_CREATION_INTENT_V1,
         FEATURE_THREAD_INDEX_EVENTS_V1,
-        FEATURE_FILE_BYTES_V1,
     ] {
         assert!(
             features.iter().any(|f| f.as_str() == Some(expected)),
             "missing feature {expected} in {features:?}"
         );
     }
+    assert!(
+        !features
+            .iter()
+            .any(|f| f.as_str() == Some(FEATURE_FILE_BYTES_V1)),
+        "default read_only grant must NOT advertise file_bytes_v1"
+    );
+    let ro_bytes_denied = call(json!({
+        "cmd": "read_file_bytes",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+        "rel_path": "assets/preview.png",
+        "offset": 0,
+    }));
+    assert_eq!(ro_bytes_denied["ok"], json!(false));
+    assert_eq!(ro_bytes_denied["error_code"], json!("permission_denied"));
 
-    // 2. list_threads(top_level_only=true) returns only P with accurate rollups.
+    // 2. P1-05: Poll `list_thread_index(view=main)` then `list_thread_index(view=attention)` on
+    //    a fresh `NotificationTracker` and confirm G's concrete `question_required` notification is
+    //    emitted FIRST and never swallowed by the generic `approval_required` fallback.
+    let main_idx = call(json!({
+        "cmd": "list_thread_index",
+        "host_id": server_id,
+        "view": "main",
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(main_idx["ok"], json!(true));
+    assert_eq!(main_idx["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(main_idx["data"]["rows"][0]["child_count"], json!(2));
+    assert_eq!(main_idx["data"]["rows"][0]["running_child_count"], json!(1));
+    assert_eq!(main_idx["data"]["rows"][0]["attention_child_count"], json!(1));
+    assert_eq!(main_idx["data"]["attention_thread_count"], json!(1));
+
+    let attn_idx = call(json!({
+        "cmd": "list_thread_index",
+        "host_id": server_id,
+        "view": "attention",
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(attn_idx["ok"], json!(true));
+    assert_eq!(attn_idx["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(attn_idx["data"]["rows"][0]["summary"]["thread_id"], json!(g_id));
+
+    let initial_polled = call(json!({ "cmd": "poll_events", "timeout_ms": 100 }));
+    let initial_events = initial_polled["data"]["events"].as_array().unwrap();
+    let g_notifs: Vec<&Value> = initial_events
+        .iter()
+        .filter(|ev| ev["type"] == json!("notification") && ev["thread_id"] == json!(g_id))
+        .collect();
+    assert_eq!(
+        g_notifs.len(),
+        1,
+        "expected exactly one concrete notification for G, got: {g_notifs:?}"
+    );
+    assert_eq!(g_notifs[0]["kind"], json!("question_required"));
+    assert_eq!(g_notifs[0]["summary"], json!("Deploy staging?"));
+
+    // 3. list_threads(top_level_only=true) returns only P with accurate rollups (and deduplicates G's notification).
     let top_resp = call(json!({
         "cmd": "list_threads",
         "host_id": server_id,
@@ -1030,20 +1102,6 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         top_resp["data"]["thread_rollups"][&p_id]["attention_child_count"],
         json!(1)
     );
-
-    // 3. list_thread_index(view=main / children / attention) + get_thread_path.
-    let main_idx = call(json!({
-        "cmd": "list_thread_index",
-        "host_id": server_id,
-        "view": "main",
-        "shared_workspace_id": "sws-v2",
-    }));
-    assert_eq!(main_idx["ok"], json!(true));
-    assert_eq!(main_idx["data"]["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(main_idx["data"]["rows"][0]["child_count"], json!(2));
-    assert_eq!(main_idx["data"]["rows"][0]["running_child_count"], json!(1));
-    assert_eq!(main_idx["data"]["rows"][0]["attention_child_count"], json!(1));
-    assert_eq!(main_idx["data"]["attention_thread_count"], json!(1));
 
     let children_idx = call(json!({
         "cmd": "list_thread_index",
@@ -1068,14 +1126,138 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
     assert_eq!(path_nodes[1]["thread_id"], json!(c_id));
     assert_eq!(path_nodes[2]["thread_id"], json!(g_id));
 
-    // 4. subscribe_thread_index -> create authorized thread -> poll_events receives thread_index_invalidated.
-    let sub_idx = call(json!({
+    // 4. P1-06 + P1-01: `subscribe_thread_index` & `subscribe_thread` return `connection_epoch`,
+    //    `GrantChanged` emits explicit `thread_index_closed`, and stale-epoch unsubscribes NEVER
+    //    touch subscriptions on a reconnected newer epoch.
+    let sub_idx_e1 = call(json!({
         "cmd": "subscribe_thread_index",
         "host_id": server_id,
     }));
-    assert_eq!(sub_idx["ok"], json!(true), "subscribe_thread_index: {sub_idx}");
-    let idx_sub_id = sub_idx["data"]["subscription_id"].as_u64().unwrap();
+    assert_eq!(sub_idx_e1["ok"], json!(true), "subscribe_thread_index: {sub_idx_e1}");
+    let idx_sub_id_e1 = sub_idx_e1["data"]["subscription_id"].as_u64().unwrap();
+    let epoch_1 = sub_idx_e1["data"]["connection_epoch"].as_u64().unwrap();
+    assert!(epoch_1 >= 1);
 
+    let sub_thr_e1 = call(json!({
+        "cmd": "subscribe_thread",
+        "host_id": server_id,
+        "thread_id": p_id,
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(sub_thr_e1["ok"], json!(true));
+    let thr_sub_id_e1 = sub_thr_e1["data"]["subscription_id"].as_u64().unwrap();
+    assert_eq!(
+        sub_thr_e1["data"]["connection_epoch"].as_u64(),
+        Some(epoch_1)
+    );
+
+    // Explicitly enable `allow_read_file_bytes` via UpdatePeerGrant (version 1 -> 2):
+    // triggers `thread_index_closed` on `sub_idx_e1` (P1-01) AND enables `file_bytes_v1` (P0-02).
+    let mut allowed_models_v2 = BTreeMap::new();
+    allowed_models_v2.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+    let mut caps_v2 = PeerCapabilities::read_only();
+    caps_v2.allow_create_thread = true;
+    caps_v2.allow_send = true;
+    caps_v2.allow_read_file_bytes = true;
+    server
+        .try_send(UiCommand::UpdatePeerGrant {
+            peer_id: mobile_host_id.clone(),
+            expected_version: 1,
+            draft: PeerGrantDraft {
+                allowed_workspace_ids: vec!["sws-v2".into()],
+                allowed_harnesses: vec![HarnessKind::Codex],
+                allowed_models: allowed_models_v2,
+                capabilities: caps_v2,
+                expires_at_ms: None,
+            },
+        })
+        .unwrap();
+    let _ = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == mobile_host_id => Some(grant),
+        _ => None,
+    });
+
+    let mut saw_index_closed = false;
+    let deadline_closed = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline_closed && !saw_index_closed {
+        let polled = call(json!({ "cmd": "poll_events", "timeout_ms": 200 }));
+        if let Some(events) = polled["data"]["events"].as_array() {
+            for ev in events {
+                if ev["type"] == json!("thread_index_closed")
+                    && ev["host_id"] == json!(server_id)
+                    && ev["subscription_id"] == json!(idx_sub_id_e1)
+                    && ev["reason"] == json!("grant_changed")
+                    && ev["connection_epoch"] == json!(epoch_1)
+                {
+                    saw_index_closed = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_index_closed,
+        "expected thread_index_closed(reason=grant_changed) in poll_events"
+    );
+
+    // Disconnect and reconnect to advance `connection_epoch` (`epoch_2 > epoch_1`).
+    assert_eq!(
+        call(json!({ "cmd": "disconnect_host", "host_id": server_id }))["ok"],
+        json!(true)
+    );
+    let reconn = call(json!({ "cmd": "connect_host", "host": paired_record }));
+    assert_eq!(reconn["ok"], json!(true), "reconnect failed: {reconn}");
+    let epoch_2 = reconn["data"]["connection_epoch"].as_u64().unwrap();
+    assert!(epoch_2 > epoch_1);
+
+    let sub_idx_e2 = call(json!({
+        "cmd": "subscribe_thread_index",
+        "host_id": server_id,
+    }));
+    assert_eq!(sub_idx_e2["ok"], json!(true));
+    let idx_sub_id_e2 = sub_idx_e2["data"]["subscription_id"].as_u64().unwrap();
+    assert_eq!(
+        sub_idx_e2["data"]["connection_epoch"].as_u64(),
+        Some(epoch_2)
+    );
+
+    // P1-06: Stale-epoch unsubscribes & snapshot acks from `epoch_1` MUST NOT affect `epoch_2`!
+    let stale_unsub_idx = call(json!({
+        "cmd": "unsubscribe_thread_index",
+        "host_id": server_id,
+        "subscription_id": idx_sub_id_e2,
+        "connection_epoch": epoch_1,
+    }));
+    assert_eq!(stale_unsub_idx["ok"], json!(true));
+    assert_eq!(stale_unsub_idx["data"]["unsubscribed"], json!(false));
+    assert_eq!(
+        stale_unsub_idx["data"]["stale_connection_epoch"],
+        json!(true)
+    );
+
+    let stale_unsub_thr = call(json!({
+        "cmd": "unsubscribe_thread",
+        "host_id": server_id,
+        "subscription_id": thr_sub_id_e1,
+        "connection_epoch": epoch_1,
+    }));
+    assert_eq!(stale_unsub_thr["ok"], json!(true));
+    assert_eq!(stale_unsub_thr["data"]["unsubscribed"], json!(false));
+    assert_eq!(
+        stale_unsub_thr["data"]["stale_connection_epoch"],
+        json!(true)
+    );
+
+    let stale_ack_snap = call(json!({
+        "cmd": "load_transcript_snapshot",
+        "host_id": server_id,
+        "thread_id": p_id,
+        "shared_workspace_id": "sws-v2",
+        "ack_subscription_id": thr_sub_id_e1,
+        "connection_epoch": epoch_1,
+    }));
+    assert_eq!(stale_ack_snap["ok"], json!(true));
+
+    // Confirm `sub_idx_e2` is STILL alive (was NOT unsubscribed by stale epoch_1 request).
     server
         .try_send(UiCommand::CreateThread {
             workspace_id: proj_id,
@@ -1095,24 +1277,40 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
             for ev in events {
                 if ev["type"] == json!("thread_index_invalidated")
                     && ev["host_id"] == json!(server_id)
-                    && ev["subscription_id"] == json!(idx_sub_id)
+                    && ev["subscription_id"] == json!(idx_sub_id_e2)
+                    && ev["connection_epoch"] == json!(epoch_2)
                 {
                     saw_invalidated = true;
                 }
             }
         }
     }
-    assert!(saw_invalidated, "expected thread_index_invalidated event in poll_events");
+    assert!(saw_invalidated, "expected thread_index_invalidated event on epoch_2");
 
     let unsub_idx = call(json!({
         "cmd": "unsubscribe_thread_index",
         "host_id": server_id,
-        "subscription_id": idx_sub_id,
+        "subscription_id": idx_sub_id_e2,
+        "connection_epoch": epoch_2,
     }));
     assert_eq!(unsub_idx["ok"], json!(true));
     assert_eq!(unsub_idx["data"]["unsubscribed"], json!(true));
 
-    // 5. read_file_bytes over 2 chunks (192 KiB + 48 KiB) + path traversal rejection.
+    // 5. P0-02 enabled: `file_bytes_v1` is now advertised and `read_file_bytes` succeeds over 2 chunks.
+    let caps_v2_resp = call(json!({
+        "cmd": "get_capabilities",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(caps_v2_resp["ok"], json!(true));
+    assert!(
+        caps_v2_resp["data"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str() == Some(FEATURE_FILE_BYTES_V1))
+    );
+
     let c0 = call(json!({
         "cmd": "read_file_bytes",
         "host_id": server_id,
@@ -1155,4 +1353,226 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
     let _ = call(json!({ "cmd": "disconnect_host", "host_id": server_id }));
     server.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regressions() {
+    use workbench_core::peer::{RemoteReadFileBytesResponse, sha256_hex};
+
+    // --- P1-05: Concrete QuestionRequired is NEVER swallowed by generic ApprovalRequired fallback ---
+    let mut tracker = NotificationTracker::new();
+    let q_ref = PendingInteractionRef {
+        id: "q-first-1".into(),
+        kind: PendingInteractionKind::Question,
+        summary: "Choose target branch".into(),
+    };
+    // Simulate `list_thread_index(view=main)` (pending_interaction_count > 0 -> fallback suppressed)
+    // followed by `list_thread_index(view=attention)` carrying the concrete question.
+    let from_main = tracker.seed_thread_state_with_options(
+        "wb-h1",
+        "Desktop",
+        "thr-q1",
+        "Release Task",
+        &ThreadRunState::NeedsAttention,
+        &[],
+        true,
+        1000,
+    );
+    assert!(from_main.is_empty());
+    let from_attn = tracker.seed_thread_state_with_options(
+        "wb-h1",
+        "Desktop",
+        "thr-q1",
+        "Release Task",
+        &ThreadRunState::NeedsAttention,
+        std::slice::from_ref(&q_ref),
+        true,
+        1005,
+    );
+    assert_eq!(from_attn.len(), 1);
+    assert_eq!(from_attn[0].kind, MobileNotificationKind::QuestionRequired);
+    assert_eq!(from_attn[0].summary, "Choose target branch");
+
+    // Existing Running thread transitioning directly into NeedsAttention with a concrete Question.
+    let _ = tracker.seed_thread_state(
+        "wb-h1",
+        "Desktop",
+        "thr-q2",
+        "Running Task",
+        &ThreadRunState::Running {
+            action_summary: "Building".into(),
+        },
+        &[],
+        1010,
+    );
+    let on_transition = tracker.seed_thread_state(
+        "wb-h1",
+        "Desktop",
+        "thr-q2",
+        "Running Task",
+        &ThreadRunState::NeedsAttention,
+        &[PendingInteractionRef {
+            id: "q-trans-1".into(),
+            kind: PendingInteractionKind::Question,
+            summary: "Confirm rollback?".into(),
+        }],
+        1020,
+    );
+    assert_eq!(on_transition.len(), 1);
+    assert_eq!(
+        on_transition[0].kind,
+        MobileNotificationKind::QuestionRequired
+    );
+    assert_eq!(on_transition[0].summary, "Confirm rollback?");
+
+    // Thread truly in NeedsAttention with zero concrete interactions still fires generic fallback.
+    let generic = tracker.seed_thread_state_with_options(
+        "wb-h1",
+        "Desktop",
+        "thr-generic",
+        "Opaque Attention",
+        &ThreadRunState::NeedsAttention,
+        &[],
+        false,
+        1030,
+    );
+    assert_eq!(generic.len(), 1);
+    assert_eq!(generic[0].kind, MobileNotificationKind::ApprovalRequired);
+
+    // --- P1-07: Complete `read_file_bytes` chunk contract negative tests ---
+    let valid_payload = b"hello";
+    let valid_b64 = "aGVsbG8="; // standard RFC 4648 base64 of "hello" (5 bytes)
+    let valid_sha = sha256_hex(valid_payload);
+    let make_valid = || RemoteReadFileBytesResponse {
+        host_id: "wb-1".into(),
+        shared_workspace_id: "sws-1".into(),
+        relative_path: "assets/preview.png".into(),
+        revision: "rev1:abc123".into(),
+        offset: 0,
+        bytes_read: valid_payload.len(),
+        total_bytes: valid_payload.len() as u64,
+        eof: true,
+        mime_hint: "image/png".into(),
+        content_sha256: Some(valid_sha.clone()),
+        data_base64: valid_b64.into(),
+    };
+
+    // Valid baseline (also verifies backslash normalization matches canonical slash path).
+    validate_read_file_bytes_response(
+        "wb-1",
+        "sws-1",
+        r"assets\preview.png",
+        0,
+        64,
+        None,
+        &make_valid(),
+    )
+    .expect("valid response must pass");
+
+    // 1. Mismatched relative_path
+    let mut bad_path = make_valid();
+    bad_path.relative_path = "assets/other.png".into();
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &bad_path)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    // 2. Mismatched revision vs expected_revision
+    let mut bad_rev = make_valid();
+    bad_rev.revision = "rev1:different".into();
+    assert_eq!(
+        validate_read_file_bytes_response(
+            "wb-1",
+            "sws-1",
+            "assets/preview.png",
+            0,
+            64,
+            Some("rev1:abc123"),
+            &bad_rev
+        )
+        .unwrap_err()
+        .code,
+        "integrity_failed"
+    );
+
+    // 3. bytes_read exceeds requested length
+    let valid_chunk = make_valid();
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 4, None, &valid_chunk)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    // 4. Illegal base64 characters
+    let mut bad_chars = make_valid();
+    bad_chars.data_base64 = "aGVs!G8=".into();
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &bad_chars)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    // 5. Invalid base64 padding / non-canonical trailing bits (`AB==` has non-zero trailing bits)
+    let mut bad_padding = make_valid();
+    bad_padding.bytes_read = 1;
+    bad_padding.total_bytes = 1;
+    bad_padding.content_sha256 = Some(sha256_hex(b"\x00"));
+    bad_padding.data_base64 = "AB==".into();
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &bad_padding)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    // 6. Decoded byte length != bytes_read (`aGVsbA==` decodes to 4 bytes, not 5)
+    let mut bad_decoded_len = make_valid();
+    bad_decoded_len.data_base64 = "aGVsbA==".into();
+    assert_eq!(
+        validate_read_file_bytes_response(
+            "wb-1",
+            "sws-1",
+            "assets/preview.png",
+            0,
+            64,
+            None,
+            &bad_decoded_len
+        )
+        .unwrap_err()
+        .code,
+        "integrity_failed"
+    );
+
+    // 7. Oversized revision / mime_hint / relative_path
+    let mut long_rev = make_valid();
+    long_rev.revision = "r".repeat(300);
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &long_rev)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    let mut long_mime = make_valid();
+    long_mime.mime_hint = "m".repeat(200);
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", "assets/preview.png", 0, 64, None, &long_mime)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
+
+    let long_rel = format!("a/{}", "x".repeat(4200));
+    let mut long_path = make_valid();
+    long_path.relative_path = long_rel.clone();
+    assert_eq!(
+        validate_read_file_bytes_response("wb-1", "sws-1", &long_rel, 0, 64, None, &long_path)
+            .unwrap_err()
+            .code,
+        "integrity_failed"
+    );
 }

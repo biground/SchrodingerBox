@@ -87,7 +87,7 @@ const STREAM_WRITE_QUEUE_CAPACITY: usize = 128;
 const CLIENT_PUSH_QUEUE_CAPACITY: usize = 256;
 const THREAD_INDEX_SUBSCRIPTION_CAPACITY: usize = 256;
 const THREAD_INDEX_COALESCE_WINDOW: Duration = Duration::from_millis(250);
-const MAX_GLOBAL_FILE_BYTES_CONCURRENCY: usize = 8;
+pub const MAX_GLOBAL_FILE_BYTES_CONCURRENCY: usize = 8;
 
 static NEXT_PEER_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -160,6 +160,17 @@ impl PeerRpcBackend {
             metrics: Arc::new(PeerRpcServerMetrics::default()),
             file_bytes_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_FILE_BYTES_CONCURRENCY)),
         }
+    }
+
+    /// Overrides the concurrency semaphore so direct TCP and Relay WSS backends share one
+    /// host-wide limit (`P2-06`).
+    pub fn with_file_bytes_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.file_bytes_semaphore = semaphore;
+        self
+    }
+
+    pub fn file_bytes_semaphore(&self) -> &Arc<Semaphore> {
+        &self.file_bytes_semaphore
     }
 
     pub fn local_host_id(&self) -> &str {
@@ -826,6 +837,7 @@ async fn dispatch_server_request(
                 host_id.clone(),
                 snap.grant_expires_at_ms,
                 snap.visible_thread_ids,
+                snap.visible_digest,
                 event_sub,
                 out_tx.clone(),
                 Arc::clone(backend),
@@ -1259,6 +1271,7 @@ fn spawn_thread_index_forwarder(
     host_id: String,
     mut grant_expires_at_ms: Option<i64>,
     initial_visible_ids: Vec<String>,
+    initial_visible_digest: String,
     subscription: EventSubscription<SequencedEvent>,
     out_tx: mpsc::Sender<PeerRpcFrame>,
     backend: Arc<PeerRpcBackend>,
@@ -1266,6 +1279,7 @@ fn spawn_thread_index_forwarder(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut known_visible: HashSet<String> = initial_visible_ids.into_iter().collect();
+        let mut known_visible_digest: String = initial_visible_digest;
         let mut dirty_candidates: BTreeSet<String> = BTreeSet::new();
         let mut pending_full_refresh = false;
         let mut pending_lagged = false;
@@ -1275,9 +1289,10 @@ fn spawn_thread_index_forwarder(
             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
                 let _ = out_tx
                     .send(PeerRpcFrame::Event {
-                        event: PeerPushEvent::ThreadIndexInvalidated {
+                        event: PeerPushEvent::ThreadIndexClosed {
                             subscription_id,
                             host_id: host_id.clone(),
+                            reason: "grant_expired".to_string(),
                         },
                     })
                     .await;
@@ -1299,9 +1314,10 @@ fn spawn_thread_index_forwarder(
                 } => {
                     let _ = out_tx
                         .send(PeerRpcFrame::Event {
-                            event: PeerPushEvent::ThreadIndexInvalidated {
+                            event: PeerPushEvent::ThreadIndexClosed {
                                 subscription_id,
                                 host_id: host_id.clone(),
+                                reason: "grant_expired".to_string(),
                             },
                         })
                         .await;
@@ -1316,12 +1332,13 @@ fn spawn_thread_index_forwarder(
                 } => {
                     flush_deadline = None;
                     let full_refresh = pending_full_refresh || pending_lagged;
-                    let was_lagged = pending_lagged;
                     pending_full_refresh = false;
                     pending_lagged = false;
                     let candidates: Vec<String> = std::mem::take(&mut dirty_candidates)
                         .into_iter()
                         .collect();
+                    let any_candidate_was_known =
+                        candidates.iter().any(|tid| known_visible.contains(tid));
 
                     let check_params = serde_json::to_value(ThreadIndexVisibilityCheckParams {
                         candidate_thread_ids: if full_refresh {
@@ -1330,6 +1347,7 @@ fn spawn_thread_index_forwarder(
                             candidates.clone()
                         },
                         full_refresh,
+                        include_digest: full_refresh || any_candidate_was_known,
                     })
                     .unwrap_or_else(|_| json!({}));
                     let check_reply = backend
@@ -1352,9 +1370,10 @@ fn spawn_thread_index_forwarder(
                     if !check.authorized {
                         let _ = out_tx
                             .send(PeerRpcFrame::Event {
-                                event: PeerPushEvent::ThreadIndexInvalidated {
+                                event: PeerPushEvent::ThreadIndexClosed {
                                     subscription_id,
                                     host_id: host_id.clone(),
+                                    reason: "unauthorized".to_string(),
                                 },
                             })
                             .await;
@@ -1365,9 +1384,21 @@ fn spawn_thread_index_forwarder(
                     let should_emit = if full_refresh {
                         let next_visible: HashSet<String> =
                             check.visible_thread_ids.into_iter().collect();
-                        let changed = next_visible != known_visible;
+                        let ids_changed = next_visible != known_visible;
+                        let digest_changed = check
+                            .visible_digest
+                            .as_deref()
+                            .is_some_and(|d| d != known_visible_digest);
+                        // Preserve any visible candidate events collected in the same window as a
+                        // `FullRefresh` so rapid in-place updates are never dropped (`P1-01`).
+                        let candidate_visible = candidates
+                            .iter()
+                            .any(|tid| next_visible.contains(tid) || known_visible.contains(tid));
                         known_visible = next_visible;
-                        changed || was_lagged
+                        if let Some(d) = check.visible_digest {
+                            known_visible_digest = d;
+                        }
+                        ids_changed || digest_changed || candidate_visible
                     } else {
                         let now_visible: HashSet<String> =
                             check.visible_thread_ids.into_iter().collect();
@@ -1379,6 +1410,9 @@ fn spawn_thread_index_forwarder(
                             } else if known_visible.remove(tid) {
                                 any_visible_impact = true;
                             }
+                        }
+                        if let Some(d) = check.visible_digest {
+                            known_visible_digest = d;
                         }
                         any_visible_impact
                     };
@@ -1405,9 +1439,10 @@ fn spawn_thread_index_forwarder(
                                 ThreadIndexEventImpact::GrantChanged => {
                                     let _ = out_tx
                                         .send(PeerRpcFrame::Event {
-                                            event: PeerPushEvent::ThreadIndexInvalidated {
+                                            event: PeerPushEvent::ThreadIndexClosed {
                                                 subscription_id,
                                                 host_id: host_id.clone(),
+                                                reason: "grant_changed".to_string(),
                                             },
                                         })
                                         .await;

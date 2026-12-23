@@ -15,23 +15,19 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ring::digest::{Context as Sha256Context, SHA256};
 
 use super::grant::constant_time_eq_ascii;
 use super::identity::{encode_lower_hex, sha256_hex};
 
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt as UnixOpenOptionsExt};
-
 #[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Hard total file-size upper bound for chunked binary reads (`read_file_bytes`, 16 MiB).
 pub const MAX_REMOTE_FILE_BYTES_TOTAL: u64 = 16 * 1024 * 1024;
@@ -76,6 +72,7 @@ pub enum ScopedFsError {
         reason: &'static str,
     },
     PathEscapesRoot,
+    RootIdentityMismatch,
     SymlinkOrReparseForbidden,
     NotFound,
     NotAFile,
@@ -95,6 +92,7 @@ impl ScopedFsError {
         match self {
             Self::InvalidPath { code, .. } => code,
             Self::PathEscapesRoot => "path_escapes_root",
+            Self::RootIdentityMismatch => "permission_denied",
             Self::SymlinkOrReparseForbidden => "symlink_forbidden",
             Self::NotFound => "not_found",
             Self::NotAFile => "not_a_file",
@@ -116,7 +114,9 @@ impl ScopedFsError {
     pub const fn file_bytes_http_status(&self) -> u16 {
         match self {
             Self::NotFound => 404,
-            Self::PathEscapesRoot | Self::SymlinkOrReparseForbidden => 403,
+            Self::PathEscapesRoot
+            | Self::RootIdentityMismatch
+            | Self::SymlinkOrReparseForbidden => 403,
             Self::InvalidPath { .. }
             | Self::InvalidRange { .. }
             | Self::NotAFile
@@ -135,6 +135,9 @@ impl fmt::Display for ScopedFsError {
             Self::PathEscapesRoot => {
                 f.write_str("path_escapes_root: path escapes the authorized workspace root")
             }
+            Self::RootIdentityMismatch => f.write_str(
+                "permission_denied: workspace root identity changed; re-authorization on host is required",
+            ),
             Self::SymlinkOrReparseForbidden => f.write_str(
                 "symlink_forbidden: symlinks and reparse points are not permitted inside remote workspace scope",
             ),
@@ -419,38 +422,685 @@ pub fn resolve_scoped_workspace_path(
     })
 }
 
-fn file_identity_signature(meta: &fs::Metadata) -> String {
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0_u128, |d| d.as_nanos());
-    #[cfg(unix)]
+/// Validates and canonicalizes a remote workspace-relative path into slash-separated segments
+/// without touching the local filesystem (`P1-07` / `WO-142A`).
+pub fn normalize_scoped_relative_path(raw: &str) -> Result<String, ScopedFsError> {
+    let segments = validate_and_split_relative_path(raw)?;
+    Ok(segments.join("/"))
+}
+
+/// Strictly decodes standard padded RFC 4648 base64 without whitespace (`P1-07`).
+pub fn decode_standard_base64_strict(input: &str) -> Result<Vec<u8>, String> {
+    if input
+        .bytes()
+        .any(|b| b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
     {
+        return Err("base64 payload must not contain whitespace".into());
+    }
+    BASE64_STANDARD
+        .decode(input.as_bytes())
+        .map_err(|err| format!("invalid standard base64 payload: {err}"))
+}
+
+#[cfg(unix)]
+mod unix_fs {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt as UnixMetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
+
+    use super::{ScopedFsError, constant_time_eq_ascii, sha256_hex};
+
+    fn map_errno(errno: Option<i32>, dir_context: bool) -> ScopedFsError {
+        match errno {
+            Some(libc::ELOOP) => ScopedFsError::SymlinkOrReparseForbidden,
+            Some(libc::ENOENT) => ScopedFsError::NotFound,
+            Some(libc::ENOTDIR) => ScopedFsError::NotADirectory,
+            Some(libc::EISDIR) if !dir_context => ScopedFsError::NotAFile,
+            _ => ScopedFsError::IoError,
+        }
+    }
+
+    pub fn root_identity_from_meta(meta: &fs::Metadata) -> String {
+        let raw = format!("unix-root:{}:{}", meta.dev(), meta.ino());
+        format!("osid:{}", sha256_hex(raw.as_bytes()))
+    }
+
+    pub fn file_signature_from_meta(meta: &fs::Metadata) -> String {
         format!(
             "u:{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
             meta.len(),
-            mtime_nanos,
-            UnixMetadataExt::dev(meta),
-            UnixMetadataExt::ino(meta),
-            UnixMetadataExt::ctime(meta),
-            UnixMetadataExt::ctime_nsec(meta),
-            UnixMetadataExt::mtime_nsec(meta),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.mtime(),
+            meta.mtime_nsec(),
         )
+    }
+
+    pub fn open_root_dir(workspace_root: &Path) -> Result<(fs::File, fs::Metadata, String), ScopedFsError> {
+        if workspace_root.as_os_str().is_empty() {
+            return Err(ScopedFsError::NotFound);
+        }
+        let root_cstr = CString::new(workspace_root.as_os_str().as_bytes()).map_err(|_| {
+            ScopedFsError::InvalidPath {
+                code: "nul_byte_forbidden",
+                reason: "path must not contain NUL bytes",
+            }
+        })?;
+        let raw_fd = unsafe {
+            libc::open(
+                root_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            // On some Unix/BSD platforms O_DIRECTORY|O_NOFOLLOW on a symlink may report ENOTDIR.
+            if errno == Some(libc::ENOTDIR) {
+                let probe = unsafe {
+                    libc::open(
+                        root_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if probe >= 0 {
+                    let _ = unsafe { OwnedFd::from_raw_fd(probe) };
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+                    return Err(ScopedFsError::SymlinkOrReparseForbidden);
+                }
+            }
+            return Err(map_errno(errno, true));
+        }
+        let root_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let root_meta = root_file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        if root_meta.file_type().is_symlink() {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if !root_meta.file_type().is_dir() {
+            return Err(ScopedFsError::NotADirectory);
+        }
+        let root_id = root_identity_from_meta(&root_meta);
+        Ok((root_file, root_meta, root_id))
+    }
+
+    pub fn open_child_dir(parent: &fs::File, seg: &str) -> Result<fs::File, ScopedFsError> {
+        let seg_cstr = CString::new(seg.as_bytes()).map_err(|_| ScopedFsError::InvalidPath {
+            code: "nul_byte_forbidden",
+            reason: "path must not contain NUL bytes",
+        })?;
+        let raw_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                seg_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::ENOTDIR) {
+                let probe = unsafe {
+                    libc::openat(
+                        parent.as_raw_fd(),
+                        seg_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if probe >= 0 {
+                    let _ = unsafe { OwnedFd::from_raw_fd(probe) };
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+                    return Err(ScopedFsError::SymlinkOrReparseForbidden);
+                }
+            }
+            return Err(map_errno(errno, true));
+        }
+        let dir_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let meta = dir_file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        if meta.file_type().is_symlink() {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if !meta.file_type().is_dir() {
+            return Err(ScopedFsError::NotADirectory);
+        }
+        Ok(dir_file)
+    }
+
+    pub fn open_scoped_regular_file(
+        workspace_root: &Path,
+        segments: &[String],
+        expected_root_identity: Option<&str>,
+    ) -> Result<(fs::File, String, String, u64), ScopedFsError> {
+        let (root_file, root_meta, root_id) = open_root_dir(workspace_root)?;
+        if let Some(expected) = expected_root_identity {
+            let clean = expected.trim();
+            if clean.is_empty() || !constant_time_eq_ascii(clean, &root_id) {
+                return Err(ScopedFsError::RootIdentityMismatch);
+            }
+        }
+
+        let mut walked: Option<fs::File> = None;
+        for seg in &segments[..segments.len() - 1] {
+            let parent = walked.as_ref().unwrap_or(&root_file);
+            walked = Some(open_child_dir(parent, seg)?);
+        }
+
+        let leaf = &segments[segments.len() - 1];
+        let leaf_cstr = CString::new(leaf.as_bytes()).map_err(|_| ScopedFsError::InvalidPath {
+            code: "nul_byte_forbidden",
+            reason: "path must not contain NUL bytes",
+        })?;
+        let parent = walked.as_ref().unwrap_or(&root_file);
+        let raw_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return Err(map_errno(errno, false));
+        }
+        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let opened_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        if opened_meta.file_type().is_symlink() {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if !opened_meta.file_type().is_file() {
+            return Err(ScopedFsError::NotAFile);
+        }
+
+        // Re-verify the pinned root directory fd identity before handing out the file handle.
+        let post_root_meta = root_file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        if post_root_meta.dev() != root_meta.dev() || post_root_meta.ino() != root_meta.ino() {
+            return Err(ScopedFsError::RootIdentityMismatch);
+        }
+
+        let sig = file_signature_from_meta(&opened_meta);
+        Ok((file, root_id, sig, opened_meta.len()))
+    }
+
+    pub fn verify_scoped_dir(workspace_root: &Path, segments: &[String]) -> Result<(), ScopedFsError> {
+        let (root_file, _, _) = open_root_dir(workspace_root)?;
+        let mut walked: Option<fs::File> = None;
+        for seg in segments {
+            let parent = walked.as_ref().unwrap_or(&root_file);
+            walked = Some(open_child_dir(parent, seg)?);
+        }
+        Ok(())
+    }
+
+    pub fn file_handle_identity(file: &fs::File) -> Result<(String, u64), ScopedFsError> {
+        let meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        if meta.file_type().is_symlink() {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if !meta.file_type().is_file() {
+            return Err(ScopedFsError::NotAFile);
+        }
+        Ok((file_signature_from_meta(&meta), meta.len()))
+    }
+}
+
+#[cfg(windows)]
+mod win_fs {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+
+    use super::{ScopedFsError, constant_time_eq_ascii, sha256_hex};
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    const FILE_TRAVERSE: u32 = 0x0000_0020;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_DIRECTORY: u32 = 267;
+
+    const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+    const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+    const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+    const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
+    const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
+    const STATUS_REPARSE_POINT_NOT_RESOLVED: u32 = 0xC000_0280;
+    const STATUS_STOPPED_ON_SYMLINK: u32 = 0x8000_002D;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub struct ByHandleFileInformation {
+        pub dw_file_attributes: u32,
+        pub ft_creation_time: FileTime,
+        pub ft_last_access_time: FileTime,
+        pub ft_last_write_time: FileTime,
+        pub dw_volume_serial_number: u32,
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub n_number_of_links: u32,
+        pub n_file_index_high: u32,
+        pub n_file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
+    }
+
+    type NtOpenFileFn = unsafe extern "system" fn(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        share_access: u32,
+        open_options: u32,
+    ) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetLastError() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    fn load_nt_open_file() -> Option<NtOpenFileFn> {
+        static CACHE: OnceLock<Option<NtOpenFileFn>> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            let ntdll_wide: [u16; 10] = [
+                b'n' as u16,
+                b't' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            let h_mod = unsafe { GetModuleHandleW(ntdll_wide.as_ptr()) };
+            if h_mod.is_null() {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(h_mod, c"NtOpenFile".as_ptr().cast::<u8>()) };
+            if proc.is_null() {
+                return None;
+            }
+            Some(unsafe { std::mem::transmute::<*const c_void, NtOpenFileFn>(proc) })
+        })
+    }
+
+    fn get_file_info_raw(raw_handle: *mut c_void) -> Result<ByHandleFileInformation, ScopedFsError> {
+        let mut info = MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let ok = unsafe { GetFileInformationByHandle(raw_handle, info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(ScopedFsError::IoError);
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dw_volume_serial_number == 0
+            && info.n_file_index_high == 0
+            && info.n_file_index_low == 0
+        {
+            return Err(ScopedFsError::IoError);
+        }
+        Ok(info)
+    }
+
+    fn file_size_from_info(info: &ByHandleFileInformation) -> u64 {
+        ((info.n_file_size_high as u64) << 32) | (info.n_file_size_low as u64)
+    }
+
+    fn filetime_u64(ft: FileTime) -> u64 {
+        ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
+    }
+
+    pub fn root_identity_from_info(info: &ByHandleFileInformation) -> String {
+        let raw = format!(
+            "win-root:{:08x}:{:08x}:{:08x}",
+            info.dw_volume_serial_number, info.n_file_index_high, info.n_file_index_low
+        );
+        format!("osid:{}", sha256_hex(raw.as_bytes()))
+    }
+
+    pub fn file_signature_from_info(info: &ByHandleFileInformation) -> String {
+        format!(
+            "w:{:08x}:{:08x}:{:08x}:{}:{}:{}",
+            info.dw_volume_serial_number,
+            info.n_file_index_high,
+            info.n_file_index_low,
+            file_size_from_info(info),
+            filetime_u64(info.ft_creation_time),
+            filetime_u64(info.ft_last_write_time),
+        )
+    }
+
+    pub fn open_root_dir(
+        workspace_root: &Path,
+    ) -> Result<(OwnedHandle, ByHandleFileInformation, String), ScopedFsError> {
+        if workspace_root.as_os_str().is_empty() {
+            return Err(ScopedFsError::NotFound);
+        }
+        let mut wide: Vec<u16> = workspace_root.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(ScopedFsError::InvalidPath {
+                code: "nul_byte_forbidden",
+                reason: "path must not contain NUL bytes",
+            });
+        }
+        wide.push(0);
+
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_ALL,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err(match err {
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ScopedFsError::NotFound,
+                ERROR_DIRECTORY => ScopedFsError::NotADirectory,
+                _ => ScopedFsError::IoError,
+            });
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let info = get_file_info_raw(handle.as_raw_handle())?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(ScopedFsError::NotADirectory);
+        }
+        let root_id = root_identity_from_info(&info);
+        Ok((handle, info, root_id))
+    }
+
+    fn nt_open_child_relative(
+        parent: &OwnedHandle,
+        segment: &str,
+        desired_access: u32,
+        extra_options: u32,
+    ) -> Result<OwnedHandle, ScopedFsError> {
+        let nt_open_file = load_nt_open_file().ok_or(ScopedFsError::IoError)?;
+        let units: Vec<u16> = segment.encode_utf16().collect();
+        if units.is_empty() || units.contains(&0) {
+            return Err(ScopedFsError::InvalidPath {
+                code: "invalid_path",
+                reason: "invalid path segment",
+            });
+        }
+        let byte_len = u16::try_from(units.len().saturating_mul(2)).map_err(|_| {
+            ScopedFsError::InvalidPath {
+                code: "path_too_long",
+                reason: "path segment exceeds maximum UTF-16 length",
+            }
+        })?;
+        let unicode = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: units.as_ptr(),
+        };
+        let obj_attr = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: parent.as_raw_handle(),
+            object_name: &unicode,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: null_mut(),
+            security_quality_of_service: null_mut(),
+        };
+        let mut raw_handle: *mut c_void = null_mut();
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            nt_open_file(
+                &mut raw_handle,
+                desired_access,
+                &obj_attr,
+                &mut iosb,
+                FILE_SHARE_ALL,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | extra_options,
+            )
+        };
+        if status < 0 {
+            return Err(match status as u32 {
+                STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
+                    ScopedFsError::NotFound
+                }
+                STATUS_NOT_A_DIRECTORY => ScopedFsError::NotADirectory,
+                STATUS_FILE_IS_A_DIRECTORY => ScopedFsError::NotAFile,
+                STATUS_REPARSE_POINT_NOT_RESOLVED | STATUS_STOPPED_ON_SYMLINK => {
+                    ScopedFsError::SymlinkOrReparseForbidden
+                }
+                STATUS_OBJECT_NAME_INVALID => ScopedFsError::InvalidPath {
+                    code: "invalid_path",
+                    reason: "invalid path segment",
+                },
+                _ => ScopedFsError::IoError,
+            });
+        }
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(ScopedFsError::IoError);
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw_handle) })
+    }
+
+    fn open_child_dir(parent: &OwnedHandle, seg: &str) -> Result<OwnedHandle, ScopedFsError> {
+        let handle = nt_open_child_relative(
+            parent,
+            seg,
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN_FOR_BACKUP_INTENT,
+        )?;
+        let info = get_file_info_raw(handle.as_raw_handle())?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(ScopedFsError::NotADirectory);
+        }
+        Ok(handle)
+    }
+
+    pub fn open_scoped_regular_file(
+        workspace_root: &Path,
+        segments: &[String],
+        expected_root_identity: Option<&str>,
+    ) -> Result<(fs::File, String, String, u64), ScopedFsError> {
+        let (root_handle, root_info, root_id) = open_root_dir(workspace_root)?;
+        if let Some(expected) = expected_root_identity {
+            let clean = expected.trim();
+            if clean.is_empty() || !constant_time_eq_ascii(clean, &root_id) {
+                return Err(ScopedFsError::RootIdentityMismatch);
+            }
+        }
+
+        let mut walked: Option<OwnedHandle> = None;
+        for seg in &segments[..segments.len() - 1] {
+            let parent = walked.as_ref().unwrap_or(&root_handle);
+            walked = Some(open_child_dir(parent, seg)?);
+        }
+
+        let leaf = &segments[segments.len() - 1];
+        let parent = walked.as_ref().unwrap_or(&root_handle);
+        let file_handle = nt_open_child_relative(
+            parent,
+            leaf,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
+        )?;
+        let file_info = get_file_info_raw(file_handle.as_raw_handle())?;
+        if (file_info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if (file_info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (file_info.dw_file_attributes & FILE_ATTRIBUTE_DEVICE) != 0
+        {
+            return Err(ScopedFsError::NotAFile);
+        }
+        let file_type = unsafe { GetFileType(file_handle.as_raw_handle()) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(ScopedFsError::NotAFile);
+        }
+
+        // Re-verify the pinned root directory handle identity before releasing the file handle.
+        let post_root_info = get_file_info_raw(root_handle.as_raw_handle())?;
+        if post_root_info.dw_volume_serial_number != root_info.dw_volume_serial_number
+            || post_root_info.n_file_index_high != root_info.n_file_index_high
+            || post_root_info.n_file_index_low != root_info.n_file_index_low
+        {
+            return Err(ScopedFsError::RootIdentityMismatch);
+        }
+
+        let sig = file_signature_from_info(&file_info);
+        let file_len = file_size_from_info(&file_info);
+        let file = fs::File::from(file_handle);
+        Ok((file, root_id, sig, file_len))
+    }
+
+    pub fn verify_scoped_dir(workspace_root: &Path, segments: &[String]) -> Result<(), ScopedFsError> {
+        let (root_handle, _, _) = open_root_dir(workspace_root)?;
+        let mut walked: Option<OwnedHandle> = None;
+        for seg in segments {
+            let parent = walked.as_ref().unwrap_or(&root_handle);
+            walked = Some(open_child_dir(parent, seg)?);
+        }
+        Ok(())
+    }
+
+    pub fn file_handle_identity(file: &fs::File) -> Result<(String, u64), ScopedFsError> {
+        let info = get_file_info_raw(file.as_raw_handle())?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ScopedFsError::SymlinkOrReparseForbidden);
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_DEVICE) != 0
+        {
+            return Err(ScopedFsError::NotAFile);
+        }
+        let file_type = unsafe { GetFileType(file.as_raw_handle()) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(ScopedFsError::NotAFile);
+        }
+        Ok((file_signature_from_info(&info), file_size_from_info(&info)))
+    }
+}
+
+/// Computes the genuine OS handle-backed identity digest of `workspace_root` (`P0-01`):
+/// - Unix: `(dev, ino)` from an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` root fd.
+/// - Windows: `(dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow)` from a
+///   `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` root handle via
+///   `GetFileInformationByHandle`.
+///
+/// Fails closed whenever the root is missing, a symlink/reparse point, not a directory, or its
+/// underlying OS identity cannot be verified.
+pub fn compute_workspace_root_identity(workspace_root: &Path) -> Result<String, ScopedFsError> {
+    #[cfg(unix)]
+    {
+        let (_, _, root_id) = unix_fs::open_root_dir(workspace_root)?;
+        Ok(root_id)
     }
     #[cfg(windows)]
     {
-        format!(
-            "w:{}:{}:{}:{}",
-            meta.len(),
-            mtime_nanos,
-            meta.creation_time(),
-            meta.last_write_time(),
-        )
+        let (_, _, root_id) = win_fs::open_root_dir(workspace_root)?;
+        Ok(root_id)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        format!("o:{}:{}", meta.len(), mtime_nanos)
+        let _ = workspace_root;
+        Err(ScopedFsError::IoError)
+    }
+}
+
+fn file_handle_identity_signature(file: &fs::File) -> Result<(String, u64), ScopedFsError> {
+    #[cfg(unix)]
+    {
+        unix_fs::file_handle_identity(file)
+    }
+    #[cfg(windows)]
+    {
+        win_fs::file_handle_identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(ScopedFsError::IoError)
     }
 }
 
@@ -459,86 +1109,69 @@ fn compute_file_revision_token(
     grant_version: i64,
     root_identity: &str,
     canonical_relative_path: &str,
-    meta: &fs::Metadata,
+    file_sig: &str,
 ) -> String {
-    let sig = file_identity_signature(meta);
     let material = format!(
-        "rev1|{grant_id}|{grant_version}|{root_identity}|{canonical_relative_path}|{sig}"
+        "rev1|{grant_id}|{grant_version}|{root_identity}|{canonical_relative_path}|{file_sig}"
     );
     format!("rev1:{}", &sha256_hex(material.as_bytes())[..40])
 }
 
-/// Hardened regular-file open confined strictly to `workspace_root`:
-/// - Walks and validates every segment against symlinks / Windows reparse points.
-/// - Opens with `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
-/// - Verifies opened-handle metadata is a regular non-reparse file and re-validates containment
-///   and file identity after opening to catch TOCTOU swaps.
-fn open_scoped_regular_file(
+/// Hardened regular-file open confined strictly to `workspace_root` with zero ancestor TOCTOU:
+/// - Opens `workspace_root` directly without following symlinks/reparse points and verifies its
+///   real OS identity against `expected_root_identity` (when provided).
+/// - Walks every intermediate directory segment relative to the already-open parent handle/fd
+///   (`openat + O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` on Unix; `NtOpenFile(RootDirectory) +
+///   FILE_OPEN_REPARSE_POINT + GetFileInformationByHandle` on Windows).
+/// - Opens the final leaf relative to the verified parent handle/fd without following symlinks or
+///   reparse points and confirms it is a regular disk file.
+fn open_scoped_regular_file_verified(
     workspace_root: &Path,
     relative_path: &str,
-) -> Result<(ScopedPath, fs::File, fs::Metadata), ScopedFsError> {
+    expected_root_identity: Option<&str>,
+) -> Result<(String, fs::File, String, String, u64), ScopedFsError> {
     if relative_path.is_empty() || relative_path == "." {
         return Err(ScopedFsError::NotAFile);
     }
-    let scoped = resolve_scoped_workspace_path(workspace_root, relative_path)?;
-    let pre_meta = fs::symlink_metadata(scoped.canonical_path()).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => ScopedFsError::NotFound,
-        _ => ScopedFsError::IoError,
-    })?;
-    if is_symlink_or_reparse(&pre_meta) {
-        return Err(ScopedFsError::SymlinkOrReparseForbidden);
-    }
-    if !pre_meta.file_type().is_file() {
+    let segments = validate_and_split_relative_path(relative_path)?;
+    if segments.is_empty() {
         return Err(ScopedFsError::NotAFile);
     }
+    let normalized_rel = segments.join("/");
 
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let (file, root_id, sig, len) =
+            unix_fs::open_scoped_regular_file(workspace_root, &segments, expected_root_identity)?;
+        Ok((normalized_rel, file, root_id, sig, len))
     }
     #[cfg(windows)]
     {
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let (file, root_id, sig, len) =
+            win_fs::open_scoped_regular_file(workspace_root, &segments, expected_root_identity)?;
+        Ok((normalized_rel, file, root_id, sig, len))
     }
-
-    let file = opts.open(scoped.canonical_path()).map_err(|err| {
-        #[cfg(unix)]
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return ScopedFsError::SymlinkOrReparseForbidden;
-        }
-        match err.kind() {
-            std::io::ErrorKind::NotFound => ScopedFsError::NotFound,
-            _ => ScopedFsError::IoError,
-        }
-    })?;
-
-    let opened_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
-    if is_symlink_or_reparse(&opened_meta) {
-        return Err(ScopedFsError::SymlinkOrReparseForbidden);
-    }
-    if !opened_meta.file_type().is_file() {
-        return Err(ScopedFsError::NotAFile);
-    }
-
-    // Re-validate path containment and file identity after opening to narrow TOCTOU windows.
-    let rechecked = resolve_scoped_workspace_path(workspace_root, relative_path)?;
-    if rechecked.canonical_root() != scoped.canonical_root()
-        || rechecked.canonical_path() != scoped.canonical_path()
+    #[cfg(not(any(unix, windows)))]
     {
-        return Err(ScopedFsError::PathEscapesRoot);
+        let _ = (workspace_root, expected_root_identity, normalized_rel);
+        Err(ScopedFsError::IoError)
     }
-    let post_open_meta =
-        fs::symlink_metadata(rechecked.canonical_path()).map_err(|_| ScopedFsError::IoError)?;
-    if is_symlink_or_reparse(&post_open_meta) {
-        return Err(ScopedFsError::SymlinkOrReparseForbidden);
-    }
-    if file_identity_signature(&post_open_meta) != file_identity_signature(&opened_meta) {
-        return Err(ScopedFsError::FileChanged);
-    }
+}
 
-    Ok((scoped, file, opened_meta))
+fn verify_scoped_dir_handles(workspace_root: &Path, segments: &[String]) -> Result<(), ScopedFsError> {
+    #[cfg(unix)]
+    {
+        unix_fs::verify_scoped_dir(workspace_root, segments)
+    }
+    #[cfg(windows)]
+    {
+        win_fs::verify_scoped_dir(workspace_root, segments)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (workspace_root, segments);
+        Err(ScopedFsError::IoError)
+    }
 }
 
 /// Sniffs a conservative `mime_hint` using strict magic-byte validation for renderable binary
@@ -715,9 +1348,16 @@ pub fn read_scoped_file_chunk(
         });
     }
 
-    let (scoped, mut file, opened_meta) =
-        open_scoped_regular_file(req.workspace_root, req.relative_path)?;
-    let total_bytes = opened_meta.len();
+    if req.root_identity.trim().is_empty() {
+        return Err(ScopedFsError::RootIdentityMismatch);
+    }
+
+    let (normalized_rel, mut file, verified_root_id, file_sig, total_bytes) =
+        open_scoped_regular_file_verified(
+            req.workspace_root,
+            req.relative_path,
+            Some(req.root_identity),
+        )?;
     if total_bytes > req.max_total_bytes {
         return Err(ScopedFsError::TooLarge {
             max_bytes: req.max_total_bytes as usize,
@@ -726,9 +1366,9 @@ pub fn read_scoped_file_chunk(
     let revision = compute_file_revision_token(
         req.grant_id,
         req.grant_version,
-        req.root_identity,
-        scoped.relative_path(),
-        &opened_meta,
+        &verified_root_id,
+        &normalized_rel,
+        &file_sig,
     );
     if let Some(expected) = clean_expected_rev
         && !constant_time_eq_ascii(expected, &revision)
@@ -772,15 +1412,15 @@ pub fn read_scoped_file_chunk(
             }
         }
 
-        let post_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        let (post_sig, post_len) = file_handle_identity_signature(&file)?;
         let post_revision = compute_file_revision_token(
             req.grant_id,
             req.grant_version,
-            req.root_identity,
-            scoped.relative_path(),
-            &post_meta,
+            &verified_root_id,
+            &normalized_rel,
+            &post_sig,
         );
-        if post_meta.len() != total_bytes
+        if post_len != total_bytes
             || streamed != total_bytes
             || chunk_bytes.len() != target_chunk_len
             || !constant_time_eq_ascii(&post_revision, &revision)
@@ -789,11 +1429,11 @@ pub fn read_scoped_file_chunk(
         }
 
         let content_sha256 = Some(encode_lower_hex(hash_ctx.finish().as_ref()));
-        let mime_hint = sniff_mime_hint(scoped.relative_path(), &head_probe, total_bytes).to_string();
+        let mime_hint = sniff_mime_hint(&normalized_rel, &head_probe, total_bytes).to_string();
         let eof = (chunk_bytes.len() as u64) == total_bytes;
 
         return Ok(ScopedFileChunkRead {
-            relative_path: scoped.relative_path().to_string(),
+            relative_path: normalized_rel,
             revision,
             offset: 0,
             bytes: chunk_bytes,
@@ -835,23 +1475,23 @@ pub fn read_scoped_file_chunk(
         filled += n;
     }
 
-    let post_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+    let (post_sig, post_len) = file_handle_identity_signature(&file)?;
     let post_revision = compute_file_revision_token(
         req.grant_id,
         req.grant_version,
-        req.root_identity,
-        scoped.relative_path(),
-        &post_meta,
+        &verified_root_id,
+        &normalized_rel,
+        &post_sig,
     );
-    if post_meta.len() != total_bytes || !constant_time_eq_ascii(&post_revision, &revision) {
+    if post_len != total_bytes || !constant_time_eq_ascii(&post_revision, &revision) {
         return Err(ScopedFsError::FileChanged);
     }
 
-    let mime_hint = sniff_mime_hint(scoped.relative_path(), &head_probe, total_bytes).to_string();
+    let mime_hint = sniff_mime_hint(&normalized_rel, &head_probe, total_bytes).to_string();
     let eof = req.offset + (chunk_bytes.len() as u64) == total_bytes;
 
     Ok(ScopedFileChunkRead {
-        relative_path: scoped.relative_path().to_string(),
+        relative_path: normalized_rel,
         revision,
         offset: req.offset,
         bytes: chunk_bytes,
@@ -869,9 +1509,9 @@ pub fn read_scoped_file_bounded(
     relative_path: &str,
     max_bytes: usize,
 ) -> Result<ScopedFileRead, ScopedFsError> {
-    let (scoped, file, opened_meta) = open_scoped_regular_file(workspace_root, relative_path)?;
+    let (normalized_rel, file, _, _, total_bytes) =
+        open_scoped_regular_file_verified(workspace_root, relative_path, None)?;
 
-    let total_bytes = opened_meta.len();
     let read_cap = max_bytes.saturating_add(1);
     let mut buf = Vec::with_capacity(read_cap.min(64 * 1024));
     file.take(read_cap as u64)
@@ -884,7 +1524,7 @@ pub fn read_scoped_file_bounded(
     }
 
     Ok(ScopedFileRead {
-        relative_path: scoped.relative_path().to_string(),
+        relative_path: normalized_rel,
         bytes: buf,
         total_bytes,
         truncated,
@@ -898,6 +1538,8 @@ pub fn list_scoped_dir_entries(
     relative_path: &str,
     max_entries: usize,
 ) -> Result<ScopedDirListing, ScopedFsError> {
+    let segments = validate_and_split_relative_path(relative_path)?;
+    verify_scoped_dir_handles(workspace_root, &segments)?;
     let scoped = resolve_scoped_workspace_path(workspace_root, relative_path)?;
     let meta = fs::symlink_metadata(scoped.canonical_path()).map_err(|_| ScopedFsError::IoError)?;
     if is_symlink_or_reparse(&meta) {
@@ -1039,6 +1681,216 @@ mod tests {
         let canon_root = fs::canonicalize(&root).unwrap();
         let canon_sibling = fs::canonicalize(sibling.join("top_secret.txt")).unwrap();
         assert!(!canonical_path_is_within_root(&canon_root, &canon_sibling));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wo_142a_p0_01_root_swap_ancestor_swap_junction_symlink_and_file_identity_change() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "wb-scoped-fs-p001-{}-{now}",
+            std::process::id()
+        ));
+        let root = base.join("ws");
+        let outside = base.join("outside-secret");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"OUTSIDE_SECRET_DATA").unwrap();
+
+        let payload_v1 = vec![0x41_u8; 4096];
+        let payload_v2 = vec![0x42_u8; 4096]; // Identical byte length!
+        fs::write(root.join("docs").join("report.bin"), &payload_v1).unwrap();
+
+        let root_id_v1 =
+            compute_workspace_root_identity(&root).expect("compute real OS root identity");
+        assert!(root_id_v1.starts_with("osid:"));
+
+        // 1. Valid chunk 0 read succeeds with matching real OS root identity.
+        let c0 = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/report.bin",
+            offset: 0,
+            length: 1024,
+            expected_revision: None,
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect("chunk 0 succeeds");
+        assert_eq!(c0.bytes, &payload_v1[..1024]);
+        assert!(!c0.eof);
+
+        // 2. Empty or tampered root identity is strictly rejected (fail-closed).
+        for bad_root in ["", "deadbeef"] {
+            let err = read_scoped_file_chunk(&ScopedFileChunkRequest {
+                workspace_root: &root,
+                relative_path: "docs/report.bin",
+                offset: 0,
+                length: 1024,
+                expected_revision: None,
+                max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+                grant_id: "pgr-1",
+                grant_version: 1,
+                root_identity: bad_root,
+            })
+            .expect_err("invalid root_identity must fail");
+            assert_eq!(err, ScopedFsError::RootIdentityMismatch);
+        }
+
+        // 3. Same-size file replacement changes OS file identity (inode / MFT file index) and
+        //    forces `409 FileChanged` on chunk 1 even when file size is identical.
+        let target_file = root.join("docs").join("report.bin");
+        let staged_file = root.join("docs").join("report.bin.new");
+        fs::write(&staged_file, &payload_v2).unwrap();
+        fs::remove_file(&target_file).unwrap();
+        fs::rename(&staged_file, &target_file).unwrap();
+        let changed_err = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/report.bin",
+            offset: 1024,
+            length: 1024,
+            expected_revision: Some(&c0.revision),
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect_err("replaced same-size file must fail with FileChanged");
+        assert_eq!(changed_err, ScopedFsError::FileChanged);
+
+        // 4. Replacing ancestor directory `docs` with a new directory containing a same-size file
+        //    also changes file identity and invalidates prior revision.
+        let c0_v2 = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/report.bin",
+            offset: 0,
+            length: 1024,
+            expected_revision: None,
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect("chunk 0 v2");
+        let docs_old = base.join("docs-old");
+        fs::rename(root.join("docs"), &docs_old).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs").join("report.bin"), &payload_v2).unwrap();
+        let ancestor_swap_err = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/report.bin",
+            offset: 1024,
+            length: 1024,
+            expected_revision: Some(&c0_v2.revision),
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect_err("swapped ancestor directory must invalidate revision");
+        assert_eq!(ancestor_swap_err, ScopedFsError::FileChanged);
+
+        // 5. Replacing ancestor directory `docs` with a symlink (Unix) or NTFS junction (Windows)
+        //    pointing outside the workspace MUST be rejected with `SymlinkOrReparseForbidden`.
+        fs::remove_dir_all(root.join("docs")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("docs")).expect("create unix symlink");
+        #[cfg(windows)]
+        {
+            let link_path = root.join("docs");
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link_path)
+                .arg(&outside)
+                .status()
+                .expect("invoke mklink /J for ancestor junction");
+            assert!(status.success(), "mklink /J must succeed without admin");
+        }
+        let link_chunk_err = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/secret.txt",
+            offset: 0,
+            length: 64,
+            expected_revision: None,
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect_err("symlink/junction ancestor must be rejected");
+        assert_eq!(link_chunk_err, ScopedFsError::SymlinkOrReparseForbidden);
+        assert_eq!(
+            read_scoped_file_bounded(&root, "docs/secret.txt", 64).unwrap_err(),
+            ScopedFsError::SymlinkOrReparseForbidden
+        );
+        assert_eq!(
+            list_scoped_dir_entries(&root, "docs", 10).unwrap_err(),
+            ScopedFsError::SymlinkOrReparseForbidden
+        );
+
+        // Remove the junction/symlink before swapping root.
+        #[cfg(unix)]
+        fs::remove_file(root.join("docs")).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(root.join("docs")).unwrap();
+
+        // 6. Replacing workspace root directory at the exact same path changes real OS root identity
+        //    and MUST fail closed against the previously authorized `root_id_v1`.
+        let root_backup = base.join("ws-old");
+        fs::rename(&root, &root_backup).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs").join("report.bin"), &payload_v1).unwrap();
+        let root_id_v2 =
+            compute_workspace_root_identity(&root).expect("compute replaced root identity");
+        assert_ne!(
+            root_id_v1, root_id_v2,
+            "replaced root directory at the same path must have a distinct OS root identity"
+        );
+        let root_swap_err = read_scoped_file_chunk(&ScopedFileChunkRequest {
+            workspace_root: &root,
+            relative_path: "docs/report.bin",
+            offset: 0,
+            length: 64,
+            expected_revision: None,
+            max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+            grant_id: "pgr-1",
+            grant_version: 1,
+            root_identity: &root_id_v1,
+        })
+        .expect_err("replaced root must be rejected against old root_identity");
+        assert_eq!(root_swap_err, ScopedFsError::RootIdentityMismatch);
+
+        // 7. Replacing workspace root itself with a symlink/junction MUST be rejected.
+        fs::remove_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &root).expect("create root unix symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&root)
+                .arg(&outside)
+                .status()
+                .expect("invoke mklink /J for root junction");
+            assert!(status.success(), "mklink /J on root must succeed");
+        }
+        assert_eq!(
+            compute_workspace_root_identity(&root).unwrap_err(),
+            ScopedFsError::SymlinkOrReparseForbidden
+        );
+        #[cfg(unix)]
+        fs::remove_file(&root).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&root).unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

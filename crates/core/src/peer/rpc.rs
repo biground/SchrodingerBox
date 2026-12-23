@@ -21,6 +21,8 @@ use crate::watch::WatchTerminalOutcome;
 
 /// Hard upper bound for a single Peer RPC frame payload (4 MiB).
 pub const MAX_PEER_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Unified response payload byte budget for thread index & top-level pending responses (3 MiB, `P1-04`).
+pub const MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 
 pub const METHOD_LIST_SHARED_WORKSPACES: &str = "list_shared_workspaces";
 pub const METHOD_GET_CAPABILITIES: &str = "get_capabilities";
@@ -233,6 +235,14 @@ pub enum PeerPushEvent {
     ThreadIndexInvalidated {
         subscription_id: u64,
         host_id: String,
+    },
+    /// Explicit termination notice pushed when a server-side `subscribe_thread_index` subscription
+    /// ends (e.g. `grant_changed`, `grant_expired`, `unauthorized`), signaling the client that it
+    /// must re-subscribe (`P1-01`).
+    ThreadIndexClosed {
+        subscription_id: u64,
+        host_id: String,
+        reason: String,
     },
 }
 
@@ -1148,6 +1158,8 @@ pub(crate) struct AuthorizedThreadIndexSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_expires_at_ms: Option<i64>,
     pub visible_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1156,6 +1168,8 @@ pub(crate) struct ThreadIndexVisibilityCheckParams {
     pub candidate_thread_ids: Vec<String>,
     #[serde(default)]
     pub full_refresh: bool,
+    #[serde(default)]
+    pub include_digest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1165,6 +1179,8 @@ pub(crate) struct ThreadIndexVisibilityCheckResponse {
     pub grant_expires_at_ms: Option<i64>,
     #[serde(default)]
     pub visible_thread_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
