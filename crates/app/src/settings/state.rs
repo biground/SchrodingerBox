@@ -845,6 +845,15 @@ impl SettingsSnapshot {
                 } else {
                     self.peer_grants.push(grant.clone());
                 }
+                // Clear the local v2 invite ONLY when this grant explicitly redeemed it (`P1-R5-01`).
+                if let Some(source_id) = grant.source_invite_id.as_deref()
+                    && self
+                        .generated_permissioned_invite
+                        .as_ref()
+                        .is_some_and(|inv| inv.invite_id == source_id)
+                {
+                    self.generated_permissioned_invite = None;
+                }
                 let peer_id = grant.peer_id.clone();
                 let version = grant.version;
                 out.updated_peer_grant = Some(grant);
@@ -869,8 +878,8 @@ impl SettingsSnapshot {
                 self.peer_statuses
                     .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
                 self.paired_peers = peers;
-                // Consumed one-time invite is cleared once pairing succeeds (`P1-R4-01`).
-                self.generated_permissioned_invite = None;
+                // Keep any unredeemed local v2 invite intact (an outbound v1 pairing also emits
+                // `PeerPaired`); matching v2 redemption is cleared in `PeerGrantUpdated` (`P1-R5-01`).
                 out.peer_paired_host_id = Some(peer_host_id.clone());
                 out.lock_feedback_keys.push(peer_host_id);
                 out.changed = true;
@@ -2452,10 +2461,12 @@ mod tests {
     }
 
     #[test]
-    fn wo_142a_p1_r4_01_peer_paired_clears_consumed_permissioned_invite_and_signals_reset() {
+    fn wo_142a_p1_r5_01_permissioned_invite_clears_only_on_matching_source_invite_id() {
+        use workbench_core::peer::PeerCapabilities;
+
         let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
         let invite = GeneratedPermissionedInvite {
-            invite_id: "inv-r4-01".into(),
+            invite_id: "inv-r5-01".into(),
             code: "sbpair2:dummy".into(),
             expires_at_ms: 9_999_999_999_999,
             grant_digest: "a".repeat(64),
@@ -2463,20 +2474,78 @@ mod tests {
         };
         let gen_res = snap.apply_event(SettingsEvent::PermissionedPairingCodeGenerated(invite));
         assert!(gen_res.generated_permissioned_invite.is_some());
-        assert!(snap.generated_permissioned_invite.is_some());
+        assert_eq!(
+            snap.generated_permissioned_invite
+                .as_ref()
+                .map(|i| i.invite_id.as_str()),
+            Some("inv-r5-01")
+        );
 
+        // 1. Unrelated PeerPaired (e.g. consuming a remote v1 pairing code) MUST preserve the
+        //    unredeemed local v2 invite while still emitting `peer_paired_host_id` to reset draft.
         let paired_res = snap.apply_event(SettingsEvent::PeerPaired {
-            peer_host_id: "wb-phone-1".into(),
+            peer_host_id: "wb-remote-v1".into(),
             peers: Vec::new(),
         });
         assert!(paired_res.changed);
         assert_eq!(
             paired_res.peer_paired_host_id.as_deref(),
-            Some("wb-phone-1")
+            Some("wb-remote-v1")
         );
+        assert_eq!(
+            snap.generated_permissioned_invite
+                .as_ref()
+                .map(|i| i.invite_id.as_str()),
+            Some("inv-r5-01"),
+            "unrelated PeerPaired must NOT clear unredeemed local v2 invite"
+        );
+
+        let make_grant = |peer_id: &str, source_invite_id: Option<&str>| PeerPermissionGrant {
+            peer_id: peer_id.into(),
+            grant_id: format!("pgr-{peer_id}"),
+            bound_fp: "b".repeat(64),
+            version: 1,
+            source_invite_id: source_invite_id.map(str::to_string),
+            allowed_workspace_ids: vec!["sws-1".into()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: BTreeMap::from([(HarnessKind::Codex, vec!["gpt-5.4".into()])]),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 100,
+        };
+
+        // 2. PeerGrantUpdated with `source_invite_id == None` or a different invite ID MUST NOT
+        //    clear the active local v2 invite.
+        let _ = snap.apply_event(SettingsEvent::PeerGrantUpdated(make_grant(
+            "wb-manual-edit",
+            None,
+        )));
+        assert_eq!(
+            snap.generated_permissioned_invite
+                .as_ref()
+                .map(|i| i.invite_id.as_str()),
+            Some("inv-r5-01")
+        );
+        let _ = snap.apply_event(SettingsEvent::PeerGrantUpdated(make_grant(
+            "wb-other-invite",
+            Some("inv-different-99"),
+        )));
+        assert_eq!(
+            snap.generated_permissioned_invite
+                .as_ref()
+                .map(|i| i.invite_id.as_str()),
+            Some("inv-r5-01")
+        );
+
+        // 3. PeerGrantUpdated whose `source_invite_id` matches the active invite clears it cleanly.
+        let _ = snap.apply_event(SettingsEvent::PeerGrantUpdated(make_grant(
+            "wb-phone-1",
+            Some("inv-r5-01"),
+        )));
         assert!(
             snap.generated_permissioned_invite.is_none(),
-            "PeerPaired must clear the redeemed permissioned invite so re-pairing starts fresh"
+            "matching source_invite_id MUST clear the redeemed permissioned invite"
         );
     }
 }
