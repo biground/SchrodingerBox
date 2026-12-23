@@ -2339,7 +2339,7 @@ impl CoreWorker {
                                 );
                             }
                         };
-                        let measure_view_response = |snap: &TranscriptPage| -> usize {
+                        let measure_view_response = |snap: &crate::model::TranscriptPage| -> usize {
                             serde_json::to_vec(&crate::peer::SubscribeThreadViewResponse {
                                 host_id: local_host_id.clone(),
                                 subscription_id: u64::MAX,

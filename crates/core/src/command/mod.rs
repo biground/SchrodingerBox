@@ -126,7 +126,7 @@ use crate::peer::{
     RemoteHostViewManager, RemoteListChangesParams, RemoteListChangesResponse, RemoteListDirParams,
     RemoteListDirResponse, RemoteReadFileBytesParams, RemoteReadFileBytesResponse,
     RemoteReadFileParams, RemoteReadFileResponse, RemoteResyncReason, RemoteSharedWorkspaceInfo,
-    RemoteThreadCancelParams, RemoteThreadPathNode, RemoteThreadSendParams, RemoteThreadSummary,
+    RemoteThreadCancelParams, RemoteThreadPathNode, RemoteThreadSendParams,
     RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, RemoteViewPushOutcome, RemoteViewStreamSignal,
     ScopedFileChunkRequest, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,

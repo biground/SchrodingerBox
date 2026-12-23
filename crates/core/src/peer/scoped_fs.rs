@@ -2055,7 +2055,15 @@ mod tests {
     fn wo_142a_p0_01_held_ancestors_block_concurrent_directory_move() {
         use std::io::Read as _;
 
-        let base = temp_dir("p0-01-held-ancestors");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "sb-scoped-fs-p0-01-held-{}-{now}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
         let ws = base.join("ws");
         let nested = ws.join("a").join("b");
         let outside = base.join("outside");

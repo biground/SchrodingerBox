@@ -1208,7 +1208,7 @@ impl WorkbenchDb {
                 visible_parent_id,
                 verified_del_id,
                 verified_del_phase,
-                node.creation_origin.code(),
+                node.creation_origin.as_str(),
                 node.is_delegated,
                 category_code,
                 rollup.direct_child_count,
