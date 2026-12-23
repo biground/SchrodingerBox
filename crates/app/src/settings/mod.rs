@@ -264,6 +264,10 @@ pub struct SettingsWindow {
     relay_url_guard: DraftFieldGuard<String>,
     custom_public_addr_input: Entity<InputState>,
     custom_public_addr: Option<String>,
+    mcp_port_input: Entity<InputState>,
+    mcp_port_guard: DraftFieldGuard<String>,
+    mcp_token_revealed: bool,
+    pending_rotate_mcp_token: bool,
     peers_tab: PeersSettingsTab,
     peer_share_channel: PeerShareChannel,
     remote_access_enabled: bool,
@@ -325,6 +329,8 @@ pub struct SettingsWindow {
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         self.monitor_live.stop();
+        self.mcp_token_revealed = false;
+        self.pending_rotate_mcp_token = false;
         self.pairing_countdown_task = None;
         self.copied_reset_task = None;
         self.tailnet_probe_task = None;
@@ -415,6 +421,14 @@ impl SettingsWindow {
             if !initial_custom_addr_text.is_empty() {
                 state.set_value(initial_custom_addr_text, window, cx);
             }
+            state
+        });
+        let initial_mcp_port = snapshot.mcp_bridge.port.to_string();
+        let mcp_port_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("41235（1024–65535）")
+                .clean_on_escape();
+            state.set_value(initial_mcp_port.clone(), window, cx);
             state
         });
         let codex_path_input = cx.new(|cx| {
@@ -578,6 +592,23 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &mcp_port_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let value = state.read(cx).value().to_string();
+                        if this.mcp_port_guard.draft() != &value {
+                            this.mcp_port_guard.on_user_edit(value);
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.save_mcp_bridge_port(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
                 &codex_path_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| {
@@ -687,6 +718,10 @@ impl SettingsWindow {
             relay_url_guard: DraftFieldGuard::new(initial_relay),
             custom_public_addr_input,
             custom_public_addr: initial_custom_addr,
+            mcp_port_input,
+            mcp_port_guard: DraftFieldGuard::new(initial_mcp_port),
+            mcp_token_revealed: false,
+            pending_rotate_mcp_token: false,
             peers_tab: PeersSettingsTab::Share,
             peer_share_channel: PeerShareChannel::from_key(&prefs.peer_share_channel),
             remote_access_enabled: prefs.remote_access_enabled,
@@ -869,6 +904,18 @@ impl SettingsWindow {
         self.peers_tab
     }
 
+    pub fn mcp_port_input(&self) -> &Entity<InputState> {
+        &self.mcp_port_input
+    }
+
+    pub fn is_mcp_token_revealed(&self) -> bool {
+        self.mcp_token_revealed
+    }
+
+    pub fn is_pending_rotate_mcp_token(&self) -> bool {
+        self.pending_rotate_mcp_token
+    }
+
     pub fn peer_share_channel(&self) -> PeerShareChannel {
         self.peer_share_channel
     }
@@ -1008,6 +1055,8 @@ impl SettingsWindow {
             self.editing_grant_peer_id = None;
             self.editing_grant_error = None;
             self.editing_grant_needs_version_resync = false;
+            self.mcp_token_revealed = false;
+            self.pending_rotate_mcp_token = false;
         }
         if section != SettingsSection::Engines {
             self.pending_delete_template_confirmation = None;
@@ -1068,10 +1117,22 @@ impl SettingsWindow {
         if outcome.failed_relay_submit {
             self.relay_url_guard.on_submit_failed();
         }
+        if outcome.failed_mcp_bridge_submit {
+            self.mcp_port_guard.on_submit_failed();
+        }
         if let Some(next_relay) = outcome.relay_url_update
             && let Some(synced) = self.relay_url_guard.on_external_update(next_relay).cloned()
         {
             self.relay_url_input
+                .update(cx, |input, cx| input.set_value(synced, window, cx));
+        }
+        if let Some(next_mcp_port) = outcome.mcp_bridge_port_update
+            && let Some(synced) = self
+                .mcp_port_guard
+                .on_external_update(next_mcp_port)
+                .cloned()
+        {
+            self.mcp_port_input
                 .update(cx, |input, cx| input.set_value(synced, window, cx));
         }
         if let Some(issued) = outcome.issued_pairing_code {
@@ -1653,8 +1714,236 @@ impl SettingsWindow {
                 self.pending_revoke_peer_id = None;
                 self.pending_inline_unpair_peer_id = None;
             }
+            if tab != PeersSettingsTab::McpGateway {
+                self.mcp_token_revealed = false;
+                self.pending_rotate_mcp_token = false;
+            }
             cx.notify();
         }
+    }
+
+    pub fn toggle_mcp_bridge_enabled(&mut self, cx: &mut Context<Self>) {
+        let next_enabled = !self.snapshot.mcp_bridge.enabled;
+        let dispatched = crate::dispatch_settings_command(
+            UiCommand::ConfigureMcpBridge {
+                enabled: Some(next_enabled),
+                port: None,
+                allow_user_turn_trigger: None,
+            },
+            cx,
+        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                if next_enabled {
+                    "正在启动本地 MCP 网关…"
+                } else {
+                    "正在停用本地 MCP 网关…"
+                },
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发 MCP 网关启停指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn save_mcp_bridge_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.mcp_port_input.read(cx).value().to_string();
+        let port = match pages::peers::validate_mcp_bridge_port(&raw) {
+            Ok(port) => port,
+            Err(err) => {
+                self.show_toast(crate::theme::ToastTone::Error, err, cx);
+                return;
+            }
+        };
+        let normalized = port.to_string();
+        if port == self.snapshot.mcp_bridge.port {
+            self.mcp_port_guard = DraftFieldGuard::new(normalized.clone());
+            if self.mcp_port_input.read(cx).value().as_str() != normalized {
+                self.mcp_port_input
+                    .update(cx, |inp, cx| inp.set_value(normalized, window, cx));
+            }
+            self.show_toast(crate::theme::ToastTone::Info, "端口未变更", cx);
+            cx.notify();
+            return;
+        }
+        self.mcp_port_guard.on_user_edit(normalized);
+        let _ = self.mcp_port_guard.begin_submit();
+        let dispatched = crate::dispatch_settings_command(
+            UiCommand::ConfigureMcpBridge {
+                enabled: None,
+                port: Some(port),
+                allow_user_turn_trigger: None,
+            },
+            cx,
+        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                format!("已保存 MCP 网关监听端口：{port}"),
+                cx,
+            );
+        } else {
+            self.mcp_port_guard.on_submit_failed();
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发 MCP 端口保存指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mcp_token_revealed(&mut self, cx: &mut Context<Self>) {
+        self.mcp_token_revealed = !self.mcp_token_revealed;
+        cx.notify();
+    }
+
+    pub fn request_rotate_mcp_token(&mut self, cx: &mut Context<Self>) {
+        self.pending_rotate_mcp_token = true;
+        cx.notify();
+    }
+
+    pub fn cancel_rotate_mcp_token(&mut self, cx: &mut Context<Self>) {
+        if self.pending_rotate_mcp_token {
+            self.pending_rotate_mcp_token = false;
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_rotate_mcp_token(&mut self, cx: &mut Context<Self>) {
+        self.pending_rotate_mcp_token = false;
+        let dispatched =
+            crate::dispatch_settings_command(UiCommand::RotateMcpBridgeToken, cx);
+        if dispatched {
+            self.mcp_token_revealed = false;
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                "已轮换 MCP Bearer Token，请同步更新外部客户端配置",
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发轮换 Token 指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mcp_allow_user_turn_trigger(&mut self, cx: &mut Context<Self>) {
+        let next = !self.snapshot.mcp_bridge.allow_user_turn_trigger;
+        let dispatched = crate::dispatch_settings_command(
+            UiCommand::ConfigureMcpBridge {
+                enabled: None,
+                port: None,
+                allow_user_turn_trigger: Some(next),
+            },
+            cx,
+        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                if next {
+                    "已开启 send_user_turn：外部 MCP 客户端可作为新用户指令触发本地引擎"
+                } else {
+                    "已关闭 send_user_turn：外部 MCP 客户端仅能以「外部助手回复」写回原会话"
+                },
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发权限切换指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn remove_mcp_bridge_subscription(
+        &mut self,
+        subscription_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let dispatched = crate::dispatch_settings_command(
+            UiCommand::RemoveMcpBridgeSubscription { subscription_id },
+            cx,
+        );
+        if dispatched {
+            self.show_toast(crate::theme::ToastTone::Info, "已请求撤销该事件订阅", cx);
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发撤销订阅指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn copy_mcp_endpoint(&mut self, cx: &mut Context<Self>) {
+        let url = pages::peers::format_mcp_endpoint_url(self.snapshot.mcp_bridge.port);
+        self.copy_text_to_clipboard("settings-mcp-endpoint".into(), url, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制本机 MCP 端点地址",
+            cx,
+        );
+    }
+
+    pub fn copy_mcp_bearer_token(&mut self, cx: &mut Context<Self>) {
+        let token = self.snapshot.mcp_bridge.bearer_token.trim().to_string();
+        if token.is_empty() {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "当前尚未生成 Bearer Token，请先启用或轮换 Token",
+                cx,
+            );
+            return;
+        }
+        self.copy_text_to_clipboard("settings-mcp-token".into(), token, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制 Bearer Token（请注意保密，切勿泄露至公开场合）",
+            cx,
+        );
+    }
+
+    pub fn copy_mcp_tailscale_funnel_cmd(&mut self, cx: &mut Context<Self>) {
+        let cmd = pages::peers::format_mcp_tailscale_funnel_command(self.snapshot.mcp_bridge.port);
+        self.copy_text_to_clipboard("settings-mcp-tailscale-cmd".into(), cmd, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制 Tailscale Funnel 穿透命令",
+            cx,
+        );
+    }
+
+    pub fn copy_mcp_dot_prompt(&mut self, cx: &mut Context<Self>) {
+        let prompt = pages::peers::build_mcp_dot_subscription_prompt();
+        self.copy_text_to_clipboard("settings-mcp-dot-prompt".into(), prompt, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制 ChatGPT Dot 订阅配置 Prompt（不含真实 Token）",
+            cx,
+        );
+    }
+
+    pub fn copy_mcp_generic_json(&mut self, cx: &mut Context<Self>) {
+        let snippet = pages::peers::build_mcp_generic_client_json(self.snapshot.mcp_bridge.port);
+        self.copy_text_to_clipboard("settings-mcp-generic-json".into(), snippet, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已复制通用 MCP 客户端 JSON 配置片段（Token 为占位符）",
+            cx,
+        );
     }
 
     pub fn select_peer_share_channel(&mut self, channel: PeerShareChannel, cx: &mut Context<Self>) {
@@ -3219,7 +3508,7 @@ impl SettingsWindow {
     }
 
     fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {
-        if self.relay_url_guard.is_dirty() {
+        if self.relay_url_guard.is_dirty() || self.mcp_port_guard.is_dirty() {
             return true;
         }
         let prefs = current_ui_preferences(cx);
@@ -3257,6 +3546,12 @@ impl SettingsWindow {
             self.relay_url_guard = DraftFieldGuard::new(saved_relay.clone());
             self.relay_url_input
                 .update(cx, |inp, cx| inp.set_value(saved_relay, window, cx));
+        }
+        if self.mcp_port_guard.is_dirty() {
+            let saved_port = self.snapshot.mcp_bridge.port.to_string();
+            self.mcp_port_guard = DraftFieldGuard::new(saved_port.clone());
+            self.mcp_port_input
+                .update(cx, |inp, cx| inp.set_value(saved_port, window, cx));
         }
         let prefs = current_ui_preferences(cx);
         for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
@@ -3308,7 +3603,8 @@ impl SettingsWindow {
                 || self.pending_inline_unpair_peer_id.is_some()
                 || self.pending_delete_template_confirmation.is_some()
                 || self.pending_remove_workspace_confirmation.is_some()
-                || self.pending_purge_archived_confirmation.is_some(),
+                || self.pending_purge_archived_confirmation.is_some()
+                || self.pending_rotate_mcp_token,
             self.has_unsaved_edits(cx),
             self.toast.is_visible(),
         );
@@ -3320,6 +3616,7 @@ impl SettingsWindow {
                 self.pending_delete_template_confirmation = None;
                 self.pending_remove_workspace_confirmation = None;
                 self.pending_purge_archived_confirmation = None;
+                self.pending_rotate_mcp_token = false;
                 cx.notify();
                 true
             }

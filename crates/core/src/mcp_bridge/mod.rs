@@ -1,7 +1,7 @@
 //! SchrodingerBox generic external MCP Streamable HTTP + Events Webhook Gateway (`WO-137A`).
 //!
 //! Default-off (`enabled: false`), strictly bound to `127.0.0.1:<port>`, protected by
-//! constant-time Bearer token verification (`ring::constant_time`), SSRF-hardened webhook
+//! constant-time Bearer token verification (`constant_time_eq`), SSRF-hardened webhook
 //! subscriptions, and Standard Webhooks HMAC-SHA256 delivery.
 
 pub mod events;

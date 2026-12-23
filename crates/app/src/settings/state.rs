@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
+use workbench_core::mcp_bridge::McpBridgeStatusSnapshot;
 use workbench_core::model::{
     AgyQuotaSnapshot, ArchivedThreadRecord, CodexRateLimitsSnapshot, HarnessKind,
     LongSessionPolicyConfig, MemoryReadings, ModelOption, PeerConnectionStatus, PeerTransportKind,
@@ -346,19 +347,23 @@ impl<T: Clone + PartialEq> DraftFieldGuard<T> {
     }
 }
 
-/// Top-level segmented tabs inside the redesigned Remote Access (`SettingsSection::Peers`) page (`WO-136`).
+/// Top-level segmented tabs inside the redesigned Remote Access (`SettingsSection::Peers`) page (`WO-136` / `WO-137B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum PeersSettingsTab {
     #[default]
     Share,
     Remote,
+    McpGateway,
 }
 
 impl PeersSettingsTab {
+    pub const ALL: [Self; 3] = [Self::Share, Self::Remote, Self::McpGateway];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Share => "共享本机",
             Self::Remote => "远程主机",
+            Self::McpGateway => "MCP 网关",
         }
     }
 }
@@ -599,6 +604,7 @@ pub struct SettingsSnapshot {
     pub peer_relay_connected: bool,
     pub peer_relay_status_message: Option<String>,
     pub peer_server_listen_addr: Option<String>,
+    pub mcp_bridge: McpBridgeStatusSnapshot,
     pub shared_workspaces: Vec<SharedWorkspaceRecord>,
     pub slash_templates: Vec<SlashPromptTemplate>,
     pub active_harness: HarnessKind,
@@ -631,6 +637,7 @@ impl SettingsSnapshot {
             peer_relay_connected: false,
             peer_relay_status_message: None,
             peer_server_listen_addr: None,
+            mcp_bridge: McpBridgeStatusSnapshot::default(),
             shared_workspaces: Vec::new(),
             slash_templates: Vec::new(),
             active_harness: HarnessKind::Codex,
@@ -685,6 +692,7 @@ impl SettingsSnapshot {
             peer_relay_connected: store.peer_relay_connected,
             peer_relay_status_message: store.peer_relay_status_message.clone(),
             peer_server_listen_addr: store.peer_server_listen_addr.clone(),
+            mcp_bridge: store.mcp_bridge.clone(),
             shared_workspaces: store.shared_workspaces.clone(),
             slash_templates: store.slash_templates.clone(),
             active_harness: store.active_harness(),
@@ -732,6 +740,7 @@ impl SettingsSnapshot {
         match event {
             SettingsEvent::SnapshotReplaced(mut snapshot) => {
                 let relay = snapshot.peer_relay_url.clone();
+                let mcp_port = snapshot.mcp_bridge.port.to_string();
                 if snapshot.generated_permissioned_invite.is_none() {
                     snapshot.generated_permissioned_invite =
                         self.generated_permissioned_invite.clone();
@@ -742,6 +751,7 @@ impl SettingsSnapshot {
                 snapshot.models_by_harness = group_models_by_harness(&snapshot.available_models);
                 *self = *snapshot;
                 out.relay_url_update = Some(relay.unwrap_or_default());
+                out.mcp_bridge_port_update = Some(mcp_port);
                 out.changed = true;
             }
             SettingsEvent::ThemeModeChanged(mode) => {
@@ -922,6 +932,14 @@ impl SettingsSnapshot {
                 }
                 out.changed = true;
             }
+            SettingsEvent::McpBridgeStatusUpdated(status) => {
+                let next_port = status.port.to_string();
+                if self.mcp_bridge != status {
+                    self.mcp_bridge = status;
+                    out.mcp_bridge_port_update = Some(next_port);
+                    out.changed = true;
+                }
+            }
             SettingsEvent::SharedWorkspacesUpdated(workspaces) => {
                 self.shared_workspaces = workspaces;
                 out.changed = true;
@@ -992,6 +1010,7 @@ impl SettingsSnapshot {
             }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit = operation == "SetPeerRelayUrl";
+                out.failed_mcp_bridge_submit = operation == "ConfigureMcpBridge";
                 if operation == "UpdatePeerGrant" {
                     let is_conflict = message.contains("version_conflict");
                     out.peer_grant_version_conflict = is_conflict;
@@ -1016,6 +1035,7 @@ impl SettingsSnapshot {
 pub struct SettingsEventApplyResult {
     pub changed: bool,
     pub relay_url_update: Option<String>,
+    pub mcp_bridge_port_update: Option<String>,
     pub issued_pairing_code: Option<IssuedPairingCode>,
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub cancelled_invite_id: Option<String>,
@@ -1025,6 +1045,7 @@ pub struct SettingsEventApplyResult {
     pub peer_grant_version_conflict: bool,
     pub failed_update_peer_grant_error: Option<String>,
     pub failed_relay_submit: bool,
+    pub failed_mcp_bridge_submit: bool,
     pub feedback: Option<(bool, String)>,
     pub lock_feedback_keys: Vec<String>,
 }
@@ -1082,6 +1103,7 @@ pub enum SettingsEvent {
         connected: bool,
         message: String,
     },
+    McpBridgeStatusUpdated(McpBridgeStatusSnapshot),
     SharedWorkspacesUpdated(Vec<SharedWorkspaceRecord>),
     SharedWorkspaceToggled {
         workspace: SharedWorkspaceRecord,
@@ -1138,6 +1160,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::PeerServerStarted { .. }
         | CoreEvent::PeerRelayConfigUpdated { .. }
         | CoreEvent::PeerRelayStatusUpdated { .. }
+        | CoreEvent::McpBridgeStatusUpdated(_)
         | CoreEvent::ThreadArchived { .. }
         | CoreEvent::ThreadUnarchived { .. }
         | CoreEvent::ArchivedThreadsLoaded(_)
@@ -1164,6 +1187,9 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "RemovePairedPeer"
                     | "SetSharedWorkspaceEnabled"
                     | "SetPeerRelayUrl"
+                    | "ConfigureMcpBridge"
+                    | "RotateMcpBridgeToken"
+                    | "RemoveMcpBridgeSubscription"
                     | "UpsertSlashTemplate"
                     | "DeleteSlashTemplate"
                     | "SetHarnessDefaults"
@@ -1307,6 +1333,9 @@ pub fn filter_core_event_for_settings(
             connected: *connected,
             message: message.clone(),
         }),
+        CoreEvent::McpBridgeStatusUpdated(status) => {
+            Some(SettingsEvent::McpBridgeStatusUpdated(status.clone()))
+        }
         CoreEvent::ThreadArchived {
             archived_threads, ..
         }
