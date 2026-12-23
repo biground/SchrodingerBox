@@ -11,13 +11,12 @@ use std::path::PathBuf;
 use gpui::{Context, Window};
 use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DEFAULT_MAX_FILE_PREVIEW_BYTES, FileBrowseError, format_file_mention_token,
     list_workspace_dir_children, read_artifact_markdown_preview, read_workspace_file_preview,
 };
 
-use crate::right_panel::{InspectorPage, RightPanelViewTab};
+use crate::right_panel::{FilesSubTab, RightPanelRoute, RightPanelViewTab};
 use crate::right_panel::files::{
     CachedFilePreview, REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RightPanelFilesState,
 };
@@ -61,7 +60,6 @@ impl WorkbenchShell {
         if self.right_panel_tab != next_tab {
             self.right_panel_tab = next_tab;
             if !self.last_right_panel_visible {
-                self.inspector_page = crate::right_panel::InspectorPage::from_core_tab(next_tab);
                 self.pending_panel = false;
             }
         }
@@ -79,9 +77,7 @@ impl WorkbenchShell {
         if prev_root != next_root {
             self.right_files.reset_for_workspace_or_remote(next_root, cx);
         }
-        if self.inspector_page == InspectorPage::Library
-            || self.right_panel_tab == RightPanelViewTab::Files
-        {
+        if self.right_panel_tab == RightPanelViewTab::Files {
             if next_remote_scope.is_some() {
                 self.ensure_remote_files_root_loaded(cx);
             } else {
@@ -339,6 +335,16 @@ impl WorkbenchShell {
     }
 
     #[allow(dead_code)]
+    pub fn toggle_right_files_dir(&mut self, dir_rel: String, cx: &mut Context<Self>) {
+        if self.right_files.expanded_dirs.contains(&dir_rel) {
+            self.on_file_tree_dir_collapsed(dir_rel);
+            self.right_files.sync_tree_items(cx);
+            cx.notify();
+        } else {
+            self.on_file_tree_dir_expanded(dir_rel, cx);
+        }
+    }
+
     pub fn toggle_right_files_tree_collapsed(&mut self, cx: &mut Context<Self>) {
         self.right_files.tree_collapsed_for_preview = !self.right_files.tree_collapsed_for_preview;
         cx.notify();
@@ -416,7 +422,12 @@ impl WorkbenchShell {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.open_inspector(crate::right_panel::InspectorPage::Library, true, None, cx);
+        self.open_right_route(
+            RightPanelRoute::Files(FilesSubTab::Library),
+            true,
+            None,
+            cx,
+        );
         if self.store.active_remote_thread.is_some() {
             self.right_files.reset_for_workspace_or_remote(None, cx);
             cx.notify();

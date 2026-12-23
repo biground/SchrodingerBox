@@ -30,7 +30,6 @@ use gpui_component::text::{CaretAffinity, RangeHighlight, TextView, TextViewStat
 use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::{TreeItem, TreeState};
 use gpui_kit_assets::IconName;
-use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DraftAnnotation, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind, ImageAttachment,
     MAX_IMAGE_ATTACHMENT_BYTES, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, ThreadSummary, ToolPayload,
@@ -271,41 +270,8 @@ static TMP_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 static HEADLESS_BROWSER_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 // ============================================================================
-// WO-051: Right-Panel v7.2 Domain Types (2 Tabs, Library Filters, Assets)
+// WO-051: Right-Panel Library Domain Types (Library Filters, Assets)
 // ============================================================================
-
-/// Visual 2-tab projection for the v7.2 right panel (`Library` default, `上下文`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RightPanelV7Tab {
-    #[default]
-    Library,
-    Context,
-}
-
-impl RightPanelV7Tab {
-    pub const ALL: [Self; 2] = [Self::Library, Self::Context];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Library => "Library",
-            Self::Context => "上下文",
-        }
-    }
-
-    pub const fn to_core_tab(self) -> RightPanelTab {
-        match self {
-            Self::Library => RightPanelTab::Files,
-            Self::Context => RightPanelTab::Session,
-        }
-    }
-
-    pub const fn from_core_tab(tab: RightPanelTab) -> Self {
-        match tab {
-            RightPanelTab::Files | RightPanelTab::Changes => Self::Library,
-            RightPanelTab::Session => Self::Context,
-        }
-    }
-}
 
 /// Top filter chips in the `Library` tab (`全部 / 已产生 / 已引用 / 媒体 / 文件`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1977,13 +1943,11 @@ pub struct CachedThumbEntry {
     pub owns_gpu_asset: bool,
 }
 
-/// Interactive state for the v7.2 right panel (`Library` + `上下文`), owned as a GPUI `Entity`
+/// Interactive state for the right panel `Library` + `上下文` views, owned as a GPUI `Entity`
 /// inside [`RightPanelFilesState`] so interactions and async snapshot loads work cleanly within
-/// `right_panel/{mod.rs, files.rs}` without touching `layout/*`.
+/// `right_panel/{mod.rs, files.rs}`.
 #[derive(Default)]
 pub struct LibraryPanelState {
-    pub active_tab: RightPanelV7Tab,
-    pub synced_core_tab: Option<RightPanelTab>,
     pub filter: LibraryFilter,
     pub query: String,
     pub selected_asset_key: Option<String>,
@@ -1999,14 +1963,6 @@ pub struct LibraryPanelState {
 }
 
 impl LibraryPanelState {
-    pub fn resolve_v7_tab(&self, core_tab: RightPanelTab) -> RightPanelV7Tab {
-        match self.synced_core_tab {
-            None => self.active_tab,
-            Some(prev) if prev == core_tab => self.active_tab,
-            Some(_) => RightPanelV7Tab::from_core_tab(core_tab),
-        }
-    }
-
     pub fn evict_gpu_images(&mut self, cx: &mut App) {
         for entry in self.thumb_cache.values_mut() {
             if entry.owns_gpu_asset
@@ -3252,6 +3208,468 @@ pub struct FilesTabRenderProps<'a> {
     pub workspace_path: Option<&'a str>,
     pub files: &'a RightPanelFilesState,
     pub shell: WeakEntity<WorkbenchShell>,
+}
+
+/// Renders the `工作区目录` sub-tab inside the unified `文件` tab (`WO-138`):
+/// lazy single-level workspace directory tree (local or authorized remote) with click-to-preview
+/// and `@` mention insertion into the main composer.
+pub fn render_workspace_tree_tab(
+    theme: &GpuiTheme,
+    props: FilesTabRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    if props.is_remote {
+        let has_remote_preview = props.files.remote_preview.is_some()
+            || props.files.remote_files.preview_loading_path.is_some()
+            || props.files.remote_files.preview_error.is_some();
+        if has_remote_preview {
+            return div()
+                .id("right-panel-remote-tree-preview-wrap")
+                .size_full()
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .child(render_remote_file_preview_pane(
+                    theme,
+                    props.files,
+                    props.remote_host_label,
+                    cx,
+                ))
+                .into_any_element();
+        }
+        return render_remote_workspace_tree_body(theme, props.files, props.remote_host_label, cx)
+            .into_any_element();
+    }
+
+    let has_preview_area = props.files.preview.is_some()
+        || props.files.preview_loading_path.is_some()
+        || props.files.preview_error.is_some();
+    if has_preview_area {
+        return div()
+            .id("right-panel-local-tree-preview-wrap")
+            .size_full()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .child(render_file_preview_pane(
+                theme,
+                props.files,
+                props.workspace_path,
+                cx,
+            ))
+            .into_any_element();
+    }
+
+    let Some(ws_path) = props.workspace_path.filter(|p| !p.trim().is_empty()) else {
+        return render_no_workspace_state(theme).into_any_element();
+    };
+
+    let mut rows: Vec<(usize, String, String, bool, bool)> = Vec::new();
+    collect_visible_local_tree_rows(props.files, "", 0, &mut rows);
+
+    let mut scroll = div()
+        .id("workspace-tree-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(2.));
+
+    scroll = scroll.child(
+        div()
+            .pb(px(8.))
+            .mb(px(4.))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_muted)
+                    .child(
+                        props
+                            .workspace_name
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or(ws_path)
+                            .to_string(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-workspace-tree-refresh")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_right_panel_files_tree(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::RotateCcw.path())
+                            .size(px(13.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child("刷新"),
+                    ),
+            ),
+    );
+
+    if let Some(err) = props.files.root_error.as_deref() {
+        scroll = scroll.child(
+            div()
+                .p(px(10.))
+                .rounded(theme.r_md)
+                .bg(theme.inset)
+                .text_size(theme.fonts.caption())
+                .text_color(theme.bad)
+                .child(err.to_string()),
+        );
+    } else if rows.is_empty() {
+        scroll = scroll.child(
+            div()
+                .py(px(18.))
+                .text_size(theme.fonts.caption())
+                .text_color(theme.text_muted)
+                .child(if props.files.loading_dirs.contains("") {
+                    "正在加载工作区目录…"
+                } else {
+                    "工作区目录为空"
+                }),
+        );
+    } else {
+        for (ix, (depth, rel_path, name, is_dir, is_expanded)) in rows.into_iter().enumerate() {
+            let indent = (depth as f32 * 14.0).min(84.0);
+            let click_path = rel_path.clone();
+            let mention_path = rel_path.clone();
+            let is_selected = props.files.selected_path.as_deref() == Some(rel_path.as_str());
+            scroll = scroll.child(
+                div()
+                    .id(("workspace-tree-row", ix))
+                    .h(px(32.))
+                    .pl(px(8.0 + indent))
+                    .pr(px(6.))
+                    .rounded(theme.r_control)
+                    .bg(if is_selected {
+                        theme.raised
+                    } else {
+                        theme.panel.opacity(0.0)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_dir {
+                            this.toggle_right_files_dir(click_path.clone(), cx);
+                        } else {
+                            this.open_workspace_file_preview(click_path.clone(), cx);
+                        }
+                    }))
+                    .child(if is_dir {
+                        svg()
+                            .path(if is_expanded {
+                                IconName::ChevronDown.path()
+                            } else {
+                                IconName::ChevronRight.path()
+                            })
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(theme.text_faint)
+                            .into_any_element()
+                    } else {
+                        div().w(px(13.)).flex_shrink_0().into_any_element()
+                    })
+                    .child(
+                        svg()
+                            .path(if is_dir {
+                                if is_expanded {
+                                    IconName::FolderOpen.path()
+                                } else {
+                                    IconName::Folder.path()
+                                }
+                            } else {
+                                AssetKind::from_path(&name).icon_name().path()
+                            })
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(if is_dir {
+                                theme.brand
+                            } else {
+                                theme.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text)
+                            .child(name),
+                    )
+                    .when(!is_dir, |row| {
+                        row.child(
+                            div()
+                                .id(("workspace-tree-at", ix))
+                                .h(px(22.))
+                                .px(px(6.))
+                                .rounded(theme.r_chip)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("插入 @文件路径 到主输入框").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.insert_file_path_mention_to_composer(
+                                        mention_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_faint)
+                                        .child("@"),
+                                ),
+                        )
+                    }),
+            );
+        }
+    }
+
+    scroll.into_any_element()
+}
+
+fn collect_visible_local_tree_rows(
+    files: &RightPanelFilesState,
+    dir_rel: &str,
+    depth: usize,
+    out: &mut Vec<(usize, String, String, bool, bool)>,
+) {
+    let Some(listing) = files.loaded_dirs.get(dir_rel) else {
+        return;
+    };
+    for entry in &listing.entries {
+        let is_dir = entry.kind == FileTreeNodeKind::Directory;
+        let is_expanded = is_dir && files.expanded_dirs.contains(&entry.relative_path);
+        out.push((
+            depth,
+            entry.relative_path.clone(),
+            entry.name.clone(),
+            is_dir,
+            is_expanded,
+        ));
+        if is_expanded {
+            collect_visible_local_tree_rows(files, &entry.relative_path, depth + 1, out);
+        }
+    }
+}
+
+fn render_remote_workspace_tree_body(
+    theme: &GpuiTheme,
+    files: &RightPanelFilesState,
+    remote_host_label: Option<&str>,
+    cx: &mut Context<WorkbenchShell>,
+) -> gpui::Stateful<gpui::Div> {
+    let rf = &files.remote_files;
+    let cur = rf.current_dir.clone();
+    let parent = Path::new(&cur)
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.replace('\\', "/"));
+
+    let mut scroll = div()
+        .id("remote-workspace-tree-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(4.));
+
+    scroll = scroll.child(
+        div()
+            .pb(px(8.))
+            .mb(px(4.))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} · /{}",
+                        remote_host_label.unwrap_or("远端工作区"),
+                        cur
+                    )),
+            )
+            .child(
+                div()
+                    .id("btn-remote-tree-refresh")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_remote_workspace_dir(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child("刷新"),
+                    ),
+            ),
+    );
+
+    if let Some(err) = rf.dir_error.as_deref() {
+        return scroll.child(
+            div()
+                .p(px(10.))
+                .rounded(theme.r_md)
+                .bg(theme.inset)
+                .text_size(theme.fonts.caption())
+                .text_color(theme.text_muted)
+                .child(err.to_string()),
+        );
+    }
+
+    if !cur.is_empty() {
+        let up = parent.unwrap_or_default();
+        scroll = scroll.child(
+            div()
+                .id("btn-remote-tree-up")
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.load_remote_workspace_dir(up.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .child(".. 返回上级目录"),
+                ),
+        );
+    }
+
+    if let Some(entries) = rf.loaded_dirs.get(&cur) {
+        if entries.is_empty() {
+            scroll = scroll.child(
+                div()
+                    .py(px(16.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("此远端目录为空"),
+            );
+        } else {
+            for (ix, entry) in entries.iter().enumerate() {
+                let is_dir = entry.is_dir;
+                let rel = entry.relative_path.clone();
+                scroll = scroll.child(
+                    div()
+                        .id(("remote-tree-row", ix))
+                        .h(px(32.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_dir {
+                                this.load_remote_workspace_dir(rel.clone(), cx);
+                            } else {
+                                this.open_remote_workspace_file_preview(rel.clone(), cx);
+                            }
+                        }))
+                        .child(
+                            svg()
+                                .path(if is_dir {
+                                    IconName::Folder.path()
+                                } else {
+                                    AssetKind::from_path(&entry.name).icon_name().path()
+                                })
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(if is_dir {
+                                    theme.brand
+                                } else {
+                                    theme.text_muted
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text)
+                                .child(entry.name.clone()),
+                        ),
+                );
+            }
+        }
+    } else {
+        scroll = scroll.child(
+            div()
+                .py(px(16.))
+                .text_size(theme.fonts.caption())
+                .text_color(theme.text_muted)
+                .child("正在加载远端工作区目录…"),
+        );
+    }
+
+    scroll
 }
 
 #[allow(dead_code)]

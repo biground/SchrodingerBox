@@ -11,11 +11,13 @@
 
 pub mod peer_grants;
 pub mod schema;
+pub mod scratchpad;
 pub mod search;
 
 pub use peer_grants::{
     CreatePeerInviteParams, PeerInviteRecord, PeerInviteStatus, RedeemPeerInviteParams,
 };
+pub use scratchpad::GlobalScratchpadDraft;
 
 use search::{escape_like_pattern, insert_transcript_fts_with_stmt, sync_transcript_fts_row};
 

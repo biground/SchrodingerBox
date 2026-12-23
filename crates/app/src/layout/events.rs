@@ -834,8 +834,9 @@ impl WorkbenchShell {
                         .apply_smart_default_right_panel_tab(true, false, true);
                     if self.right_panel_tab != next {
                         self.right_panel_tab = next;
-                        self.inspector_page =
-                            crate::right_panel::InspectorPage::from_core_tab(next);
+                        if next == workbench_core::layout::RightPanelTab::Review {
+                            self.review_sub = crate::right_panel::ReviewSubTab::Diff;
+                        }
                         self.pending_panel = false;
                     }
                 }
@@ -1912,7 +1913,7 @@ impl WorkbenchShell {
                             Some(crate::right_panel::files::REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
                         self.right_files.remote_files.loaded_dirs.clear();
                         self.right_files.clear_remote_preview();
-                    } else if self.inspector_page == crate::right_panel::InspectorPage::Library {
+                    } else if self.right_panel_tab == workbench_core::layout::RightPanelTab::Files {
                         self.ensure_remote_files_root_loaded(cx);
                     }
                 }

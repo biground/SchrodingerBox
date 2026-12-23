@@ -19,52 +19,47 @@ use crate::sidebar::{
 use super::WorkbenchShell;
 
 use crate::right_panel::files::{AssetSourceLocation, GitRow, git_snapshot};
-use crate::right_panel::{self, ChangeSource, InspectorPage, Request, Target};
+use crate::right_panel::{
+    self, FilesSubTab, Request, ReviewSubTab, RightPanelRoute, SessionSubTab, Target,
+};
 use crate::thread::annotations::DiffAnchor;
 use gpui_component::input::TextareaState;
+use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{InteractionResolution, PendingInteractionKind};
 use workbench_core::peer::RemoteInteractionAction;
 
 impl WorkbenchShell {
-    pub(crate) fn current_inspector_scope_id(&self) -> Option<String> {
-        self.store
-            .active_display_thread()
-            .map(|t| t.id.clone())
-    }
-
-    pub(crate) fn inspector_return_page_for_ui(&self) -> Option<InspectorPage> {
-        if self.inspector_page.is_permanent() {
-            return None;
-        }
-        let current_scope = self.current_inspector_scope_id();
-        self.inspector_return_page
-            .as_ref()
-            .filter(|(_, scope)| scope == &current_scope)
-            .map(|(page, _)| *page)
-            .or(Some(self.inspector_permanent_pref))
-    }
-
-    /// Single authoritative right-inspector navigation entry (`005` / E1).
-    pub(crate) fn open_inspector(
+    /// Single authoritative right-panel navigation entry (`WO-138`):
+    /// switches directly to one of the 4 permanent tabs and its internal sub-segment
+    /// without hiding the top tab bar.
+    pub(crate) fn open_right_route(
         &mut self,
-        page: InspectorPage,
+        route: RightPanelRoute,
         user_initiated: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.inspector_page.is_permanent() && !page.is_permanent() {
-            self.inspector_return_page =
-                Some((self.inspector_page, self.current_inspector_scope_id()));
-        } else if page.is_permanent() {
-            self.inspector_return_page = None;
-            if user_initiated {
-                self.inspector_permanent_pref = page;
+        let tab = route.tab();
+        match route {
+            RightPanelRoute::Review(sub) => {
+                self.review_sub = if self.store.active_remote_thread.is_some()
+                    && sub == ReviewSubTab::Git
+                {
+                    ReviewSubTab::Diff
+                } else {
+                    sub
+                };
             }
+            RightPanelRoute::Files(sub) => {
+                self.files_sub = sub;
+            }
+            RightPanelRoute::Session(sub) => {
+                self.session_sub = sub;
+            }
+            RightPanelRoute::Scratchpad => {}
         }
-        self.inspector_page = page;
-        self.pending_panel = page == InspectorPage::Pending;
-        let core_tab = page.to_core_tab();
-        self.right_panel_tab = core_tab;
+        self.right_panel_tab = tab;
+        self.pending_panel = tab == RightPanelTab::Review && self.review_sub == ReviewSubTab::Pending;
 
         if user_initiated {
             self.initial_panel_pending = false;
@@ -80,20 +75,17 @@ impl WorkbenchShell {
             }
             self.layout.ensure_right_panel_visible(vw);
             self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-            if page.is_permanent() {
-                self.layout.set_right_panel_tab(core_tab);
-            } else {
-                // Temporary subpages sync core tab without overwriting user's permanent preference.
-                self.layout.right_panel_tab = core_tab;
-            }
+            self.layout.set_right_panel_tab(tab);
         }
-        if page == InspectorPage::Library {
+
+        if tab == RightPanelTab::Files {
             self.ensure_right_files_root_loaded(cx);
         }
-        if page == InspectorPage::Changes {
-            if self.store.active_remote_thread.is_some() {
+        if tab == RightPanelTab::Review {
+            if self.review_sub == ReviewSubTab::Diff && self.store.active_remote_thread.is_some() {
                 self.request_remote_thread_changes_if_eligible();
-            } else if self.right_files.panel.change_source == ChangeSource::Git
+            } else if self.review_sub == ReviewSubTab::Git
+                && self.store.active_remote_thread.is_none()
                 && self.git_dir() != self.right_files.panel.dir
             {
                 self.refresh_git(self.right_files.panel.row.clone(), cx);
@@ -102,26 +94,38 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub(crate) fn select_inspector_page(
+    pub(crate) fn set_review_sub_tab(
         &mut self,
-        page: InspectorPage,
+        sub: ReviewSubTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_inspector(page, true, Some(window), cx);
+        if sub != ReviewSubTab::Pending {
+            self.right_files.panel.selected = None;
+        }
+        self.open_right_route(RightPanelRoute::Review(sub), true, Some(window), cx);
     }
 
-    pub(crate) fn return_from_inspector_subpage(
+    pub(crate) fn set_files_sub_tab(
         &mut self,
+        sub: FilesSubTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .inspector_return_page_for_ui()
-            .unwrap_or(self.inspector_permanent_pref);
-        self.inspector_return_page = None;
-        self.right_files.panel.focus_change_path = None;
-        self.open_inspector(target, true, Some(window), cx);
+        self.open_right_route(RightPanelRoute::Files(sub), true, Some(window), cx);
+    }
+
+    pub(crate) fn set_session_sub_tab(
+        &mut self,
+        sub: SessionSubTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sub == SessionSubTab::Btw {
+            let key = self.active_btw_queue_key();
+            self.ensure_btw_session_state(&key, window, cx);
+        }
+        self.open_right_route(RightPanelRoute::Session(sub), true, Some(window), cx);
     }
 
     pub(crate) fn open_pending_request(
@@ -134,7 +138,12 @@ impl WorkbenchShell {
             return;
         }
         self.right_files.panel.selected = Some(req);
-        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
+        self.open_right_route(
+            RightPanelRoute::Review(ReviewSubTab::Pending),
+            true,
+            Some(window),
+            cx,
+        );
     }
 
     pub(crate) fn open_pending_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,25 +151,12 @@ impl WorkbenchShell {
             return;
         }
         self.right_files.panel.selected = None;
-        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
-    }
-
-    pub(crate) fn set_change_source(
-        &mut self,
-        source: ChangeSource,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let effective = if self.store.active_remote_thread.is_some() {
-            ChangeSource::Confirmed
-        } else {
-            source
-        };
-        self.right_files.panel.change_source = effective;
-        if effective == ChangeSource::Git {
-            self.refresh_git(self.right_files.panel.row.clone(), cx);
-        }
-        cx.notify();
+        self.open_right_route(
+            RightPanelRoute::Review(ReviewSubTab::Pending),
+            true,
+            Some(window),
+            cx,
+        );
     }
 
     /// Post-paint foreground read-mark gate (`005` / E2).
@@ -174,8 +170,8 @@ impl WorkbenchShell {
         if !window.is_window_active()
             || self.store.active_remote_thread.is_some()
             || !self.last_right_panel_visible
-            || self.inspector_page != InspectorPage::Changes
-            || self.right_files.panel.change_source != ChangeSource::Confirmed
+            || self.right_panel_tab != RightPanelTab::Review
+            || self.review_sub != ReviewSubTab::Diff
             || self.has_blocking_modal_overlay(cx)
             || self.right_files.panel.changes_revision != expected_revision
             || self.store.active_thread_id.as_deref() != Some(expected_thread_id)
@@ -185,7 +181,7 @@ impl WorkbenchShell {
         if !workbench_core::layout::should_auto_mark_changes_read(
             window.is_window_active(),
             self.last_right_panel_visible,
-            self.inspector_page.to_core_tab(),
+            self.right_panel_tab,
             false,
         ) {
             return;
@@ -208,7 +204,9 @@ impl WorkbenchShell {
             return;
         }
         let state = &mut self.right_files.panel;
-        let review = (self.inspector_page == InspectorPage::Pending)
+        let is_pending_view =
+            self.right_panel_tab == RightPanelTab::Review && self.review_sub == ReviewSubTab::Pending;
+        let review = is_pending_view
             .then(|| {
                 state
                     .selected
@@ -219,32 +217,30 @@ impl WorkbenchShell {
             .flatten();
         state.pages.retain(|id, _| Some(id) == review);
         state.older.retain(|id, _| Some(id) == review);
-        match self.inspector_page {
-            InspectorPage::Pending => {
-                if let Some(r) = &self.right_files.panel.selected
-                    && !r.key.remote
-                    && r.kind == PendingInteractionKind::Approval
-                    && !self.right_files.panel.receipts.contains_key(&r.key)
-                    && self.right_files.panel.detail(&self.store, &r.key).is_none()
-                    && r.key.pending(&self.store)
-                {
-                    let id = r.key.thread.clone();
-                    let older = self.right_files.panel.older.contains_key(&id);
-                    self.load_inspector_page(&id, older, cx);
+        if self.right_panel_tab == RightPanelTab::Review {
+            match self.review_sub {
+                ReviewSubTab::Pending => {
+                    if let Some(r) = &self.right_files.panel.selected
+                        && !r.key.remote
+                        && r.kind == PendingInteractionKind::Approval
+                        && !self.right_files.panel.receipts.contains_key(&r.key)
+                        && self.right_files.panel.detail(&self.store, &r.key).is_none()
+                        && r.key.pending(&self.store)
+                    {
+                        let id = r.key.thread.clone();
+                        let older = self.right_files.panel.older.contains_key(&id);
+                        self.load_inspector_page(&id, older, cx);
+                    }
                 }
-            }
-            InspectorPage::Changes => {
-                if self.right_files.panel.change_source == ChangeSource::Git
-                    && self.store.active_remote_thread.is_none()
-                    && self.git_dir() != self.right_files.panel.dir
-                {
-                    self.refresh_git(None, cx);
+                ReviewSubTab::Git => {
+                    if self.store.active_remote_thread.is_none()
+                        && self.git_dir() != self.right_files.panel.dir
+                    {
+                        self.refresh_git(None, cx);
+                    }
                 }
+                ReviewSubTab::Diff => {}
             }
-            InspectorPage::Library
-            | InspectorPage::Context
-            | InspectorPage::Background
-            | InspectorPage::Explain => {}
         }
     }
 
@@ -273,14 +269,24 @@ impl WorkbenchShell {
             return false;
         }
         self.right_files.panel.selected = Some(r);
-        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
+        self.open_right_route(
+            RightPanelRoute::Review(ReviewSubTab::Pending),
+            true,
+            Some(window),
+            cx,
+        );
         true
     }
 
     pub(crate) fn review_request(&mut self, r: Request, cx: &mut Context<Self>) {
         if self.right_files.panel.submitting.is_none() {
             self.right_files.panel.selected = Some(r);
-            self.open_inspector(InspectorPage::Pending, true, None, cx);
+            self.open_right_route(
+                RightPanelRoute::Review(ReviewSubTab::Pending),
+                true,
+                None,
+                cx,
+            );
         }
     }
 
@@ -310,7 +316,8 @@ impl WorkbenchShell {
 
     pub(crate) fn decide(&mut self, key: &Target, approved: bool, cx: &mut Context<Self>) {
         let state = &self.right_files.panel;
-        if self.inspector_page != InspectorPage::Pending
+        if self.right_panel_tab != RightPanelTab::Review
+            || self.review_sub != ReviewSubTab::Pending
             || !self.last_right_panel_visible
             || state.selected.as_ref().map(|r| &r.key) != Some(key)
             || state.submitting.is_some()
@@ -536,10 +543,10 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn show_changes(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        self.right_files.panel.change_source = if confirmed {
-            ChangeSource::Confirmed
+        self.review_sub = if confirmed {
+            ReviewSubTab::Diff
         } else {
-            ChangeSource::Git
+            ReviewSubTab::Git
         };
         if !confirmed {
             self.refresh_git(self.right_files.panel.row.clone(), cx);
@@ -3678,7 +3685,12 @@ impl WorkbenchShell {
                 self.open_right_panel_changes(&[], cx);
             }
             PaletteCommandKind::OpenLibrary => {
-                self.open_inspector(InspectorPage::Library, true, Some(window), cx);
+                self.open_right_route(
+                    RightPanelRoute::Files(FilesSubTab::Library),
+                    true,
+                    Some(window),
+                    cx,
+                );
             }
             PaletteCommandKind::OpenSessionPrompts => {
                 self.open_command_palette(window, cx);
