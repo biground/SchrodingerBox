@@ -5366,8 +5366,13 @@ pub fn mask_mcp_bearer_token(token: &str) -> String {
     if trimmed.is_empty() {
         "尚未生成（启用或轮换后自动创建）".to_string()
     } else {
-        let prefix: String = trimmed.chars().take(4).collect();
-        format!("sb_mcp_{prefix}••••••••••••")
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() > 8 {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("••••••••••••{tail}")
+        } else {
+            "••••••••••••".to_string()
+        }
     }
 }
 
@@ -5384,7 +5389,7 @@ pub fn build_mcp_dot_subscription_prompt() -> String {
 你现在已连接到我本机的 SchrodingerBox MCP 网关。请按以下规则配置事件监听与会话协作：
 
 1. **订阅新消息事件**：
-   - 调用 MCP 订阅接口订阅 `sb.message.created` 事件。
+   - 调用 MCP `events/subscribe` 方法订阅 `sb.message.created` 事件（可通过 `events/list` 查看当前已注册订阅）。
    - 建议在过滤条件中设置 `mention: \"@dot\"`（仅在消息中提及 `@dot` 时触发，避免普通对话刷屏）。
    - 鉴权 Header 请使用我在连接器设置中填写的 Bearer Token（`<YOUR_MCP_BEARER_TOKEN>`，切勿在对话中明文输出）。
 
@@ -7284,11 +7289,14 @@ mod tests {
         );
 
         let masked = mask_mcp_bearer_token(fake_real_token);
-        assert!(masked.starts_with("sb_mcp_"));
+        assert!(masked.starts_with("••••••••••••"));
+        assert!(!masked.starts_with("sb_mcp_"));
         assert!(!masked.contains(fake_real_token));
 
         let dot_prompt = build_mcp_dot_subscription_prompt();
         assert!(dot_prompt.contains(workbench_core::mcp_bridge::MCP_EVENT_MESSAGE_CREATED));
+        assert!(dot_prompt.contains("events/subscribe"));
+        assert!(dot_prompt.contains("events/list"));
         assert!(dot_prompt.contains("sb_read_thread"));
         assert!(dot_prompt.contains("sb_reply_thread"));
         assert!(dot_prompt.contains("external_reply"));

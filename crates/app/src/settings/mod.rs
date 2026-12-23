@@ -1724,7 +1724,7 @@ impl SettingsWindow {
 
     pub fn toggle_mcp_bridge_enabled(&mut self, cx: &mut Context<Self>) {
         let next_enabled = !self.snapshot.mcp_bridge.enabled;
-        let _ = crate::dispatch_settings_command(
+        let dispatched = crate::dispatch_settings_command(
             UiCommand::ConfigureMcpBridge {
                 enabled: Some(next_enabled),
                 port: None,
@@ -1732,19 +1732,27 @@ impl SettingsWindow {
             },
             cx,
         );
-        self.show_toast(
-            crate::theme::ToastTone::Info,
-            if next_enabled {
-                "正在启动本地 MCP 网关…"
-            } else {
-                "正在停用本地 MCP 网关…"
-            },
-            cx,
-        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                if next_enabled {
+                    "正在启动本地 MCP 网关…"
+                } else {
+                    "正在停用本地 MCP 网关…"
+                },
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发 MCP 网关启停指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
         cx.notify();
     }
 
-    pub fn save_mcp_bridge_port(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_mcp_bridge_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.mcp_port_input.read(cx).value().to_string();
         let port = match pages::peers::validate_mcp_bridge_port(&raw) {
             Ok(port) => port,
@@ -1754,9 +1762,19 @@ impl SettingsWindow {
             }
         };
         let normalized = port.to_string();
+        if port == self.snapshot.mcp_bridge.port {
+            self.mcp_port_guard = DraftFieldGuard::new(normalized.clone());
+            if self.mcp_port_input.read(cx).value().as_str() != normalized {
+                self.mcp_port_input
+                    .update(cx, |inp, cx| inp.set_value(normalized, window, cx));
+            }
+            self.show_toast(crate::theme::ToastTone::Info, "端口未变更", cx);
+            cx.notify();
+            return;
+        }
         self.mcp_port_guard.on_user_edit(normalized);
         let _ = self.mcp_port_guard.begin_submit();
-        let _ = crate::dispatch_settings_command(
+        let dispatched = crate::dispatch_settings_command(
             UiCommand::ConfigureMcpBridge {
                 enabled: None,
                 port: Some(port),
@@ -1764,11 +1782,20 @@ impl SettingsWindow {
             },
             cx,
         );
-        self.show_toast(
-            crate::theme::ToastTone::Success,
-            format!("已保存 MCP 网关监听端口：{port}"),
-            cx,
-        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                format!("已保存 MCP 网关监听端口：{port}"),
+                cx,
+            );
+        } else {
+            self.mcp_port_guard.on_submit_failed();
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发 MCP 端口保存指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1791,18 +1818,28 @@ impl SettingsWindow {
 
     pub fn confirm_rotate_mcp_token(&mut self, cx: &mut Context<Self>) {
         self.pending_rotate_mcp_token = false;
-        let _ = crate::dispatch_settings_command(UiCommand::RotateMcpBridgeToken, cx);
-        self.show_toast(
-            crate::theme::ToastTone::Success,
-            "已轮换 MCP Bearer Token，请同步更新外部客户端配置",
-            cx,
-        );
+        let dispatched =
+            crate::dispatch_settings_command(UiCommand::RotateMcpBridgeToken, cx);
+        if dispatched {
+            self.mcp_token_revealed = false;
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                "已轮换 MCP Bearer Token，请同步更新外部客户端配置",
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发轮换 Token 指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
         cx.notify();
     }
 
     pub fn toggle_mcp_allow_user_turn_trigger(&mut self, cx: &mut Context<Self>) {
         let next = !self.snapshot.mcp_bridge.allow_user_turn_trigger;
-        let _ = crate::dispatch_settings_command(
+        let dispatched = crate::dispatch_settings_command(
             UiCommand::ConfigureMcpBridge {
                 enabled: None,
                 port: None,
@@ -1810,15 +1847,23 @@ impl SettingsWindow {
             },
             cx,
         );
-        self.show_toast(
-            crate::theme::ToastTone::Info,
-            if next {
-                "已开启 send_user_turn：外部 MCP 客户端可作为新用户指令触发本地引擎"
-            } else {
-                "已关闭 send_user_turn：外部 MCP 客户端仅能以「外部助手回复」写回原会话"
-            },
-            cx,
-        );
+        if dispatched {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                if next {
+                    "已开启 send_user_turn：外部 MCP 客户端可作为新用户指令触发本地引擎"
+                } else {
+                    "已关闭 send_user_turn：外部 MCP 客户端仅能以「外部助手回复」写回原会话"
+                },
+                cx,
+            );
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发权限切换指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1827,11 +1872,19 @@ impl SettingsWindow {
         subscription_id: String,
         cx: &mut Context<Self>,
     ) {
-        let _ = crate::dispatch_settings_command(
+        let dispatched = crate::dispatch_settings_command(
             UiCommand::RemoveMcpBridgeSubscription { subscription_id },
             cx,
         );
-        self.show_toast(crate::theme::ToastTone::Info, "已请求撤销该事件订阅", cx);
+        if dispatched {
+            self.show_toast(crate::theme::ToastTone::Info, "已请求撤销该事件订阅", cx);
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "未能派发撤销订阅指令，请确认主窗口处于运行状态",
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -3455,7 +3508,7 @@ impl SettingsWindow {
     }
 
     fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {
-        if self.relay_url_guard.is_dirty() {
+        if self.relay_url_guard.is_dirty() || self.mcp_port_guard.is_dirty() {
             return true;
         }
         let prefs = current_ui_preferences(cx);
@@ -3493,6 +3546,12 @@ impl SettingsWindow {
             self.relay_url_guard = DraftFieldGuard::new(saved_relay.clone());
             self.relay_url_input
                 .update(cx, |inp, cx| inp.set_value(saved_relay, window, cx));
+        }
+        if self.mcp_port_guard.is_dirty() {
+            let saved_port = self.snapshot.mcp_bridge.port.to_string();
+            self.mcp_port_guard = DraftFieldGuard::new(saved_port.clone());
+            self.mcp_port_input
+                .update(cx, |inp, cx| inp.set_value(saved_port, window, cx));
         }
         let prefs = current_ui_preferences(cx);
         for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
@@ -3544,7 +3603,8 @@ impl SettingsWindow {
                 || self.pending_inline_unpair_peer_id.is_some()
                 || self.pending_delete_template_confirmation.is_some()
                 || self.pending_remove_workspace_confirmation.is_some()
-                || self.pending_purge_archived_confirmation.is_some(),
+                || self.pending_purge_archived_confirmation.is_some()
+                || self.pending_rotate_mcp_token,
             self.has_unsaved_edits(cx),
             self.toast.is_visible(),
         );
@@ -3556,6 +3616,7 @@ impl SettingsWindow {
                 self.pending_delete_template_confirmation = None;
                 self.pending_remove_workspace_confirmation = None;
                 self.pending_purge_archived_confirmation = None;
+                self.pending_rotate_mcp_token = false;
                 cx.notify();
                 true
             }
