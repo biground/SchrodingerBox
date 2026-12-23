@@ -442,6 +442,19 @@ impl CoreWorker {
                         }
                     }
                 }
+                let mut features = Vec::new();
+                if grant.has_capability(PeerCapabilityKind::ListThreads) {
+                    features.push(FEATURE_THREAD_INDEX_V1.to_string());
+                    features.push(FEATURE_THREAD_INDEX_EVENTS_V1.to_string());
+                }
+                if grant.has_capability(PeerCapabilityKind::CreateThread)
+                    && grant.has_capability(PeerCapabilityKind::Send)
+                {
+                    features.push(FEATURE_CREATION_INTENT_V1.to_string());
+                }
+                if grant.has_capability(PeerCapabilityKind::ReadFiles) {
+                    features.push(FEATURE_FILE_BYTES_V1.to_string());
+                }
                 PeerRpcControlReply::ok(
                     serde_json::to_value(RemoteCapabilitiesResponse {
                         host_id: local_host_id,
@@ -449,6 +462,7 @@ impl CoreWorker {
                         harnesses,
                         models_by_harness,
                         capabilities: grant.capabilities.clone(),
+                        features,
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),
                 )
@@ -514,6 +528,26 @@ impl CoreWorker {
                     );
                 };
 
+                let creation_origin = match req
+                    .creation_intent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => ThreadCreationOrigin::Unknown,
+                    Some(intent) if intent.eq_ignore_ascii_case("interactive") => {
+                        ThreadCreationOrigin::UserPeer
+                    }
+                    Some(other) => {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            format!("unsupported creation_intent '{other}'"),
+                        );
+                    }
+                };
+                let creation_meta = crate::store::ThreadCreationMeta::from_origin(creation_origin);
+
                 // Ordinary remote thread creation: never creates a delegation record or fake
                 // parent lineage, and uses a non-User background origin so the callee desktop UI
                 // does not hijack local focus away from the callee operator.
@@ -529,7 +563,7 @@ impl CoreWorker {
                     );
                 let (created_thread, user_item, created_new_thread) = match self
                     .db
-                    .submit_prompt_with_attachments(
+                    .submit_prompt_with_creation_meta(
                         &workspace.project_id,
                         None,
                         &req.first_prompt,
@@ -537,6 +571,7 @@ impl CoreWorker {
                         Some(effective_model_id.as_str()),
                         req.thinking_level,
                         &origin,
+                        Some(&creation_meta),
                         &[],
                         &req.annotations,
                         &[],
@@ -673,6 +708,27 @@ impl CoreWorker {
                     return *reply;
                 }
                 let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                if req.top_level_only == Some(true) {
+                    return match self.db.list_granted_top_level_threads(
+                        &local_host_id,
+                        &grant,
+                        req.shared_workspace_id.as_deref(),
+                        req.search.as_deref(),
+                        req.cursor.as_deref(),
+                        limit,
+                        now,
+                    ) {
+                        Ok(resp) => PeerRpcControlReply::ok(
+                            serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
+                        ),
+                        Err(StoreError::InvalidInput(msg)) if msg.starts_with("invalid_cursor:") => {
+                            PeerRpcControlReply::err(400, "invalid_cursor", msg)
+                        }
+                        Err(err) => {
+                            PeerRpcControlReply::err(400, "invalid_payload", err.to_string())
+                        }
+                    };
+                }
                 let hydrate_ancestors = req
                     .search
                     .as_deref()
@@ -772,11 +828,203 @@ impl CoreWorker {
                                 next_cursor: page.next_cursor,
                                 has_more: page.has_more,
                                 pending_interactions,
+                                thread_rollups: BTreeMap::new(),
                             })
                             .unwrap_or_else(|_| serde_json::json!({})),
                         )
                     }
                     Err(err) => PeerRpcControlReply::err(400, "invalid_payload", err.to_string()),
+                }
+            }
+            METHOD_LIST_THREAD_INDEX => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: ListThreadIndexParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref sw_id) = req.shared_workspace_id
+                    && let Err(reply) = self.authorize_peer_workspace(&grant, sw_id)
+                {
+                    return *reply;
+                }
+                if let Some(ref parent_tid) = req.parent_thread_id
+                    && let Err(reply) = self.authorize_peer_thread(
+                        &grant,
+                        parent_tid,
+                        req.shared_workspace_id.as_deref(),
+                        now,
+                    )
+                {
+                    return *reply;
+                }
+                match self
+                    .db
+                    .list_granted_thread_index(&local_host_id, &grant, &req, now)
+                {
+                    Ok(resp) => PeerRpcControlReply::ok(
+                        serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(StoreError::InvalidInput(msg)) if msg.starts_with("invalid_cursor:") => {
+                        PeerRpcControlReply::err(400, "invalid_cursor", msg)
+                    }
+                    Err(StoreError::InvalidInput(msg))
+                        if msg.starts_with("response_too_large:") =>
+                    {
+                        PeerRpcControlReply::err(413, "response_too_large", msg)
+                    }
+                    Err(StoreError::InvalidInput(msg)) => {
+                        PeerRpcControlReply::err(400, "invalid_payload", msg)
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_GET_THREAD_PATH => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: GetThreadPathParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref sw_id) = req.shared_workspace_id
+                    && let Err(reply) = self.authorize_peer_workspace(&grant, sw_id)
+                {
+                    return *reply;
+                }
+                let (mut cur_meta, mut cur_ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+
+                const MAX_THREAD_PATH_DEPTH: usize = 64;
+                let mut visited = BTreeSet::new();
+                let mut reversed_nodes = Vec::new();
+                let complete;
+                loop {
+                    visited.insert(cur_meta.id.clone());
+                    reversed_nodes.push(RemoteThreadPathNode {
+                        thread_id: cur_meta.id.clone(),
+                        shared_workspace_id: cur_ws.shared_workspace_id.clone(),
+                        title: cur_meta.title.clone(),
+                    });
+                    let Some(parent_id) = cur_meta
+                        .parent_thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        complete = true;
+                        break;
+                    };
+                    if reversed_nodes.len() >= MAX_THREAD_PATH_DEPTH
+                        || visited.contains(&parent_id)
+                    {
+                        complete = false;
+                        break;
+                    }
+                    match self.authorize_peer_thread(
+                        &grant,
+                        &parent_id,
+                        req.shared_workspace_id.as_deref(),
+                        now,
+                    ) {
+                        Ok((parent_meta, parent_ws)) => {
+                            cur_meta = parent_meta;
+                            cur_ws = parent_ws;
+                        }
+                        Err(_) => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                reversed_nodes.reverse();
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(GetThreadPathResponse {
+                        host_id: local_host_id,
+                        nodes: reversed_nodes,
+                        complete,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
+            METHOD_AUTHORIZE_THREAD_INDEX => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                match self.db.list_granted_visible_thread_ids(&grant) {
+                    Ok(visible_thread_ids) => PeerRpcControlReply::ok(
+                        serde_json::to_value(AuthorizedThreadIndexSnapshot {
+                            host_id: local_host_id,
+                            grant_expires_at_ms: grant.expires_at_ms,
+                            visible_thread_ids,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_CHECK_THREAD_INDEX_VISIBILITY => {
+                let req: ThreadIndexVisibilityCheckParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return PeerRpcControlReply::ok(
+                            serde_json::to_value(ThreadIndexVisibilityCheckResponse {
+                                authorized: false,
+                                grant_expires_at_ms: None,
+                                visible_thread_ids: Vec::new(),
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        );
+                    }
+                };
+                let visible_res = if req.full_refresh {
+                    self.db.list_granted_visible_thread_ids(&grant)
+                } else {
+                    self.db
+                        .filter_granted_visible_thread_ids(&grant, &req.candidate_thread_ids)
+                };
+                match visible_res {
+                    Ok(visible_thread_ids) => PeerRpcControlReply::ok(
+                        serde_json::to_value(ThreadIndexVisibilityCheckResponse {
+                            authorized: true,
+                            grant_expires_at_ms: grant.expires_at_ms,
+                            visible_thread_ids,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                 }
             }
             METHOD_READ_THREAD => {
@@ -2224,6 +2472,126 @@ impl CoreWorker {
                     Err(err) => scoped_fs_error_reply(err),
                 }
             }
+            METHOD_AUTHORIZE_FILE_BYTES => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadFiles],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteReadFileBytesParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                match self.authorize_file_bytes_scope(&grant, &req.shared_workspace_id, &local_host_id) {
+                    Ok(scope) => PeerRpcControlReply::ok(
+                        serde_json::to_value(scope).unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(reply) => *reply,
+                }
+            }
+            METHOD_VERIFY_FILE_BYTES_GRANT => {
+                let req: VerifyFileBytesGrantParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let authorized = self
+                    .authorize_peer_request(ctx, &[PeerCapabilityKind::ReadFiles], now)
+                    .ok()
+                    .filter(|g| g.grant_id == req.grant_id && g.version == req.grant_version)
+                    .and_then(|g| {
+                        self.authorize_file_bytes_scope(&g, &req.shared_workspace_id, &local_host_id)
+                            .ok()
+                    })
+                    .is_some_and(|scope| constant_time_eq_ascii(&scope.root_identity, &req.root_identity));
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(VerifyFileBytesGrantResponse { authorized })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
+            METHOD_READ_FILE_BYTES => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadFiles],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteReadFileBytesParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let length = req.length.unwrap_or(DEFAULT_REMOTE_FILE_CHUNK_BYTES);
+                if length == 0 || length > MAX_REMOTE_FILE_CHUNK_BYTES {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_range",
+                        format!(
+                            "chunk length must be between 1 and {MAX_REMOTE_FILE_CHUNK_BYTES} bytes"
+                        ),
+                    );
+                }
+                if req.offset > 0
+                    && req
+                        .expected_revision
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "non-zero offset requires expected_revision",
+                    );
+                }
+                let scope = match self.authorize_file_bytes_scope(
+                    &grant,
+                    &req.shared_workspace_id,
+                    &local_host_id,
+                ) {
+                    Ok(s) => s,
+                    Err(reply) => return *reply,
+                };
+                let chunk_req = ScopedFileChunkRequest {
+                    workspace_root: std::path::Path::new(&scope.local_root),
+                    relative_path: &req.relative_path,
+                    offset: req.offset,
+                    length,
+                    expected_revision: req.expected_revision.as_deref(),
+                    max_total_bytes: MAX_REMOTE_FILE_BYTES_TOTAL,
+                    grant_id: &scope.grant_id,
+                    grant_version: scope.grant_version,
+                    root_identity: &scope.root_identity,
+                };
+                match read_scoped_file_chunk(&chunk_req) {
+                    Ok(chunk) => {
+                        use base64::Engine as _;
+                        let bytes_read = chunk.bytes.len();
+                        let data_base64 =
+                            base64::engine::general_purpose::STANDARD.encode(&chunk.bytes);
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteReadFileBytesResponse {
+                                host_id: scope.host_id,
+                                shared_workspace_id: scope.shared_workspace_id,
+                                relative_path: chunk.relative_path,
+                                revision: chunk.revision,
+                                offset: chunk.offset,
+                                bytes_read,
+                                total_bytes: chunk.total_bytes,
+                                eof: chunk.eof,
+                                mime_hint: chunk.mime_hint,
+                                content_sha256: chunk.content_sha256,
+                                data_base64,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => scoped_fs_file_bytes_error_reply(err),
+                }
+            }
             METHOD_LIST_CHANGES => {
                 let grant = match self.authorize_peer_request(
                     ctx,
@@ -2272,6 +2640,69 @@ impl CoreWorker {
                 format!("unsupported Peer RPC method '{other}'"),
             ),
         }
+    }
+
+    fn authorize_file_bytes_scope(
+        &self,
+        grant: &PeerPermissionGrant,
+        shared_workspace_id: &str,
+        local_host_id: &str,
+    ) -> Result<AuthorizedFileBytesScope, Box<PeerRpcControlReply>> {
+        let workspace = self.authorize_peer_workspace(grant, shared_workspace_id)?;
+        let binding = match self
+            .db
+            .get_peer_grant_workspace_binding(&grant.grant_id, &workspace.shared_workspace_id)
+        {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "not_found",
+                    "resource not found",
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        let (bound_project_id, stored_root_identity) = binding;
+        if bound_project_id != workspace.project_id {
+            return Err(Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "workspace binding mismatch; re-authorization on host is required",
+            )));
+        }
+        let canonical_root =
+            std::fs::canonicalize(std::path::Path::new(&workspace.local_path)).map_err(|_| {
+                Box::new(PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "workspace root is unavailable or requires re-authorization",
+                ))
+            })?;
+        let live_root_identity =
+            crate::peer::sha256_hex(canonical_root.to_string_lossy().as_bytes());
+        if !constant_time_eq_ascii(&live_root_identity, &stored_root_identity) {
+            return Err(Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "workspace root binding changed; re-authorization on host is required",
+            )));
+        }
+        Ok(AuthorizedFileBytesScope {
+            host_id: local_host_id.to_string(),
+            shared_workspace_id: workspace.shared_workspace_id,
+            local_root: canonical_root.to_string_lossy().into_owned(),
+            root_identity: stored_root_identity,
+            grant_id: grant.grant_id.clone(),
+            grant_version: grant.version,
+            grant_expires_at_ms: grant.expires_at_ms,
+        })
     }
 
     fn collect_persisted_confirmed_changes(
@@ -2476,12 +2907,22 @@ fn scoped_fs_error_reply(err: crate::peer::ScopedFsError) -> PeerRpcControlReply
         crate::peer::ScopedFsError::PathEscapesRoot
         | crate::peer::ScopedFsError::SymlinkOrReparseForbidden => 403,
         crate::peer::ScopedFsError::InvalidPath { .. }
+        | crate::peer::ScopedFsError::InvalidRange { .. }
         | crate::peer::ScopedFsError::NotAFile
         | crate::peer::ScopedFsError::NotADirectory
         | crate::peer::ScopedFsError::TooLarge { .. } => 400,
+        crate::peer::ScopedFsError::FileChanged => 409,
         crate::peer::ScopedFsError::IoError => 500,
     };
     PeerRpcControlReply::err(status, err.error_code(), err.remote_message())
+}
+
+fn scoped_fs_file_bytes_error_reply(err: crate::peer::ScopedFsError) -> PeerRpcControlReply {
+    PeerRpcControlReply::err(
+        err.file_bytes_http_status(),
+        err.error_code(),
+        err.remote_message(),
+    )
 }
 
 fn decode_scoped_file_preview(relative_path: &str, bytes: &[u8]) -> (String, bool) {

@@ -1,0 +1,1968 @@
+//! End-to-end integration tests for WO-142A (Android v2 core protocol):
+//! 1. Schema v19 idempotent migration, safe historical `creation_origin` backfill, and write-path
+//!    provenance + automation uniqueness guards.
+//! 2. `list_threads(top_level_only=true)` + `list_thread_index` (`main` / `children` / `attention` / `all`),
+//!    descendant rollup accuracy, pre-pagination filtering without short pages, and feature negotiation.
+//! 3. `get_thread_path` contiguous ancestry reconstruction, broken-chain / cycle / cross-workspace
+//!    handling, and strict authorization isolation.
+//! 4. `subscribe_thread_index` real-time invalidation push without leaking unauthorized thread activity,
+//!    plus wire rejection of internal `__*` methods.
+//! 5. 192 KiB chunked binary `read_file_bytes` (PNG / PDF / HTML / fake-magic sniffing, multi-chunk
+//!    SHA-256 assembly, >16 MiB rejection, `file_changed`, path traversal, and capability gating).
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde_json::json;
+use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
+use workbench_core::model::{
+    ForkMode, HarnessKind, PendingInteractionKind, PendingInteractionRef, SubmitOrigin,
+    ThreadCreationOrigin, ThreadForkInfo, ThreadRunState, TurnMetrics,
+};
+use workbench_core::peer::{
+    FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+    FEATURE_THREAD_INDEX_V1, GetThreadPathParams, ListRemoteThreadsParams, ListThreadIndexParams,
+    MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES, PeerCapabilities, PeerGrantDraft,
+    PeerPermissionGrant, PeerPushEvent, PeerRpcClient, RemoteCreateThreadParams,
+    RemoteGetCapabilitiesParams, RemoteReadFileBytesParams, RemoteReadFileParams, ThreadIndexView,
+    ThreadOriginGroup, ThreadStatusFilter, sha256_hex,
+};
+use workbench_core::store::schema::{CURRENT_SCHEMA_VERSION, apply_migration_019_in_tx};
+use workbench_core::store::{StoreError, ThreadCreationMeta, WorkbenchDb, unix_epoch_ms};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "sb-wo142a-{tag}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn recv_matching<F, T>(handle: &CoreHandle, timeout: Duration, mut pred: F) -> T
+where
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(seq) = handle
+            .receiver()
+            .recv_timeout(remaining.min(Duration::from_millis(80)))
+            && let Some(found) = pred(seq.event)
+        {
+            return found;
+        }
+    }
+    panic!("timed out waiting for expected CoreEvent after {timeout:?}");
+}
+
+fn spawn_peer_node_with_db(
+    dir: &Path,
+    name: &str,
+    db_path: PathBuf,
+) -> (CoreHandle, String, SocketAddr) {
+    let node_dir = dir.join(name);
+    std::fs::create_dir_all(&node_dir).expect("create per-node dir");
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_peer_identity_dir(Some(node_dir.join("peer_identity")))
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let handle = CoreRuntime::spawn_file(db_path, cfg);
+    let (host_id, listen_addr) = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
+        _ => None,
+    });
+    (handle, host_id, listen_addr)
+}
+
+fn spawn_peer_node(dir: &Path, name: &str) -> (CoreHandle, String, SocketAddr) {
+    let node_dir = dir.join(name);
+    std::fs::create_dir_all(&node_dir).expect("create per-node dir");
+    let db_path = node_dir.join(format!("{name}.sqlite"));
+    spawn_peer_node_with_db(dir, name, db_path)
+}
+
+fn mutually_pair_nodes(
+    a: (&CoreHandle, &str, SocketAddr),
+    b: (&CoreHandle, &str, SocketAddr),
+) {
+    a.0.try_send(UiCommand::GeneratePairingCode {
+        display_name: format!("Node {}", a.1),
+        endpoints: vec![a.2.to_string()],
+        relay_url: None,
+        ttl_ms: Some(120_000),
+    })
+    .unwrap();
+    let code_a = recv_matching(a.0, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(i) => Some(i.code),
+        _ => None,
+    });
+    b.0.try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    recv_matching(b.0, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == a.1 => Some(()),
+        _ => None,
+    });
+
+    b.0.try_send(UiCommand::GeneratePairingCode {
+        display_name: format!("Node {}", b.1),
+        endpoints: vec![b.2.to_string()],
+        relay_url: None,
+        ttl_ms: Some(120_000),
+    })
+    .unwrap();
+    let code_b = recv_matching(b.0, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(i) => Some(i.code),
+        _ => None,
+    });
+    a.0.try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    recv_matching(a.0, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == b.1 => Some(()),
+        _ => None,
+    });
+}
+
+fn make_draft(
+    workspaces: &[&str],
+    harnesses: &[(HarnessKind, &[&str])],
+    capabilities: PeerCapabilities,
+) -> PeerGrantDraft {
+    let mut allowed_models = BTreeMap::new();
+    let mut allowed_harnesses = Vec::new();
+    for (h, models) in harnesses {
+        allowed_harnesses.push(*h);
+        allowed_models.insert(*h, models.iter().map(|m| (*m).to_string()).collect());
+    }
+    PeerGrantDraft {
+        allowed_workspace_ids: workspaces.iter().map(|w| (*w).to_string()).collect(),
+        allowed_harnesses,
+        allowed_models,
+        capabilities,
+        expires_at_ms: None,
+    }
+}
+
+fn update_grant(
+    handle: &CoreHandle,
+    peer_id: &str,
+    expected_version: i64,
+    draft: PeerGrantDraft,
+) -> PeerPermissionGrant {
+    handle
+        .try_send(UiCommand::UpdatePeerGrant {
+            peer_id: peer_id.to_string(),
+            expected_version,
+            draft,
+        })
+        .unwrap();
+    recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == peer_id => Some(grant),
+        _ => None,
+    })
+}
+
+fn open_and_share_workspace(
+    handle: &CoreHandle,
+    ws_dir: &Path,
+    shared_ws_id: &str,
+) -> String {
+    std::fs::create_dir_all(ws_dir).unwrap();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let project = recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project),
+        _ => None,
+    });
+    handle
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: project.id.clone(),
+            shared_workspace_id: Some(shared_ws_id.to_string()),
+            enabled: true,
+        })
+        .unwrap();
+    recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+            if workspace.shared_workspace_id == shared_ws_id =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    project.id
+}
+
+#[test]
+fn wo_142a_schema_v19_idempotent_migration_and_historical_backfill() {
+    let dir = temp_test_dir("schema-v19");
+    let v1_path = dir.join("legacy-v1-to-v19.sqlite");
+    let t0 = 1_770_000_000_000_i64;
+
+    // 1a. Verify an authentic Schema v1 DB (lacking creation_origin / automation_* columns)
+    //     upgrades cleanly all the way to Schema v19.
+    {
+        let conn = rusqlite::Connection::open(&v1_path).expect("open v1 db");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1770000000000);
+             CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+             CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT, pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0, elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+             CREATE TABLE payload_blobs (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_id));
+             CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+             CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+             INSERT INTO projects VALUES ('ws-v1', 'RepoV1', 'D:\\repo-v1', 'R', 1770000000000);
+             INSERT INTO threads VALUES ('thr-v1-plain', 'ws-v1', 'Legacy v1 Thread', 'codex', NULL, NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1770000000000, 1770000000000);",
+        )
+        .unwrap();
+    }
+    {
+        let db = WorkbenchDb::open(&v1_path).expect("upgrade v1 -> v19");
+        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 19);
+        assert_eq!(
+            db.get_thread_creation_origin("thr-v1-plain").unwrap(),
+            Some(ThreadCreationOrigin::Unknown)
+        );
+    }
+
+    // 1b. Seed a v18-state DB with rich historical lineage & event_journal evidence to verify
+    //     backfill rules and idempotency.
+    let v18_path = dir.join("authentic-v18.sqlite");
+    {
+        let mut conn = rusqlite::Connection::open(&v18_path).expect("open raw sqlite");
+        // Apply migrations up to v19 first, then reset creation_origin/version to verify
+        // idempotent column checks + backfill behavior.
+        let migrated = workbench_core::store::schema::migrate(&mut conn, t0).expect("migrate");
+        assert_eq!(migrated, 19);
+
+        conn.execute(
+            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)
+             VALUES ('ws-18', 'Repo18', 'D:\\repo-18', 'R', ?1)",
+            rusqlite::params![t0],
+        )
+        .unwrap();
+
+        // Reset schema_migrations to 18 and seed rows with `creation_origin = 'unknown'`.
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 19", [])
+            .unwrap();
+
+        let seed_thread = |id: &str,
+                           title: &str,
+                           parent: Option<&str>,
+                           del_id: Option<&str>,
+                           fork_from: Option<&str>,
+                           fork_mode: Option<&str>| {
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, harness, status_kind,
+                    pending_interactions_json, pending_count,
+                    created_at_ms, updated_at_ms,
+                    parent_thread_id, delegation_request_id,
+                    forked_from_thread_id, fork_mode,
+                    creation_origin
+                 ) VALUES (
+                    ?1, 'ws-18', ?2, 'codex', 'idle',
+                    '[]', 0,
+                    ?3, ?3,
+                    ?4, ?5,
+                    ?6, ?7,
+                    'unknown'
+                 )",
+                rusqlite::params![id, title, t0, parent, del_id, fork_from, fork_mode],
+            )
+            .unwrap();
+        };
+
+        seed_thread("thr-user-journal", "User Root", None, None, None, None);
+        seed_thread(
+            "thr-parent-only",
+            "Parent Only Child",
+            Some("thr-user-journal"),
+            None,
+            None,
+            None,
+        );
+        seed_thread(
+            "thr-del-only",
+            "Remote Delegated Child",
+            None,
+            Some("del-remote-1"),
+            None,
+            None,
+        );
+        seed_thread("thr-local-dr", "Local DR Child", None, None, None, None);
+        seed_thread(
+            "thr-remote-dr-same-id",
+            "Outbound Remote ID Collision",
+            None,
+            None,
+            None,
+            None,
+        );
+        seed_thread(
+            "thr-legacy-remote-create",
+            "Legacy Empty Delegation Create",
+            None,
+            None,
+            None,
+            None,
+        );
+        seed_thread(
+            "thr-manual-fork",
+            "Forked Root",
+            None,
+            None,
+            Some("thr-user-journal"),
+            Some("native"),
+        );
+        seed_thread("thr-corrupt-journal", "Corrupt Event", None, None, None, None);
+
+        // Local delegation_requests row (target_host_id IS NULL) -> backfills `thr-local-dr`.
+        conn.execute(
+            "INSERT INTO delegation_requests (
+                id, caller_principal, request_id, payload_hash,
+                parent_thread_id, child_thread_id, target_host_id,
+                workspace_id, harness, phase, created_at_ms, updated_at_ms
+             ) VALUES (
+                'dr-local-1', 'local', 'req-1', 'hash-1',
+                'thr-user-journal', 'thr-local-dr', NULL,
+                'ws-18', 'codex', 'succeeded', ?1, ?1
+             )",
+            rusqlite::params![t0],
+        )
+        .unwrap();
+
+        // Outbound remote delegation_requests row (target_host_id IS NOT NULL) MUST NOT
+        // misclassify an unrelated local thread with the same bare ID.
+        conn.execute(
+            "INSERT INTO delegation_requests (
+                id, caller_principal, request_id, payload_hash,
+                parent_thread_id, child_thread_id, target_host_id,
+                workspace_id, harness, phase, created_at_ms, updated_at_ms
+             ) VALUES (
+                'dr-outbound-1', 'local', 'req-2', 'hash-2',
+                'thr-user-journal', 'thr-remote-dr-same-id', 'wb-remote-host',
+                'ws-18', 'codex', 'succeeded', ?1, ?1
+             )",
+            rusqlite::params![t0],
+        )
+        .unwrap();
+
+        // Event journal evidence for `thr-user-journal` (created by user + follow-up watch_wake).
+        conn.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES ('thr-user-journal', 'prompt.submitted', ?1, ?2)",
+            rusqlite::params![
+                json!({
+                    "item_id": "m1",
+                    "item_seq": 1,
+                    "created_new_thread": true,
+                    "origin": { "kind": "user", "draft_key": "", "draft_version": 1 }
+                })
+                .to_string(),
+                t0
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES ('thr-user-journal', 'prompt.submitted', ?1, ?2)",
+            rusqlite::params![
+                json!({
+                    "item_id": "m2",
+                    "item_seq": 2,
+                    "created_new_thread": false,
+                    "origin": { "kind": "watch_wake", "watch_ids": ["w1"] }
+                })
+                .to_string(),
+                t0 + 10
+            ],
+        )
+        .unwrap();
+
+        // Legacy dual-empty Delegation creation event -> insufficient proof -> stays `unknown`.
+        conn.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES ('thr-legacy-remote-create', 'prompt.submitted', ?1, ?2)",
+            rusqlite::params![
+                json!({
+                    "item_id": "m3",
+                    "item_seq": 1,
+                    "created_new_thread": true,
+                    "origin": { "kind": "delegation", "request_id": "", "parent_thread_id": "" }
+                })
+                .to_string(),
+                t0
+            ],
+        )
+        .unwrap();
+
+        // Malformed JSON in event_journal -> safely stays `unknown`.
+        conn.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES ('thr-corrupt-journal', 'prompt.submitted', '{not-valid-json', ?1)",
+            rusqlite::params![t0],
+        )
+        .unwrap();
+
+        // Run v19 migration idempotently on existing v19 columns.
+        let tx = conn.transaction().unwrap();
+        let first_pass = apply_migration_019_in_tx(&tx).expect("first v19 pass");
+        assert!(first_pass >= 5, "expected backfill updates, got {first_pass}");
+        let second_pass = apply_migration_019_in_tx(&tx).expect("second v19 idempotent pass");
+        assert_eq!(second_pass, 0, "second v19 pass must be a strict no-op");
+        tx.commit().unwrap();
+    }
+
+    // 2. Open with WorkbenchDb -> verify schema v19 + exact backfill results + write paths.
+    {
+        let mut db = WorkbenchDb::open(&v18_path).expect("reopen upgraded DB");
+        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            db.get_thread_creation_origin("thr-user-journal").unwrap(),
+            Some(ThreadCreationOrigin::UserLocal)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-parent-only").unwrap(),
+            Some(ThreadCreationOrigin::Delegated)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-del-only").unwrap(),
+            Some(ThreadCreationOrigin::Delegated)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-local-dr").unwrap(),
+            Some(ThreadCreationOrigin::Delegated)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-remote-dr-same-id")
+                .unwrap(),
+            Some(ThreadCreationOrigin::Unknown)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-legacy-remote-create")
+                .unwrap(),
+            Some(ThreadCreationOrigin::Unknown)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-manual-fork").unwrap(),
+            Some(ThreadCreationOrigin::UserFork)
+        );
+        assert_eq!(
+            db.get_thread_creation_origin("thr-corrupt-journal")
+                .unwrap(),
+            Some(ThreadCreationOrigin::Unknown)
+        );
+
+        // Verify timestamps & titles were preserved untouched by backfill.
+        let user_meta = db
+            .get_thread_metadata("thr-user-journal", t0 + 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(user_meta.title, "User Root");
+        assert_eq!(user_meta.updated_at_ms, t0);
+
+        // Verify new write paths record accurate provenance and never reset on follow-up turns.
+        let created = db
+            .create_thread("ws-18", "Fresh Local", HarnessKind::Codex, Some("M1"), None, None, t0 + 200)
+            .expect("create_thread");
+        assert_eq!(
+            db.get_thread_creation_origin(&created.id).unwrap(),
+            Some(ThreadCreationOrigin::UserLocal)
+        );
+        // Upsert on existing thread MUST NOT overwrite `user_local` with `unknown`.
+        db.upsert_thread(&created, t0 + 210).expect("upsert existing");
+        assert_eq!(
+            db.get_thread_creation_origin(&created.id).unwrap(),
+            Some(ThreadCreationOrigin::UserLocal)
+        );
+
+        // Forked thread writes `user_fork`.
+        let forked = db
+            .create_forked_thread(
+                &created,
+                &ThreadForkInfo {
+                    forked_from_thread_id: Some(created.id.clone()),
+                    forked_from_item_seq: None,
+                    forked_from_title: created.title.clone(),
+                    fork_mode: ForkMode::Native,
+                    fallback_reason: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                t0 + 220,
+            )
+            .expect("create_forked_thread");
+        assert_eq!(
+            db.get_thread_creation_origin(&forked.id).unwrap(),
+            Some(ThreadCreationOrigin::UserFork)
+        );
+
+        // Follow-up WatchWake prompt on existing `user_local` thread preserves `user_local`.
+        let (submitted_new, _, is_new) = db
+            .submit_prompt(
+                "ws-18",
+                None,
+                "first interactive prompt",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                &SubmitOrigin::user(None, 1),
+                t0 + 230,
+            )
+            .expect("submit new user thread");
+        assert!(is_new);
+        assert_eq!(
+            db.get_thread_creation_origin(&submitted_new.id).unwrap(),
+            Some(ThreadCreationOrigin::UserLocal)
+        );
+        let _ = db
+            .submit_prompt(
+                "ws-18",
+                Some(&submitted_new.id),
+                "watch wake follow-up",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                &SubmitOrigin::WatchWake {
+                    watch_ids: vec!["w-1".into()],
+                },
+                t0 + 240,
+            )
+            .expect("follow-up watch wake");
+        assert_eq!(
+            db.get_thread_creation_origin(&submitted_new.id).unwrap(),
+            Some(ThreadCreationOrigin::UserLocal)
+        );
+
+        // Automation keys: paired validation + partial unique index on (project_id, automation_id, automation_run_id).
+        let bad_meta = ThreadCreationMeta::automation(
+            ThreadCreationOrigin::ScheduledRepeat,
+            None,
+            Some("run-without-task".into()),
+        );
+        assert!(matches!(
+            db.create_thread_with_meta(
+                "ws-18",
+                "Bad Auto",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &bad_meta,
+                t0 + 250
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        let auto_run_1 = ThreadCreationMeta::automation(
+            ThreadCreationOrigin::ScheduledRepeat,
+            Some("task-nightly".into()),
+            Some("run-001".into()),
+        );
+        let auto_thr_1 = db
+            .create_thread_with_meta(
+                "ws-18",
+                "Nightly Run 1",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &auto_run_1,
+                t0 + 260,
+            )
+            .expect("create automation run 1");
+        assert_eq!(
+            db.get_thread_creation_meta(&auto_thr_1.id).unwrap(),
+            Some(auto_run_1.clone())
+        );
+
+        // Duplicate (project_id, automation_id, automation_run_id) rejected by unique index.
+        assert!(
+            db.create_thread_with_meta(
+                "ws-18",
+                "Nightly Run 1 Duplicate",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &auto_run_1,
+                t0 + 261
+            )
+            .is_err(),
+            "duplicate (project_id, automation_id, automation_run_id) must fail unique constraint"
+        );
+
+        // Different run_id for the same automation_id succeeds.
+        let auto_run_2 = ThreadCreationMeta::automation(
+            ThreadCreationOrigin::ScheduledRepeat,
+            Some("task-nightly".into()),
+            Some("run-002".into()),
+        );
+        let auto_thr_2 = db
+            .create_thread_with_meta(
+                "ws-18",
+                "Nightly Run 2",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &auto_run_2,
+                t0 + 262,
+            )
+            .expect("create automation run 2");
+        assert_eq!(
+            db.get_thread_creation_origin(&auto_thr_2.id).unwrap(),
+            Some(ThreadCreationOrigin::ScheduledRepeat)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention() {
+    let dir = temp_test_dir("index-rollup");
+    let server_dir = dir.join("server");
+    std::fs::create_dir_all(&server_dir).unwrap();
+    let db_path = server_dir.join("server.sqlite");
+    let ws_a_dir = dir.join("ws-a");
+    std::fs::create_dir_all(&ws_a_dir).unwrap();
+
+    let t0 = unix_epoch_ms() - 100_000;
+    let p_id: String;
+    let c_id: String;
+    let g_id: String;
+    let hidden_child_id: String;
+    let archived_child_id: String;
+    let orphan_attn_id: String;
+    let unclassified_id: String;
+    let auto1_id: String;
+    let auto2_id: String;
+
+    // Pre-seed deterministic multi-level hierarchy, unauthorized/archived nodes, automation runs,
+    // and 35 newer child threads to stress pre-pagination filtering (zero short pages).
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open server db");
+        let proj = db
+            .open_or_create_project(&ws_a_dir.to_string_lossy(), t0)
+            .expect("open proj");
+        db.upsert_shared_workspace(&proj.id, Some("sws-a"), true, t0 + 1)
+            .expect("share sws-a");
+
+        // Primary hierarchy P (Completed) -> C (Running) -> G (NeedsAttention with 2 questions)
+        let p = db
+            .create_thread(&proj.id, "Release Notes Main", HarnessKind::Codex, Some("M1"), None, None, t0 + 100)
+            .unwrap();
+        db.update_thread_state_and_metrics(&p.id, &ThreadRunState::Completed, &TurnMetrics::empty(), t0 + 100)
+            .unwrap();
+        p_id = p.id.clone();
+
+        let c = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Child Worker L1",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 110,
+            )
+            .unwrap();
+        db.set_thread_lineage(&c.id, Some(&p_id), Some("del-c"), t0 + 110)
+            .unwrap();
+        db.update_thread_state_and_metrics(
+            &c.id,
+            &ThreadRunState::Running {
+                action_summary: "Building artifacts".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 110,
+        )
+        .unwrap();
+        c_id = c.id.clone();
+
+        let g = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Grandchild Waiting Approval",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 120,
+            )
+            .unwrap();
+        db.set_thread_lineage(&g.id, Some(&c_id), Some("del-g"), t0 + 120)
+            .unwrap();
+        db.update_thread_state_and_metrics(&g.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 120)
+            .unwrap();
+        let mut g_updated = db.get_thread_metadata(&g.id, t0 + 120).unwrap().unwrap();
+        g_updated.pending_interactions = vec![
+            PendingInteractionRef {
+                id: "q-1".into(),
+                kind: PendingInteractionKind::Question,
+                summary: "Deploy staging?".into(),
+            },
+            PendingInteractionRef {
+                id: "q-2".into(),
+                kind: PendingInteractionKind::Question,
+                summary: "Enable canary?".into(),
+            },
+        ];
+        db.upsert_thread(&g_updated, t0 + 120).unwrap();
+        g_id = g.id.clone();
+
+        // Unauthorized-model child of P (must NEVER count in P's rollups or leak in children view).
+        let hidden = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Hidden Unauthorized Child",
+                HarnessKind::Codex,
+                Some("M-FORBIDDEN"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 130,
+            )
+            .unwrap();
+        db.set_thread_lineage(&hidden.id, Some(&p_id), Some("del-hidden"), t0 + 130)
+            .unwrap();
+        db.update_thread_state_and_metrics(
+            &hidden.id,
+            &ThreadRunState::Running {
+                action_summary: "Secret".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 130,
+        )
+        .unwrap();
+        hidden_child_id = hidden.id.clone();
+
+        // Archived child of P (must NEVER count in P's rollups).
+        let archived = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Archived Child",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 140,
+            )
+            .unwrap();
+        db.set_thread_lineage(&archived.id, Some(&p_id), Some("del-arch"), t0 + 140)
+            .unwrap();
+        db.archive_thread_cascade(&archived.id, t0 + 145).unwrap();
+        archived_child_id = archived.id.clone();
+
+        // Orphaned delegated thread needing attention (must appear in view=attention, NOT view=main).
+        let orphan = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Orphan Delegated Attention",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 150,
+            )
+            .unwrap();
+        db.set_thread_lineage(&orphan.id, None, Some("del-orphan"), t0 + 150)
+            .unwrap();
+        db.update_thread_state_and_metrics(&orphan.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 150)
+            .unwrap();
+        orphan_attn_id = orphan.id.clone();
+
+        // Unclassified thread (unknown origin).
+        let uncl = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Legacy Unclassified",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Unknown),
+                t0 + 160,
+            )
+            .unwrap();
+        unclassified_id = uncl.id.clone();
+
+        // Two recurring automation runs sharing automation_id="nightly-check".
+        let a1 = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Nightly Check #1",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::automation(
+                    ThreadCreationOrigin::ScheduledRepeat,
+                    Some("nightly-check".into()),
+                    Some("run-1".into()),
+                ),
+                t0 + 170,
+            )
+            .unwrap();
+        auto1_id = a1.id.clone();
+        let a2 = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Nightly Check #2",
+                HarnessKind::Codex,
+                Some("M1"),
+                None,
+                None,
+                &ThreadCreationMeta::automation(
+                    ThreadCreationOrigin::ScheduledRepeat,
+                    Some("nightly-check".into()),
+                    Some("run-2".into()),
+                ),
+                t0 + 180,
+            )
+            .unwrap();
+        auto2_id = a2.id.clone();
+
+        // 4 additional top-level user roots (so 5 total Main roots: P + R1..R4).
+        for idx in 1..=4_i64 {
+            let _ = db
+                .create_thread(
+                    &proj.id,
+                    &format!("Main Root #{idx}"),
+                    HarnessKind::Codex,
+                    Some("M1"),
+                    None,
+                    None,
+                    t0 + 200 + idx * 10,
+                )
+                .unwrap();
+        }
+
+        // 35 newer delegated noise threads (updated_at_ms > all Main roots!) to verify pre-pagination filtering.
+        for idx in 1..=35_i64 {
+            let noise = db
+                .create_thread_with_meta(
+                    &proj.id,
+                    &format!("Noise Child #{idx}"),
+                    HarnessKind::Codex,
+                    Some("M1"),
+                    None,
+                    None,
+                    &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                    t0 + 1000 + idx,
+                )
+                .unwrap();
+            db.set_thread_lineage(&noise.id, None, Some(&format!("del-noise-{idx}")), t0 + 1000 + idx)
+                .unwrap();
+        }
+    }
+
+    let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+    let mut caps = PeerCapabilities::read_only();
+    caps.allow_create_thread = true;
+    caps.allow_send = true;
+    update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(&["sws-a"], &[(HarnessKind::Codex, &["M1"])], caps),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect peer_a -> server");
+
+        // 1. Capabilities advertise all 4 v2 feature flags.
+        let caps_resp = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-a".into()),
+            })
+            .await
+            .expect("get_capabilities");
+        assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_V1));
+        assert!(caps_resp.features.iter().any(|f| f == FEATURE_CREATION_INTENT_V1));
+        assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_EVENTS_V1));
+        assert!(caps_resp.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+
+        // 2. Legacy list_threads (top_level_only omitted) stays 100% backward compatible.
+        let legacy = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-a".into()),
+                search: None,
+                cursor: None,
+                limit: Some(5),
+                top_level_only: None,
+            })
+            .await
+            .expect("legacy list_threads");
+        assert_eq!(legacy.threads.len(), 5);
+        assert!(legacy.thread_rollups.is_empty());
+        assert!(legacy.threads[0].title.starts_with("Noise Child"));
+
+        // 3. list_threads(top_level_only=true, limit=3) fills full page 1 + page 2 without short pages.
+        let top_p1 = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-a".into()),
+                search: None,
+                cursor: None,
+                limit: Some(3),
+                top_level_only: Some(true),
+            })
+            .await
+            .expect("top_level_only page 1");
+        assert_eq!(top_p1.threads.len(), 3, "page 1 must not suffer short page");
+        assert!(top_p1.has_more);
+        assert!(top_p1.next_cursor.is_some());
+
+        let top_p2 = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some("sws-a".into()),
+                search: None,
+                cursor: top_p1.next_cursor.clone(),
+                limit: Some(3),
+                top_level_only: Some(true),
+            })
+            .await
+            .expect("top_level_only page 2");
+        assert_eq!(top_p2.threads.len(), 2, "remaining 2 of 5 main roots on page 2");
+        assert!(!top_p2.has_more);
+
+        // Verify P's rollup in top_level_only response matches exact T03 counts (1/2/1/1).
+        let p_rollup = top_p2
+            .thread_rollups
+            .get(&p_id)
+            .expect("P rollup present on page 2");
+        assert_eq!(p_rollup.direct_child_count, 1);
+        assert_eq!(p_rollup.child_count, 2);
+        assert_eq!(p_rollup.running_child_count, 1);
+        assert_eq!(p_rollup.attention_child_count, 1);
+        assert_eq!(p_rollup.creation_origin, ThreadCreationOrigin::UserLocal);
+        assert!(!p_rollup.is_delegated);
+        // G's 2 questions are surfaced in pending_interactions attributed strictly to G (not P).
+        assert_eq!(
+            top_p2
+                .pending_interactions
+                .iter()
+                .filter(|pi| pi.thread_id == g_id)
+                .count(),
+            2
+        );
+
+        // 4. list_thread_index(view=main) with global counts & status filters.
+        let main_idx = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("list_thread_index main");
+        assert_eq!(main_idx.rows.len(), 5);
+        assert!(!main_idx.has_more);
+        assert_eq!(main_idx.attention_thread_count, Some(2)); // G + orphan_attn
+        assert_eq!(main_idx.unclassified_count, Some(1));
+        assert_eq!(main_idx.automation_count, Some(2));
+        let p_row = main_idx
+            .rows
+            .iter()
+            .find(|r| r.summary.thread_id == p_id)
+            .expect("P in main index");
+        assert_eq!(p_row.direct_child_count, 1);
+        assert_eq!(p_row.child_count, 2);
+        assert_eq!(p_row.running_child_count, 1);
+        assert_eq!(p_row.attention_child_count, 1);
+        assert_eq!(p_row.summary.pending_interaction_count, 0);
+
+        let running_main = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: Some(ThreadStatusFilter::Running),
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("main status=running");
+        assert_eq!(running_main.rows.len(), 1);
+        assert_eq!(running_main.rows[0].summary.thread_id, p_id);
+
+        let attn_main = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: Some(ThreadStatusFilter::Attention),
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("main status=attention");
+        assert_eq!(attn_main.rows.len(), 1);
+        assert_eq!(attn_main.rows[0].summary.thread_id, p_id);
+
+        // 5. list_thread_index(view=children) traverses P -> C -> G while hiding unauthorized & archived children.
+        let p_children = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Children,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: Some(p_id.clone()),
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("children of P");
+        assert_eq!(p_children.rows.len(), 1);
+        assert_eq!(p_children.rows[0].summary.thread_id, c_id);
+        assert_eq!(p_children.rows[0].direct_child_count, 1);
+        assert_eq!(p_children.rows[0].child_count, 1);
+        assert_eq!(p_children.rows[0].attention_child_count, 1);
+
+        let c_children = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Children,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: Some(c_id.clone()),
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("children of C");
+        assert_eq!(c_children.rows.len(), 1);
+        assert_eq!(c_children.rows[0].summary.thread_id, g_id);
+
+        // Unauthorized & archived parent IDs return 404 not_found.
+        let hidden_err = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Children,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: Some(hidden_child_id.clone()),
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect_err("unauthorized parent must 404");
+        assert_eq!(hidden_err.status_code, 404);
+
+        let archived_err = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Children,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: Some(archived_child_id.clone()),
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect_err("archived parent must 404");
+        assert_eq!(archived_err.status_code, 404);
+
+        // 6. list_thread_index(view=attention) includes both G (with 2 interactions) and orphan_attn.
+        let attn = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Attention,
+                shared_workspace_id: None,
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("attention view");
+        assert_eq!(attn.rows.len(), 2);
+        let g_attn = attn
+            .rows
+            .iter()
+            .find(|r| r.summary.thread_id == g_id)
+            .expect("G in attention");
+        assert_eq!(g_attn.pending_interactions.len(), 2);
+        assert!(attn.rows.iter().any(|r| r.summary.thread_id == orphan_attn_id));
+
+        // 7. list_thread_index(view=all) origin groups: automation & unclassified.
+        let auto_rows = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::All,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: Some(ThreadOriginGroup::Automation),
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("automation bucket");
+        assert_eq!(auto_rows.rows.len(), 2);
+        assert!(auto_rows.rows.iter().any(|r| r.summary.thread_id == auto1_id));
+        assert!(auto_rows.rows.iter().any(|r| r.summary.thread_id == auto2_id));
+        assert_eq!(auto_rows.rows[0].automation_run_count, 2);
+        assert!(auto_rows.rows[0].automation_group_key.is_some());
+        assert_eq!(
+            auto_rows.rows[0].automation_group_key,
+            auto_rows.rows[1].automation_group_key
+        );
+
+        let uncl_rows = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::All,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: Some(ThreadOriginGroup::Unclassified),
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect("unclassified bucket");
+        assert_eq!(uncl_rows.rows.len(), 1);
+        assert_eq!(uncl_rows.rows[0].summary.thread_id, unclassified_id);
+
+        // 8. Invalid view/param combinations and tampered cursors are strictly rejected.
+        let bad_combo = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Attention,
+                shared_workspace_id: None,
+                parent_thread_id: None,
+                search: Some("forbidden".into()),
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect_err("attention + search must fail 400");
+        assert_eq!(bad_combo.status_code, 400);
+        assert_eq!(bad_combo.code, "invalid_payload");
+
+        let bad_cursor = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: Some("not-a-valid-cursor".into()),
+                limit: Some(10),
+                pending_cursor: None,
+            })
+            .await
+            .expect_err("malformed cursor must fail 400 invalid_cursor");
+        assert_eq!(bad_cursor.status_code, 400);
+        assert_eq!(bad_cursor.code, "invalid_cursor");
+
+        // 9. `create_thread` with `creation_intent="interactive"` -> user_peer (visible in view=main),
+        //    whereas omitted `creation_intent` -> unknown (visible in origin_group=unclassified).
+        let peer_created = client
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: "sws-a".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: None,
+                first_prompt: "Interactive mobile thread".into(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+            })
+            .await
+            .expect("create_thread with creation_intent=interactive");
+
+        let legacy_created = client
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: "sws-a".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: None,
+                first_prompt: "Legacy remote thread without intent".into(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: None,
+            })
+            .await
+            .expect("create_thread without creation_intent");
+
+        let main_after = client
+            .list_thread_index(&ListThreadIndexParams {
+                view: ThreadIndexView::Main,
+                shared_workspace_id: Some("sws-a".into()),
+                parent_thread_id: None,
+                search: None,
+                origin_group: None,
+                status: None,
+                harness: None,
+                cursor: None,
+                limit: Some(20),
+                pending_cursor: None,
+            })
+            .await
+            .expect("main after creates");
+        let peer_row = main_after
+            .rows
+            .iter()
+            .find(|r| r.summary.thread_id == peer_created.thread_id)
+            .expect("interactive peer thread appears in main view");
+        assert_eq!(peer_row.creation_origin, ThreadCreationOrigin::UserPeer);
+        assert!(
+            !main_after
+                .rows
+                .iter()
+                .any(|r| r.summary.thread_id == legacy_created.thread_id),
+            "legacy remote create without intent must stay in unclassified"
+        );
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_get_thread_path_ancestry_broken_chain_cycle_and_auth_isolation() {
+    let dir = temp_test_dir("thread-path");
+    let server_dir = dir.join("server");
+    std::fs::create_dir_all(&server_dir).unwrap();
+    let db_path = server_dir.join("server.sqlite");
+    let ws1_dir = dir.join("ws-1");
+    let ws2_dir = dir.join("ws-2");
+    std::fs::create_dir_all(&ws1_dir).unwrap();
+    std::fs::create_dir_all(&ws2_dir).unwrap();
+
+    let t0 = unix_epoch_ms() - 50_000;
+    let p_id: String;
+    let c_id: String;
+    let g_id: String;
+    let ws1_root_id: String;
+    let ws2_child_id: String;
+    let leaf_under_archived_id: String;
+    let child_under_unauth_id: String;
+    let unauth_parent_id: String;
+    let cyc_a_id: String;
+
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let proj1 = db
+            .open_or_create_project(&ws1_dir.to_string_lossy(), t0)
+            .unwrap();
+        let proj2 = db
+            .open_or_create_project(&ws2_dir.to_string_lossy(), t0 + 1)
+            .unwrap();
+        db.upsert_shared_workspace(&proj1.id, Some("sws-1"), true, t0 + 2)
+            .unwrap();
+        db.upsert_shared_workspace(&proj2.id, Some("sws-2"), true, t0 + 3)
+            .unwrap();
+
+        // 1. Full 3-level visible chain: P -> C -> G
+        let p = db
+            .create_thread(&proj1.id, "Root P", HarnessKind::Codex, Some("M1"), None, None, t0 + 10)
+            .unwrap();
+        let c = db
+            .create_thread(&proj1.id, "Child C", HarnessKind::Codex, Some("M1"), None, None, t0 + 11)
+            .unwrap();
+        let g = db
+            .create_thread(&proj1.id, "Grandchild G", HarnessKind::Codex, Some("M1"), None, None, t0 + 12)
+            .unwrap();
+        db.set_thread_lineage(&c.id, Some(&p.id), Some("d1"), t0 + 11)
+            .unwrap();
+        db.set_thread_lineage(&g.id, Some(&c.id), Some("d2"), t0 + 12)
+            .unwrap();
+        p_id = p.id;
+        c_id = c.id;
+        g_id = g.id;
+
+        // 2. Cross-workspace visible chain: ws1_root (sws-1) -> ws2_child (sws-2)
+        let r1 = db
+            .create_thread(&proj1.id, "WS1 Root", HarnessKind::Codex, Some("M1"), None, None, t0 + 20)
+            .unwrap();
+        let c2 = db
+            .create_thread(&proj2.id, "WS2 Child", HarnessKind::Codex, Some("M1"), None, None, t0 + 21)
+            .unwrap();
+        db.set_thread_lineage(&c2.id, Some(&r1.id), Some("d-cross"), t0 + 21)
+            .unwrap();
+        ws1_root_id = r1.id;
+        ws2_child_id = c2.id;
+
+        // 3. Broken chain via archived middle node: RootA -> ArchivedMid -> Leaf
+        let root_a = db
+            .create_thread(&proj1.id, "RootA Hidden Above", HarnessKind::Codex, Some("M1"), None, None, t0 + 30)
+            .unwrap();
+        let arch_mid = db
+            .create_thread(&proj1.id, "ArchivedMid Secret", HarnessKind::Codex, Some("M1"), None, None, t0 + 31)
+            .unwrap();
+        let leaf = db
+            .create_thread(&proj1.id, "Visible Leaf", HarnessKind::Codex, Some("M1"), None, None, t0 + 32)
+            .unwrap();
+        db.set_thread_lineage(&arch_mid.id, Some(&root_a.id), Some("d-m"), t0 + 31)
+            .unwrap();
+        db.set_thread_lineage(&leaf.id, Some(&arch_mid.id), Some("d-l"), t0 + 32)
+            .unwrap();
+        // Archive arch_mid + leaf, then unarchive ONLY leaf so arch_mid remains archived.
+        db.archive_thread_cascade(&arch_mid.id, t0 + 33).unwrap();
+        db.unarchive_thread(&leaf.id, false, t0 + 34).unwrap();
+        leaf_under_archived_id = leaf.id;
+
+        // 4. Broken chain via unauthorized-model parent
+        let unauth_p = db
+            .create_thread(&proj1.id, "Secret Model Parent", HarnessKind::Codex, Some("M-SECRET"), None, None, t0 + 40)
+            .unwrap();
+        let vis_c = db
+            .create_thread(&proj1.id, "Visible Child Of Secret", HarnessKind::Codex, Some("M1"), None, None, t0 + 41)
+            .unwrap();
+        db.set_thread_lineage(&vis_c.id, Some(&unauth_p.id), Some("d-unauth"), t0 + 41)
+            .unwrap();
+        unauth_parent_id = unauth_p.id;
+        child_under_unauth_id = vis_c.id;
+
+        // 5. Cycle: cyc_a <-> cyc_b
+        let cyc_a = db
+            .create_thread(&proj1.id, "Cycle A", HarnessKind::Codex, Some("M1"), None, None, t0 + 50)
+            .unwrap();
+        let cyc_b = db
+            .create_thread(&proj1.id, "Cycle B", HarnessKind::Codex, Some("M1"), None, None, t0 + 51)
+            .unwrap();
+        db.set_thread_lineage(&cyc_a.id, Some(&cyc_b.id), Some("d-ca"), t0 + 50)
+            .unwrap();
+        db.set_thread_lineage(&cyc_b.id, Some(&cyc_a.id), Some("d-cb"), t0 + 51)
+            .unwrap();
+        cyc_a_id = cyc_a.id;
+    }
+
+    let (server, server_id, server_addr) = spawn_peer_node_with_db(&dir, "server", db_path);
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+    update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-1", "sws-2"],
+            &[(HarnessKind::Codex, &["M1"])],
+            PeerCapabilities::read_only(),
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect");
+
+        // Full 3-level chain
+        let path = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: g_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("path for G");
+        assert!(path.complete);
+        let ids: Vec<&str> = path.nodes.iter().map(|n| n.thread_id.as_str()).collect();
+        assert_eq!(ids, vec![p_id.as_str(), c_id.as_str(), g_id.as_str()]);
+
+        // Cross-workspace chain without workspace filter returns both workspaces
+        let cross = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: ws2_child_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("cross-workspace path");
+        assert!(cross.complete);
+        assert_eq!(cross.nodes.len(), 2);
+        assert_eq!(cross.nodes[0].thread_id, ws1_root_id);
+        assert_eq!(cross.nodes[0].shared_workspace_id, "sws-1");
+        assert_eq!(cross.nodes[1].thread_id, ws2_child_id);
+        assert_eq!(cross.nodes[1].shared_workspace_id, "sws-2");
+
+        // Cross-workspace chain constrained to sws-2 stops at sws-2 boundary
+        let scoped = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: ws2_child_id.clone(),
+                shared_workspace_id: Some("sws-2".into()),
+            })
+            .await
+            .expect("scoped path");
+        assert!(!scoped.complete);
+        assert_eq!(scoped.nodes.len(), 1);
+        assert_eq!(scoped.nodes[0].thread_id, ws2_child_id);
+
+        // Broken chain (archived middle node) stops cleanly and never bridges to RootA
+        let broken_arch = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: leaf_under_archived_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("broken archived chain");
+        assert!(!broken_arch.complete);
+        assert_eq!(broken_arch.nodes.len(), 1);
+        assert_eq!(broken_arch.nodes[0].thread_id, leaf_under_archived_id);
+
+        // Broken chain (unauthorized parent) stops cleanly without leaking parent ID/title
+        let broken_unauth = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: child_under_unauth_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("broken unauth chain");
+        assert!(!broken_unauth.complete);
+        assert_eq!(broken_unauth.nodes.len(), 1);
+        assert_eq!(broken_unauth.nodes[0].thread_id, child_under_unauth_id);
+
+        // Unauthorized target itself -> 404
+        let unauth_target = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: unauth_parent_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect_err("unauthorized target must 404");
+        assert_eq!(unauth_target.status_code, 404);
+
+        // Cycle terminates cleanly with `complete = false`
+        let cyc_path = client
+            .get_thread_path(&GetThreadPathParams {
+                thread_id: cyc_a_id.clone(),
+                shared_workspace_id: None,
+            })
+            .await
+            .expect("cycle must terminate safely");
+        assert!(!cyc_path.complete);
+        assert_eq!(cyc_path.nodes.len(), 2);
+        assert_eq!(cyc_path.nodes.last().unwrap().thread_id, cyc_a_id);
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_subscribe_thread_index_pushes_for_visible_changes_and_blocks_internal_methods() {
+    let dir = temp_test_dir("index-sub");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+    let proj_id = open_and_share_workspace(&server, &dir.join("ws-sub"), "sws-sub");
+    update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-sub"],
+            &[(HarnessKind::Codex, &["M1"])],
+            PeerCapabilities::read_only(),
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect");
+
+        // Internal-only methods MUST return 404 unknown_method from the wire.
+        for internal in [
+            "__authorize_thread_view",
+            "__authorize_thread_index",
+            "__check_thread_index_visibility",
+            "__authorize_file_bytes",
+            "__verify_file_bytes_grant",
+        ] {
+            let err = client
+                .call_raw(internal, json!({}))
+                .await
+                .expect_err("internal method must be rejected from wire");
+            assert_eq!(err.status_code, 404, "expected 404 for {internal}");
+            assert_eq!(err.code, "unknown_method");
+        }
+
+        let sub = client
+            .subscribe_thread_index()
+            .await
+            .expect("subscribe_thread_index");
+        assert_eq!(sub.host_id, server_id);
+        assert!(sub.subscription_id >= 1);
+
+        // Create an UNAUTHORIZED-model thread -> must NOT leak an invalidation push.
+        server
+            .try_send(UiCommand::CreateThread {
+                workspace_id: proj_id.clone(),
+                title: "Unauthorized Secret Thread".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M-FORBIDDEN".into()),
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let no_leak = tokio::time::timeout(Duration::from_millis(450), client.recv_push_event()).await;
+        assert!(
+            no_leak.is_err(),
+            "unauthorized thread creation must NOT emit ThreadIndexInvalidated: {no_leak:?}"
+        );
+
+        // Create an AUTHORIZED thread -> must emit ThreadIndexInvalidated after coalesce window.
+        server
+            .try_send(UiCommand::CreateThread {
+                workspace_id: proj_id.clone(),
+                title: "Authorized Visible Thread".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let pushed = tokio::time::timeout(Duration::from_secs(3), client.recv_push_event())
+            .await
+            .expect("expected ThreadIndexInvalidated before timeout")
+            .expect("push stream open");
+        assert_eq!(
+            pushed,
+            PeerPushEvent::ThreadIndexInvalidated {
+                subscription_id: sub.subscription_id,
+                host_id: server_id.clone(),
+            }
+        );
+
+        let unsub = client
+            .unsubscribe_thread_index(sub.subscription_id)
+            .await
+            .expect("unsubscribe_thread_index");
+        assert_eq!(unsub["unsubscribed"], json!(true));
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
+    let dir = temp_test_dir("file-bytes");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+
+    let ws_dir = dir.join("ws-files");
+    std::fs::create_dir_all(ws_dir.join("docs")).unwrap();
+    let ws_dir_str = ws_dir.to_string_lossy().to_string();
+    let dir_str = dir.to_string_lossy().to_string();
+
+    // Seed test fixtures:
+    // 1. Empty file
+    std::fs::write(ws_dir.join("empty.txt"), b"").unwrap();
+    // 2. Multi-chunk PNG (420 KiB -> 3 chunks at 192 KiB)
+    let mut png_bytes = vec![0x89_u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let target_png_len = 420 * 1024;
+    while png_bytes.len() < target_png_len {
+        let b = (png_bytes.len() % 251) as u8;
+        png_bytes.push(b);
+    }
+    let expected_png_sha = sha256_hex(&png_bytes);
+    std::fs::write(ws_dir.join("docs").join("diagram.png"), &png_bytes).unwrap();
+
+    // 3. PDF
+    std::fs::write(
+        ws_dir.join("docs").join("spec.pdf"),
+        b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+    )
+    .unwrap();
+    // 4. HTML
+    std::fs::write(
+        ws_dir.join("docs").join("page.html"),
+        b"<!DOCTYPE html><html><body><h1>Hello</h1></body></html>",
+    )
+    .unwrap();
+    // 5. Spoofed `.png` extension with plain text bytes -> must sniff `application/octet-stream`
+    std::fs::write(ws_dir.join("docs").join("fake.png"), b"not actually a png").unwrap();
+    // 6. Oversized file (16 MiB + 1 byte)
+    {
+        let huge = std::fs::File::create(ws_dir.join("docs").join("huge.bin")).unwrap();
+        huge.set_len(MAX_REMOTE_FILE_BYTES_TOTAL + 1).unwrap();
+    }
+    // 7. Mutable file for 409 file_changed test
+    let mutable_path = ws_dir.join("docs").join("mutable.bin");
+    std::fs::write(&mutable_path, vec![0xAB_u8; 250 * 1024]).unwrap();
+    // 8. UTF-8 text file for legacy read_file regression check
+    std::fs::write(ws_dir.join("README.md"), b"# Hello Legacy ReadFile\n").unwrap();
+    // 9. Outside-root secret
+    std::fs::write(dir.join("secret.txt"), b"OUTSIDE_SECRET").unwrap();
+
+    let _proj_id = open_and_share_workspace(&server, &ws_dir, "sws-files");
+    let grant_v1 = update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-files"],
+            &[(HarnessKind::Codex, &["M1"])],
+            PeerCapabilities::read_only(),
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect");
+
+        // 1. Empty file returns EOF at offset=0 with empty base64 & sha256("").
+        let empty = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "empty.txt".into(),
+                offset: 0,
+                length: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("read empty file");
+        assert_eq!(empty.bytes_read, 0);
+        assert_eq!(empty.total_bytes, 0);
+        assert!(empty.eof);
+        assert_eq!(empty.data_base64, "");
+        assert_eq!(empty.content_sha256.as_deref(), Some(sha256_hex(b"").as_str()));
+
+        // 2. Multi-chunk PNG assembly & SHA-256 verification.
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        let mut revision: Option<String> = None;
+        let mut first_sha: Option<String> = None;
+        let mut chunk_count = 0usize;
+        loop {
+            let chunk = client
+                .read_file_bytes(&RemoteReadFileBytesParams {
+                    shared_workspace_id: "sws-files".into(),
+                    relative_path: "docs/diagram.png".into(),
+                    offset,
+                    length: None,
+                    expected_revision: revision.clone(),
+                })
+                .await
+                .expect("read png chunk");
+            assert_eq!(chunk.mime_hint, "image/png");
+            assert_eq!(chunk.total_bytes, png_bytes.len() as u64);
+            assert_eq!(chunk.offset, offset);
+            assert!(chunk.bytes_read <= MAX_REMOTE_FILE_CHUNK_BYTES);
+            if chunk_count == 0 {
+                assert_eq!(chunk.bytes_read, MAX_REMOTE_FILE_CHUNK_BYTES);
+                assert!(!chunk.eof);
+                first_sha = chunk.content_sha256.clone();
+                revision = Some(chunk.revision.clone());
+            } else {
+                assert_eq!(chunk.content_sha256, None);
+                assert_eq!(Some(chunk.revision.as_str()), revision.as_deref());
+            }
+            let raw = BASE64_STANDARD
+                .decode(&chunk.data_base64)
+                .expect("valid base64");
+            assert_eq!(raw.len(), chunk.bytes_read);
+            assembled.extend_from_slice(&raw);
+            offset += chunk.bytes_read as u64;
+            chunk_count += 1;
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(chunk_count, 3);
+        assert_eq!(assembled, png_bytes);
+        assert_eq!(first_sha.as_deref(), Some(expected_png_sha.as_str()));
+        assert_eq!(sha256_hex(&assembled), expected_png_sha);
+
+        // 3. PDF, HTML, and spoofed `.png` magic checks.
+        let pdf = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("read pdf");
+        assert_eq!(pdf.mime_hint, "application/pdf");
+        assert!(pdf.eof);
+
+        let html = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/page.html".into(),
+                offset: 0,
+                length: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("read html");
+        assert_eq!(html.mime_hint, "text/html");
+
+        let fake_png = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/fake.png".into(),
+                offset: 0,
+                length: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("read fake png");
+        assert_eq!(fake_png.mime_hint, "application/octet-stream");
+
+        // 4. >16 MiB file rejected with 413 file_too_large even when asking for 1 byte.
+        let huge_err = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/huge.bin".into(),
+                offset: 0,
+                length: Some(1),
+                expected_revision: None,
+            })
+            .await
+            .expect_err(">16 MiB file must be rejected");
+        assert_eq!(huge_err.status_code, 413);
+        assert_eq!(huge_err.code, "file_too_large");
+
+        // 5. Range & revision validation errors.
+        let no_rev_err = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/diagram.png".into(),
+                offset: 1024,
+                length: Some(1024),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("non-zero offset without revision must fail 400");
+        assert_eq!(no_rev_err.status_code, 400);
+        assert_eq!(no_rev_err.code, "invalid_payload");
+
+        let over_chunk_err = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/diagram.png".into(),
+                offset: 0,
+                length: Some(MAX_REMOTE_FILE_CHUNK_BYTES + 1),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("length > 192 KiB must fail 400 invalid_range");
+        assert_eq!(over_chunk_err.status_code, 400);
+        assert_eq!(over_chunk_err.code, "invalid_range");
+
+        // 6. Mid-transfer file modification returns 409 file_changed.
+        let mut_c0 = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/mutable.bin".into(),
+                offset: 0,
+                length: Some(MAX_REMOTE_FILE_CHUNK_BYTES),
+                expected_revision: None,
+            })
+            .await
+            .expect("read mutable chunk 0");
+        std::fs::write(&mutable_path, vec![0xCD_u8; 260 * 1024]).unwrap();
+        let changed_err = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/mutable.bin".into(),
+                offset: mut_c0.bytes_read as u64,
+                length: Some(MAX_REMOTE_FILE_CHUNK_BYTES),
+                expected_revision: Some(mut_c0.revision),
+            })
+            .await
+            .expect_err("modified file must fail 409 file_changed");
+        assert_eq!(changed_err.status_code, 409);
+        assert_eq!(changed_err.code, "file_changed");
+
+        // 7. Path traversal & forbidden path syntaxes rejected without leaking host paths.
+        for bad_rel in ["../secret.txt", "/etc/passwd", "docs/diagram.png:ads", "CON"] {
+            let err = client
+                .read_file_bytes(&RemoteReadFileBytesParams {
+                    shared_workspace_id: "sws-files".into(),
+                    relative_path: bad_rel.into(),
+                    offset: 0,
+                    length: Some(64),
+                    expected_revision: None,
+                })
+                .await
+                .expect_err(&format!("malicious path '{bad_rel}' must be rejected"));
+            assert!(
+                !err.message.contains(&ws_dir_str) && !err.message.contains(&dir_str),
+                "error for '{bad_rel}' leaked host path: {}",
+                err.message
+            );
+        }
+
+        // 8. Legacy UTF-8 `read_file` stays 100% compatible.
+        let legacy_text = client
+            .read_file(&RemoteReadFileParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "README.md".into(),
+                max_bytes: Some(1024),
+            })
+            .await
+            .expect("legacy read_file unchanged");
+        assert_eq!(legacy_text.content, "# Hello Legacy ReadFile\n");
+        assert!(!legacy_text.is_binary);
+        assert!(!legacy_text.truncated);
+
+        // 9. Revoking `allow_read_files` immediately denies `read_file_bytes` with 403 and drops `file_bytes_v1`.
+        let mut no_files_caps = PeerCapabilities::read_only();
+        no_files_caps.allow_read_files = false;
+        update_grant(
+            &server,
+            &peer_a_id,
+            grant_v1.version,
+            make_draft(
+                &["sws-files"],
+                &[(HarnessKind::Codex, &["M1"])],
+                no_files_caps,
+            ),
+        );
+
+        let caps_no_files = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-files".into()),
+            })
+            .await
+            .expect("get_capabilities without read_files");
+        assert!(!caps_no_files.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+
+        let denied = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/spec.pdf".into(),
+                offset: 0,
+                length: Some(64),
+                expected_revision: None,
+            })
+            .await
+            .expect_err("read_file_bytes without allow_read_files must return 403");
+        assert_eq!(denied.status_code, 403);
+        assert_eq!(denied.code, "permission_denied");
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

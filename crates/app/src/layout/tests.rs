@@ -7607,6 +7607,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         harnesses: vec![HarnessKind::Codex],
         models_by_harness,
         capabilities: PeerCapabilities::full_for_tests(),
+        features: Vec::new(),
     });
     store.apply_remote_thread_opened(
         "host-remote-1".into(),

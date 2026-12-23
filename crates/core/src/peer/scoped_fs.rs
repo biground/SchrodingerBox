@@ -13,14 +13,36 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use ring::digest::{Context as Sha256Context, SHA256};
+
+use super::grant::constant_time_eq_ascii;
+use super::identity::{encode_lower_hex, sha256_hex};
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt as UnixOpenOptionsExt};
 
 #[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Hard total file-size upper bound for chunked binary reads (`read_file_bytes`, 16 MiB).
+pub const MAX_REMOTE_FILE_BYTES_TOTAL: u64 = 16 * 1024 * 1024;
+/// Default and maximum raw byte length per `read_file_bytes` chunk (192 KiB).
+/// Standard padded Base64 without newlines is exactly 262,144 ASCII bytes.
+pub const DEFAULT_REMOTE_FILE_CHUNK_BYTES: usize = 192 * 1024;
+pub const MAX_REMOTE_FILE_CHUNK_BYTES: usize = 192 * 1024;
+
+const CHUNK_HASH_STREAM_BUF_BYTES: usize = 64 * 1024;
+const MIME_HEAD_PROBE_BYTES: usize = 8192;
+const MAX_HTML_PREVIEW_BYTES: u64 = 512 * 1024;
 
 /// Validated, workspace-confined path returned by [`resolve_scoped_workspace_path`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +83,10 @@ pub enum ScopedFsError {
     TooLarge {
         max_bytes: usize,
     },
+    InvalidRange {
+        reason: &'static str,
+    },
+    FileChanged,
     IoError,
 }
 
@@ -74,6 +100,8 @@ impl ScopedFsError {
             Self::NotAFile => "not_a_file",
             Self::NotADirectory => "not_a_directory",
             Self::TooLarge { .. } => "file_too_large",
+            Self::InvalidRange { .. } => "invalid_range",
+            Self::FileChanged => "file_changed",
             Self::IoError => "fs_io_error",
         }
     }
@@ -81,6 +109,22 @@ impl ScopedFsError {
     /// Returns a strictly sanitized message safe to return to a remote peer (zero host paths).
     pub fn remote_message(&self) -> String {
         self.to_string()
+    }
+
+    /// HTTP-equivalent status code used by `read_file_bytes` (`413` for `TooLarge`, `409` for
+    /// `FileChanged`, `403` for sandbox violations, `404` for missing files).
+    pub const fn file_bytes_http_status(&self) -> u16 {
+        match self {
+            Self::NotFound => 404,
+            Self::PathEscapesRoot | Self::SymlinkOrReparseForbidden => 403,
+            Self::InvalidPath { .. }
+            | Self::InvalidRange { .. }
+            | Self::NotAFile
+            | Self::NotADirectory => 400,
+            Self::FileChanged => 409,
+            Self::TooLarge { .. } => 413,
+            Self::IoError => 500,
+        }
     }
 }
 
@@ -100,8 +144,12 @@ impl fmt::Display for ScopedFsError {
                 f.write_str("not_a_directory: requested workspace entry is not a directory")
             }
             Self::TooLarge { max_bytes } => {
-                write!(f, "file_too_large: read limit exceeds {max_bytes} bytes")
+                write!(f, "file_too_large: file exceeds {max_bytes} bytes")
             }
+            Self::InvalidRange { reason } => write!(f, "invalid_range: {reason}"),
+            Self::FileChanged => f.write_str(
+                "file_changed: file was modified or replaced during chunked transfer",
+            ),
             Self::IoError => f.write_str("fs_io_error: scoped filesystem operation failed"),
         }
     }
@@ -116,6 +164,33 @@ pub struct ScopedFileRead {
     pub bytes: Vec<u8>,
     pub total_bytes: u64,
     pub truncated: bool,
+}
+
+/// Parameters for a single offset-addressed chunk read via [`read_scoped_file_chunk`] (`WO-142A`).
+#[derive(Debug, Clone, Copy)]
+pub struct ScopedFileChunkRequest<'a> {
+    pub workspace_root: &'a Path,
+    pub relative_path: &'a str,
+    pub offset: u64,
+    pub length: usize,
+    pub expected_revision: Option<&'a str>,
+    pub max_total_bytes: u64,
+    pub grant_id: &'a str,
+    pub grant_version: i64,
+    pub root_identity: &'a str,
+}
+
+/// Chunked binary read result returned by [`read_scoped_file_chunk`] (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedFileChunkRead {
+    pub relative_path: String,
+    pub revision: String,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub eof: bool,
+    pub mime_hint: String,
+    pub content_sha256: Option<String>,
 }
 
 /// Single direct child entry returned by [`list_scoped_dir_entries`].
@@ -344,6 +419,449 @@ pub fn resolve_scoped_workspace_path(
     })
 }
 
+fn file_identity_signature(meta: &fs::Metadata) -> String {
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    #[cfg(unix)]
+    {
+        format!(
+            "u:{}:{}:{}:{}:{}:{}:{}",
+            meta.len(),
+            mtime_nanos,
+            UnixMetadataExt::dev(meta),
+            UnixMetadataExt::ino(meta),
+            UnixMetadataExt::ctime(meta),
+            UnixMetadataExt::ctime_nsec(meta),
+            UnixMetadataExt::mtime_nsec(meta),
+        )
+    }
+    #[cfg(windows)]
+    {
+        format!(
+            "w:{}:{}:{}:{}",
+            meta.len(),
+            mtime_nanos,
+            meta.creation_time(),
+            meta.last_write_time(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        format!("o:{}:{}", meta.len(), mtime_nanos)
+    }
+}
+
+fn compute_file_revision_token(
+    grant_id: &str,
+    grant_version: i64,
+    root_identity: &str,
+    canonical_relative_path: &str,
+    meta: &fs::Metadata,
+) -> String {
+    let sig = file_identity_signature(meta);
+    let material = format!(
+        "rev1|{grant_id}|{grant_version}|{root_identity}|{canonical_relative_path}|{sig}"
+    );
+    format!("rev1:{}", &sha256_hex(material.as_bytes())[..40])
+}
+
+/// Hardened regular-file open confined strictly to `workspace_root`:
+/// - Walks and validates every segment against symlinks / Windows reparse points.
+/// - Opens with `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
+/// - Verifies opened-handle metadata is a regular non-reparse file and re-validates containment
+///   and file identity after opening to catch TOCTOU swaps.
+fn open_scoped_regular_file(
+    workspace_root: &Path,
+    relative_path: &str,
+) -> Result<(ScopedPath, fs::File, fs::Metadata), ScopedFsError> {
+    if relative_path.is_empty() || relative_path == "." {
+        return Err(ScopedFsError::NotAFile);
+    }
+    let scoped = resolve_scoped_workspace_path(workspace_root, relative_path)?;
+    let pre_meta = fs::symlink_metadata(scoped.canonical_path()).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => ScopedFsError::NotFound,
+        _ => ScopedFsError::IoError,
+    })?;
+    if is_symlink_or_reparse(&pre_meta) {
+        return Err(ScopedFsError::SymlinkOrReparseForbidden);
+    }
+    if !pre_meta.file_type().is_file() {
+        return Err(ScopedFsError::NotAFile);
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(scoped.canonical_path()).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ScopedFsError::SymlinkOrReparseForbidden;
+        }
+        match err.kind() {
+            std::io::ErrorKind::NotFound => ScopedFsError::NotFound,
+            _ => ScopedFsError::IoError,
+        }
+    })?;
+
+    let opened_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err(ScopedFsError::SymlinkOrReparseForbidden);
+    }
+    if !opened_meta.file_type().is_file() {
+        return Err(ScopedFsError::NotAFile);
+    }
+
+    // Re-validate path containment and file identity after opening to narrow TOCTOU windows.
+    let rechecked = resolve_scoped_workspace_path(workspace_root, relative_path)?;
+    if rechecked.canonical_root() != scoped.canonical_root()
+        || rechecked.canonical_path() != scoped.canonical_path()
+    {
+        return Err(ScopedFsError::PathEscapesRoot);
+    }
+    let post_open_meta =
+        fs::symlink_metadata(rechecked.canonical_path()).map_err(|_| ScopedFsError::IoError)?;
+    if is_symlink_or_reparse(&post_open_meta) {
+        return Err(ScopedFsError::SymlinkOrReparseForbidden);
+    }
+    if file_identity_signature(&post_open_meta) != file_identity_signature(&opened_meta) {
+        return Err(ScopedFsError::FileChanged);
+    }
+
+    Ok((scoped, file, opened_meta))
+}
+
+/// Sniffs a conservative `mime_hint` using strict magic-byte validation for renderable binary
+/// formats (`image/png`, `image/jpeg`, `image/webp`, `application/pdf`, `image/gif`) and safe
+/// text/HTML/Markdown checks (`WO-142A`, Section 5.2 #5).
+pub fn sniff_mime_hint(relative_path: &str, head_bytes: &[u8], total_bytes: u64) -> &'static str {
+    // 1. Magic-byte verification for supported binary formats.
+    if head_bytes.len() >= 8 && head_bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return "image/png";
+    }
+    if head_bytes.len() >= 3 && head_bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return "image/jpeg";
+    }
+    if head_bytes.len() >= 12 && &head_bytes[..4] == b"RIFF" && &head_bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if head_bytes.len() >= 5 && &head_bytes[..5] == b"%PDF-" {
+        return "application/pdf";
+    }
+    if head_bytes.len() >= 6 && (&head_bytes[..6] == b"GIF87a" || &head_bytes[..6] == b"GIF89a") {
+        return "image/gif";
+    }
+
+    let ext = Path::new(relative_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // 2. Reject spoofed binary extensions whose magic bytes failed, as well as SVG / archives /
+    //    executables (Section 5.2 #5 -> default to `application/octet-stream`).
+    if let Some(ref e) = ext
+        && matches!(
+            e.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "pdf"
+                | "gif"
+                | "svg"
+                | "svgz"
+                | "zip"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "bz2"
+                | "xz"
+                | "7z"
+                | "rar"
+                | "zst"
+                | "exe"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "apk"
+                | "jar"
+                | "wasm"
+                | "bin"
+                | "dat"
+                | "db"
+                | "sqlite"
+                | "sqlite3"
+        )
+    {
+        return "application/octet-stream";
+    }
+
+    if crate::model::files::looks_like_binary_bytes(head_bytes) {
+        return "application/octet-stream";
+    }
+
+    let is_valid_utf8_head = is_valid_utf8_prefix(head_bytes);
+    if !is_valid_utf8_head {
+        return "application/octet-stream";
+    }
+
+    // 3. HTML requires `.html`/`.htm` extension, <= 512 KiB size, valid UTF-8, and recognizable
+    //    HTML document markers (Section 5.2 #5).
+    if matches!(ext.as_deref(), Some("html" | "htm")) {
+        if total_bytes <= MAX_HTML_PREVIEW_BYTES
+            && let Ok(head_str) = decode_utf8_prefix_str(head_bytes)
+        {
+            let lower = head_str.to_ascii_lowercase();
+            let has_html_marker = lower.contains("<!doctype html")
+                || lower.contains("<html")
+                || lower.contains("<head")
+                || lower.contains("<body")
+                || lower.contains("<div")
+                || lower.contains("<p>")
+                || lower.contains("<h1")
+                || lower.contains("<section")
+                || lower.contains("<main")
+                || lower.contains("<article")
+                || lower.contains("<table");
+            if has_html_marker {
+                return "text/html";
+            }
+        }
+        return "text/plain";
+    }
+
+    // 4. Text, Markdown, JSON, and source code whitelist.
+    match ext.as_deref() {
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("csv") => "text/csv",
+        Some("css") => "text/css",
+        Some("js" | "mjs" | "cjs") => "text/javascript",
+        Some(
+            "txt" | "rs" | "kt" | "kts" | "java" | "py" | "ts" | "tsx" | "jsx" | "toml" | "yaml"
+            | "yml" | "ini" | "cfg" | "conf" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd"
+            | "sql" | "go" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "swift" | "rb" | "php"
+            | "gradle" | "properties" | "log" | "env" | "gitignore" | "lock" | "proto" | "graphql",
+        ) => "text/plain",
+        None => "text/plain",
+        Some(_) => {
+            if total_bytes == 0 {
+                "text/plain"
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+fn is_valid_utf8_prefix(bytes: &[u8]) -> bool {
+    decode_utf8_prefix_str(bytes).is_ok()
+}
+
+fn decode_utf8_prefix_str(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(err) => {
+            // Allow an incomplete trailing UTF-8 sequence ONLY at the end of a truncated probe.
+            if err.error_len().is_none() && bytes.len() == MIME_HEAD_PROBE_BYTES {
+                std::str::from_utf8(&bytes[..err.valid_up_to()])
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Reads one bounded binary chunk (<= 192 KiB) from a workspace-confined regular file with
+/// streaming SHA-256 verification on `offset == 0`, strict 16 MiB total cap, revision checking,
+/// and magic-byte MIME sniffing (`WO-142A`, Section 5.2 & 5.3).
+pub fn read_scoped_file_chunk(
+    req: &ScopedFileChunkRequest<'_>,
+) -> Result<ScopedFileChunkRead, ScopedFsError> {
+    if req.length == 0 || req.length > MAX_REMOTE_FILE_CHUNK_BYTES {
+        return Err(ScopedFsError::InvalidRange {
+            reason: "chunk length must be between 1 and 196608 bytes",
+        });
+    }
+    if req.offset > req.max_total_bytes {
+        return Err(ScopedFsError::InvalidRange {
+            reason: "offset exceeds maximum allowed file size",
+        });
+    }
+    if req.offset.checked_add(req.length as u64).is_none() {
+        return Err(ScopedFsError::InvalidRange {
+            reason: "offset + length overflow",
+        });
+    }
+    let clean_expected_rev = req
+        .expected_revision
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if req.offset > 0 && clean_expected_rev.is_none() {
+        return Err(ScopedFsError::InvalidRange {
+            reason: "non-zero offset requires expected_revision",
+        });
+    }
+
+    let (scoped, mut file, opened_meta) =
+        open_scoped_regular_file(req.workspace_root, req.relative_path)?;
+    let total_bytes = opened_meta.len();
+    if total_bytes > req.max_total_bytes {
+        return Err(ScopedFsError::TooLarge {
+            max_bytes: req.max_total_bytes as usize,
+        });
+    }
+    let revision = compute_file_revision_token(
+        req.grant_id,
+        req.grant_version,
+        req.root_identity,
+        scoped.relative_path(),
+        &opened_meta,
+    );
+    if let Some(expected) = clean_expected_rev
+        && !constant_time_eq_ascii(expected, &revision)
+    {
+        return Err(ScopedFsError::FileChanged);
+    }
+    if req.offset > total_bytes {
+        return Err(ScopedFsError::InvalidRange {
+            reason: "offset exceeds file total_bytes",
+        });
+    }
+
+    if req.offset == 0 {
+        let target_chunk_len = (total_bytes as usize).min(req.length);
+        let mut chunk_bytes = Vec::with_capacity(target_chunk_len);
+        let mut head_probe = Vec::with_capacity((total_bytes as usize).min(MIME_HEAD_PROBE_BYTES));
+        let mut hash_ctx = Sha256Context::new(&SHA256);
+        let mut buf = vec![0u8; CHUNK_HASH_STREAM_BUF_BYTES];
+        let mut streamed: u64 = 0;
+
+        loop {
+            let n = file.read(&mut buf).map_err(|_| ScopedFsError::IoError)?;
+            if n == 0 {
+                break;
+            }
+            streamed = streamed.saturating_add(n as u64);
+            if streamed > req.max_total_bytes {
+                return Err(ScopedFsError::TooLarge {
+                    max_bytes: req.max_total_bytes as usize,
+                });
+            }
+            let slice = &buf[..n];
+            hash_ctx.update(slice);
+            if chunk_bytes.len() < target_chunk_len {
+                let need = target_chunk_len - chunk_bytes.len();
+                chunk_bytes.extend_from_slice(&slice[..need.min(n)]);
+            }
+            if head_probe.len() < MIME_HEAD_PROBE_BYTES {
+                let need = MIME_HEAD_PROBE_BYTES - head_probe.len();
+                head_probe.extend_from_slice(&slice[..need.min(n)]);
+            }
+        }
+
+        let post_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+        let post_revision = compute_file_revision_token(
+            req.grant_id,
+            req.grant_version,
+            req.root_identity,
+            scoped.relative_path(),
+            &post_meta,
+        );
+        if post_meta.len() != total_bytes
+            || streamed != total_bytes
+            || chunk_bytes.len() != target_chunk_len
+            || !constant_time_eq_ascii(&post_revision, &revision)
+        {
+            return Err(ScopedFsError::FileChanged);
+        }
+
+        let content_sha256 = Some(encode_lower_hex(hash_ctx.finish().as_ref()));
+        let mime_hint = sniff_mime_hint(scoped.relative_path(), &head_probe, total_bytes).to_string();
+        let eof = (chunk_bytes.len() as u64) == total_bytes;
+
+        return Ok(ScopedFileChunkRead {
+            relative_path: scoped.relative_path().to_string(),
+            revision,
+            offset: 0,
+            bytes: chunk_bytes,
+            total_bytes,
+            eof,
+            mime_hint,
+            content_sha256,
+        });
+    }
+
+    // Subsequent chunk (`offset > 0`): probe header for consistent `mime_hint`, seek to `offset`,
+    // and read the bounded chunk slice.
+    let head_want = (total_bytes as usize).min(MIME_HEAD_PROBE_BYTES);
+    let mut head_probe = vec![0u8; head_want];
+    let mut head_read = 0usize;
+    while head_read < head_want {
+        let n = file
+            .read(&mut head_probe[head_read..])
+            .map_err(|_| ScopedFsError::IoError)?;
+        if n == 0 {
+            return Err(ScopedFsError::FileChanged);
+        }
+        head_read += n;
+    }
+
+    file.seek(SeekFrom::Start(req.offset))
+        .map_err(|_| ScopedFsError::IoError)?;
+    let remaining = total_bytes - req.offset;
+    let want = (remaining as usize).min(req.length);
+    let mut chunk_bytes = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < want {
+        let n = file
+            .read(&mut chunk_bytes[filled..])
+            .map_err(|_| ScopedFsError::IoError)?;
+        if n == 0 {
+            return Err(ScopedFsError::FileChanged);
+        }
+        filled += n;
+    }
+
+    let post_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
+    let post_revision = compute_file_revision_token(
+        req.grant_id,
+        req.grant_version,
+        req.root_identity,
+        scoped.relative_path(),
+        &post_meta,
+    );
+    if post_meta.len() != total_bytes || !constant_time_eq_ascii(&post_revision, &revision) {
+        return Err(ScopedFsError::FileChanged);
+    }
+
+    let mime_hint = sniff_mime_hint(scoped.relative_path(), &head_probe, total_bytes).to_string();
+    let eof = req.offset + (chunk_bytes.len() as u64) == total_bytes;
+
+    Ok(ScopedFileChunkRead {
+        relative_path: scoped.relative_path().to_string(),
+        revision,
+        offset: req.offset,
+        bytes: chunk_bytes,
+        total_bytes,
+        eof,
+        mime_hint,
+        content_sha256: None,
+    })
+}
+
 /// Reads up to `max_bytes` from a workspace-confined regular file without ever following symlinks
 /// or exposing host paths in error messages.
 pub fn read_scoped_file_bounded(
@@ -351,26 +869,7 @@ pub fn read_scoped_file_bounded(
     relative_path: &str,
     max_bytes: usize,
 ) -> Result<ScopedFileRead, ScopedFsError> {
-    if relative_path.is_empty() || relative_path == "." {
-        return Err(ScopedFsError::NotAFile);
-    }
-    let scoped = resolve_scoped_workspace_path(workspace_root, relative_path)?;
-    let meta = fs::symlink_metadata(scoped.canonical_path()).map_err(|_| ScopedFsError::IoError)?;
-    if is_symlink_or_reparse(&meta) {
-        return Err(ScopedFsError::SymlinkOrReparseForbidden);
-    }
-    if !meta.file_type().is_file() {
-        return Err(ScopedFsError::NotAFile);
-    }
-
-    let file = fs::File::open(scoped.canonical_path()).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => ScopedFsError::NotFound,
-        _ => ScopedFsError::IoError,
-    })?;
-    let opened_meta = file.metadata().map_err(|_| ScopedFsError::IoError)?;
-    if !opened_meta.file_type().is_file() {
-        return Err(ScopedFsError::NotAFile);
-    }
+    let (scoped, file, opened_meta) = open_scoped_regular_file(workspace_root, relative_path)?;
 
     let total_bytes = opened_meta.len();
     let read_cap = max_bytes.saturating_add(1);

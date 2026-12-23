@@ -36,6 +36,7 @@ impl CoreWorker {
             search,
             cursor,
             limit: Some(limit.clamp(1, 100)),
+            top_level_only: None,
         };
         let rt = self.peer_net.handle();
         rt.spawn(async move {
@@ -187,7 +188,7 @@ impl CoreWorker {
             }
         };
         let op_id = self.next_notice_id("rcreate");
-        let params = RemoteCreateThreadParams {
+        let base_params = RemoteCreateThreadParams {
             shared_workspace_id: sw_id.clone(),
             harness,
             model_id,
@@ -195,11 +196,13 @@ impl CoreWorker {
             first_prompt,
             client_op_id: Some(op_id),
             annotations,
+            creation_intent: None,
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
         let rt = self.peer_net.handle();
+        let sw_for_rpc = sw_id.clone();
         rt.spawn(async move {
             let result = async {
                 let client = connect_peer_and_report_transport(
@@ -209,6 +212,21 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
+                let supports_creation_intent = client
+                    .get_capabilities(&RemoteGetCapabilitiesParams {
+                        shared_workspace_id: Some(sw_for_rpc),
+                    })
+                    .await
+                    .ok()
+                    .is_some_and(|caps| {
+                        caps.features
+                            .iter()
+                            .any(|f| f == crate::peer::FEATURE_CREATION_INTENT_V1)
+                    });
+                let mut params = base_params;
+                if supports_creation_intent {
+                    params.creation_intent = Some("interactive".to_string());
+                }
                 client.create_thread(&params).await
             }
             .await;

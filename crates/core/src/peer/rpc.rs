@@ -14,8 +14,8 @@ use super::PeerError;
 use crate::delegation::{DelegationPhase, DelegationRecord, compute_payload_hash};
 use crate::model::{
     DraftAnnotation, HarnessKind, InteractionResolution, PendingInteractionKind,
-    PendingInteractionRef, SequencedTranscriptItem, ThinkingLevel, ThreadReference,
-    ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
+    PendingInteractionRef, SequencedTranscriptItem, ThinkingLevel, ThreadCreationOrigin,
+    ThreadReference, ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
 };
 use crate::watch::WatchTerminalOutcome;
 
@@ -44,12 +44,38 @@ pub const METHOD_LIST_DIR: &str = "list_dir";
 pub const METHOD_READ_FILE: &str = "read_file";
 /// Read-only confirmed thread change summary & diff preview RPC (`WO-119C-2`).
 pub const METHOD_LIST_CHANGES: &str = "list_changes";
+/// Authorized thread index RPC with `main` / `children` / `attention` / `all` views (`WO-142A`).
+pub const METHOD_LIST_THREAD_INDEX: &str = "list_thread_index";
+/// Authorized contiguous ancestor path lookup RPC (`WO-142A`).
+pub const METHOD_GET_THREAD_PATH: &str = "get_thread_path";
+/// Connection-scoped thread index invalidation subscription RPCs (`WO-142A`).
+pub const METHOD_SUBSCRIBE_THREAD_INDEX: &str = "subscribe_thread_index";
+pub const METHOD_UNSUBSCRIBE_THREAD_INDEX: &str = "unsubscribe_thread_index";
+/// Offset-based chunked binary file read RPC (<= 192 KiB/chunk, <= 16 MiB total, `WO-142A`).
+pub const METHOD_READ_FILE_BYTES: &str = "read_file_bytes";
 /// Manual desktop UI-only Peer RPC method resolving a pending approval or question on a remote
 /// shared-workspace thread (`V3-06`). NEVER exposed to Codex `dynamicTools` or `workbench-cli`.
 pub const METHOD_RESOLVE_INTERACTION: &str = "resolve_interaction";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
+/// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_index`.
+pub(crate) const METHOD_AUTHORIZE_THREAD_INDEX: &str = "__authorize_thread_index";
+/// Internal control method invoked by `PeerRpcServer` to re-verify thread visibility before
+/// emitting `PeerPushEvent::ThreadIndexInvalidated`.
+pub(crate) const METHOD_CHECK_THREAD_INDEX_VISIBILITY: &str = "__check_thread_index_visibility";
+/// Internal control method invoked by `PeerRpcServer` to authorize `read_file_bytes` before
+/// offloading disk I/O to `spawn_blocking`.
+pub(crate) const METHOD_AUTHORIZE_FILE_BYTES: &str = "__authorize_file_bytes";
+/// Internal control method invoked by `PeerRpcServer` to re-verify grant freshness after
+/// offloaded chunk I/O completes.
+pub(crate) const METHOD_VERIFY_FILE_BYTES_GRANT: &str = "__verify_file_bytes_grant";
+
+/// Capability feature flags advertised in `RemoteCapabilitiesResponse.features` (`WO-142A`).
+pub const FEATURE_THREAD_INDEX_V1: &str = "thread_index_v1";
+pub const FEATURE_CREATION_INTENT_V1: &str = "creation_intent_v1";
+pub const FEATURE_THREAD_INDEX_EVENTS_V1: &str = "thread_index_events_v1";
+pub const FEATURE_FILE_BYTES_V1: &str = "file_bytes_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -201,6 +227,12 @@ pub enum PeerPushEvent {
     },
     WatchTerminal {
         callback: WatchTerminalCallbackParams,
+    },
+    /// Lightweight invalidation hint pushed only to connections that explicitly invoked
+    /// `subscribe_thread_index` (`WO-142A`). Never pushed to legacy clients.
+    ThreadIndexInvalidated {
+        subscription_id: u64,
+        host_id: String,
     },
 }
 
@@ -396,6 +428,9 @@ pub struct RemoteCapabilitiesResponse {
     pub harnesses: Vec<HarnessKind>,
     pub models_by_harness: BTreeMap<HarnessKind, Vec<String>>,
     pub capabilities: super::PeerCapabilities,
+    /// Protocol feature flags enabled for this caller under the active grant (`WO-142A`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// Request payload for Peer RPC `create_thread` (`WO-119C-1`).
@@ -413,6 +448,10 @@ pub struct RemoteCreateThreadParams {
     pub client_op_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<DraftAnnotation>,
+    /// Optional caller-declared creation intent (`"interactive"` -> `user_peer`, `WO-142A`).
+    /// Omitted on the wire when `None` to remain 100% compatible with legacy hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_intent: Option<String>,
 }
 
 /// Response returned after creating an ordinary remote thread and submitting its first message (`WO-119C-1`).
@@ -507,6 +546,39 @@ pub struct RemoteReadFileResponse {
     pub is_binary: bool,
 }
 
+/// Request payload for Peer RPC `read_file_bytes` (`WO-142A`, <= 192 KiB/chunk, <= 16 MiB total).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteReadFileBytesParams {
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+/// Chunked binary response returned by Peer RPC `read_file_bytes` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReadFileBytesResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    /// Opaque server-computed revision token for consistent multi-chunk assembly.
+    pub revision: String,
+    pub offset: u64,
+    pub bytes_read: usize,
+    pub total_bytes: u64,
+    pub eof: bool,
+    pub mime_hint: String,
+    /// Full-file SHA-256 hex digest computed on `offset == 0` chunks; omitted on later chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    /// Standard RFC 4648 base64 (padded, no newlines) encoding of the chunk bytes.
+    pub data_base64: String,
+}
+
 /// Request payload for Peer RPC `list_changes` (`WO-119C-2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -575,6 +647,23 @@ pub struct ListRemoteThreadsParams {
     pub cursor: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Optional v2 noise-reduction filter (`WO-142A`). When omitted or `false`, preserves 100%
+    /// legacy `list_threads` behavior. Omitted on the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_level_only: Option<bool>,
+}
+
+/// Aggregated descendant and provenance summary for a thread (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemoteThreadRollup {
+    pub creation_origin: ThreadCreationOrigin,
+    pub is_delegated: bool,
+    pub direct_child_count: usize,
+    pub child_count: usize,
+    pub running_child_count: usize,
+    pub attention_child_count: usize,
+    #[serde(default)]
+    pub automation_run_count: usize,
 }
 
 /// Lightweight summary of a pending approval or question on a remote paired host (`V3-06`).
@@ -656,6 +745,178 @@ pub struct ListRemoteThreadsResponse {
     /// Pending approval/question entries across the returned shared-workspace threads (`V3-06`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_interactions: Vec<RemotePendingInteraction>,
+    /// Populated when `top_level_only = true`: per-thread descendant & origin rollup keyed by
+    /// `thread_id` (`WO-142A`). Omitted when empty for full legacy wire compatibility.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thread_rollups: BTreeMap<String, RemoteThreadRollup>,
+}
+
+/// Mutually exclusive query view for Peer RPC `list_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadIndexView {
+    Main,
+    Children,
+    Attention,
+    All,
+}
+
+impl ThreadIndexView {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Children => "children",
+            Self::Attention => "attention",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Explicit provenance bucket filter supported by `list_thread_index(view="all")` (`WO-142A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadOriginGroup {
+    Unclassified,
+    Automation,
+    Delegated,
+}
+
+impl ThreadOriginGroup {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unclassified => "unclassified",
+            Self::Automation => "automation",
+            Self::Delegated => "delegated",
+        }
+    }
+}
+
+/// Status filter supported by `list_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatusFilter {
+    Running,
+    Attention,
+}
+
+impl ThreadStatusFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Attention => "attention",
+        }
+    }
+}
+
+/// Strict request payload for Peer RPC `list_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListThreadIndexParams {
+    pub view: ThreadIndexView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_group: Option<ThreadOriginGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ThreadStatusFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cursor: Option<String>,
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// One authorized row returned by Peer RPC `list_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteThreadIndexRow {
+    pub summary: RemoteThreadSummary,
+    pub creation_origin: ThreadCreationOrigin,
+    pub is_delegated: bool,
+    pub direct_child_count: usize,
+    pub child_count: usize,
+    pub running_child_count: usize,
+    pub attention_child_count: usize,
+    #[serde(default)]
+    pub automation_run_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<RemotePendingInteraction>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cursor: Option<String>,
+}
+
+/// Paginated response returned by Peer RPC `list_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListThreadIndexResponse {
+    pub host_id: String,
+    pub rows: Vec<RemoteThreadIndexRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_thread_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclassified_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_count: Option<usize>,
+}
+
+/// Strict request payload for Peer RPC `get_thread_path` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetThreadPathParams {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_workspace_id: Option<String>,
+}
+
+/// Lightweight authorized ancestor/target node returned by `get_thread_path` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteThreadPathNode {
+    pub thread_id: String,
+    pub shared_workspace_id: String,
+    pub title: String,
+}
+
+/// Contiguous authorized ancestor path returned by `get_thread_path` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetThreadPathResponse {
+    pub host_id: String,
+    pub nodes: Vec<RemoteThreadPathNode>,
+    pub complete: bool,
+}
+
+/// Strict request payload for Peer RPC `subscribe_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeThreadIndexParams {}
+
+/// Response returned by Peer RPC `subscribe_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeThreadIndexResponse {
+    pub host_id: String,
+    pub subscription_id: u64,
+}
+
+/// Strict request payload for Peer RPC `unsubscribe_thread_index` (`WO-142A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsubscribeThreadIndexParams {
+    pub subscription_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,6 +1140,56 @@ pub(crate) struct AuthorizedThreadViewSnapshot {
     pub snapshot: TranscriptPage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_interactions: Vec<PendingInteractionRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthorizedThreadIndexSnapshot {
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at_ms: Option<i64>,
+    pub visible_thread_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ThreadIndexVisibilityCheckParams {
+    #[serde(default)]
+    pub candidate_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub full_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ThreadIndexVisibilityCheckResponse {
+    pub authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub visible_thread_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthorizedFileBytesScope {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub local_root: String,
+    pub root_identity: String,
+    pub grant_id: String,
+    pub grant_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifyFileBytesGrantParams {
+    pub shared_workspace_id: String,
+    pub grant_id: String,
+    pub grant_version: i64,
+    pub root_identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifyFileBytesGrantResponse {
+    pub authorized: bool,
 }
 
 #[cfg(test)]

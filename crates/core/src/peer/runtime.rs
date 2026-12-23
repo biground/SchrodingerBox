@@ -815,7 +815,8 @@ where
                                 }
                             }
                         }
-                        Some(PeerPushEvent::WatchTerminal { .. }) => {}
+                        Some(PeerPushEvent::WatchTerminal { .. })
+                        | Some(PeerPushEvent::ThreadIndexInvalidated { .. }) => {}
                         None => {
                             // Transport disconnected unexpectedly: reconnect & resync by `after_seq`.
                             let mut delay = REMOTE_STREAM_RECONNECT_INITIAL_DELAY;

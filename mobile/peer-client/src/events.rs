@@ -46,12 +46,22 @@ pub enum MobileBridgeEvent {
         host_id: String,
         connected: bool,
         detail: String,
+        #[serde(default)]
+        connection_epoch: u64,
     },
     ThreadStreamEvent {
         host_id: String,
         subscription_id: u64,
         thread_id: String,
         event_json: Value,
+        #[serde(default)]
+        connection_epoch: u64,
+    },
+    ThreadIndexInvalidated {
+        host_id: String,
+        subscription_id: u64,
+        #[serde(default)]
+        connection_epoch: u64,
     },
     Notification(MobileNotificationEvent),
 }

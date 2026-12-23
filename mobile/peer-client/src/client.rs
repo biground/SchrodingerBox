@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -20,16 +21,20 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use workbench_core::model::{HarnessKind, PeerTransportKind, ThinkingLevel};
 use workbench_core::peer::{
-    HostIdentity, ListRemoteThreadsParams, ListRemoteThreadsResponse, ListSharedWorkspacesResponse,
-    LivePeerTrustStore, PeerDialTarget, PeerError, PeerMtlsConnector, PeerPushEvent, PeerRpcClient,
-    PeerRpcError, RelayTlsConfig, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
-    RemoteCreateThreadResponse, RemoteGetCapabilitiesParams, RemoteInteractionAction,
-    RemoteListChangesParams, RemoteListChangesResponse, RemoteListDirParams, RemoteListDirResponse,
-    RemoteReadFileParams, RemoteReadFileResponse, RemoteResolveInteractionParams,
-    RemoteResolveInteractionResponse, RemoteThreadCancelParams, RemoteThreadSendParams,
-    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, SubscribeThreadViewParams,
-    SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, TrustedPeer,
-    connect_peer_with_fallback, decode_pairing_v2_code, redeem_peer_invite_over_tls,
+    GetThreadPathParams, GetThreadPathResponse, HostIdentity, ListRemoteThreadsParams,
+    ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
+    ListThreadIndexResponse, LivePeerTrustStore, MAX_REMOTE_FILE_BYTES_TOTAL,
+    MAX_REMOTE_FILE_CHUNK_BYTES, PeerDialTarget, PeerError, PeerMtlsConnector, PeerPushEvent,
+    PeerRpcClient, PeerRpcError, RelayTlsConfig, RemoteCapabilitiesResponse,
+    RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteGetCapabilitiesParams,
+    RemoteInteractionAction, RemoteListChangesParams, RemoteListChangesResponse,
+    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileBytesParams,
+    RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
+    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
+    RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    SubscribeThreadIndexResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter, ThreadTranscriptSnapshotParams,
+    TrustedPeer, connect_peer_with_fallback, decode_pairing_v2_code, redeem_peer_invite_over_tls,
 };
 
 use crate::events::{EventQueue, MobileBridgeEvent, NotificationTracker, current_unix_ms};
@@ -37,6 +42,8 @@ use crate::events::{EventQueue, MobileBridgeEvent, NotificationTracker, current_
 const RECONNECT_BASE_DELAY_MS: u64 = 500;
 const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
 const HEALTH_POLL_INTERVAL_MS: u64 = 1_500;
+/// Exact standard padded RFC 4648 base64 length of a full 192 KiB chunk (262,144 ASCII bytes).
+const MAX_REMOTE_FILE_CHUNK_BASE64_LEN: usize = MAX_REMOTE_FILE_CHUNK_BYTES.div_ceil(3) * 4;
 
 /// Public identity info returned by `init(data_dir)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +99,8 @@ pub struct HostConnectionStatus {
     pub reconnect_attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub connection_epoch: u64,
 }
 
 /// Unified JSON response envelope returned across C-ABI, JNI, and `dispatch_command_json`.
@@ -199,13 +208,33 @@ where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
+    parse_harness_kind_str(&raw).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_opt_harness_kind<'de, D>(deserializer: D) -> Result<Option<HarnessKind>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw_opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_harness_kind_str(&raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+fn parse_harness_kind_str(raw: &str) -> Result<HarnessKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "codex" => Ok(HarnessKind::Codex),
         "pi" => Ok(HarnessKind::Pi),
         "agy" => Ok(HarnessKind::Agy),
-        _ => Err(serde::de::Error::custom(format!(
+        _ => Err(format!(
             "unknown harness '{raw}', expected one of: Codex/codex, Pi/pi, Agy/agy"
-        ))),
+        )),
     }
 }
 
@@ -278,6 +307,43 @@ pub enum BridgeCommand {
         cursor: Option<String>,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        top_level_only: Option<bool>,
+    },
+    ListThreadIndex {
+        host_id: String,
+        view: ThreadIndexView,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+        #[serde(default)]
+        parent_thread_id: Option<String>,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        origin_group: Option<ThreadOriginGroup>,
+        #[serde(default)]
+        status: Option<ThreadStatusFilter>,
+        #[serde(default, deserialize_with = "deserialize_opt_harness_kind")]
+        harness: Option<HarnessKind>,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        pending_cursor: Option<String>,
+    },
+    GetThreadPath {
+        host_id: String,
+        thread_id: String,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+    },
+    SubscribeThreadIndex {
+        host_id: String,
+    },
+    UnsubscribeThreadIndex {
+        host_id: String,
+        subscription_id: u64,
     },
     SubscribeThread {
         host_id: String,
@@ -304,6 +370,8 @@ pub enum BridgeCommand {
         after_seq: Option<i64>,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        ack_subscription_id: Option<u64>,
     },
     SendMessage {
         host_id: String,
@@ -330,6 +398,8 @@ pub enum BridgeCommand {
         model_id: Option<String>,
         #[serde(default, deserialize_with = "deserialize_opt_thinking_level")]
         thinking_level: Option<ThinkingLevel>,
+        #[serde(default)]
+        creation_intent: Option<String>,
     },
     UpdateThreadConfig {
         host_id: String,
@@ -364,6 +434,16 @@ pub enum BridgeCommand {
         #[serde(default)]
         max_bytes: Option<usize>,
     },
+    ReadFileBytes {
+        host_id: String,
+        shared_workspace_id: String,
+        rel_path: String,
+        offset: u64,
+        #[serde(default)]
+        length: Option<usize>,
+        #[serde(default)]
+        expected_revision: Option<String>,
+    },
     ListChanges {
         host_id: String,
         thread_id: String,
@@ -380,6 +460,7 @@ struct HostConnectionEntry {
     record: PairedHostRecord,
     client: Option<PeerRpcClient>,
     transport: Option<PeerTransportKind>,
+    connection_epoch: u64,
     reconnect_attempts: u32,
     last_error: Option<String>,
     stop_tx: Option<watch::Sender<bool>>,
@@ -413,6 +494,7 @@ impl HostConnectionEntry {
             },
             reconnect_attempts: self.reconnect_attempts,
             last_error: self.last_error.clone(),
+            connection_epoch: self.connection_epoch,
         }
     }
 }
@@ -423,6 +505,7 @@ pub struct MobilePeerBridge {
     identity: RwLock<Option<HostIdentity>>,
     trust_store: LivePeerTrustStore,
     hosts: Arc<Mutex<HashMap<String, HostConnectionEntry>>>,
+    next_connection_epoch: Arc<AtomicU64>,
     events: Arc<EventQueue>,
     notifications: Arc<Mutex<NotificationTracker>>,
 }
@@ -441,6 +524,7 @@ impl MobilePeerBridge {
             identity: RwLock::new(None),
             trust_store: LivePeerTrustStore::new(),
             hosts: Arc::new(Mutex::new(HashMap::new())),
+            next_connection_epoch: Arc::new(AtomicU64::new(1)),
             events: Arc::new(EventQueue::default()),
             notifications: Arc::new(Mutex::new(NotificationTracker::new())),
         })
@@ -587,10 +671,12 @@ impl MobilePeerBridge {
         if let Some(mut entry) = removed {
             entry.stop_tasks();
             let display_name = entry.record.display_name.clone();
+            let epoch = entry.connection_epoch;
             self.events.push(MobileBridgeEvent::HostStateChanged {
                 host_id: trimmed.to_string(),
                 connected: false,
                 detail: "disconnected".to_string(),
+                connection_epoch: epoch,
             });
             Ok(HostConnectionStatus {
                 host_id: trimmed.to_string(),
@@ -599,6 +685,7 @@ impl MobilePeerBridge {
                 transport: None,
                 reconnect_attempts: 0,
                 last_error: None,
+                connection_epoch: epoch,
             })
         } else {
             Ok(HostConnectionStatus {
@@ -608,6 +695,7 @@ impl MobilePeerBridge {
                 transport: None,
                 reconnect_attempts: 0,
                 last_error: None,
+                connection_epoch: 0,
             })
         }
     }
@@ -650,6 +738,7 @@ impl MobilePeerBridge {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn list_threads(
         &self,
         host_id: &str,
@@ -657,6 +746,7 @@ impl MobilePeerBridge {
         search: Option<String>,
         cursor: Option<String>,
         limit: Option<usize>,
+        top_level_only: Option<bool>,
     ) -> Result<ListRemoteThreadsResponse, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = ListRemoteThreadsParams {
@@ -664,6 +754,7 @@ impl MobilePeerBridge {
             search,
             cursor,
             limit,
+            top_level_only,
         };
         let resp = self.runtime.block_on(client.list_threads(&params))?;
         let host_name = self.host_display_name(host_id);
@@ -702,6 +793,90 @@ impl MobilePeerBridge {
                     .map(MobileBridgeEvent::Notification),
             );
         }
+        Ok(resp)
+    }
+
+    pub fn list_thread_index(
+        &self,
+        host_id: &str,
+        params: ListThreadIndexParams,
+    ) -> Result<ListThreadIndexResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let view = params.view;
+        let resp = self.runtime.block_on(client.list_thread_index(&params))?;
+        let host_name = self.host_display_name(host_id);
+        let now_ms = current_unix_ms();
+
+        let notifications = {
+            let mut tracker = self
+                .notifications
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut produced = Vec::new();
+            for row in &resp.rows {
+                produced.extend(tracker.seed_thread_state(
+                    host_id,
+                    &host_name,
+                    &row.summary.thread_id,
+                    &row.summary.title,
+                    &row.summary.state,
+                    &[],
+                    now_ms,
+                ));
+                if view == ThreadIndexView::Attention && !row.pending_interactions.is_empty() {
+                    produced.extend(tracker.on_remote_pending_interactions(
+                        host_id,
+                        &host_name,
+                        &row.pending_interactions,
+                        now_ms,
+                    ));
+                }
+            }
+            produced
+        };
+        if !notifications.is_empty() {
+            self.events.push_batch(
+                notifications
+                    .into_iter()
+                    .map(MobileBridgeEvent::Notification),
+            );
+        }
+        Ok(resp)
+    }
+
+    pub fn get_thread_path(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+    ) -> Result<GetThreadPathResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = GetThreadPathParams {
+            thread_id: thread_id.to_string(),
+            shared_workspace_id,
+        };
+        let resp = self.runtime.block_on(client.get_thread_path(&params))?;
+        Ok(resp)
+    }
+
+    pub fn subscribe_thread_index(
+        &self,
+        host_id: &str,
+    ) -> Result<SubscribeThreadIndexResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let resp = self.runtime.block_on(client.subscribe_thread_index())?;
+        Ok(resp)
+    }
+
+    pub fn unsubscribe_thread_index(
+        &self,
+        host_id: &str,
+        subscription_id: u64,
+    ) -> Result<Value, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let resp = self
+            .runtime
+            .block_on(client.unsubscribe_thread_index(subscription_id))?;
         Ok(resp)
     }
 
@@ -761,6 +936,7 @@ impl MobilePeerBridge {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_transcript_snapshot(
         &self,
         host_id: &str,
@@ -769,6 +945,7 @@ impl MobilePeerBridge {
         before_seq: Option<i64>,
         after_seq: Option<i64>,
         limit: Option<usize>,
+        ack_subscription_id: Option<u64>,
     ) -> Result<workbench_core::model::TranscriptPage, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = ThreadTranscriptSnapshotParams {
@@ -777,7 +954,7 @@ impl MobilePeerBridge {
             after_seq,
             before_seq,
             limit,
-            ack_subscription_id: None,
+            ack_subscription_id,
         };
         let page = self
             .runtime
@@ -831,6 +1008,7 @@ impl MobilePeerBridge {
         first_prompt: &str,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        creation_intent: Option<String>,
     ) -> Result<RemoteCreateThreadResponse, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = RemoteCreateThreadParams {
@@ -841,6 +1019,7 @@ impl MobilePeerBridge {
             first_prompt: first_prompt.to_string(),
             client_op_id: None,
             annotations: Vec::new(),
+            creation_intent,
         };
         let resp = self.runtime.block_on(client.create_thread(&params))?;
         Ok(resp)
@@ -920,6 +1099,114 @@ impl MobilePeerBridge {
         Ok(resp)
     }
 
+    /// Reads one bounded binary file chunk (<= 192 KiB, <= 16 MiB total) and validates wire
+    /// invariants before serializing back across JNI/C-ABI (`WO-142A`, Section 5.2).
+    pub fn read_file_bytes(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        rel_path: &str,
+        offset: u64,
+        length: Option<usize>,
+        expected_revision: Option<String>,
+    ) -> Result<RemoteReadFileBytesResponse, BridgeError> {
+        let trimmed_host = host_id.trim();
+        let trimmed_ws = shared_workspace_id.trim();
+        if let Some(len) = length
+            && (len == 0 || len > MAX_REMOTE_FILE_CHUNK_BYTES)
+        {
+            return Err(BridgeError::new(
+                "invalid_range",
+                format!("length must be between 1 and {MAX_REMOTE_FILE_CHUNK_BYTES}"),
+            ));
+        }
+        if offset > MAX_REMOTE_FILE_BYTES_TOTAL {
+            return Err(BridgeError::new(
+                "invalid_range",
+                format!("offset exceeds {MAX_REMOTE_FILE_BYTES_TOTAL} bytes"),
+            ));
+        }
+        if offset > 0
+            && expected_revision
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(BridgeError::new(
+                "invalid_payload",
+                "non-zero offset requires expected_revision",
+            ));
+        }
+        let client = self.ensure_client(trimmed_host)?;
+        let params = RemoteReadFileBytesParams {
+            shared_workspace_id: trimmed_ws.to_string(),
+            relative_path: rel_path.to_string(),
+            offset,
+            length,
+            expected_revision,
+        };
+        let resp = self.runtime.block_on(client.read_file_bytes(&params))?;
+
+        // Enforce strict wire-response bounds before returning over JNI string bridge.
+        if resp.host_id != trimmed_host
+            || resp.shared_workspace_id != trimmed_ws
+            || resp.offset != offset
+            || resp.total_bytes > MAX_REMOTE_FILE_BYTES_TOTAL
+            || resp.bytes_read > MAX_REMOTE_FILE_CHUNK_BYTES
+            || resp.data_base64.len() > MAX_REMOTE_FILE_CHUNK_BASE64_LEN
+            || resp.revision.trim().is_empty()
+        {
+            return Err(BridgeError::new(
+                "integrity_failed",
+                "remote read_file_bytes chunk failed metadata or size bounds validation",
+            ));
+        }
+        let Some(end_offset) = resp.offset.checked_add(resp.bytes_read as u64) else {
+            return Err(BridgeError::new(
+                "integrity_failed",
+                "remote read_file_bytes offset overflow",
+            ));
+        };
+        if end_offset > resp.total_bytes || (end_offset == resp.total_bytes) != resp.eof {
+            return Err(BridgeError::new(
+                "integrity_failed",
+                "remote read_file_bytes EOF/range mismatch",
+            ));
+        }
+        if !resp.eof && resp.bytes_read == 0 {
+            return Err(BridgeError::new(
+                "integrity_failed",
+                "remote read_file_bytes returned zero bytes before EOF",
+            ));
+        }
+        let expected_b64_len = resp.bytes_read.div_ceil(3) * 4;
+        if resp.data_base64.len() != expected_b64_len
+            || resp
+                .data_base64
+                .bytes()
+                .any(|b| b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
+        {
+            return Err(BridgeError::new(
+                "integrity_failed",
+                "remote read_file_bytes data_base64 length or formatting is invalid",
+            ));
+        }
+        if offset == 0 {
+            let valid_sha = resp
+                .content_sha256
+                .as_deref()
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !valid_sha {
+                return Err(BridgeError::new(
+                    "integrity_failed",
+                    "remote read_file_bytes offset=0 response missing valid content_sha256",
+                ));
+            }
+        }
+
+        Ok(resp)
+    }
+
     pub fn list_changes(
         &self,
         host_id: &str,
@@ -974,7 +1261,54 @@ impl MobilePeerBridge {
                 search,
                 cursor,
                 limit,
-            } => wrap_res(self.list_threads(&host_id, shared_workspace_id, search, cursor, limit)),
+                top_level_only,
+            } => wrap_res(self.list_threads(
+                &host_id,
+                shared_workspace_id,
+                search,
+                cursor,
+                limit,
+                top_level_only,
+            )),
+            BridgeCommand::ListThreadIndex {
+                host_id,
+                view,
+                shared_workspace_id,
+                parent_thread_id,
+                search,
+                origin_group,
+                status,
+                harness,
+                cursor,
+                limit,
+                pending_cursor,
+            } => wrap_res(self.list_thread_index(
+                &host_id,
+                ListThreadIndexParams {
+                    view,
+                    shared_workspace_id,
+                    parent_thread_id,
+                    search,
+                    origin_group,
+                    status,
+                    harness,
+                    cursor,
+                    limit,
+                    pending_cursor,
+                },
+            )),
+            BridgeCommand::GetThreadPath {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => wrap_res(self.get_thread_path(&host_id, &thread_id, shared_workspace_id)),
+            BridgeCommand::SubscribeThreadIndex { host_id } => {
+                wrap_res(self.subscribe_thread_index(&host_id))
+            }
+            BridgeCommand::UnsubscribeThreadIndex {
+                host_id,
+                subscription_id,
+            } => wrap_res(self.unsubscribe_thread_index(&host_id, subscription_id)),
             BridgeCommand::SubscribeThread {
                 host_id,
                 thread_id,
@@ -999,6 +1333,7 @@ impl MobilePeerBridge {
                 before_seq,
                 after_seq,
                 limit,
+                ack_subscription_id,
             } => wrap_res(self.load_transcript_snapshot(
                 &host_id,
                 &thread_id,
@@ -1006,6 +1341,7 @@ impl MobilePeerBridge {
                 before_seq,
                 after_seq,
                 limit,
+                ack_subscription_id,
             )),
             BridgeCommand::SendMessage {
                 host_id,
@@ -1026,6 +1362,7 @@ impl MobilePeerBridge {
                 first_prompt,
                 model_id,
                 thinking_level,
+                creation_intent,
             } => wrap_res(self.create_thread(
                 &host_id,
                 &shared_workspace_id,
@@ -1033,6 +1370,7 @@ impl MobilePeerBridge {
                 &first_prompt,
                 model_id,
                 thinking_level,
+                creation_intent,
             )),
             BridgeCommand::UpdateThreadConfig {
                 host_id,
@@ -1075,6 +1413,21 @@ impl MobilePeerBridge {
                 rel_path,
                 max_bytes,
             } => wrap_res(self.read_file(&host_id, &shared_workspace_id, &rel_path, max_bytes)),
+            BridgeCommand::ReadFileBytes {
+                host_id,
+                shared_workspace_id,
+                rel_path,
+                offset,
+                length,
+                expected_revision,
+            } => wrap_res(self.read_file_bytes(
+                &host_id,
+                &shared_workspace_id,
+                &rel_path,
+                offset,
+                length,
+                expected_revision,
+            )),
             BridgeCommand::ListChanges {
                 host_id,
                 thread_id,
@@ -1171,9 +1524,15 @@ impl MobilePeerBridge {
     ) {
         let host_id = record.host_id.clone();
         let host_name = record.display_name.clone();
+        let connection_epoch = self.next_connection_epoch.fetch_add(1, Ordering::Relaxed);
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        let push_task = self.spawn_push_dispatcher(host_id.clone(), host_name.clone(), client.clone());
+        let push_task = self.spawn_push_dispatcher(
+            host_id.clone(),
+            host_name.clone(),
+            connection_epoch,
+            client.clone(),
+        );
         let supervisor_task = self.spawn_reconnect_supervisor(record.clone(), stop_rx);
 
         {
@@ -1190,6 +1549,7 @@ impl MobilePeerBridge {
                     record,
                     client: Some(client),
                     transport: Some(transport),
+                    connection_epoch,
                     reconnect_attempts: 0,
                     last_error: None,
                     stop_tx: Some(stop_tx),
@@ -1203,6 +1563,7 @@ impl MobilePeerBridge {
             host_id,
             connected: true,
             detail: format!("connected via {}", transport_label(transport)),
+            connection_epoch,
         });
     }
 
@@ -1225,6 +1586,7 @@ impl MobilePeerBridge {
                     record,
                     client: None,
                     transport: None,
+                    connection_epoch: 0,
                     reconnect_attempts: 1,
                     last_error: Some(error.clone()),
                     stop_tx: Some(stop_tx),
@@ -1238,6 +1600,7 @@ impl MobilePeerBridge {
             host_id,
             connected: false,
             detail: error,
+            connection_epoch: 0,
         });
     }
 
@@ -1245,12 +1608,14 @@ impl MobilePeerBridge {
         &self,
         host_id: String,
         host_name: String,
+        connection_epoch: u64,
         client: PeerRpcClient,
     ) -> JoinHandle<()> {
         spawn_push_dispatcher_task(
             self.runtime.handle(),
             host_id,
             host_name,
+            connection_epoch,
             client,
             Arc::clone(&self.events),
             Arc::clone(&self.notifications),
@@ -1265,6 +1630,7 @@ impl MobilePeerBridge {
         let host_id = record.host_id.clone();
         let host_name = record.display_name.clone();
         let hosts = Arc::clone(&self.hosts);
+        let next_connection_epoch = Arc::clone(&self.next_connection_epoch);
         let events = Arc::clone(&self.events);
         let notifications = Arc::clone(&self.notifications);
         let trust_store = self.trust_store.clone();
@@ -1307,13 +1673,16 @@ impl MobilePeerBridge {
                     break;
                 }
 
-                let still_alive = {
+                let (still_alive, last_epoch) = {
                     let guard = hosts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match guard.get(&host_id) {
                         None => break,
-                        Some(entry) => entry.client.as_ref().is_some_and(|c| !c.is_closed()),
+                        Some(entry) => (
+                            entry.client.as_ref().is_some_and(|c| !c.is_closed()),
+                            entry.connection_epoch,
+                        ),
                     }
                 };
 
@@ -1329,6 +1698,7 @@ impl MobilePeerBridge {
                         host_id: host_id.clone(),
                         connected: false,
                         detail: "connection lost, scheduling reconnect".to_string(),
+                        connection_epoch: last_epoch,
                     });
                 }
 
@@ -1341,10 +1711,12 @@ impl MobilePeerBridge {
                     Ok(connected) => {
                         let new_client = connected.client;
                         let transport = connected.transport;
+                        let new_epoch = next_connection_epoch.fetch_add(1, Ordering::Relaxed);
                         let new_push_task = spawn_push_dispatcher_task(
                             &rt_handle,
                             host_id.clone(),
                             host_name.clone(),
+                            new_epoch,
                             new_client.clone(),
                             Arc::clone(&events),
                             Arc::clone(&notifications),
@@ -1359,6 +1731,7 @@ impl MobilePeerBridge {
                             }
                             entry.client = Some(new_client);
                             entry.transport = Some(transport);
+                            entry.connection_epoch = new_epoch;
                             entry.reconnect_attempts = 0;
                             entry.last_error = None;
                         }
@@ -1370,6 +1743,7 @@ impl MobilePeerBridge {
                             host_id: host_id.clone(),
                             connected: true,
                             detail: format!("reconnected via {}", transport_label(transport)),
+                            connection_epoch: new_epoch,
                         });
                     }
                     Err(err) => {
@@ -1395,6 +1769,7 @@ fn spawn_push_dispatcher_task(
     rt_handle: &tokio::runtime::Handle,
     host_id: String,
     host_name: String,
+    connection_epoch: u64,
     client: PeerRpcClient,
     events: Arc<EventQueue>,
     notifications: Arc<Mutex<NotificationTracker>>,
@@ -1428,6 +1803,7 @@ fn spawn_push_dispatcher_task(
                         subscription_id,
                         thread_id,
                         event_json,
+                        connection_epoch,
                     });
                     if !produced.is_empty() {
                         events.push_batch(
@@ -1449,6 +1825,7 @@ fn spawn_push_dispatcher_task(
                             "update_type": "thread_view_lagged",
                             "missed_from_seq": missed_from_seq,
                         }),
+                        connection_epoch,
                     });
                 }
                 PeerPushEvent::WatchTerminal { callback } => {
@@ -1458,6 +1835,17 @@ fn spawn_push_dispatcher_task(
                         subscription_id: 0,
                         thread_id: callback.target_thread_id,
                         event_json,
+                        connection_epoch,
+                    });
+                }
+                PeerPushEvent::ThreadIndexInvalidated {
+                    subscription_id,
+                    host_id: ev_host,
+                } => {
+                    events.push(MobileBridgeEvent::ThreadIndexInvalidated {
+                        host_id: ev_host,
+                        subscription_id,
+                        connection_epoch,
                     });
                 }
             }

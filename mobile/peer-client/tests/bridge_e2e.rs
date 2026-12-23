@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sb_mobile_peer_client::{
-    BridgeCommand, MobileNotificationKind, NotificationTracker, dispatch_command_json,
+    BridgeCommand, MobileNotificationKind, MobilePeerBridge, NotificationTracker,
+    dispatch_command_json,
 };
 use serde_json::{Value, json};
 use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
@@ -157,6 +158,8 @@ fn wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e() {
         .try_send(UiCommand::GeneratePermissionedPairingCode {
             draft,
             ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
         })
         .unwrap();
     let issued_code = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
@@ -728,4 +731,422 @@ fn wo_131_bridge_command_case_insensitive_harness_and_thinking_level() {
             ..
         }
     ));
+}
+
+#[test]
+fn wo_142a_bridge_command_v2_parsing_and_case_insensitive_harness() {
+    use workbench_core::peer::{ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter};
+
+    let idx_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "list_thread_index",
+        "host_id": "wb-1",
+        "view": "all",
+        "origin_group": "automation",
+        "status": "attention",
+        "harness": "codex",
+        "limit": 25,
+    }))
+    .expect("list_thread_index command must parse");
+    assert!(matches!(
+        idx_cmd,
+        BridgeCommand::ListThreadIndex {
+            view: ThreadIndexView::All,
+            origin_group: Some(ThreadOriginGroup::Automation),
+            status: Some(ThreadStatusFilter::Attention),
+            harness: Some(HarnessKind::Codex),
+            limit: Some(25),
+            ..
+        }
+    ));
+
+    let path_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "get_thread_path",
+        "host_id": "wb-1",
+        "thread_id": "thr-g",
+    }))
+    .expect("get_thread_path must parse");
+    assert!(matches!(path_cmd, BridgeCommand::GetThreadPath { .. }));
+
+    let sub_idx: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "subscribe_thread_index",
+        "host_id": "wb-1",
+    }))
+    .expect("subscribe_thread_index must parse");
+    assert!(matches!(sub_idx, BridgeCommand::SubscribeThreadIndex { .. }));
+
+    let bytes_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "read_file_bytes",
+        "host_id": "wb-1",
+        "shared_workspace_id": "sws-1",
+        "rel_path": "docs/diagram.png",
+        "offset": 0,
+        "length": 196608,
+    }))
+    .expect("read_file_bytes must parse");
+    assert!(matches!(bytes_cmd, BridgeCommand::ReadFileBytes { offset: 0, .. }));
+
+    let top_threads: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "list_threads",
+        "host_id": "wb-1",
+        "top_level_only": true,
+    }))
+    .expect("list_threads(top_level_only) must parse");
+    assert!(matches!(
+        top_threads,
+        BridgeCommand::ListThreads {
+            top_level_only: Some(true),
+            ..
+        }
+    ));
+
+    let create_intent: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "create_thread",
+        "host_id": "wb-1",
+        "shared_workspace_id": "sws-1",
+        "harness": "codex",
+        "first_prompt": "hi",
+        "creation_intent": "interactive",
+    }))
+    .expect("create_thread(creation_intent) must parse");
+    assert!(matches!(
+        create_intent,
+        BridgeCommand::CreateThread {
+            creation_intent: Some(_),
+            ..
+        }
+    ));
+
+    let ack_snap: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "load_transcript_snapshot",
+        "host_id": "wb-1",
+        "thread_id": "thr-1",
+        "ack_subscription_id": 7,
+    }))
+    .expect("load_transcript_snapshot(ack_subscription_id) must parse");
+    assert!(matches!(
+        ack_snap,
+        BridgeCommand::LoadTranscriptSnapshot {
+            ack_subscription_id: Some(7),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
+    use workbench_core::model::ThreadCreationOrigin;
+    use workbench_core::peer::{
+        FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+        FEATURE_THREAD_INDEX_V1, MAX_REMOTE_FILE_CHUNK_BYTES, sha256_hex,
+    };
+    use workbench_core::store::{ThreadCreationMeta, WorkbenchDb, unix_epoch_ms};
+
+    let dir = temp_test_dir("wo142a-bridge");
+    let desktop_dir = dir.join("desktop");
+    std::fs::create_dir_all(&desktop_dir).unwrap();
+    let db_path = desktop_dir.join("desktop.sqlite");
+    let ws_dir = dir.join("shared-ws");
+    std::fs::create_dir_all(ws_dir.join("assets")).unwrap();
+
+    // Write a 240 KiB PNG fixture (> 192 KiB -> 2 chunks) and an outside secret file.
+    let mut png_bytes = vec![0x89_u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    while png_bytes.len() < 240 * 1024 {
+        png_bytes.push((png_bytes.len() % 239) as u8);
+    }
+    let expected_sha = sha256_hex(&png_bytes);
+    std::fs::write(ws_dir.join("assets").join("preview.png"), &png_bytes).unwrap();
+    std::fs::write(dir.join("outside.txt"), b"FORBIDDEN").unwrap();
+
+    let t0 = unix_epoch_ms() - 50_000;
+    let p_id: String;
+    let c_id: String;
+    let g_id: String;
+    let proj_id: String;
+
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open desktop db");
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), t0)
+            .unwrap();
+        proj_id = proj.id.clone();
+        db.upsert_shared_workspace(&proj.id, Some("sws-v2"), true, t0 + 1)
+            .unwrap();
+
+        let p = db
+            .create_thread(&proj.id, "Main Session P", HarnessKind::Codex, Some("gpt-5.4"), None, None, t0 + 10)
+            .unwrap();
+        let c = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Child Session C",
+                HarnessKind::Codex,
+                Some("gpt-5.4"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 20,
+            )
+            .unwrap();
+        let g = db
+            .create_thread_with_meta(
+                &proj.id,
+                "Grandchild Session G",
+                HarnessKind::Codex,
+                Some("gpt-5.4"),
+                None,
+                None,
+                &ThreadCreationMeta::from_origin(ThreadCreationOrigin::Delegated),
+                t0 + 30,
+            )
+            .unwrap();
+        db.set_thread_lineage(&c.id, Some(&p.id), Some("del-c"), t0 + 20)
+            .unwrap();
+        db.set_thread_lineage(&g.id, Some(&c.id), Some("del-g"), t0 + 30)
+            .unwrap();
+        db.update_thread_state_and_metrics(
+            &c.id,
+            &ThreadRunState::Running {
+                action_summary: "Working".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 20,
+        )
+        .unwrap();
+        db.update_thread_state_and_metrics(&g.id, &ThreadRunState::NeedsAttention, &TurnMetrics::empty(), t0 + 30)
+            .unwrap();
+        p_id = p.id;
+        c_id = c.id;
+        g_id = g.id;
+    }
+
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_peer_identity_dir(Some(desktop_dir.join("peer_identity")))
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let server = CoreRuntime::spawn_file(db_path, cfg);
+    let (server_id, server_addr) = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
+        _ => None,
+    });
+
+    let mut allowed_models = BTreeMap::new();
+    allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+    let mut caps = PeerCapabilities::read_only();
+    caps.allow_create_thread = true;
+    caps.allow_send = true;
+    let draft = PeerGrantDraft {
+        allowed_workspace_ids: vec!["sws-v2".into()],
+        allowed_harnesses: vec![HarnessKind::Codex],
+        allowed_models,
+        capabilities: caps,
+        expires_at_ms: None,
+    };
+    server
+        .try_send(UiCommand::GeneratePermissionedPairingCode {
+            draft,
+            ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
+        })
+        .unwrap();
+    let issued_code = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PermissionedPairingCodeGenerated { code, .. } => Some(code),
+        _ => None,
+    });
+    let mut decoded_invite = decode_pairing_v2_code(&issued_code).expect("decode sbpair2");
+    decoded_invite.endpoints = vec![server_addr.to_string()];
+    let dialable_code = encode_pairing_v2_code(&decoded_invite).expect("re-encode sbpair2");
+
+    // Use an isolated MobilePeerBridge instance so tests can run concurrently without racing on GLOBAL_BRIDGE.
+    let bridge = MobilePeerBridge::new().expect("create isolated bridge");
+    let call = |cmd: Value| -> Value {
+        let raw = bridge.dispatch_command_json(&cmd.to_string());
+        serde_json::from_str(&raw).expect("valid bridge JSON")
+    };
+
+    let mobile_dir = dir.join("mobile-files");
+    assert_eq!(
+        call(json!({ "cmd": "init", "data_dir": mobile_dir.to_string_lossy() }))["ok"],
+        json!(true)
+    );
+    let enroll = call(json!({
+        "cmd": "enroll_invite",
+        "code": dialable_code,
+        "device_name": "Pixel 9 V2",
+    }));
+    assert_eq!(enroll["ok"], json!(true), "enroll failed: {enroll}");
+
+    // 1. Capabilities expose all 4 v2 feature flags.
+    let caps_resp = call(json!({
+        "cmd": "get_capabilities",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(caps_resp["ok"], json!(true));
+    let features = caps_resp["data"]["features"]
+        .as_array()
+        .expect("features array");
+    for expected in [
+        FEATURE_THREAD_INDEX_V1,
+        FEATURE_CREATION_INTENT_V1,
+        FEATURE_THREAD_INDEX_EVENTS_V1,
+        FEATURE_FILE_BYTES_V1,
+    ] {
+        assert!(
+            features.iter().any(|f| f.as_str() == Some(expected)),
+            "missing feature {expected} in {features:?}"
+        );
+    }
+
+    // 2. list_threads(top_level_only=true) returns only P with accurate rollups.
+    let top_resp = call(json!({
+        "cmd": "list_threads",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+        "top_level_only": true,
+    }));
+    assert_eq!(top_resp["ok"], json!(true), "top list_threads: {top_resp}");
+    assert_eq!(top_resp["data"]["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(top_resp["data"]["threads"][0]["thread_id"], json!(p_id));
+    assert_eq!(
+        top_resp["data"]["thread_rollups"][&p_id]["child_count"],
+        json!(2)
+    );
+    assert_eq!(
+        top_resp["data"]["thread_rollups"][&p_id]["running_child_count"],
+        json!(1)
+    );
+    assert_eq!(
+        top_resp["data"]["thread_rollups"][&p_id]["attention_child_count"],
+        json!(1)
+    );
+
+    // 3. list_thread_index(view=main / children / attention) + get_thread_path.
+    let main_idx = call(json!({
+        "cmd": "list_thread_index",
+        "host_id": server_id,
+        "view": "main",
+        "shared_workspace_id": "sws-v2",
+    }));
+    assert_eq!(main_idx["ok"], json!(true));
+    assert_eq!(main_idx["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(main_idx["data"]["rows"][0]["child_count"], json!(2));
+    assert_eq!(main_idx["data"]["attention_thread_count"], json!(1));
+
+    let children_idx = call(json!({
+        "cmd": "list_thread_index",
+        "host_id": server_id,
+        "view": "children",
+        "parent_thread_id": p_id,
+    }));
+    assert_eq!(children_idx["ok"], json!(true));
+    assert_eq!(children_idx["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(children_idx["data"]["rows"][0]["summary"]["thread_id"], json!(c_id));
+
+    let path_resp = call(json!({
+        "cmd": "get_thread_path",
+        "host_id": server_id,
+        "thread_id": g_id,
+    }));
+    assert_eq!(path_resp["ok"], json!(true));
+    assert_eq!(path_resp["data"]["complete"], json!(true));
+    let path_nodes = path_resp["data"]["nodes"].as_array().unwrap();
+    assert_eq!(path_nodes.len(), 3);
+    assert_eq!(path_nodes[0]["thread_id"], json!(p_id));
+    assert_eq!(path_nodes[1]["thread_id"], json!(c_id));
+    assert_eq!(path_nodes[2]["thread_id"], json!(g_id));
+
+    // 4. subscribe_thread_index -> create authorized thread -> poll_events receives thread_index_invalidated.
+    let sub_idx = call(json!({
+        "cmd": "subscribe_thread_index",
+        "host_id": server_id,
+    }));
+    assert_eq!(sub_idx["ok"], json!(true), "subscribe_thread_index: {sub_idx}");
+    let idx_sub_id = sub_idx["data"]["subscription_id"].as_u64().unwrap();
+
+    server
+        .try_send(UiCommand::CreateThread {
+            workspace_id: proj_id,
+            title: "Trigger Index Invalidation".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.4".into()),
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+
+    let mut saw_invalidated = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_invalidated {
+        let polled = call(json!({ "cmd": "poll_events", "timeout_ms": 200 }));
+        if let Some(events) = polled["data"]["events"].as_array() {
+            for ev in events {
+                if ev["type"] == json!("thread_index_invalidated")
+                    && ev["host_id"] == json!(server_id)
+                    && ev["subscription_id"] == json!(idx_sub_id)
+                {
+                    saw_invalidated = true;
+                }
+            }
+        }
+    }
+    assert!(saw_invalidated, "expected thread_index_invalidated event in poll_events");
+
+    let unsub_idx = call(json!({
+        "cmd": "unsubscribe_thread_index",
+        "host_id": server_id,
+        "subscription_id": idx_sub_id,
+    }));
+    assert_eq!(unsub_idx["ok"], json!(true));
+    assert_eq!(unsub_idx["data"]["unsubscribed"], json!(true));
+
+    // 5. read_file_bytes over 2 chunks (192 KiB + 48 KiB) + path traversal rejection.
+    let c0 = call(json!({
+        "cmd": "read_file_bytes",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+        "rel_path": "assets/preview.png",
+        "offset": 0,
+    }));
+    assert_eq!(c0["ok"], json!(true), "chunk 0 failed: {c0}");
+    assert_eq!(c0["data"]["mime_hint"], json!("image/png"));
+    assert_eq!(c0["data"]["bytes_read"], json!(MAX_REMOTE_FILE_CHUNK_BYTES));
+    assert_eq!(c0["data"]["eof"], json!(false));
+    assert_eq!(c0["data"]["content_sha256"], json!(expected_sha));
+    let rev = c0["data"]["revision"].as_str().unwrap().to_string();
+
+    let c1 = call(json!({
+        "cmd": "read_file_bytes",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+        "rel_path": "assets/preview.png",
+        "offset": MAX_REMOTE_FILE_CHUNK_BYTES,
+        "expected_revision": rev,
+    }));
+    assert_eq!(c1["ok"], json!(true), "chunk 1 failed: {c1}");
+    assert_eq!(c1["data"]["eof"], json!(true));
+    assert_eq!(
+        c1["data"]["bytes_read"],
+        json!(png_bytes.len() - MAX_REMOTE_FILE_CHUNK_BYTES)
+    );
+
+    let traversal = call(json!({
+        "cmd": "read_file_bytes",
+        "host_id": server_id,
+        "shared_workspace_id": "sws-v2",
+        "rel_path": "../outside.txt",
+        "offset": 0,
+    }));
+    assert_eq!(traversal["ok"], json!(false));
+    assert_eq!(traversal["error_code"], json!("path_escapes_root"));
+
+    let _ = call(json!({ "cmd": "disconnect_host", "host_id": server_id }));
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
 }
