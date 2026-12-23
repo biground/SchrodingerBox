@@ -2253,8 +2253,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     val subMatches = ev.subscriptionId == 0L || ev.subscriptionId == sub.subscriptionId
                     val epochMatches = ev.connectionEpoch == 0L || sub.connectionEpoch == 0L || ev.connectionEpoch == sub.connectionEpoch
                     if (subMatches && epochMatches) {
-                        if (ev.eventType == "interaction_resolved") {
-                            ev.payload.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
+                        if (ev.eventJson.optString("update_type") == "interaction_resolved") {
+                            ev.eventJson.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
                         }
                         // P1-R5-04 / P1-R6-03: Merge state only during replay; reconcile ONCE post-replay!
                         applyThreadStreamEvent(ev, syncNotifications = false)
@@ -4780,8 +4780,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     val subMatches = ev.subscriptionId == 0L || ev.subscriptionId == sub.subscriptionId
                     val epochMatches = ev.connectionEpoch == 0L || sub.connectionEpoch == 0L || ev.connectionEpoch == sub.connectionEpoch
                     if (subMatches && epochMatches) {
-                        if (ev.eventType == "interaction_resolved") {
-                            ev.payload.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
+                        if (ev.eventJson.optString("update_type") == "interaction_resolved") {
+                            ev.eventJson.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
                         }
                         // P1-R5-04 / P1-R6-03: Merge state only during replay; reconcile ONCE post-replay!
                         applyThreadStreamEvent(ev, syncNotifications = false)
@@ -4898,8 +4898,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                             val subMatches = ev.subscriptionId == 0L || ev.subscriptionId == oldSubId
                             val epochMatches = ev.connectionEpoch == 0L || oldEpoch == null || ev.connectionEpoch == oldEpoch
                             if (subMatches && epochMatches) {
-                                if (ev.eventType == "interaction_resolved") {
-                                    ev.payload.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
+                                if (ev.eventJson.optString("update_type") == "interaction_resolved") {
+                                    ev.eventJson.optString("interaction_id").takeIf { it.isNotBlank() }?.let(replayedResolvedIds::add)
                                 }
                                 // P1-R5-04 / P1-R6-03: Merge state only during replay!
                                 applyThreadStreamEvent(ev, syncNotifications = false)
