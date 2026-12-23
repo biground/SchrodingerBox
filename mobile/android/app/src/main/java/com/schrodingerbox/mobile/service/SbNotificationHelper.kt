@@ -45,9 +45,11 @@ object SbNotificationHelper {
     const val NOTIF_ID_APPROVAL_CONCRETE = 2002
     const val NOTIF_ID_QUESTION_REQUIRED = 2003
 
-    // Tracks the concrete interaction ID currently posted per `(tag, notifId)` so a delayed
-    // click-through cancellation NEVER wipes a newer interaction that replaced the slot (`P1-R4-06`).
+    // Tracks the concrete interaction ID & monotonic post version per `(tag, notifId)` so delayed
+    // click-through or snapshot reconciliation NEVER wipes a newer interaction (`P1-R4-06` / `P1-R6-03`).
     private val activeSlotInteractionIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val slotPostVersions = HashMap<String, Long>()
+    private val slotVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
 
     // P1-R5-04: Per-tag striped locks serialize slot identity checks, map updates, notify, and cancel
     // across ForegroundService (Dispatchers.IO) and ViewModel (Main) with zero memory growth.
@@ -55,6 +57,8 @@ object SbNotificationHelper {
 
     private fun slotLockFor(tag: String): Any =
         slotLocks[(tag.hashCode() and 0x7fffffff) % slotLocks.size]
+
+    fun currentNotificationVersion(): Long = slotVersionCounter.get()
 
     fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
         Uri.Builder()
@@ -280,6 +284,7 @@ object SbNotificationHelper {
             } else {
                 activeSlotInteractionIds.remove(slotKey)
             }
+            slotPostVersions[slotKey] = slotVersionCounter.incrementAndGet()
             runCatching {
                 manager.notify(tag, notifId, notification)
             }
@@ -287,9 +292,22 @@ object SbNotificationHelper {
     }
 
     /**
+     * Cancels ONLY the generic NeedsAttention fallback notification for `(hostId, threadId)`,
+     * never touching concrete approval (`2002`) or concrete question (`2003`) slots (`P1-R6-03`).
+     */
+    fun cancelFallbackNotification(context: Context, hostId: String, threadId: String) {
+        val tag = "sb:$hostId:$threadId"
+        val manager = NotificationManagerCompat.from(context)
+        synchronized(slotLockFor(tag)) {
+            slotPostVersions.remove("$tag#$NOTIF_ID_APPROVAL_FALLBACK")
+            runCatching { manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK) }
+        }
+    }
+
+    /**
      * Cancels a concrete notification slot ONLY if the notification currently posted in that slot
-     * still matches [interactionId] (`P1-R4-06` / `P1-R5-04`), serialized per thread tag so a
-     * concurrent ForegroundService post for a newer interaction can NEVER be cancelled!
+     * still matches [interactionId] (`P1-R4-06` / `P1-R5-04` / `P1-R6-03`), serialized per thread
+     * tag so a concurrent ForegroundService post for a newer interaction can NEVER be cancelled!
      */
     fun cancelNotificationIfMatchingInteraction(
         context: Context,
@@ -306,6 +324,7 @@ object SbNotificationHelper {
                 val slotKey = "$tag#$slot"
                 if (activeSlotInteractionIds[slotKey] == cleanId) {
                     activeSlotInteractionIds.remove(slotKey)
+                    slotPostVersions.remove(slotKey)
                     runCatching { manager.cancel(tag, slot) }
                 }
             }
@@ -313,9 +332,12 @@ object SbNotificationHelper {
     }
 
     /**
-     * Reconciles thread action notifications against the authoritative post-replay pending set
-     * (`P1-R3-08` / `P1-R4-06` / `P1-R5-04`): cancels generic fallback, cancels approval slot ONLY
-     * when zero approvals remain, and cancels question slot ONLY when zero questions remain.
+     * Reconciles thread action notifications against an authoritative post-replay pending set
+     * (`P1-R3-08` / `P1-R4-06` / `P1-R5-04` / `P1-R6-03`):
+     * - Cancels generic fallback.
+     * - Cancels concrete approval (`2002`) / question (`2003`) ONLY when zero interactions of that
+     *   category remain AND the slot's posted version does NOT exceed [maxVersionToCancel] (protecting
+     *   brand-new notifications posted by ForegroundService after the snapshot was requested!).
      */
     fun syncThreadActionNotifications(
         context: Context,
@@ -323,19 +345,35 @@ object SbNotificationHelper {
         threadId: String,
         hasPendingApproval: Boolean,
         hasPendingQuestion: Boolean,
+        maxVersionToCancel: Long? = null,
     ) {
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
         synchronized(slotLockFor(tag)) {
             runCatching {
-                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+                val fallbackKey = "$tag#$NOTIF_ID_APPROVAL_FALLBACK"
+                val fallbackVer = slotPostVersions[fallbackKey] ?: 0L
+                if (maxVersionToCancel == null || fallbackVer <= maxVersionToCancel) {
+                    slotPostVersions.remove(fallbackKey)
+                    manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+                }
                 if (!hasPendingApproval) {
-                    activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
-                    manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+                    val approvalKey = "$tag#$NOTIF_ID_APPROVAL_CONCRETE"
+                    val approvalVer = slotPostVersions[approvalKey] ?: 0L
+                    if (maxVersionToCancel == null || approvalVer <= maxVersionToCancel) {
+                        activeSlotInteractionIds.remove(approvalKey)
+                        slotPostVersions.remove(approvalKey)
+                        manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+                    }
                 }
                 if (!hasPendingQuestion) {
-                    activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
-                    manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+                    val questionKey = "$tag#$NOTIF_ID_QUESTION_REQUIRED"
+                    val questionVer = slotPostVersions[questionKey] ?: 0L
+                    if (maxVersionToCancel == null || questionVer <= maxVersionToCancel) {
+                        activeSlotInteractionIds.remove(questionKey)
+                        slotPostVersions.remove(questionKey)
+                        manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
+                    }
                 }
             }
         }
@@ -347,6 +385,9 @@ object SbNotificationHelper {
         synchronized(slotLockFor(tag)) {
             activeSlotInteractionIds.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
             activeSlotInteractionIds.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
+            slotPostVersions.remove("$tag#$NOTIF_ID_APPROVAL_FALLBACK")
+            slotPostVersions.remove("$tag#$NOTIF_ID_APPROVAL_CONCRETE")
+            slotPostVersions.remove("$tag#$NOTIF_ID_QUESTION_REQUIRED")
             runCatching {
                 manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
                 manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
