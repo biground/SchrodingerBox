@@ -10,7 +10,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -20,6 +22,7 @@ import com.schrodingerbox.mobile.service.SbNotificationHelper
 import com.schrodingerbox.mobile.service.SbRelayForegroundService
 import com.schrodingerbox.mobile.ui.HomeScreen
 import com.schrodingerbox.mobile.ui.PairingScreen
+import com.schrodingerbox.mobile.ui.SbToastOverlay
 import com.schrodingerbox.mobile.ui.ThreadDetailScreen
 import com.schrodingerbox.mobile.ui.theme.SbTheme
 
@@ -45,10 +48,19 @@ class MainActivity : ComponentActivity() {
             SbTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val route by viewModel.route.collectAsState()
-                    when (route) {
-                        SbRoute.Home -> HomeScreen(viewModel)
-                        SbRoute.Pairing -> PairingScreen(viewModel)
-                        is SbRoute.ThreadDetail -> ThreadDetailScreen(viewModel)
+                    val toast by viewModel.toast.collectAsState()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        when (route) {
+                            SbRoute.Home -> HomeScreen(viewModel)
+                            SbRoute.Pairing -> PairingScreen(viewModel)
+                            is SbRoute.ThreadDetail -> ThreadDetailScreen(viewModel)
+                        }
+                        Box(modifier = Modifier.statusBarsPadding()) {
+                            SbToastOverlay(
+                                toast = toast,
+                                onDismiss = { viewModel.dismissToast(it) },
+                            )
+                        }
                     }
                 }
             }

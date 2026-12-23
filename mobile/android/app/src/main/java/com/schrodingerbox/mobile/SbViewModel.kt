@@ -1,8 +1,11 @@
 package com.schrodingerbox.mobile
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.schrodingerbox.mobile.ui.SbToast
+import com.schrodingerbox.mobile.ui.SbToastKind
 import com.schrodingerbox.mobile.data.HostConnectionStatus
 import com.schrodingerbox.mobile.data.InvitePreview
 import com.schrodingerbox.mobile.data.MobileBridgeEvent
@@ -111,6 +114,24 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _filesState = MutableStateFlow(FilesDrawerState())
     val filesState: StateFlow<FilesDrawerState> = _filesState.asStateFlow()
+
+    private val uiPrefs = application.applicationContext.getSharedPreferences("sb_ui_prefs", Context.MODE_PRIVATE)
+
+    private val _pinnedThreadIds = MutableStateFlow(
+        uiPrefs.getStringSet("pinned_threads", emptySet()).orEmpty().toSet()
+    )
+    val pinnedThreadIds: StateFlow<Set<String>> = _pinnedThreadIds.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(
+        uiPrefs.getString("search_history", "").orEmpty()
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    )
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private val _toast = MutableStateFlow<SbToast?>(null)
+    val toast: StateFlow<SbToast?> = _toast.asStateFlow()
 
     private val transcriptBySeq = TreeMap<Long, SequencedTranscriptItem>()
     private var searchDebounceJob: Job? = null
@@ -412,6 +433,71 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         refreshHome()
+    }
+
+    fun showToast(text: String, kind: SbToastKind = SbToastKind.Information) {
+        _toast.value = SbToast(text = text, kind = kind)
+    }
+
+    fun dismissToast(id: Long) {
+        if (_toast.value?.id == id) _toast.value = null
+    }
+
+    fun togglePinThread(threadId: String) {
+        val next = if (threadId in _pinnedThreadIds.value) {
+            _pinnedThreadIds.value - threadId
+        } else {
+            _pinnedThreadIds.value + threadId
+        }
+        _pinnedThreadIds.value = next
+        uiPrefs.edit().putStringSet("pinned_threads", next).apply()
+        showToast(if (threadId in next) "已置顶会话" else "已取消置顶", SbToastKind.Success)
+    }
+
+    fun rememberSearch(term: String) {
+        val clean = term.trim()
+        if (clean.isEmpty()) return
+        val next = (listOf(clean) + _searchHistory.value.filterNot { it == clean }).take(12)
+        _searchHistory.value = next
+        uiPrefs.edit().putString("search_history", next.joinToString("\n")).apply()
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = emptyList()
+        uiPrefs.edit().remove("search_history").apply()
+    }
+
+    fun reconnectHost(hostId: String) {
+        val host = hostStore.findHost(hostId) ?: return
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.ensureInitialized(app)
+                PeerClient.connectHost(host)
+                SbRelayForegroundService.startOrSync(app)
+            }.onSuccess {
+                showToast("已重新连接 ${host.displayName}", SbToastKind.Success)
+                if (selectedHostId.value == hostId) refreshHome()
+            }.onFailure { err ->
+                showToast(err.message ?: "重连失败", SbToastKind.Error)
+            }
+        }
+    }
+
+    fun stopThreadById(hostId: String, threadId: String, sharedWorkspaceId: String?) {
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.stopThread(
+                    hostId = hostId,
+                    threadId = threadId,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                )
+            }.onSuccess {
+                showToast("已发送停止指令", SbToastKind.Information)
+                refreshThreadsOnly()
+            }.onFailure { err ->
+                showToast(err.message ?: "停止失败", SbToastKind.Error)
+            }
+        }
     }
 
     fun removeHost(hostId: String) {
