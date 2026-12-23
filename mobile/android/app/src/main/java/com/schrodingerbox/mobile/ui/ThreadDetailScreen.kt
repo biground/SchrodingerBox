@@ -51,6 +51,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -249,13 +250,24 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             (if (showAnchorExhaustedBanner) 1 else 0)
         val latestEntries by rememberUpdatedState(entries)
         val latestHeaderCount by rememberUpdatedState(headerItemCount)
+        val latestState by rememberUpdatedState(state)
 
         var following by remember(state.hostId, state.threadId) {
-            mutableStateOf(savedAnchor == null && state.anchorTargetSeq == null && state.pendingLocateTargetSeq == null)
+            mutableStateOf(
+                savedAnchor?.anchorItemSeq == null &&
+                    !state.isRestoringAnchor &&
+                    state.anchorTargetSeq == null &&
+                    state.pendingLocateTargetSeq == null
+            )
         }
         var dragging by remember(state.hostId, state.threadId) { mutableStateOf(false) }
-        var landed by remember(state.hostId, state.threadId) {
-            mutableStateOf(savedAnchor != null && state.anchorTargetSeq == null)
+        // P2-R4-01: Never mark `landed = true` while transcript is still empty / restoring saved itemSeq!
+        var landed by remember(state.hostId, state.threadId) { mutableStateOf(false) }
+
+        DisposableEffect(state.hostId, state.threadId) {
+            onDispose {
+                viewModel.flushPersistedScrollAnchors()
+            }
         }
 
         val awayFromEnd by remember {
@@ -272,7 +284,15 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
         LaunchedEffect(listState) {
             launch {
                 listState.interactionSource.interactions.collect {
-                    if (it is DragInteraction.Start) dragging = true
+                    if (it is DragInteraction.Start) {
+                        dragging = true
+                        // If user manually scrolls while an exhausted restore/locate banner is shown,
+                        // unlock landed state so older-history top loading & fresh anchor saving work!
+                        val cur = latestState
+                        if (!landed && !cur.isLoading && !cur.isRestoringAnchor && !cur.isLocatingPending && latestEntries.isNotEmpty()) {
+                            landed = true
+                        }
+                    }
                 }
             }
             launch {
@@ -283,15 +303,21 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                     .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
             }
             launch {
-                // P1-R2-12 / P2-R3-03: Persist stable `itemSeq`-based scroll anchor (including 0,0 top reset!)
+                // P2-R4-01: Pause writeback while transcript is empty or anchor/pending restore is active,
+                // and ONLY persist when the current visible item resolves a non-null `itemSeq`!
                 snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
                     .distinctUntilChanged()
                     .collect { (idx, off) ->
-                        if (landed) {
-                            val entryIdx = (idx - latestHeaderCount).coerceAtLeast(0)
-                            val anchorSeq = latestEntries.getOrNull(entryIdx)?.anchorSeq
-                            viewModel.saveScrollAnchor(state.hostId, state.threadId, anchorSeq, idx, off)
-                        }
+                        val cur = latestState
+                        val restoreInFlight = cur.isLoading ||
+                            cur.isRestoringAnchor ||
+                            cur.anchorTargetSeq != null ||
+                            cur.isLocatingPending ||
+                            cur.pendingLocateTargetSeq != null
+                        if (!landed || restoreInFlight || latestEntries.isEmpty()) return@collect
+                        val entryIdx = (idx - latestHeaderCount).coerceIn(0, latestEntries.lastIndex)
+                        val anchorSeq = latestEntries[entryIdx].anchorSeq
+                        viewModel.saveScrollAnchor(cur.hostId, cur.threadId, anchorSeq, idx, off)
                     }
             }
             snapshotFlow {
@@ -305,7 +331,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             }
         }
 
-        // P1-R2-12 / P1-R3-08: Restore saved `itemSeq` anchor ONLY when no pending interaction locate holds priority
+        // P1-R2-12 / P1-R3-08 / P2-R4-01: Restore saved `itemSeq` anchor ONLY when no pending interaction locate holds priority
         LaunchedEffect(state.hostId, state.threadId, state.anchorTargetSeq, state.pendingLocateTargetSeq, state.isLocatingPending, entries.size) {
             if (state.pendingLocateTargetSeq != null || state.isLocatingPending) return@LaunchedEffect
             val targetSeq = state.anchorTargetSeq ?: return@LaunchedEffect
@@ -313,8 +339,8 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             val entryIdx = entries.indexOfFirst { it.anchorSeq >= targetSeq }
                 .takeIf { it >= 0 } ?: entries.lastIndex
             following = false
-            landed = true
             listState.scrollToItem(headerItemCount + entryIdx, state.anchorTargetOffset)
+            landed = true
             viewModel.clearAnchorTarget()
         }
 
@@ -328,13 +354,34 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             val entryIdx = if (exactIdx >= 0) exactIdx
             else entries.indexOfFirst { it.anchorSeq >= targetSeq }.takeIf { it >= 0 } ?: entries.lastIndex
             following = false
-            landed = true
             listState.animateScrollToItem(headerItemCount + entryIdx)
+            landed = true
             viewModel.clearPendingLocateTarget()
         }
 
-        LaunchedEffect(state.hostId, state.threadId, entries.isNotEmpty(), state.anchorTargetSeq, state.pendingLocateTargetSeq) {
-            if (!landed && state.anchorTargetSeq == null && state.pendingLocateTargetSeq == null && lastEntryIndex >= 0) {
+        // P2-R4-01: Only auto-scroll to bottom when NO saved `itemSeq` anchor or pending locate is active/exhausted!
+        LaunchedEffect(
+            state.hostId,
+            state.threadId,
+            state.isLoading,
+            state.isRestoringAnchor,
+            entries.isNotEmpty(),
+            state.anchorTargetSeq,
+            state.anchorRestoreExhausted,
+            state.pendingLocateTargetSeq,
+            state.isLocatingPending,
+            state.pendingLocateExhausted,
+        ) {
+            if (!landed &&
+                !state.isLoading &&
+                !state.isRestoringAnchor &&
+                state.anchorTargetSeq == null &&
+                !state.anchorRestoreExhausted &&
+                state.pendingLocateTargetSeq == null &&
+                !state.isLocatingPending &&
+                !state.pendingLocateExhausted &&
+                lastEntryIndex >= 0
+            ) {
                 listState.scrollToItem(headerItemCount + lastEntryIndex, SCROLL_END_OFFSET)
                 landed = true
             }
@@ -540,6 +587,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                             AncestorReturnBanner(
                                 state = state,
                                 onJumpToAncestor = { idx -> viewModel.navigateToAncestor(idx) },
+                                onRetryPath = { viewModel.retryCurrentThreadPath() },
                                 onLoadMoreAncestors = { viewModel.loadMoreAncestors() },
                                 onReturnMain = {
                                     if (state.detailStack.size > 1) {
@@ -1023,6 +1071,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
 private fun AncestorReturnBanner(
     state: ThreadDetailUiState,
     onJumpToAncestor: (Int) -> Unit,
+    onRetryPath: () -> Unit,
     onLoadMoreAncestors: () -> Unit,
     onReturnMain: () -> Unit,
 ) {
@@ -1116,13 +1165,26 @@ private fun AncestorReturnBanner(
                 }
 
                 if (state.pathLoadFailed && stack.size > 1) {
-                    Text(
-                        text = "提示：服务端路径校准失败，当前仅展示本地已知层级",
-                        fontSize = 10.5.sp,
-                        color = sb.textFaint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "提示：服务端路径校准失败，当前仅展示本地已知层级",
+                            modifier = Modifier.weight(1f, fill = false),
+                            fontSize = 10.5.sp,
+                            color = sb.textFaint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "重试校准",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sb.accentInk,
+                            modifier = Modifier.clickable(onClick = onRetryPath),
+                        )
+                    }
                 } else if (state.pathTruncatedAtLimit) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1152,12 +1214,12 @@ private fun AncestorReturnBanner(
                 }
             }
 
-            // P2-R1-08: Exact Demo `.sub-back-btn` padding `horizontal = 8.dp, vertical = 3.dp`
+            // P2-R1-08 / P1-R4-05: Retry current path always starts from current target (not upward pagination!)
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
                     .background(sb.brand)
-                    .clickable(onClick = if (state.pathLoadFailed && stack.size <= 1) onLoadMoreAncestors else onReturnMain)
+                    .clickable(onClick = if (state.pathLoadFailed && stack.size <= 1) onRetryPath else onReturnMain)
                     .padding(horizontal = 8.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center,
             ) {
