@@ -13,7 +13,7 @@
   <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
   <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.9/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
   <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -169,4 +169,4 @@ Android 首版支持 Android 9 及以上的 ARM64 设备。在 Windows 上准备
 
 ---
 
-详细版本记录见 [CHANGELOG.md](./CHANGELOG.md)。本项目基于 [MIT License](./Cargo.toml) 开源。
+详细版本记录见 [CHANGELOG.md](./CHANGELOG.md)。本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。除第 2 条定义的排除方外，个人和组织可依照许可条款使用、修改、分发和销售本项目。

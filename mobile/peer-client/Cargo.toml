@@ -4,7 +4,7 @@
 name = "sb-mobile-peer-client"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 description = "Shared Rust mobile peer client with C-ABI & Android JNI bindings for SchrodingerBox"
 
 [lib]

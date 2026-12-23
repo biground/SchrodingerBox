@@ -13,7 +13,7 @@
   <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
   <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.9/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
   <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -169,4 +169,4 @@ The first Android client supports ARM64 devices running Android 9 or later. On W
 
 ---
 
-See [CHANGELOG.md](./CHANGELOG.md) for release history. Licensed under the [MIT License](./Cargo.toml).
+See [CHANGELOG.md](./CHANGELOG.md) for release history. SchrodingerBox is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Anyone except the Excluded Parties defined in Section 2 may use, modify, distribute, and sell the work under the terms of the license.

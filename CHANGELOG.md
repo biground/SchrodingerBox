@@ -16,6 +16,7 @@
 | **输入框快捷键** — 只有批注时也可按 `Enter` 提交。按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列，立即发送当前草稿或纠偏（Steer）。草稿为空时，该快捷键仍会发送全部排队消息。 | **Composer shortcuts** — Press `Enter` to submit annotations without adding body text. `Ctrl+Enter` (`Cmd+Enter` on macOS) bypasses the queue to send the current draft or steer a running turn. With an empty draft, the shortcut still sends all queued messages. |
 | **Antigravity（`agy`）** — 修复一次性定时器触发后会话一直处于 `Running`、父会话的 Watch 无法被唤醒的问题。收到服务重启通知或 `manage_task(list)` 返回空列表时，也会清理失效的任务记录。 | **Antigravity (`agy`)** — Fixed a one-shot timer leaving a session stuck in `Running` after firing and blocking the parent’s watch. Server restart notices and empty `manage_task(list)` results now clear stale task records. |
 | **macOS 字体渲染** — 启用 `gpui-platform/font-kit`，修复界面文字空白的问题。感谢社区贡献 [PR #1](https://github.com/biground/SchrodingerBox/pull/1)。 | **macOS font rendering** — Enabled `gpui-platform/font-kit` to fix missing interface text. Thanks to the community contributor behind [PR #1](https://github.com/biground/SchrodingerBox/pull/1). |
+| **许可证** — 仓库许可证由 MIT 更新为 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。第 2 条列明了不获授权的主体及适用范围。 | **License** — The repository license changed from MIT to the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Section 2 defines the excluded parties and the scope of the exclusion. |
 
 [0.1.9]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9
 

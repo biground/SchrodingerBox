@@ -2,7 +2,7 @@
 name = "workbench-relay"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Minimal cross-platform opaque WSS relay server with Ed25519 slot authentication and bounded forwarding"
 
 [lib]
