@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -56,37 +57,30 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.schrodingerbox.mobile.data.RemoteFileTransfer
 import com.schrodingerbox.mobile.data.ToolCallRecord
 import com.schrodingerbox.mobile.data.ToolPayload
 import com.schrodingerbox.mobile.ui.theme.sbColors
 import kotlinx.coroutines.delay
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.sin
 
 private val REFERENCED_FILE_REGEX = Regex(
@@ -100,18 +94,20 @@ private fun extractReferencedRelativePaths(content: String): List<String> {
     REFERENCED_FILE_REGEX.findAll(content).forEach { match ->
         val raw = match.groupValues[1].trim()
         if (raw.isEmpty() || raw.length > 260) return@forEach
-        if (raw.startsWith("/") || raw.startsWith("~") || raw.contains("://") || raw.contains("..")) return@forEach
         if (raw.startsWith("http", ignoreCase = true) || raw.startsWith("www.", ignoreCase = true)) return@forEach
-        out.add(raw)
+        // P1-R1-03: Use strict path validator (permits valid `a..b.txt` while blocking traversal/absolute paths)
+        val valid = RemoteFileTransfer.validateRelativePath(raw) ?: return@forEach
+        out.add(valid)
         if (out.size >= 6) return out.toList()
     }
     return out.toList()
 }
 
 /**
- * 1:1 with `.wish-slip` in `android-v2-design-demo.html`:
+ * 1:1 with `.wish-slip` in `android-v2-design-demo.html` (`P2-R1-05`):
  * Warm matte Wish Slip user message card with `sb.wishBg`, 1px `sb.wishBorder`,
- * 2.5dp solid `sb.brand` left edge accent bar, and asymmetric `(6, 12, 4, 12)` dp corners.
+ * 2.5dp solid `sb.brand` left edge accent bar, asymmetric `(6, 12, 4, 12)` dp corners,
+ * and relative `88%` max width across narrow and wide viewports.
  */
 @Composable
 internal fun UserMessageBubble(content: String) {
@@ -126,56 +122,59 @@ internal fun UserMessageBubble(content: String) {
         bottomStart = 12.dp,
     )
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        Box {
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 320.dp)
-                    .clip(shape)
-                    .background(sb.wishBg)
-                    .border(1.dp, sb.wishBorder, shape)
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(
-                            color = sb.brand,
-                            topLeft = Offset.Zero,
-                            size = Size(2.5.dp.toPx(), size.height),
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val bubbleMaxWidth = maxWidth * 0.88f
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = bubbleMaxWidth)
+                        .clip(shape)
+                        .background(sb.wishBg)
+                        .border(1.dp, sb.wishBorder, shape)
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                color = sb.brand,
+                                topLeft = Offset.Zero,
+                                size = Size(2.5.dp.toPx(), size.height),
+                            )
+                        }
+                        .combinedClickable(
+                            onClick = {},
+                            onLongClick = { menuOpen = true },
                         )
-                    }
-                    .combinedClickable(
-                        onClick = {},
-                        onLongClick = { menuOpen = true },
+                        .padding(start = 14.dp, end = 13.dp, top = 10.dp, bottom = 10.dp),
+                ) {
+                    Text(
+                        text = content,
+                        fontSize = 15.sp,
+                        lineHeight = 24.sp,
+                        color = sb.text,
                     )
-                    .padding(start = 14.dp, end = 13.dp, top = 10.dp, bottom = 10.dp),
-            ) {
-                Text(
-                    text = content,
-                    fontSize = 15.sp,
-                    lineHeight = 24.sp,
-                    color = sb.text,
-                )
-            }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-                containerColor = sb.floating,
-            ) {
-                DropdownMenuItem(
-                    text = { Text("复制", color = sb.text) },
-                    leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                    onClick = {
-                        menuOpen = false
-                        clipboard.setText(AnnotatedString(content))
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text("选择", color = sb.text) },
-                    leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp), tint = sb.textMuted) },
-                    onClick = {
-                        menuOpen = false
-                        selecting = true
-                    },
-                )
+                }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                    containerColor = sb.floating,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("复制", color = sb.text) },
+                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = sb.textMuted) },
+                        onClick = {
+                            menuOpen = false
+                            clipboard.setText(AnnotatedString(content))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("选择", color = sb.text) },
+                        leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp), tint = sb.textMuted) },
+                        onClick = {
+                            menuOpen = false
+                            selecting = true
+                        },
+                    )
+                }
             }
         }
     }
@@ -190,7 +189,7 @@ internal fun AssistantMessageRow(
     content: String,
     isStreaming: Boolean,
     canOpenFiles: Boolean = true,
-    onOpenFile: ((String) -> Unit)? = null,
+    onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
 ) {
     val sb = sbColors()
     val clipboard = LocalClipboardManager.current
@@ -238,7 +237,7 @@ internal fun AssistantMessageRow(
                     referencedFiles.forEach { relPath ->
                         InlineFileAttachmentCard(
                             relativePath = relPath,
-                            onClick = { onOpenFile(relPath) },
+                            onClick = { onOpenFile(relPath, referencedFiles) },
                         )
                     }
                 }
@@ -563,65 +562,33 @@ internal fun RunningStatusRow(actionSummary: String, startedAtMs: Long?) {
         else "$base · 用时 ${formatDurationZh(maxOf(1_000L, now - startedAtMs))}"
     }
 
+    // P2-R1-14: Calm Demo `.pulse` opacity transition instead of bright sweeping shimmer band
+    var pulseAlpha by remember { mutableFloatStateOf(1f) }
+    val moving = motionOn()
+    LaunchedEffect(moving) {
+        if (!moving) {
+            pulseAlpha = 1f
+            return@LaunchedEffect
+        }
+        while (true) {
+            pulseAlpha = (0.58 + 0.42 * (0.5 + 0.5 * sin(System.nanoTime() / 1e9 * 2.6))).toFloat()
+            delay(50L)
+        }
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         HorizontalDivider(thickness = 1.dp, color = sb.lineSubtle)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            WorkingMark(14.dp, sb.sigRun)
-            ShimmerStatusText(label, sb.sigRun, sb.brand)
-        }
-    }
-}
-
-@Composable
-private fun ShimmerStatusText(text: String, color: Color, highlight: Color) {
-    var box by remember { mutableStateOf(IntSize.Zero) }
-    var progress by remember { mutableFloatStateOf(0f) }
-    val moving = motionOn()
-
-    LaunchedEffect(moving) {
-        if (!moving) {
-            progress = 0f
-            return@LaunchedEffect
-        }
-        val began = withFrameNanos { it }
-        while (true) {
-            val elapsed = (withFrameNanos { it } - began) / 1e9 - 0.3
-            progress = if (elapsed < 0.0) 0f else (floor(minOf(1.0, (elapsed % 1.5) / 1.0) * 48.0) / 48.0).toFloat()
-        }
-    }
-
-    Box {
-        Text(
-            text = text,
-            modifier = Modifier.onSizeChanged { box = it },
-            fontSize = 13.sp,
-            color = color,
-            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-        )
-        if (moving && box.width > 0) {
-            val w = box.width.toFloat()
-            val h = box.height.toFloat()
-            val angle = Math.toRadians(105.0)
-            val dx = sin(angle).toFloat()
-            val dy = -cos(angle).toFloat()
-            val length = abs(w * dx) + abs(h * dy)
-            val shift = (progress * 2f - 1f) * w
-            val band = Brush.linearGradient(
-                0f to Color.Transparent,
-                0.4f to highlight,
-                0.6f to highlight,
-                1f to Color.Transparent,
-                start = Offset(w / 2f - dx * length / 2f + shift, h / 2f - dy * length / 2f),
-                end = Offset(w / 2f + dx * length / 2f + shift, h / 2f + dy * length / 2f),
-            )
+            SbStatusDot(color = sb.sigRun, pulse = true, size = 6.dp)
             Text(
-                text = text,
-                modifier = Modifier.clearAndSetSemantics { },
+                text = label,
+                modifier = Modifier.graphicsLayer { alpha = pulseAlpha },
                 fontSize = 13.sp,
-                style = LocalTextStyle.current.copy(brush = band, fontFeatureSettings = "tnum"),
+                color = sb.sigRun,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
             )
         }
     }

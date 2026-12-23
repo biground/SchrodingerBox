@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.SbViewModel
 import com.schrodingerbox.mobile.ThreadDetailUiState
 import com.schrodingerbox.mobile.data.SequencedTranscriptItem
+import com.schrodingerbox.mobile.data.ThreadKey
 import com.schrodingerbox.mobile.data.ThreadRunState
 import com.schrodingerbox.mobile.data.ToolCallRecord
 import com.schrodingerbox.mobile.data.TranscriptItem
@@ -165,15 +166,23 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
     val subSessionsState by viewModel.subSessionsState.collectAsState()
     val fileViewerState by viewModel.fileViewerState.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
+    val draftsByThread by viewModel.draftsByThread.collectAsState()
 
     val sb = sbColors()
 
     key(state.hostId, state.threadId) {
+        val threadKey = remember(state.hostId, state.threadId) { ThreadKey(state.hostId, state.threadId) }
+        val savedAnchor = remember(state.hostId, state.threadId) {
+            viewModel.getScrollAnchor(state.hostId, state.threadId)
+        }
         val coroutine = rememberCoroutineScope()
-        val listState = rememberLazyListState()
+        val listState = rememberLazyListState(
+            initialFirstVisibleItemIndex = savedAnchor?.firstVisibleIndex ?: 0,
+            initialFirstVisibleItemScrollOffset = savedAnchor?.firstVisibleOffset ?: 0,
+        )
         val density = LocalDensity.current
 
-        var draft by remember(state.hostId, state.threadId) { mutableStateOf("") }
+        val draft = draftsByThread[threadKey].orEmpty()
         var showControlsSheet by remember { mutableStateOf(false) }
         var showFilesSheet by remember { mutableStateOf(false) }
         var filesInitialTab by remember { mutableIntStateOf(1) }
@@ -202,19 +211,27 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 .orEmpty()
         }
 
-        val canReadFiles = state.capabilities?.canReadFiles != false
-        val canReadDiff = state.capabilities?.canReadDiff != false
-        val canResolveApproval = state.capabilities?.canApprove != false
-        val canAnswerQuestion = state.capabilities?.canAnswerQuestion != false
+        // P1-R1-16: Strict `== true` capability checks (never default-allow when capabilities == null!)
+        val canReadFiles = state.capabilities?.canReadFiles == true
+        val canReadDiff = state.capabilities?.canReadDiff == true
+        val canResolveApproval = state.capabilities?.canApprove == true
+        val canAnswerQuestion = state.capabilities?.canAnswerQuestion == true
+        val canSendMessage = state.capabilities?.canSendMessage == true
+        val canStop = state.capabilities?.canStop == true
+        val canChangeConfig = state.capabilities?.canChangeConfig == true
+        val canFetchOriginal = state.capabilities?.supportsFileBytes == true
 
+        // P2-R1-08: Distinguish confirmed 0 children from unknown count; hide pill when confirmed 0 on main thread!
         val subCount = state.rootRollup?.childCount ?: state.rootRollup?.directChildCount
         val subPending = state.rootRollup?.attentionChildCount ?: 0
         val subRunning = state.rootRollup?.runningChildCount ?: 0
-        val showSubSessionsButton = (subCount ?: 0) > 0 || state.isSubSession || state.capabilities?.supportsThreadIndex == true
+        val showSubSessionsButton = state.isSubSession ||
+            state.rootRollupIncomplete ||
+            (subCount != null && subCount > 0)
 
-        var following by remember(state.hostId, state.threadId) { mutableStateOf(true) }
+        var following by remember(state.hostId, state.threadId) { mutableStateOf(savedAnchor == null) }
         var dragging by remember(state.hostId, state.threadId) { mutableStateOf(false) }
-        var landed by remember(state.hostId, state.threadId) { mutableStateOf(false) }
+        var landed by remember(state.hostId, state.threadId) { mutableStateOf(savedAnchor != null) }
 
         val awayFromEnd by remember {
             derivedStateOf {
@@ -239,6 +256,16 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             launch {
                 snapshotFlow { Triple(dragging, listState.isScrollInProgress, listState.canScrollForward) }
                     .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
+            }
+            launch {
+                // P1-R1-15: Persist per-thread scroll anchor when user navigates away or deeper
+                snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                    .distinctUntilChanged()
+                    .collect { (idx, off) ->
+                        if (landed && (idx > 0 || off > 0)) {
+                            viewModel.saveScrollAnchor(state.hostId, state.threadId, idx, off)
+                        }
+                    }
             }
             snapshotFlow {
                 val layout = listState.layoutInfo
@@ -311,20 +338,20 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 containerColor = sb.bg,
                 topBar = {
                     Column {
-                        // 1:1 `.appbar` on `sb.panel` with `⑂ 子会话` trigger pill
+                        // 1:1 `.appbar` on `sb.panel` (`P2-R1-01`: 48dp height, 10dp pad, 34dp buttons, 16sp/11.5sp)
                         Surface(color = sb.panel) {
                             Column(Modifier.statusBarsPadding()) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(50.dp)
-                                        .padding(horizontal = 8.dp),
+                                        .height(48.dp)
+                                        .padding(horizontal = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     IconButton(
                                         onClick = { viewModel.navigateBackInDetail() },
-                                        modifier = Modifier.size(36.dp),
+                                        modifier = Modifier.size(34.dp),
                                     ) {
                                         Icon(
                                             Icons.AutoMirrored.Rounded.ArrowBack,
@@ -334,14 +361,13 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                         )
                                     }
                                     Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(horizontal = 2.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) {
                                         Text(
                                             text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
                                             maxLines = 1,
-                                            fontSize = 15.5.sp,
+                                            fontSize = 16.sp,
+                                            lineHeight = 20.sp,
                                             overflow = TextOverflow.Ellipsis,
                                             fontWeight = FontWeight.SemiBold,
                                             color = sb.text,
@@ -357,14 +383,15 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                             Text(
                                                 text = subLine,
                                                 maxLines = 1,
-                                                fontSize = 11.sp,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 14.sp,
                                                 overflow = TextOverflow.Ellipsis,
                                                 color = sb.textMuted,
                                             )
                                         }
                                     }
 
-                                    // Secondary Panel Entry: `⑂ 子会话 N` (1:1 `.sub-entry-btn`)
+                                    // Secondary Panel Entry: `⑂ 子会话 N` (`P2-R1-08`: 9dp horizontal pad, 12sp)
                                     if (showSubSessionsButton) {
                                         val hasAlert = subPending > 0
                                         val btnShape = RoundedCornerShape(6.dp)
@@ -375,7 +402,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                                 .background(if (hasAlert) sb.cautionSoft else sb.inset)
                                                 .border(1.dp, if (hasAlert) sb.brand else sb.lineStrong, btnShape)
                                                 .clickable { viewModel.openSubSessionsSheet() }
-                                                .padding(horizontal = 8.dp),
+                                                .padding(horizontal = 9.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         ) {
@@ -386,10 +413,14 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                                 else -> sb.textFaint
                                             }
                                             SbStatusDot(color = dotColor, pulse = !hasAlert && subRunning > 0, size = 5.5.dp)
-                                            val label = if ((subCount ?: 0) > 0) "⑂ 子会话 $subCount" else "⑂ 子会话"
+                                            val label = when {
+                                                state.rootRollupIncomplete -> "⑂ 子会话"
+                                                (subCount ?: 0) > 0 -> "⑂ 子会话 $subCount"
+                                                else -> "⑂ 子会话"
+                                            }
                                             Text(
                                                 text = label,
-                                                fontSize = 11.5.sp,
+                                                fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = if (hasAlert) sb.accentInk else sb.text,
                                                 maxLines = 1,
@@ -422,11 +453,39 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                             }
                         }
 
+                        // P1-R1-16: Surface capability failure visibly with one-tap retry instead of silently allowing/hiding
+                        if (state.capabilities == null && !state.capabilitiesError.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(sb.badSoft)
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "权限配置暂不可用，受限操作已锁定",
+                                    modifier = Modifier.weight(1f),
+                                    fontSize = 11.5.sp,
+                                    color = sb.bad,
+                                )
+                                Text(
+                                    text = "重试",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sb.accentInk,
+                                    modifier = Modifier.clickable { viewModel.retryDetailCapabilities() },
+                                )
+                            }
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+                        }
+
                         // Contextual Ancestor Return Bar when viewing a Sub-session (1:1 `.sub-banner`)
-                        if (state.isSubSession) {
+                        if (state.isSubSession || state.pathLoadFailed) {
                             AncestorReturnBanner(
                                 state = state,
                                 onJumpToAncestor = { idx -> viewModel.navigateToAncestor(idx) },
+                                onLoadMoreAncestors = { viewModel.loadMoreAncestors() },
                                 onReturnMain = {
                                     if (state.detailStack.size > 1) {
                                         viewModel.popToRootThread()
@@ -446,10 +505,11 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                             .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                     ) {
                         Box(Modifier.fillMaxWidth().height(1.dp).background(sb.lineSubtle))
+                        // P2-R1-06: Dock padding calibrated to Demo (14dp horizontal, 6dp top, 12dp bottom)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 12.dp),
                         ) {
                             if (summary != null) {
                                 QuickConfigUpwardBar(
@@ -457,6 +517,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                     currentModel = summary.modelId,
                                     currentThinking = summary.thinkingLevel,
                                     availableModels = availableModels,
+                                    canChangeConfig = canChangeConfig,
                                     onUpdateConfig = { modelId, thinking ->
                                         viewModel.updateThreadConfig(modelId, thinking)
                                     },
@@ -464,20 +525,21 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                             }
                             FloatingIslandComposer(
                                 text = draft,
-                                enabled = state.capabilities?.canSendMessage != false,
+                                enabled = canSendMessage,
+                                canStop = canStop,
                                 isRunning = isRunning,
                                 isSending = state.isSending,
                                 placeholder = when {
-                                    state.capabilities?.canSendMessage == false -> "当前为只读权限"
+                                    state.capabilities == null -> "正在校准主机权限…"
+                                    !canSendMessage -> "当前为只读权限"
                                     state.isSubSession -> "发消息控制子会话 (${harnessDisplayName(summary?.harness)})…"
                                     else -> "发消息给当前会话…"
                                 },
-                                onTextChange = { draft = it },
+                                onTextChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
                                 onOpenPlusMenu = { showControlsSheet = true },
                                 onSend = {
                                     val toSend = draft.trim()
                                     if (toSend.isNotEmpty()) {
-                                        draft = ""
                                         following = true
                                         viewModel.sendMessage(toSend)
                                     }
@@ -554,13 +616,24 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                             }
                         }
                         entries.isEmpty() && !isRunning -> {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "探索未至之境",
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = sb.textFaint,
-                                )
+                            // P2-R1-14: Restrained direct empty state copy
+                            Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "暂无对话记录",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = sb.textMuted,
+                                    )
+                                    Text(
+                                        text = if (canSendMessage) "在下方输入消息即可继续当前会话" else "当前会话处于只读查看模式",
+                                        fontSize = 12.5.sp,
+                                        color = sb.textFaint,
+                                    )
+                                }
                             }
                         }
                         else -> {
@@ -571,7 +644,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                     start = 16.dp,
                                     end = 16.dp,
                                     top = 14.dp,
-                                    bottom = 24.dp,
+                                    bottom = 20.dp,
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
@@ -585,14 +658,33 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                                     }
                                 }
 
+                                if (state.isLocatingPending) {
+                                    item("locating-pending") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            DeliveryLoadingMark(14, sb.caution)
+                                            Text(
+                                                text = "  正在回溯历史以定位待处理交互卡片…",
+                                                fontSize = 12.sp,
+                                                color = sb.accentInk,
+                                            )
+                                        }
+                                    }
+                                }
+
                                 items(entries, key = { it.key }) { entry ->
                                     when (entry) {
                                         is DisplayTranscriptEntry.User -> UserMessageBubble(entry.content)
                                         is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
                                             content = entry.content,
                                             isStreaming = entry.isStreaming,
-                                            canOpenFiles = canReadFiles,
-                                            onOpenFile = { path -> viewModel.openNativeFileViewer(path) },
+                                            canOpenFiles = canReadFiles || canFetchOriginal,
+                                            onOpenFile = { path, siblings ->
+                                                viewModel.openNativeFileViewer(path, siblingPaths = siblings)
+                                            },
                                         )
                                         is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
                                             groupKey = entry.key,
@@ -703,6 +795,8 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 currentThinking = summary?.thinkingLevel,
                 availableModels = availableModels,
                 isRunning = isRunning,
+                canChangeConfig = canChangeConfig,
+                canStop = canStop,
                 canReadFiles = canReadFiles,
                 canReadDiff = canReadDiff,
                 onUpdateConfig = { modelId, thinking ->
@@ -730,7 +824,9 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 canReadFiles = canReadFiles,
                 canReadDiff = canReadDiff,
                 onLoadDir = { viewModel.loadFilesDir(it) },
-                onOpenFileViewer = { path -> viewModel.openNativeFileViewer(path) },
+                onOpenFileViewer = { path, siblings ->
+                    viewModel.openNativeFileViewer(path, siblingPaths = siblings)
+                },
                 onRefreshChanges = { viewModel.loadThreadChanges() },
                 onDismiss = { showFilesSheet = false },
             )
@@ -739,7 +835,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
         inspectedTool?.let { record ->
             ToolDetailSheet(
                 record = record,
-                canReadFiles = canReadFiles,
+                canReadFiles = canReadFiles || canFetchOriginal,
                 onOpenFile = { path ->
                     inspectedTool = null
                     viewModel.openNativeFileViewer(path)
@@ -753,7 +849,7 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
             val rootSub = listOfNotNull(
                 rootSummary?.harness?.let(::harnessDisplayName),
                 rootSummary?.modelId?.takeIf { it.isNotBlank() },
-                "顶层协调会话",
+                if (subSessionsState.rootPathComplete) "顶层协调会话" else "当前最高可见上级",
             ).joinToString(" · ")
             SubSessionsSheet(
                 state = subSessionsState,
@@ -762,6 +858,8 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
                 onSelectFilter = { viewModel.setSubSessionFilterMode(it) },
                 onToggleExpand = { viewModel.toggleSubSessionParentExpanded(it) },
                 onLoadMore = { viewModel.loadMoreSubSessionChildren(it) },
+                onLoadMoreAutomation = { viewModel.loadMoreAutomationSessionsForSheet() },
+                onLoadMoreLegacy = { viewModel.loadMoreLegacySubSessions() },
                 onRefresh = { viewModel.refreshOpenSubSessions() },
                 onOpenRoot = {
                     viewModel.closeSubSessionsSheet()
@@ -775,12 +873,25 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
         if (fileViewerState.isOpen) {
             NativeFileViewerOverlay(
                 state = fileViewerState,
-                onRetryOriginal = {
-                    viewModel.openNativeFileViewer(fileViewerState.relativePath, forceRefresh = true)
+                canFetchOriginal = canFetchOriginal,
+                onSwitchFile = { path ->
+                    viewModel.openNativeFileViewer(path, siblingPaths = fileViewerState.siblingPaths)
                 },
+                onRetryOriginal = {
+                    viewModel.openNativeFileViewer(
+                        relativePath = fileViewerState.relativePath,
+                        forceRefresh = true,
+                        preferFullOriginal = fileViewerState.cachedFile != null,
+                        siblingPaths = fileViewerState.siblingPaths,
+                    )
+                },
+                onFetchFullOriginal = { viewModel.fetchFullOriginalForCurrentViewer() },
+                onExpandTextPreview = { viewModel.expandTextPreviewInViewer() },
                 onLoadTextFallback = { viewModel.loadLegacyTextPreviewInViewer() },
                 onCancelLoad = { viewModel.cancelFileViewerLoad() },
                 onSaveDownloadsApi29Plus = { viewModel.saveCurrentViewerFileToDownloadsApi29Plus() },
+                onPrepareSafExport = { viewModel.prepareSafExport() },
+                onClearPendingSafExport = { viewModel.clearPendingSafExport() },
                 onSaveSafUri = { uri -> viewModel.saveCurrentViewerFileToSafUri(uri) },
                 onOpenWithSystem = { viewModel.openCurrentViewerFileExternally(shareMode = false) },
                 onShareFile = { viewModel.openCurrentViewerFileExternally(shareMode = true) },
@@ -792,14 +903,15 @@ fun ThreadDetailScreen(viewModel: SbViewModel) {
 }
 
 /**
- * 1:1 with `.sub-banner` in `android-v2-design-demo.html`:
+ * 1:1 with `.sub-banner` in `android-v2-design-demo.html` (`P1-R1-14`, `P2-R1-08`):
  * Restrained warm-beacon ancestry return bar with clickable breadcrumb hierarchy,
- * graceful truncation hint when `pathComplete == false`, and one-tap Return button.
+ * honest failure/depth-limit/truncation copy, upward continuation trigger, and 8dp×3dp Return button.
  */
 @Composable
 private fun AncestorReturnBanner(
     state: ThreadDetailUiState,
     onJumpToAncestor: (Int) -> Unit,
+    onLoadMoreAncestors: () -> Unit,
     onReturnMain: () -> Unit,
 ) {
     val sb = sbColors()
@@ -828,7 +940,11 @@ private fun AncestorReturnBanner(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "⑂ L${state.depth} 子会话 · $harness ($stateLabel)",
+                    text = if (state.isSubSession) {
+                        "⑂ L${state.depth} 子会话 · $harness ($stateLabel)"
+                    } else {
+                        "⑂ 层级路径状态异常"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = sb.accentInk,
@@ -846,8 +962,13 @@ private fun AncestorReturnBanner(
                     ) {
                         stack.forEachIndexed { idx, node ->
                             val isCurrent = idx == stack.lastIndex
+                            val fallbackLabel = when {
+                                idx == 0 && state.pathComplete -> "主会话"
+                                idx == 0 -> "可见上级"
+                                else -> "L$idx"
+                            }
                             Text(
-                                text = node.title?.takeIf { it.isNotBlank() } ?: if (idx == 0) "主会话" else "L$idx",
+                                text = node.title?.takeIf { it.isNotBlank() } ?: fallbackLabel,
                                 fontSize = 11.sp,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isCurrent) sb.text else sb.textMuted,
@@ -870,7 +991,11 @@ private fun AncestorReturnBanner(
                     }
                 } else {
                     Text(
-                        text = if (!state.pathComplete) "上级路径因权限或归档截断" else "独立委派子会话",
+                        text = when {
+                            state.pathLoadFailed -> "未能拉取祖先层级路径，点右侧可重试"
+                            !state.pathComplete -> "上级路径因权限边界、归档或异常环截断"
+                            else -> "独立委派子会话"
+                        },
                         fontSize = 11.sp,
                         color = sb.textMuted,
                         maxLines = 1,
@@ -878,9 +1003,35 @@ private fun AncestorReturnBanner(
                     )
                 }
 
-                if (!state.pathComplete && stack.size > 1) {
+                if (state.pathLoadFailed && stack.size > 1) {
                     Text(
-                        text = "提示：更早祖先因权限或归档截断，仅展示连续可见层级",
+                        text = "提示：服务端路径校准失败，当前仅展示本地已知层级",
+                        fontSize = 10.5.sp,
+                        color = sb.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (state.pathTruncatedAtLimit) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "已达单次 64 层查询上限",
+                            fontSize = 10.5.sp,
+                            color = sb.textFaint,
+                        )
+                        Text(
+                            text = "向上续查",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sb.accentInk,
+                            modifier = Modifier.clickable(onClick = onLoadMoreAncestors),
+                        )
+                    }
+                } else if (!state.pathComplete && stack.size > 1) {
+                    Text(
+                        text = "提示：更早祖先因权限边界、归档或异常环截断，仅展示连续可见层级",
                         fontSize = 10.5.sp,
                         color = sb.textFaint,
                         maxLines = 1,
@@ -889,16 +1040,17 @@ private fun AncestorReturnBanner(
                 }
             }
 
+            // P2-R1-08: Exact Demo `.sub-back-btn` padding `horizontal = 8.dp, vertical = 3.dp`
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
                     .background(sb.brand)
-                    .clickable(onClick = onReturnMain)
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                    .clickable(onClick = if (state.pathLoadFailed && stack.size <= 1) onLoadMoreAncestors else onReturnMain)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = returnLabel,
+                    text = if (state.pathLoadFailed && stack.size <= 1) "重试路径" else returnLabel,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = sb.brandFg,

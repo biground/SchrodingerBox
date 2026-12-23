@@ -35,14 +35,16 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Foreground keep-alive service (`FOREGROUND_SERVICE_DATA_SYNC`).
  *
- * Maintains live mTLS/relay connections to all paired desktop hosts in the background,
- * continuously consumes `poll_events(timeout_ms = 5000)`, broadcasts events to foreground UI
- * via [events], and posts high-priority system notifications with deep links for every
- * `notification` event.
- *
- * Background scanning uses `list_thread_index(view = attention)` (plus cursor rotation and a
- * `view = main` pass for `Running -> Completed` transitions) when the host advertises
- * `thread_index_v1`, falling back cleanly to `list_threads` for legacy hosts.
+ * - Consumes `poll_events(timeout_ms = 5000)` and forwards events via [events], tracking any
+ *   buffer overflow via [droppedEventCount] so foreground UI can trigger resync (`P1-R1-08`).
+ * - Background scanning (`P1-R1-12` / `P1-R1-13`):
+ *   - Caches `thread_index_v1` ONLY on confirmed capability response or `unknown_method` (never
+ *     caching transient timeouts as legacy).
+ *   - Rotates `view = attention` row cursor AND follows per-thread `pending_more` / `pending_cursor`
+ *     continuation pages so multi-page pending interactions are never dropped.
+ *   - Samples `view = all` (rotating cursor) so hidden sub-sessions transitioning `Running -> Completed`
+ *     still emit `TaskCompleted` notifications.
+ *   - Legacy hosts rotate `list_threads` pagination cursor across cycles.
  */
 class SbRelayForegroundService : Service() {
 
@@ -51,7 +53,9 @@ class SbRelayForegroundService : Service() {
     private var backgroundScanJob: Job? = null
 
     private val hostSupportsIndex = ConcurrentHashMap<String, Pair<Long, Boolean>>()
-    private val attentionCursors = ConcurrentHashMap<String, String>()
+    private val attentionRowCursors = ConcurrentHashMap<String, String>()
+    private val allSampleCursors = ConcurrentHashMap<String, String>()
+    private val legacyCursors = ConcurrentHashMap<String, String>()
     private val inFlightScanHosts = ConcurrentHashMap.newKeySet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -102,16 +106,13 @@ class SbRelayForegroundService : Service() {
         val pairedHosts = app.hostStore.currentHosts()
         val pairedIds = pairedHosts.map { it.hostId }.toSet()
 
-        // Disconnect removed hosts
         val currentMap = _hostStatuses.value.toMutableMap()
         currentMap.keys.filterNot { it in pairedIds }.forEach { removedId ->
             runCatching { PeerClient.disconnectHost(removedId) }
             currentMap.remove(removedId)
-            hostSupportsIndex.remove(removedId)
-            attentionCursors.remove(removedId)
+            clearHostScanState(removedId)
         }
 
-        // Connect paired hosts that are not already connected
         for (host in pairedHosts) {
             val existing = runCatching { PeerClient.hostConnectionStatus(host.hostId) }.getOrNull()
             val status = if (existing?.connected == true) {
@@ -138,6 +139,13 @@ class SbRelayForegroundService : Service() {
         updateKeepaliveNotification()
     }
 
+    private fun clearHostScanState(hostId: String) {
+        hostSupportsIndex.remove(hostId)
+        attentionRowCursors.remove(hostId)
+        allSampleCursors.remove(hostId)
+        legacyCursors.remove(hostId)
+    }
+
     private suspend fun runEventLoop() {
         runCatching { PeerClient.ensureInitialized(applicationContext) }
         while (scope.isActive) {
@@ -148,8 +156,7 @@ class SbRelayForegroundService : Service() {
                         is MobileBridgeEvent.HostStateChanged -> {
                             applyHostStateChanged(event)
                             if (event.connected) {
-                                hostSupportsIndex.remove(event.hostId)
-                                attentionCursors.remove(event.hostId)
+                                clearHostScanState(event.hostId)
                                 scope.launch { scanSingleHost(event.hostId, event.connectionEpoch) }
                             }
                         }
@@ -160,12 +167,13 @@ class SbRelayForegroundService : Service() {
                             scope.launch { scanSingleHost(event.hostId, event.connectionEpoch) }
                         }
                         is MobileBridgeEvent.ThreadIndexClosed -> {
-                            hostSupportsIndex.remove(event.hostId)
-                            attentionCursors.remove(event.hostId)
+                            clearHostScanState(event.hostId)
                         }
                         is MobileBridgeEvent.ThreadStreamEvent -> Unit
                     }
-                    _events.tryEmit(event)
+                    if (!_events.tryEmit(event)) {
+                        _droppedEventCount.value = _droppedEventCount.value + 1L
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -175,10 +183,6 @@ class SbRelayForegroundService : Service() {
         }
     }
 
-    /**
-     * Periodically scans connected hosts so Rust's `NotificationTracker` emits idempotent
-     * approval/question and completion notifications even when no specific thread is open.
-     */
     private suspend fun runBackgroundPendingScan() {
         while (scope.isActive) {
             delay(20_000L)
@@ -193,55 +197,110 @@ class SbRelayForegroundService : Service() {
         if (!inFlightScanHosts.add(hostId)) return
         try {
             val cached = hostSupportsIndex[hostId]
-            val supportsIndex = if (cached != null && cached.first == connectionEpoch) {
+            val supportsIndex: Boolean = if (cached != null && cached.first == connectionEpoch) {
                 cached.second
             } else {
-                val probed = runCatching {
-                    PeerClient.getCapabilities(hostId).supportsThreadIndex
-                }.getOrDefault(false)
-                hostSupportsIndex[hostId] = connectionEpoch to probed
-                probed
+                // P1-R1-13: Only cache confirmed capability probe results; NEVER cache transient failures!
+                val probe = runCatching { PeerClient.getCapabilities(hostId) }
+                if (probe.isFailure) {
+                    return
+                }
+                val supported = probe.getOrThrow().supportsThreadIndex
+                hostSupportsIndex[hostId] = connectionEpoch to supported
+                supported
             }
 
             if (supportsIndex) {
-                val cursor = attentionCursors[hostId]
+                val rowCursor = attentionRowCursors[hostId]
                 val attnRes = runCatching {
                     PeerClient.listThreadIndex(
                         hostId = hostId,
                         view = ThreadIndexView.ATTENTION,
-                        cursor = cursor,
+                        cursor = rowCursor,
                         limit = 40,
                     )
                 }
                 attnRes.onSuccess { page ->
                     val next = page.nextCursor
                     if (page.hasMore && !next.isNullOrBlank()) {
-                        attentionCursors[hostId] = next
+                        attentionRowCursors[hostId] = next
                     } else {
-                        attentionCursors.remove(hostId)
+                        attentionRowCursors.remove(hostId)
                     }
-                    // Also sample main threads so Running -> Completed transitions stay tracked
+
+                    // P1-R1-12: Follow per-thread `pending_more` / `pending_cursor` continuation pages
+                    // (never combining `pending_cursor` with `cursor`).
+                    for (row in page.rows) {
+                        var pCursor = if (row.pendingMore) row.pendingCursor else null
+                        var hop = 0
+                        while (!pCursor.isNullOrBlank() && hop < MAX_PENDING_CONTINUATION_PAGES) {
+                            hop++
+                            val cont = runCatching {
+                                PeerClient.listThreadIndex(
+                                    hostId = hostId,
+                                    view = ThreadIndexView.ATTENTION,
+                                    pendingCursor = pCursor,
+                                )
+                            }.getOrNull() ?: break
+                            val nextRow = cont.rows.firstOrNull { it.summary.threadId == row.summary.threadId }
+                            pCursor = if (nextRow?.pendingMore == true) nextRow.pendingCursor else null
+                        }
+                    }
+
+                    // P1-R1-12: Sample `view = ALL` with rotating cursor so hidden sub-sessions
+                    // transitioning Running -> Completed also trigger TaskCompleted notifications.
+                    val sampleCursor = allSampleCursors[hostId]
                     runCatching {
                         PeerClient.listThreadIndex(
                             hostId = hostId,
-                            view = ThreadIndexView.MAIN,
-                            limit = 25,
+                            view = ThreadIndexView.ALL,
+                            cursor = sampleCursor,
+                            limit = 30,
                         )
+                    }.onSuccess { sample ->
+                        val nextSample = sample.nextCursor
+                        if (sample.hasMore && !nextSample.isNullOrBlank()) {
+                            allSampleCursors[hostId] = nextSample
+                        } else {
+                            allSampleCursors.remove(hostId)
+                        }
+                    }.onFailure {
+                        allSampleCursors.remove(hostId)
                     }
                 }.onFailure { err ->
                     if (err is PeerBridgeException && err.code == "unknown_method") {
                         hostSupportsIndex[hostId] = connectionEpoch to false
-                        attentionCursors.remove(hostId)
-                        runCatching { PeerClient.listThreads(hostId = hostId, limit = 25) }
-                    } else if (cursor != null) {
-                        attentionCursors.remove(hostId)
+                        attentionRowCursors.remove(hostId)
+                        scanLegacyHostPage(hostId)
+                    } else if (rowCursor != null) {
+                        attentionRowCursors.remove(hostId)
                     }
                 }
             } else {
-                runCatching { PeerClient.listThreads(hostId = hostId, limit = 25) }
+                scanLegacyHostPage(hostId)
             }
         } finally {
             inFlightScanHosts.remove(hostId)
+        }
+    }
+
+    private suspend fun scanLegacyHostPage(hostId: String) {
+        val cursor = legacyCursors[hostId]
+        runCatching {
+            PeerClient.listThreads(
+                hostId = hostId,
+                cursor = cursor,
+                limit = 25,
+            )
+        }.onSuccess { res ->
+            val next = res.nextCursor
+            if (res.hasMore && !next.isNullOrBlank() && next != cursor) {
+                legacyCursors[hostId] = next
+            } else {
+                legacyCursors.remove(hostId)
+            }
+        }.onFailure {
+            legacyCursors.remove(hostId)
         }
     }
 
@@ -283,12 +342,16 @@ class SbRelayForegroundService : Service() {
 
     companion object {
         private const val ACTION_SYNC_HOSTS = "com.schrodingerbox.mobile.ACTION_SYNC_HOSTS"
+        private const val MAX_PENDING_CONTINUATION_PAGES = 5
 
         private val _events = MutableSharedFlow<MobileBridgeEvent>(
             replay = 0,
             extraBufferCapacity = 256,
         )
         val events: SharedFlow<MobileBridgeEvent> = _events.asSharedFlow()
+
+        private val _droppedEventCount = MutableStateFlow(0L)
+        val droppedEventCount: StateFlow<Long> = _droppedEventCount.asStateFlow()
 
         private val _hostStatuses = MutableStateFlow<Map<String, HostConnectionStatus>>(emptyMap())
         val hostStatuses: StateFlow<Map<String, HostConnectionStatus>> = _hostStatuses.asStateFlow()

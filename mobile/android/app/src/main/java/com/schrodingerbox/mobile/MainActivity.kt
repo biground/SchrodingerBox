@@ -15,11 +15,11 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.schrodingerbox.mobile.data.SbThemePreference
@@ -80,7 +80,11 @@ class MainActivity : ComponentActivity() {
                             SbRoute.Pairing -> PairingScreen(viewModel)
                             is SbRoute.ThreadDetail -> ThreadDetailScreen(viewModel)
                         }
-                        Box(modifier = Modifier.statusBarsPadding()) {
+                        // P2-R1-12: Bottom floating toast anchored at 74dp matching demo `.toast`
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter),
+                        ) {
                             SbToastOverlay(
                                 toast = toast,
                                 onDismiss = { viewModel.dismissToast(it) },
@@ -90,6 +94,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // P1-R1-09: Re-calibrate active views & subscriptions when returning to foreground
+        viewModel.onAppForegrounded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -109,38 +119,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Strict exported Activity deep-link validator (`P1-R1-17`):
+     * - Requires an exact `sb://remote/<host_id>/threads/<thread_id>` URI (exact scheme, exact
+     *   authority with no port/userinfo/query, exact 3 path segments, opaque ID validation).
+     * - Rejects extras-only intents and rejects any URI/extras mismatch.
+     * - Consumes validated intent so rotation/re-delivery never replays stale navigation.
+     */
     private fun handleNavigationIntent(intent: Intent?) {
         if (intent == null) return
+        val data = intent.data ?: return
+        if (data.scheme != "sb") return
+        if (data.encodedAuthority != "remote") return
+        if (!data.encodedQuery.isNullOrEmpty() || !data.fragment.isNullOrEmpty()) return
+
+        val segs = data.pathSegments
+        if (segs == null || segs.size != 3 || segs[1] != "threads") return
+
+        val uriHost = segs[0]?.trim().orEmpty()
+        val uriThread = segs[2]?.trim().orEmpty()
+        if (!OPAQUE_ID_REGEX.matches(uriHost) || !OPAQUE_ID_REGEX.matches(uriThread)) return
+        if (uriHost.contains("..") || uriThread.contains("..")) return
+
         val extraHost = intent.getStringExtra(SbNotificationHelper.EXTRA_HOST_ID)?.trim()
         val extraThread = intent.getStringExtra(SbNotificationHelper.EXTRA_THREAD_ID)?.trim()
+        if (!extraHost.isNullOrEmpty() && extraHost != uriHost) return
+        if (!extraThread.isNullOrEmpty() && extraThread != uriThread) return
 
-        var uriHost: String? = null
-        var uriThread: String? = null
-        val data = intent.data
-        if (data != null && data.scheme == "sb" && data.host == "remote") {
-            val segs = data.pathSegments
-            if (segs.size == 3 && segs[1] == "threads") {
-                uriHost = segs[0]?.trim()
-                uriThread = segs[2]?.trim()
-            } else {
-                // Reject malformed sb://remote URIs
-                return
-            }
-        }
+        // Consume validated intent before navigating
+        intent.removeExtra(SbNotificationHelper.EXTRA_HOST_ID)
+        intent.removeExtra(SbNotificationHelper.EXTRA_THREAD_ID)
+        intent.data = null
+        viewModel.openDeepLink(hostId = uriHost, threadId = uriThread)
+    }
 
-        // Security check: if both extras and URI are present, they must agree exactly
-        if (!extraHost.isNullOrEmpty() && !uriHost.isNullOrEmpty() && extraHost != uriHost) return
-        if (!extraThread.isNullOrEmpty() && !uriThread.isNullOrEmpty() && extraThread != uriThread) return
-
-        val resolvedHost = extraHost?.takeIf { it.isNotEmpty() } ?: uriHost
-        val resolvedThread = extraThread?.takeIf { it.isNotEmpty() } ?: uriThread
-
-        if (!resolvedHost.isNullOrBlank() && !resolvedThread.isNullOrBlank()) {
-            // Consume intent extras/data so rotation or re-delivery does not replay stale deep links
-            intent.removeExtra(SbNotificationHelper.EXTRA_HOST_ID)
-            intent.removeExtra(SbNotificationHelper.EXTRA_THREAD_ID)
-            intent.data = null
-            viewModel.openDeepLink(hostId = resolvedHost, threadId = resolvedThread)
-        }
+    companion object {
+        private val OPAQUE_ID_REGEX = Regex("^[A-Za-z0-9._:@-]{1,128}$")
     }
 }

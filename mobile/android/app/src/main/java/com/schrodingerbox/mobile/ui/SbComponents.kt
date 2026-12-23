@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -211,11 +212,12 @@ internal fun BoxScope.AvatarStatusDot(status: String) {
     } else {
         1f
     }
+    // P2-R1-03: 9dp outer diameter (2dp halo border + 5dp dot) matching Demo `.status-dot`
     Box(
         modifier = Modifier
             .align(Alignment.TopEnd)
             .offset(x = 2.dp, y = (-2).dp)
-            .size(11.dp)
+            .size(9.dp)
             .background(sb.panel, CircleShape)
             .padding(2.dp)
             .graphicsLayer { alpha = pulseAlpha }
@@ -301,9 +303,9 @@ internal fun SbSubSessionMicroPill(
                 running > 0 -> QuadColor(sb.sigRunSoft, sb.line, sb.sigRun, sb.sigRun)
                 else -> QuadColor(sb.inset, sb.line, sb.textMuted, null)
             }
+            // P2-R1-03: Concise Demo `.sub-micro` running pill (`⑂ $total` with 6dp running dot) to preserve summary space
             val label = when {
                 pending > 0 -> "⑂ $total · $pending 待处理"
-                running > 0 -> "⑂ $total · $running 运行"
                 else -> "⑂ $total"
             }
             Row(
@@ -317,7 +319,7 @@ internal fun SbSubSessionMicroPill(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (dotColor != null) {
-                    SbStatusDot(color = dotColor, pulse = pending == 0 && running > 0, size = 5.dp)
+                    SbStatusDot(color = dotColor, pulse = pending == 0 && running > 0, size = 6.dp)
                 }
                 Text(
                     text = label,
@@ -627,7 +629,7 @@ data class SbToast(
 fun SbToastOverlay(
     toast: SbToast?,
     onDismiss: (Long) -> Unit,
-    topPadding: Dp = 10.dp,
+    bottomPadding: Dp = 74.dp,
 ) {
     var shown by remember { mutableStateOf<SbToast?>(null) }
     if (toast != null) shown = toast
@@ -636,16 +638,18 @@ fun SbToastOverlay(
         delay(current.kind.millis)
         onDismiss(current.id)
     }
+    // P2-R1-12: Bottom-anchored 74dp above navigation bar, sliding smoothly upward from bottom
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = topPadding, start = 16.dp, end = 16.dp),
-        contentAlignment = Alignment.TopCenter,
+            .navigationBarsPadding()
+            .padding(bottom = bottomPadding, start = 16.dp, end = 16.dp),
+        contentAlignment = Alignment.BottomCenter,
     ) {
         AnimatedVisibility(
             visible = toast != null,
-            enter = slideInVertically(tween(180)) { -it } + fadeIn(tween(180)),
-            exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(180)),
+            enter = slideInVertically(tween(180)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(180)),
         ) {
             shown?.let { message ->
                 SbToastCapsule(message) { onDismiss(message.id) }
@@ -731,11 +735,12 @@ internal fun SbSheet(
     dismiss: () -> Unit,
     containerColor: Color = sbColors().floating,
     canDismiss: Boolean = true,
-    cornerRadius: Dp = 20.dp,
+    cornerRadius: Dp = 18.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sb = sbColors()
-    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.85f).dp
+    // P2-R1-07: Max height 78% of screen height + 1dp top hairline border matching Demo `.sheet`
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) dismiss() },
         containerColor = containerColor,
@@ -746,7 +751,17 @@ internal fun SbSheet(
             skipPartiallyExpanded = true,
             confirmValueChange = { it != SheetValue.Hidden || canDismiss },
         ),
-        dragHandle = { SheetHandle() },
+        dragHandle = {
+            Column(Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(sb.lineStrong),
+                )
+                SheetHandle()
+            }
+        },
     ) {
         Column(
             modifier = Modifier
@@ -770,7 +785,7 @@ internal fun SheetHeader(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 10.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

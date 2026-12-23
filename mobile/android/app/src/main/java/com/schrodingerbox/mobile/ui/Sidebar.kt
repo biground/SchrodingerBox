@@ -79,8 +79,9 @@ internal fun SbSidebar(
     val width = (LocalConfiguration.current.screenWidthDp * 0.79f).coerceAtMost(350f).dp
     var collapsedWorkspaces by remember { mutableStateOf(setOf<String>()) }
 
-    val groupedRows = remember(homeState.indexRows, homeState.workspaces) {
-        val sorted = homeState.indexRows.sortedWith(
+    // P1-R1-15: Sidebar exclusively consumes top-level `mainRows`, never ALL/DELEGATED filter views
+    val groupedRows = remember(homeState.mainRows, homeState.workspaces) {
+        val sorted = homeState.mainRows.sortedWith(
             compareByDescending<RemoteThreadIndexRow> { isPinned(it.summary.hostId, it.summary.threadId) }
                 .thenByDescending { it.summary.updatedAtMs }
         )
@@ -113,9 +114,14 @@ internal fun SbSidebar(
                     onClose()
                     onNewSession()
                 },
-                enabled = homeState.capabilities?.canCreateThread != false && homeState.workspaces.isNotEmpty(),
+                enabled = homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty(),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "新建会话", modifier = Modifier.size(20.dp), tint = sb.text)
+                Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = "新建会话",
+                    modifier = Modifier.size(20.dp),
+                    tint = if (homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty()) sb.text else sb.textGhost,
+                )
             }
         }
 
@@ -210,7 +216,7 @@ internal fun SbSidebar(
                 }
             }
 
-            if (homeState.isRefreshing && homeState.indexRows.isEmpty() && homeState.workspaces.isEmpty()) {
+            if (homeState.isRefreshing && homeState.mainRows.isEmpty() && homeState.workspaces.isEmpty()) {
                 item("loading") {
                     Row(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -290,7 +296,7 @@ internal fun SbSidebar(
                 }
             }
 
-            if (homeState.workspaces.isEmpty() && homeState.indexRows.isEmpty() && !homeState.isRefreshing) {
+            if (homeState.workspaces.isEmpty() && homeState.mainRows.isEmpty() && !homeState.isRefreshing) {
                 item("empty") {
                     Text(
                         text = "暂无主会话",

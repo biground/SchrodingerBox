@@ -64,7 +64,7 @@ internal fun FilesAndChangesSheet(
     canReadFiles: Boolean,
     canReadDiff: Boolean,
     onLoadDir: (String) -> Unit,
-    onOpenFileViewer: (String) -> Unit,
+    onOpenFileViewer: (path: String, siblings: List<String>) -> Unit,
     onRefreshChanges: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -84,13 +84,14 @@ internal fun FilesAndChangesSheet(
     ) {
         if (selectedChange != null) {
             val change = selectedChange!!
+            val changeSiblings = filesState.changes.map { it.relativePath }
             ChangeDiffPreviewBody(
                 change = change,
                 canReadFiles = canReadFiles,
                 onOpenOriginal = {
                     selectedChange = null
                     onDismiss()
-                    onOpenFileViewer(change.relativePath)
+                    onOpenFileViewer(change.relativePath, changeSiblings)
                 },
                 onBack = { selectedChange = null },
                 onDismiss = onDismiss,
@@ -158,9 +159,11 @@ internal fun FilesAndChangesSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 300.dp, max = 520.dp),
+                    .weight(1f, fill = false)
+                    .heightIn(min = 240.dp),
             ) {
                 if (tab == 0) {
+                    val changeSiblings = remember(filesState.changes) { filesState.changes.map { it.relativePath } }
                     ChangesListBody(
                         changes = filesState.changes,
                         isLoading = filesState.isLoadingChanges,
@@ -169,17 +172,20 @@ internal fun FilesAndChangesSheet(
                         onSelectDiff = { selectedChange = it },
                         onOpenOriginal = { path ->
                             onDismiss()
-                            onOpenFileViewer(path)
+                            onOpenFileViewer(path, changeSiblings)
                         },
                     )
                 } else {
+                    val dirFileSiblings = remember(filesState.entries) {
+                        filesState.entries.filterNot { it.isDir }.map { it.relativePath }
+                    }
                     DirectoryBrowserBody(
                         filesState = filesState,
                         canReadFiles = canReadFiles,
                         onLoadDir = onLoadDir,
                         onOpenFile = { path ->
                             onDismiss()
-                            onOpenFileViewer(path)
+                            onOpenFileViewer(path, dirFileSiblings)
                         },
                     )
                 }

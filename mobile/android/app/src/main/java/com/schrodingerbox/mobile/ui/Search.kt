@@ -39,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -80,6 +81,7 @@ internal fun SearchScreen(
     onSelectWorkspace: (String?) -> Unit,
     onRememberSearch: (String) -> Unit,
     onClearHistory: () -> Unit,
+    onLoadMore: () -> Unit,
     onOpenThread: (RemoteThreadSummary) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -199,6 +201,24 @@ internal fun SearchScreen(
                                     onOpenThread(row.summary)
                                 },
                             )
+                        }
+                        if (searchState.hasMore) {
+                            item("search-load-more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (searchState.isLoadingMore) {
+                                        DeliveryLoadingMark(18)
+                                    } else {
+                                        TextButton(onClick = onLoadMore) {
+                                            Text("加载更多搜索结果", fontSize = 13.sp, color = sb.accentInk)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

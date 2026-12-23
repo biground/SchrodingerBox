@@ -45,7 +45,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -119,7 +118,9 @@ internal fun NewSessionSheet(
     var activePicker by remember { mutableStateOf<String?>(null) }
 
     val selectedWsName = workspaces.firstOrNull { it.sharedWorkspaceId == selectedWorkspaceId }?.name ?: "选择工作区"
-    val canCreate = selectedWorkspaceId.isNotBlank() && prompt.isNotBlank() && !isCreating
+    // P1-R1-16: Strictly require both create_thread AND send_message permissions
+    val hasCreateAndSendPerm = capabilities?.canCreateAndSend == true
+    val canCreate = hasCreateAndSendPerm && selectedWorkspaceId.isNotBlank() && prompt.isNotBlank() && !isCreating
 
     SbSheet(
         dismiss = onDismiss,
@@ -149,19 +150,18 @@ internal fun NewSessionSheet(
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "探索未至之境",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = sb.text,
-                )
-            }
+            // P2-R1-14: Restrained direct header prompt instead of decorative slogan
+            Text(
+                text = if (hasCreateAndSendPerm) {
+                    "选择工作区与执行引擎，输入首条指令即可启动新主会话"
+                } else {
+                    "当前主机未同时授予新建会话与发送消息权限，无法发起新会话"
+                },
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = if (hasCreateAndSendPerm) sb.textMuted else sb.bad,
+                modifier = Modifier.padding(vertical = 2.dp),
+            )
 
             errorMessage?.let { err ->
                 Text(text = err, fontSize = 12.5.sp, color = sb.bad)

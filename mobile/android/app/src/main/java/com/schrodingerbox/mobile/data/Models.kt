@@ -104,21 +104,29 @@ data class RemoteSharedWorkspaceInfo(
     val name: String,
 )
 
+data class ThreadScrollAnchor(
+    val firstVisibleIndex: Int = 0,
+    val firstVisibleOffset: Int = 0,
+)
+
 data class RemoteCapabilities(
     val hostId: String,
     val sharedWorkspaceId: String?,
     val harnesses: List<String>,
     val modelsByHarness: Map<String, List<String>>,
-    val canListThreads: Boolean = true,
-    val canReadThread: Boolean = true,
-    val canCreateThread: Boolean,
-    val canSendMessage: Boolean,
-    val canApprove: Boolean,
+    val canListThreads: Boolean = false,
+    val canReadThread: Boolean = false,
+    val canCreateThread: Boolean = false,
+    val canSendMessage: Boolean = false,
+    val canStop: Boolean = false,
+    val canChangeConfig: Boolean = false,
+    val canApprove: Boolean = false,
     val canAnswerQuestion: Boolean = false,
-    val canReadFiles: Boolean,
+    val canReadFiles: Boolean = false,
     val canReadDiff: Boolean = false,
     val features: Set<String> = emptySet(),
 ) {
+    val canCreateAndSend: Boolean get() = canCreateThread && canSendMessage
     val supportsThreadIndex: Boolean get() = FEATURE_THREAD_INDEX_V1 in features
     val supportsThreadIndexEvents: Boolean get() = FEATURE_THREAD_INDEX_EVENTS_V1 in features
     val supportsCreationIntent: Boolean get() = FEATURE_CREATION_INTENT_V1 in features
@@ -429,6 +437,7 @@ data class TranscriptPage(
     val latestSeq: Long?,
     val totalItems: Int,
     val hasMore: Boolean,
+    val hasNewer: Boolean = false,
 )
 
 data class SubscribeThreadResult(
@@ -463,6 +472,7 @@ data class RemoteResolveInteractionResult(
     val interactionId: String,
     val resolved: Boolean,
     val alreadyResolved: Boolean,
+    val resolutionLabel: String? = null,
     val state: ThreadRunState,
     val pendingInteractions: List<PendingInteractionRef>,
 )
@@ -641,6 +651,8 @@ internal object ModelParsers {
             canReadThread = caps?.optBoolean("allow_read_thread", false) ?: false,
             canCreateThread = caps?.optBoolean("allow_create_thread", false) ?: false,
             canSendMessage = caps?.optBoolean("allow_send", false) ?: false,
+            canStop = caps?.optBoolean("allow_stop", false) ?: false,
+            canChangeConfig = caps?.optBoolean("allow_change_config", false) ?: false,
             canApprove = caps?.optBoolean("allow_resolve_approval", false) ?: false,
             canAnswerQuestion = caps?.optBoolean("allow_answer_question", false) ?: false,
             canReadFiles = caps?.optBoolean("allow_read_files", false) ?: false,
@@ -817,8 +829,14 @@ internal object ModelParsers {
                 val lines = if (linesArr != null) {
                     List(linesArr.length()) { lIdx ->
                         val l = linesArr.getJSONObject(lIdx)
+                        val rawKind = l.optString("kind", "Context")
+                        val normalizedKind = when (rawKind.lowercase()) {
+                            "added", "add", "+" -> "Added"
+                            "removed", "remove", "delete", "deleted", "-" -> "Removed"
+                            else -> "Context"
+                        }
                         DiffLine(
-                            kind = l.optString("kind", "Context"),
+                            kind = normalizedKind,
                             oldLine = l.optNullableInt("old_line"),
                             newLine = l.optNullableInt("new_line"),
                             content = l.optString("content"),
@@ -1068,6 +1086,7 @@ internal object ModelParsers {
             latestSeq = obj.optNullableLong("latest_seq"),
             totalItems = obj.optInt("total_items", items.size),
             hasMore = obj.optBoolean("has_more", false),
+            hasNewer = obj.optBoolean("has_newer", false),
         )
     }
 
@@ -1119,6 +1138,7 @@ internal object ModelParsers {
             interactionId = obj.optString("interaction_id"),
             resolved = obj.optBoolean("resolved", false),
             alreadyResolved = obj.optBoolean("already_resolved", false),
+            resolutionLabel = parseResolutionLabel(obj.opt("resolution")),
             state = parseThreadRunState(obj.opt("state")),
             pendingInteractions = pending,
         )

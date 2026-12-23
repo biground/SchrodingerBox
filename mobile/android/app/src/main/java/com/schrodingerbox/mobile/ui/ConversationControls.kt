@@ -59,6 +59,8 @@ internal fun ConversationControlsSheet(
     currentThinking: String?,
     availableModels: List<String>,
     isRunning: Boolean,
+    canChangeConfig: Boolean = true,
+    canStop: Boolean = true,
     canReadFiles: Boolean,
     canReadDiff: Boolean = canReadFiles,
     onUpdateConfig: (modelId: String?, thinkingLevel: String?) -> Unit,
@@ -148,7 +150,7 @@ internal fun ConversationControlsSheet(
                             title = "模型",
                             icon = Icons.Rounded.Memory,
                             value = currentModel ?: "默认",
-                            enabled = availableModels.isNotEmpty(),
+                            enabled = canChangeConfig && availableModels.isNotEmpty(),
                             action = { page = "models" },
                         )
                         HorizontalDivider(Modifier.padding(start = 48.dp), thickness = 1.dp, color = sb.lineSubtle)
@@ -156,6 +158,7 @@ internal fun ConversationControlsSheet(
                             title = "思考档位",
                             icon = Icons.Rounded.Psychology,
                             value = thinkingDisplay,
+                            enabled = canChangeConfig,
                             action = { page = "thinking" },
                         )
                     }
@@ -181,7 +184,7 @@ internal fun ConversationControlsSheet(
                                 onOpenFiles()
                             },
                         )
-                        if (isRunning) {
+                        if (isRunning && canStop) {
                             HorizontalDivider(Modifier.padding(start = 48.dp), thickness = 1.dp, color = sb.lineSubtle)
                             ComposerCommandRow(
                                 title = "停止当前运行",

@@ -219,12 +219,16 @@ fun PairingScreen(viewModel: SbViewModel) {
             }
 
             state.preview?.let { preview ->
+                // P1-R1-19: Confirm button strictly bound to matching previewedCode & codeInput
+                val previewMatchesInput = state.previewedCode != null &&
+                    state.previewedCode == state.codeInput.trim()
                 InvitePreviewCard(
                     preview = preview,
                     isEnrolling = state.isEnrolling,
+                    confirmEnabled = previewMatchesInput && !preview.expired && !state.isEnrolling,
                     onConfirm = { viewModel.confirmEnrollInvite() },
                     onRescan = {
-                        viewModel.updatePairingCode("")
+                        viewModel.resetPairingForRescan()
                         scanMode = true
                     },
                 )
@@ -396,6 +400,7 @@ private fun QrScannerCard(onCodeScanned: (String) -> Unit) {
 private fun InvitePreviewCard(
     preview: InvitePreview,
     isEnrolling: Boolean,
+    confirmEnabled: Boolean,
     onConfirm: () -> Unit,
     onRescan: () -> Unit,
 ) {
@@ -503,7 +508,7 @@ private fun InvitePreviewCard(
                 }
                 Button(
                     onClick = onConfirm,
-                    enabled = !preview.expired && !isEnrolling,
+                    enabled = confirmEnabled,
                     modifier = Modifier.weight(1.4f),
                 ) {
                     if (isEnrolling) {

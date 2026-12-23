@@ -20,6 +20,14 @@ import com.schrodingerbox.mobile.data.NotificationKind
 
 /**
  * Manages the 3 notification channels and deep-link PendingIntents for SchrodingerBox.
+ *
+ * Security & Deduplication guarantees:
+ * - `P1-R1-17`: Action/task notifications use `VISIBILITY_PRIVATE` + sanitized lockscreen
+ *   `publicVersion` so commands, file contents, and approval details never leak on lockscreen.
+ * - `P1-R1-18` / `P2-R3-03`: Distinguishes generic `NeedsAttention` fallback notifications
+ *   ([NOTIF_ID_APPROVAL_FALLBACK]) from concrete approval prompts ([NOTIF_ID_APPROVAL_CONCRETE]).
+ *   When `QUESTION_REQUIRED` arrives for `(hostId, threadId)`, ONLY the generic fallback for that
+ *   exact `(hostId, threadId)` is cancelled — any concurrent concrete approval alert is preserved!
  */
 object SbNotificationHelper {
     const val CHANNEL_KEEPALIVE = "sb_keepalive"
@@ -30,6 +38,14 @@ object SbNotificationHelper {
     const val EXTRA_THREAD_ID = "com.schrodingerbox.mobile.EXTRA_THREAD_ID"
 
     const val KEEPALIVE_NOTIFICATION_ID = 1001
+
+    private const val NOTIF_ID_TASK_COMPLETED = 2000
+    private const val NOTIF_ID_APPROVAL_FALLBACK = 2001
+    private const val NOTIF_ID_APPROVAL_CONCRETE = 2002
+    private const val NOTIF_ID_QUESTION_REQUIRED = 2003
+
+    /** Exact fallback summary emitted by `mobile/peer-client/src/events.rs` for bare `NeedsAttention`. */
+    private const val GENERIC_NEEDS_ATTENTION_FALLBACK_SUMMARY = "会话需要审批或人工处理"
 
     fun buildThreadDeepLinkUri(hostId: String, threadId: String): Uri =
         Uri.Builder()
@@ -52,6 +68,7 @@ object SbNotificationHelper {
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val completed = NotificationChannel(
@@ -61,6 +78,7 @@ object SbNotificationHelper {
         ).apply {
             description = "远端 AI 会话执行完成时提醒"
             enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val actionRequired = NotificationChannel(
@@ -71,7 +89,7 @@ object SbNotificationHelper {
             description = "远端会话需要权限审批或回答提问时高优先级提醒"
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 220, 120, 220)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         manager.createNotificationChannels(listOf(keepalive, completed, actionRequired))
@@ -105,6 +123,7 @@ object SbNotificationHelper {
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(pendingIntent)
             .build()
     }
@@ -142,39 +161,56 @@ object SbNotificationHelper {
         return true
     }
 
+    private fun isGenericFallbackApproval(payload: MobileNotificationPayload): Boolean =
+        payload.kind == NotificationKind.APPROVAL_REQUIRED &&
+            payload.summary.trim() == GENERIC_NEEDS_ATTENTION_FALLBACK_SUMMARY
+
+    private fun sanitizeNotificationText(raw: String, maxLen: Int): String =
+        raw.replace(Regex("[\\r\\n\\t\\p{Cntrl}]+"), " ").trim().take(maxLen)
+
     fun showEventNotification(context: Context, payload: MobileNotificationPayload) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
 
-        val (channelId, badgeTitle, priority, defaults) = when (payload.kind) {
-            NotificationKind.APPROVAL_REQUIRED -> Quad(
-                CHANNEL_ACTION_REQUIRED,
-                "需要审批 · ${payload.threadTitle}",
-                NotificationCompat.PRIORITY_MAX,
-                NotificationCompat.DEFAULT_ALL,
+        val safeTitle = sanitizeNotificationText(payload.threadTitle, 64).ifBlank { "远端会话" }
+        val safeHost = sanitizeNotificationText(payload.hostName, 40).ifBlank { "桌面主机" }
+        val isGenericFallback = isGenericFallbackApproval(payload)
+
+        val (channelId, badgeTitle, priority, defaults, notifId, publicText) = when (payload.kind) {
+            NotificationKind.APPROVAL_REQUIRED -> NotifSpec(
+                channelId = CHANNEL_ACTION_REQUIRED,
+                title = "需要审批 · $safeTitle",
+                priority = NotificationCompat.PRIORITY_MAX,
+                defaults = NotificationCompat.DEFAULT_ALL,
+                notifId = if (isGenericFallback) NOTIF_ID_APPROVAL_FALLBACK else NOTIF_ID_APPROVAL_CONCRETE,
+                publicText = "远端会话需要权限审批，解锁后查看详情",
             )
-            NotificationKind.QUESTION_REQUIRED -> Quad(
-                CHANNEL_ACTION_REQUIRED,
-                "需要回答 · ${payload.threadTitle}",
-                NotificationCompat.PRIORITY_MAX,
-                NotificationCompat.DEFAULT_ALL,
+            NotificationKind.QUESTION_REQUIRED -> NotifSpec(
+                channelId = CHANNEL_ACTION_REQUIRED,
+                title = "需要回答 · $safeTitle",
+                priority = NotificationCompat.PRIORITY_MAX,
+                defaults = NotificationCompat.DEFAULT_ALL,
+                notifId = NOTIF_ID_QUESTION_REQUIRED,
+                publicText = "远端会话等待你的回答，解锁后查看详情",
             )
-            NotificationKind.TASK_COMPLETED -> Quad(
-                CHANNEL_TASK_COMPLETED,
-                "任务完成 · ${payload.threadTitle}",
-                NotificationCompat.PRIORITY_HIGH,
-                NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE,
+            NotificationKind.TASK_COMPLETED -> NotifSpec(
+                channelId = CHANNEL_TASK_COMPLETED,
+                title = "任务完成 · $safeTitle",
+                priority = NotificationCompat.PRIORITY_HIGH,
+                defaults = NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE,
+                notifId = NOTIF_ID_TASK_COMPLETED,
+                publicText = "远端会话任务已完成，解锁后查看详情",
             )
         }
 
-        val bodyText = buildString {
-            append(payload.hostName)
-            if (payload.summary.isNotBlank()) {
-                append("：")
-                append(payload.summary)
-            }
+        // Unlocked private body omits arbitrary command dumps / oversized approval bodies (`P1-R1-17`)
+        val bodyText = when (payload.kind) {
+            NotificationKind.APPROVAL_REQUIRED -> "$safeHost · 请进入会话核对并处理审批请求"
+            NotificationKind.QUESTION_REQUIRED -> "$safeHost · 请进入会话查看并回答提问"
+            NotificationKind.TASK_COMPLETED -> "$safeHost · 任务已执行完成"
         }
-        val requestCode = "${payload.hostId}:${payload.threadId}:${payload.notificationId}".hashCode()
+
+        val requestCode = "${payload.hostId}:${payload.threadId}:$notifId".hashCode()
         val pendingIntent = buildThreadPendingIntent(
             context = context,
             hostId = payload.hostId,
@@ -182,14 +218,22 @@ object SbNotificationHelper {
             requestCode = requestCode,
         )
 
+        val publicVersion = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("薛定谔的魔盒")
+            .setContentText(publicText)
+            .setAutoCancel(true)
+            .build()
+
         val notification = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(badgeTitle)
             .setContentText(bodyText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setPriority(priority)
             .setDefaults(defaults)
             .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .setCategory(
                 if (payload.kind == NotificationKind.TASK_COMPLETED) {
                     NotificationCompat.CATEGORY_STATUS
@@ -202,18 +246,19 @@ object SbNotificationHelper {
             .build()
 
         val tag = "sb:${payload.hostId}:${payload.threadId}"
-        val id = payload.kind.ordinal + 2000
         val manager = NotificationManagerCompat.from(context)
-        // P2-R3-03: When a concrete QuestionRequired notification arrives for a thread, cancel any
-        // prior generic ApprovalRequired fallback notification for that same thread so the shade
-        // never shows two competing action alerts simultaneously.
-        if (payload.kind == NotificationKind.QUESTION_REQUIRED) {
+        // P2-R3-03 + P1-R1-18: Cancel ONLY the generic NeedsAttention fallback notification when
+        // a concrete QuestionRequired or concrete ApprovalRequired notification arrives for the
+        // exact same `(hostId, threadId)`, preserving any concurrent concrete approval alert!
+        if (payload.kind == NotificationKind.QUESTION_REQUIRED ||
+            (payload.kind == NotificationKind.APPROVAL_REQUIRED && !isGenericFallback)
+        ) {
             runCatching {
-                manager.cancel(tag, NotificationKind.APPROVAL_REQUIRED.ordinal + 2000)
+                manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
             }
         }
         runCatching {
-            manager.notify(tag, id, notification)
+            manager.notify(tag, notifId, notification)
         }
     }
 
@@ -221,10 +266,18 @@ object SbNotificationHelper {
         val tag = "sb:$hostId:$threadId"
         val manager = NotificationManagerCompat.from(context)
         runCatching {
-            manager.cancel(tag, NotificationKind.APPROVAL_REQUIRED.ordinal + 2000)
-            manager.cancel(tag, NotificationKind.QUESTION_REQUIRED.ordinal + 2000)
+            manager.cancel(tag, NOTIF_ID_APPROVAL_FALLBACK)
+            manager.cancel(tag, NOTIF_ID_APPROVAL_CONCRETE)
+            manager.cancel(tag, NOTIF_ID_QUESTION_REQUIRED)
         }
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+    private data class NotifSpec(
+        val channelId: String,
+        val title: String,
+        val priority: Int,
+        val defaults: Int,
+        val notifId: Int,
+        val publicText: String,
+    )
 }

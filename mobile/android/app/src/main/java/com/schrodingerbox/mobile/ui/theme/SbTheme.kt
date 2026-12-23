@@ -245,8 +245,18 @@ fun SbTheme(
 ) {
     val sbColors = if (darkTheme) SbDarkColors else SbLightColors
     val base = Typography()
-    fun text(size: Int, line: Int, weight: FontWeight = FontWeight.Normal) =
-        TextStyle(fontSize = size.sp, lineHeight = line.sp, fontWeight = weight, letterSpacing = 0.sp)
+    fun text(
+        size: Int,
+        line: Int,
+        weight: FontWeight = FontWeight.Normal,
+        tabular: Boolean = false,
+    ) = TextStyle(
+        fontSize = size.sp,
+        lineHeight = line.sp,
+        fontWeight = weight,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = if (tabular) "tnum" else null,
+    )
 
     CompositionLocalProvider(
         LocalSbColors provides sbColors,
@@ -261,10 +271,10 @@ fun SbTheme(
                 titleSmall = text(14, 20, FontWeight.Medium),
                 bodyLarge = text(15, 24),
                 bodyMedium = text(14, 21),
-                bodySmall = text(12, 18),
+                bodySmall = text(12, 18, tabular = true),
                 labelLarge = text(14, 20, FontWeight.Medium),
-                labelMedium = text(12, 17, FontWeight.Medium),
-                labelSmall = text(11, 15),
+                labelMedium = text(12, 16, FontWeight.Medium, tabular = true),
+                labelSmall = text(11, 14, tabular = true),
             ),
             shapes = Shapes(
                 extraSmall = RoundedCornerShape(4.dp),

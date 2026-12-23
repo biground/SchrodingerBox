@@ -5,6 +5,7 @@
 
 package com.schrodingerbox.mobile.ui
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,17 +34,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FilterList
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -82,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.HomeBoardMode
+import com.schrodingerbox.mobile.HomeBoardScope
 import com.schrodingerbox.mobile.HomeUiState
 import com.schrodingerbox.mobile.SbViewModel
 import com.schrodingerbox.mobile.data.HostConnectionStatus
@@ -94,12 +92,6 @@ import com.schrodingerbox.mobile.ui.theme.sbColors
 import com.schrodingerbox.mobile.ui.theme.sbIsDark
 import kotlinx.coroutines.launch
 
-private enum class BoardScope(val label: String) {
-    All("全部"),
-    Running("进行中"),
-    Attention("待处理"),
-}
-
 @Composable
 fun HomeScreen(viewModel: SbViewModel) {
     val hosts by viewModel.hosts.collectAsState()
@@ -107,6 +99,7 @@ fun HomeScreen(viewModel: SbViewModel) {
     val hostStatuses by viewModel.hostStatuses.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
     val searchState by viewModel.searchState.collectAsState()
+    val activeTab by viewModel.activeHomeTab.collectAsState()
     val pinnedIds by viewModel.pinnedThreadIds.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val themePref by viewModel.themePreference.collectAsState()
@@ -115,7 +108,6 @@ fun HomeScreen(viewModel: SbViewModel) {
     val currentHost = hosts.firstOrNull { it.hostId == selectedHostId } ?: hosts.firstOrNull()
     val currentStatus = currentHost?.let { hostStatuses[it.hostId] }
 
-    var activeTab by remember { mutableStateOf(SbHomeTab.Sessions) }
     var showNewSessionSheet by remember { mutableStateOf(false) }
     var showHostPickerSheet by remember { mutableStateOf(false) }
 
@@ -127,7 +119,7 @@ fun HomeScreen(viewModel: SbViewModel) {
         scope.launch { drawerState.close() }
     }
     BackHandler(!drawerState.isOpen && activeTab != SbHomeTab.Sessions) {
-        activeTab = SbHomeTab.Sessions
+        viewModel.selectHomeTab(SbHomeTab.Sessions)
     }
 
     val offlineHostCount = remember(hosts, hostStatuses) {
@@ -144,14 +136,14 @@ fun HomeScreen(viewModel: SbViewModel) {
                 homeState = homeState,
                 isPinned = { hId, tId -> viewModel.isThreadPinned(hId, tId) },
                 onNewSession = { showNewSessionSheet = true },
-                onOpenSearch = { activeTab = SbHomeTab.Search },
+                onOpenSearch = { viewModel.selectHomeTab(SbHomeTab.Search) },
                 onSelectWorkspace = { viewModel.selectWorkspace(it) },
                 onOpenThread = { thread ->
                     viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
                 },
                 onTogglePin = { hId, tId -> viewModel.togglePinThread(hId, tId) },
                 onOpenComputers = { showHostPickerSheet = true },
-                onOpenSettings = { activeTab = SbHomeTab.Settings },
+                onOpenSettings = { viewModel.selectHomeTab(SbHomeTab.Settings) },
                 onClose = { scope.launch { drawerState.close() } },
             )
         },
@@ -164,7 +156,7 @@ fun HomeScreen(viewModel: SbViewModel) {
                     selection = activeTab,
                     attentionCount = homeState.attentionThreadCount,
                     offlineHostCount = if (currentStatus?.connected == false) offlineHostCount else 0,
-                    onSelect = { activeTab = it },
+                    onSelect = { viewModel.selectHomeTab(it) },
                 )
             },
         ) { insets ->
@@ -179,19 +171,25 @@ fun HomeScreen(viewModel: SbViewModel) {
                         currentHost = currentHost,
                         currentStatus = currentStatus,
                         homeState = homeState,
+                        initialScrollAnchor = remember { viewModel.getHomeScrollAnchor() },
+                        onSaveScrollAnchor = { idx, off -> viewModel.saveHomeScrollAnchor(idx, off) },
                         pinnedIds = pinnedIds,
                         isPinned = { hId, tId -> viewModel.isThreadPinned(hId, tId) },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenSearch = { activeTab = SbHomeTab.Search },
+                        onOpenSearch = { viewModel.selectHomeTab(SbHomeTab.Search) },
                         onOpenNewSession = { showNewSessionSheet = true },
                         onOpenHostPicker = { showHostPickerSheet = true },
                         onOpenPairing = { viewModel.openPairing() },
                         onRefresh = { viewModel.refreshHome() },
                         onLoadMore = { viewModel.loadMoreHomeThreads() },
+                        onRefreshAttention = { viewModel.refreshAttentionList() },
+                        onLoadMoreAttention = { viewModel.loadMoreAttentionThreads() },
+                        onToggleAttentionAllWorkspaces = { viewModel.setAttentionAllWorkspaces(it) },
                         onReconnect = { currentHost?.let { viewModel.reconnectHost(it.hostId) } },
                         onSelectWorkspace = { viewModel.selectWorkspace(it) },
                         onSelectHarness = { viewModel.selectHarnessFilter(it) },
                         onSelectBoardMode = { viewModel.selectHomeBoardMode(it) },
+                        onSelectBoardScope = { viewModel.selectHomeBoardScope(it) },
                         onResetFilters = { viewModel.resetHomeFilters() },
                         onTogglePin = { hId, tId -> viewModel.togglePinThread(hId, tId) },
                         onStopThread = { thread ->
@@ -214,10 +212,10 @@ fun HomeScreen(viewModel: SbViewModel) {
                     )
                     SbHomeTab.Search -> SearchScreen(
                         searchState = searchState,
-                        recentMainRows = homeState.indexRows,
+                        recentMainRows = homeState.mainRows,
                         workspaces = homeState.workspaces,
-                        availableHarnesses = remember(homeState.capabilities, homeState.indexRows) {
-                            (homeState.capabilities?.harnesses.orEmpty() + homeState.indexRows.map { it.summary.harness }).distinct()
+                        availableHarnesses = remember(homeState.capabilities, homeState.mainRows) {
+                            (homeState.capabilities?.harnesses.orEmpty() + homeState.mainRows.map { it.summary.harness }).distinct()
                         },
                         history = searchHistory,
                         onQueryChange = { viewModel.updateSearchQuery(it) },
@@ -225,26 +223,21 @@ fun HomeScreen(viewModel: SbViewModel) {
                         onSelectWorkspace = { viewModel.updateSearchFilters(workspaceId = it) },
                         onRememberSearch = { viewModel.rememberSearch(it) },
                         onClearHistory = { viewModel.clearSearchHistory() },
+                        onLoadMore = { viewModel.loadMoreSearch() },
                         onOpenThread = { thread ->
                             viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
                         },
                         onCancel = {
                             viewModel.clearSearchFilters()
-                            activeTab = SbHomeTab.Sessions
+                            viewModel.selectHomeTab(SbHomeTab.Sessions)
                         },
                     )
                     SbHomeTab.Settings -> SettingsTabScreen(
-                        hosts = hosts,
-                        currentHost = currentHost,
-                        currentStatus = currentStatus,
                         themePreference = themePref,
                         savedDownloadsCount = savedDownloadsCount,
                         isLegacyHost = homeState.isLegacyHost,
                         onSelectTheme = { viewModel.setThemePreference(it) },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenHosts = { activeTab = SbHomeTab.Hosts },
-                        onAddHost = { viewModel.openPairing() },
-                        onReconnect = { currentHost?.let { viewModel.reconnectHost(it.hostId) } },
                     )
                 }
             }
@@ -285,6 +278,8 @@ private fun SessionsBoardPage(
     currentHost: PairedHostRecord?,
     currentStatus: HostConnectionStatus?,
     homeState: HomeUiState,
+    initialScrollAnchor: com.schrodingerbox.mobile.data.ThreadScrollAnchor,
+    onSaveScrollAnchor: (Int, Int) -> Unit,
     pinnedIds: Set<String>,
     isPinned: (hostId: String, threadId: String) -> Boolean,
     onOpenDrawer: () -> Unit,
@@ -294,30 +289,40 @@ private fun SessionsBoardPage(
     onOpenPairing: () -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
+    onRefreshAttention: () -> Unit,
+    onLoadMoreAttention: () -> Unit,
+    onToggleAttentionAllWorkspaces: (Boolean) -> Unit,
     onReconnect: () -> Unit,
     onSelectWorkspace: (String?) -> Unit,
     onSelectHarness: (String?) -> Unit,
     onSelectBoardMode: (HomeBoardMode) -> Unit,
+    onSelectBoardScope: (HomeBoardScope) -> Unit,
     onResetFilters: () -> Unit,
     onTogglePin: (hostId: String, threadId: String) -> Unit,
     onStopThread: (RemoteThreadSummary) -> Unit,
     onOpenThread: (RemoteThreadSummary) -> Unit,
 ) {
     val sb = sbColors()
-    var boardScope by remember { mutableStateOf(BoardScope.All) }
+    val boardScope = homeState.boardScope
     var showFilterSheet by remember { mutableStateOf(false) }
     var revealedKey by remember { mutableStateOf<String?>(null) }
     var moreMenu by remember { mutableStateOf(false) }
     var pulled by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pulled, homeState.isRefreshing) {
-        if (pulled && !homeState.isRefreshing) pulled = false
+    LaunchedEffect(pulled, homeState.isRefreshing, homeState.attentionIsLoading) {
+        if (pulled && !homeState.isRefreshing && !homeState.attentionIsLoading) pulled = false
     }
 
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollAnchor.firstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = initialScrollAnchor.firstVisibleOffset,
+    )
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .collect { revealedKey = null }
+            .collect { (idx, off) ->
+                revealedKey = null
+                onSaveScrollAnchor(idx, off)
+            }
     }
     LaunchedEffect(boardScope, homeState.boardMode) { revealedKey = null }
 
@@ -325,31 +330,52 @@ private fun SessionsBoardPage(
         homeState.workspaces.associateBy { it.sharedWorkspaceId }
     }
 
-    val pinnedRows = remember(homeState.indexRows, pinnedIds) {
-        homeState.indexRows.filter { isPinned(it.summary.hostId, it.summary.threadId) }
+    // P1-R1-15: Pinned shelf strictly consumes top-level `mainRows`!
+    val pinnedRows = remember(homeState.mainRows, pinnedIds) {
+        homeState.mainRows.filter { isPinned(it.summary.hostId, it.summary.threadId) }
     }
 
-    val runningCount = remember(homeState.indexRows) {
-        homeState.indexRows.count { it.hasAnyRunning }
+    val runningCount = remember(homeState.mainRows, homeState.indexRows, boardScope) {
+        if (boardScope == HomeBoardScope.RUNNING) homeState.indexRows.size
+        else homeState.mainRows.count { it.hasAnyRunning }
     }
 
-    // Attention scope consumes the dedicated `view=attention` list so hidden child/automation
-    // pending approvals and questions are ALWAYS visible directly!
-    val visibleRows = remember(homeState.indexRows, homeState.attentionRows, boardScope) {
-        when (boardScope) {
-            BoardScope.All -> homeState.indexRows
-            BoardScope.Running -> homeState.indexRows.filter { it.hasAnyRunning }
-            BoardScope.Attention -> {
-                if (homeState.attentionRows.isNotEmpty()) homeState.attentionRows
-                else homeState.indexRows.filter { it.hasAnyAttention }
-            }
-        }
+    // P2-R1-04: True folded count = sum of child sub-sessions rolled into main rows + automation runs
+    // (never conflating unclassified sessions; hidden when legacy or unknown)
+    val foldedChildAndAutomationCount = remember(homeState.mainRows, homeState.automationCount, homeState.isLegacyHost) {
+        if (homeState.isLegacyHost) 0
+        else homeState.mainRows.sumOf { it.childCount ?: 0 } + homeState.automationCount
+    }
+
+    // P1-R1-11: Attention scope strictly consumes dedicated `attentionRows` (no silent fallback to stale data on error!)
+    val visibleRows = when (boardScope) {
+        HomeBoardScope.ALL, HomeBoardScope.RUNNING -> homeState.indexRows
+        HomeBoardScope.ATTENTION -> homeState.attentionRows
+    }
+
+    val isScopeLoading = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionIsLoading
+        else -> homeState.isRefreshing
+    }
+    val scopeError = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionError
+        else -> homeState.errorMessage
+    }
+    val scopeHasMore = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionHasMore
+        else -> homeState.hasMore
+    }
+    val scopeIsLoadingMore = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionIsLoadingMore
+        else -> homeState.isLoadingMore
     }
 
     val hasActiveFilters = homeState.selectedWorkspaceId != null ||
         homeState.selectedHarness != null ||
         homeState.boardMode != HomeBoardMode.MAIN
     val hostDisconnected = currentHost != null && currentStatus != null && !currentStatus.connected
+    val canCreateSession = homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty()
+    val canStopSessions = homeState.capabilities?.canStop == true
 
     val appBarSubtitle = buildString {
         if (currentHost != null) {
@@ -372,29 +398,29 @@ private fun SessionsBoardPage(
             .fillMaxSize()
             .background(sb.bg),
     ) {
-        // 1:1 with `.appbar` in android-v2-design-demo.html
+        // 1:1 with `.appbar` in android-v2-design-demo.html (`P2-R1-01`: 48dp height, 10dp pad, 34dp buttons, 6dp gap)
         Surface(color = sb.panel) {
             Column(Modifier.statusBarsPadding()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 8.dp),
+                        .height(48.dp)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Menu, contentDescription = "打开侧边栏", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clickable(onClick = onOpenHostPicker)
-                            .padding(horizontal = 4.dp),
+                            .clickable(onClick = onOpenHostPicker),
                     ) {
                         Text(
                             text = "薛定谔的魔盒",
                             fontSize = 16.sp,
+                            lineHeight = 20.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = sb.text,
                             maxLines = 1,
@@ -415,25 +441,26 @@ private fun SessionsBoardPage(
                             Text(
                                 text = appBarSubtitle,
                                 fontSize = 11.5.sp,
+                                lineHeight = 14.sp,
                                 color = sb.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Search, contentDescription = "搜索会话", modifier = Modifier.size(19.dp), tint = sb.text)
                     }
                     IconButton(
                         onClick = onOpenNewSession,
-                        enabled = homeState.capabilities?.canCreateThread != false && homeState.workspaces.isNotEmpty(),
-                        modifier = Modifier.size(36.dp),
+                        enabled = canCreateSession,
+                        modifier = Modifier.size(34.dp),
                     ) {
                         Icon(
                             Icons.Rounded.Add,
                             contentDescription = "新建主会话",
                             modifier = Modifier.size(20.dp),
-                            tint = if (homeState.capabilities?.canCreateThread != false && homeState.workspaces.isNotEmpty()) sb.text else sb.textGhost,
+                            tint = if (canCreateSession) sb.text else sb.textGhost,
                         )
                     }
                     Box {
@@ -497,10 +524,10 @@ private fun SessionsBoardPage(
         }
 
         PullToRefreshBox(
-            isRefreshing = pulled && homeState.isRefreshing,
+            isRefreshing = pulled && isScopeLoading,
             onRefresh = {
                 pulled = true
-                onRefresh()
+                if (boardScope == HomeBoardScope.ATTENTION) onRefreshAttention() else onRefresh()
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -511,7 +538,7 @@ private fun SessionsBoardPage(
                 state = listState,
             ) {
                 // 1:1 with `.pinned-shelf`
-                if (pinnedRows.isNotEmpty() && boardScope == BoardScope.All) {
+                if (pinnedRows.isNotEmpty() && boardScope == HomeBoardScope.ALL) {
                     item("pins") {
                         BoardPinnedShelf(
                             entries = pinnedRows,
@@ -528,19 +555,52 @@ private fun SessionsBoardPage(
                 item("filters") {
                     BoardFilterBar(
                         scope = boardScope,
-                        allCount = homeState.indexRows.size,
+                        allCount = homeState.mainRows.size.takeIf { homeState.boardMode == HomeBoardMode.MAIN } ?: homeState.indexRows.size,
                         runningCount = runningCount,
                         attentionCount = homeState.attentionThreadCount,
                         boardMode = homeState.boardMode,
-                        automationCount = homeState.automationCount,
-                        unclassifiedCount = homeState.unclassifiedCount,
+                        foldedCount = foldedChildAndAutomationCount,
                         filterActive = hasActiveFilters,
                         onOpenFilters = {
                             revealedKey = null
                             showFilterSheet = true
                         },
-                        onSelectScope = { boardScope = it },
+                        onSelectScope = onSelectBoardScope,
                     )
+                }
+
+                // P1-R1-11: Dedicated "此主机全部待处理" scope switcher when viewing Attention with a workspace selected
+                if (boardScope == HomeBoardScope.ATTENTION && homeState.selectedWorkspaceId != null) {
+                    item("attention-scope-toggle") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(sb.panel)
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (homeState.attentionAllWorkspaces) {
+                                    "当前显示此主机全部工作区的待处理会话"
+                                } else {
+                                    "仅显示当前所选工作区的待处理会话"
+                                },
+                                fontSize = 11.5.sp,
+                                color = sb.textMuted,
+                            )
+                            Text(
+                                text = if (homeState.attentionAllWorkspaces) "切回当前工作区" else "查看此主机全部待处理",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = sb.accentInk,
+                                modifier = Modifier.clickable {
+                                    onToggleAttentionAllWorkspaces(!homeState.attentionAllWorkspaces)
+                                },
+                            )
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.lineSubtle))
+                    }
                 }
 
                 if (homeState.isLegacyHost) {
@@ -555,7 +615,7 @@ private fun SessionsBoardPage(
                         ) {
                             SbStatusDot(color = sb.caution, size = 6.dp)
                             Text(
-                                text = "旧版主机兼容模式 · 仅对已加载会话做基础降噪，完整子会话与原件读取需升级桌面端",
+                                text = "旧版主机兼容模式 · 仅对已加载会话做基础降噪，统计可能不完整，完整能力需升级桌面端",
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
                                 color = sb.accentInk,
@@ -565,7 +625,7 @@ private fun SessionsBoardPage(
                     }
                 }
 
-                homeState.errorMessage?.let { err ->
+                scopeError?.let { err ->
                     item("error") {
                         Row(
                             modifier = Modifier
@@ -584,14 +644,16 @@ private fun SessionsBoardPage(
                                 fontSize = 12.5.sp,
                                 color = sb.bad,
                             )
-                            TextButton(onClick = onRefresh) {
+                            TextButton(onClick = {
+                                if (boardScope == HomeBoardScope.ATTENTION) onRefreshAttention() else onRefresh()
+                            }) {
                                 Text("重试", fontSize = 12.5.sp, color = sb.accentInk, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                 }
 
-                if (homeState.isRefreshing && visibleRows.isEmpty()) {
+                if (isScopeLoading && visibleRows.isEmpty()) {
                     item("loading") {
                         Box(
                             modifier = Modifier
@@ -613,9 +675,9 @@ private fun SessionsBoardPage(
                         ) {
                             Text(
                                 text = when (boardScope) {
-                                    BoardScope.Running -> "当前没有运行中的主会话或子会话"
-                                    BoardScope.Attention -> "当前没有待审批或待回答的会话"
-                                    BoardScope.All -> when (homeState.boardMode) {
+                                    HomeBoardScope.RUNNING -> "当前没有运行中的会话"
+                                    HomeBoardScope.ATTENTION -> if (scopeError != null) "未能加载待处理会话" else "当前没有待审批或待回答的会话"
+                                    HomeBoardScope.ALL -> when (homeState.boardMode) {
                                         HomeBoardMode.MAIN -> "暂无顶层主会话"
                                         else -> "「${homeState.boardMode.label}」下暂无会话"
                                     }
@@ -624,11 +686,18 @@ private fun SessionsBoardPage(
                                 color = sb.textMuted,
                                 textAlign = TextAlign.Center,
                             )
-                            if (homeState.boardMode != HomeBoardMode.MAIN || hasActiveFilters) {
+                            if (scopeHasMore) {
+                                // P1-R1-13: Even if filtered page is empty, keep continuation reachable when server hasMore!
+                                TextButton(onClick = {
+                                    if (boardScope == HomeBoardScope.ATTENTION) onLoadMoreAttention() else onLoadMore()
+                                }) {
+                                    Text("继续向后扫描会话", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else if (homeState.boardMode != HomeBoardMode.MAIN || hasActiveFilters) {
                                 TextButton(onClick = onResetFilters) {
                                     Text("恢复默认主会话视图", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                                 }
-                            } else if (boardScope == BoardScope.All && homeState.workspaces.isNotEmpty()) {
+                            } else if (boardScope == HomeBoardScope.ALL && canCreateSession) {
                                 TextButton(onClick = onOpenNewSession) {
                                     Text("新建第一个主会话", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                                 }
@@ -645,7 +714,7 @@ private fun SessionsBoardPage(
                             pinned = pinned,
                             enabled = true,
                             onPinToggle = { onTogglePin(thread.hostId, thread.threadId) },
-                            onStop = if (thread.state.isRunning) {
+                            onStop = if (thread.state.isRunning && canStopSessions) {
                                 { onStopThread(thread) }
                             } else null,
                             revealed = revealedKey == itemKey,
@@ -657,7 +726,7 @@ private fun SessionsBoardPage(
                             ConversationRow(
                                 row = row,
                                 workspaceName = wsById[thread.sharedWorkspaceId]?.name,
-                                showOriginBadge = boardScope == BoardScope.Attention || homeState.boardMode != HomeBoardMode.MAIN,
+                                showOriginBadge = boardScope == HomeBoardScope.ATTENTION || homeState.boardMode != HomeBoardMode.MAIN,
                                 onClick = {
                                     if (!closeSwipe()) {
                                         revealedKey = null
@@ -669,7 +738,8 @@ private fun SessionsBoardPage(
                         }
                     }
 
-                    if (homeState.hasMore && boardScope == BoardScope.All) {
+                    // P1-R1-11: Pagination available across ALL, RUNNING, AND ATTENTION scopes!
+                    if (scopeHasMore) {
                         item("load-more") {
                             Box(
                                 modifier = Modifier
@@ -677,10 +747,12 @@ private fun SessionsBoardPage(
                                     .padding(vertical = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (homeState.isLoadingMore) {
+                                if (scopeIsLoadingMore) {
                                     DeliveryLoadingMark(18)
                                 } else {
-                                    TextButton(onClick = onLoadMore) {
+                                    TextButton(onClick = {
+                                        if (boardScope == HomeBoardScope.ATTENTION) onLoadMoreAttention() else onLoadMore()
+                                    }) {
                                         Text("加载更多会话", fontSize = 13.sp, color = sb.accentInk)
                                     }
                                 }
@@ -696,8 +768,8 @@ private fun SessionsBoardPage(
         BoardFilterSheet(
             workspaces = homeState.workspaces,
             selectedWorkspaceId = homeState.selectedWorkspaceId,
-            harnesses = remember(homeState.indexRows, homeState.capabilities) {
-                (homeState.capabilities?.harnesses.orEmpty() + homeState.indexRows.map { it.summary.harness }).distinct()
+            harnesses = remember(homeState.mainRows, homeState.capabilities) {
+                (homeState.capabilities?.harnesses.orEmpty() + homeState.mainRows.map { it.summary.harness }).distinct()
             },
             selectedHarness = homeState.selectedHarness,
             boardMode = homeState.boardMode,
@@ -754,16 +826,15 @@ private fun BoardConnectionNotice(hostName: String, onClick: () -> Unit) {
  */
 @Composable
 private fun BoardFilterBar(
-    scope: BoardScope,
+    scope: HomeBoardScope,
     allCount: Int,
     runningCount: Int,
     attentionCount: Int,
     boardMode: HomeBoardMode,
-    automationCount: Int,
-    unclassifiedCount: Int,
+    foldedCount: Int,
     filterActive: Boolean,
     onOpenFilters: () -> Unit,
-    onSelectScope: (BoardScope) -> Unit,
+    onSelectScope: (HomeBoardScope) -> Unit,
 ) {
     val sb = sbColors()
     val trackShape = RoundedCornerShape(8.dp)
@@ -787,12 +858,12 @@ private fun BoardFilterBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BoardScope.entries.forEach { option ->
+                HomeBoardScope.entries.forEach { option ->
                     val selected = option == scope
                     val count = when (option) {
-                        BoardScope.All -> allCount
-                        BoardScope.Running -> runningCount
-                        BoardScope.Attention -> attentionCount
+                        HomeBoardScope.ALL -> allCount
+                        HomeBoardScope.RUNNING -> runningCount
+                        HomeBoardScope.ATTENTION -> attentionCount
                     }
                     val label = if (count > 0) "${option.label} $count" else option.label
                     Box(
@@ -819,11 +890,10 @@ private fun BoardFilterBar(
 
             Spacer(Modifier.weight(1f))
 
-            // Restrained denoise / view mode trigger pill
-            val collapsedCount = automationCount + unclassifiedCount
+            // Restrained denoise / view mode trigger pill (`P2-R1-04`: true folded count; omit when 0/legacy)
             val hintText = when {
                 boardMode != HomeBoardMode.MAIN -> boardMode.label
-                collapsedCount > 0 -> "仅主会话 · 折叠 $collapsedCount"
+                foldedCount > 0 -> "仅主会话 · 折叠 $foldedCount"
                 else -> "仅主会话"
             }
             Row(
@@ -1012,7 +1082,7 @@ internal fun ConversationRow(
                     if (timeText.isNotEmpty()) {
                         Text(
                             text = timeText,
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             color = sb.textFaint,
                             maxLines = 1,
@@ -1198,28 +1268,27 @@ private fun BoardFilterSheet(
 }
 
 /**
- * 1:1 with Tab 4 (`tab-body-settings`) in `android-v2-design-demo.html`:
- * Theme polarity switcher (System / Dark Graphite Amber / Light Warm Plaster) with live token swatches,
- * Download directory & count card, Denoise policy card, and Paired Hosts / Keepalive cards.
+ * 1:1 with Tab 4 (`tab-body-settings`) in `android-v2-design-demo.html` (`P2-R1-13`):
+ * Clean 3-card restrained settings page (no studio swatch showcase grid, accurate API 28 SAF wording).
  */
 @Composable
 private fun SettingsTabScreen(
-    hosts: List<PairedHostRecord>,
-    currentHost: PairedHostRecord?,
-    currentStatus: HostConnectionStatus?,
     themePreference: SbThemePreference,
     savedDownloadsCount: Int,
     isLegacyHost: Boolean,
     onSelectTheme: (SbThemePreference) -> Unit,
     onOpenDrawer: () -> Unit,
-    onOpenHosts: () -> Unit,
-    onAddHost: () -> Unit,
-    onReconnect: () -> Unit,
 ) {
     val sb = sbColors()
     val isDark = sbIsDark()
     val trackShape = RoundedCornerShape(8.dp)
     val btnShape = RoundedCornerShape(6.dp)
+    val themeSubtitle = if (isDark) "深色 · 石墨暖珀 (#191a1d / #f2bb7c)" else "浅色 · 温润纸灰 (#e3e0d9 / #77400d)"
+    val downloadLocationText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        "Download/SchrodingerBox/（MediaStore）"
+    } else {
+        "保存时通过系统文件选择器（SAF）指定目录"
+    }
 
     Column(
         modifier = Modifier
@@ -1231,19 +1300,20 @@ private fun SettingsTabScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 8.dp),
+                        .height(48.dp)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("设置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
+                        Text("设置", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
                         Text(
-                            text = if (isDark) "深色 · 石墨暖珀 (#191a1d / #f2bb7c)" else "浅色 · 温润纸灰 (#e3e0d9 / #77400d)",
+                            text = themeSubtitle,
                             fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
                             fontFamily = FontFamily.Monospace,
                             color = sb.textMuted,
                             maxLines = 1,
@@ -1268,15 +1338,22 @@ private fun SettingsTabScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = "界面主题极性",
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = sb.text,
-                    )
-                    // 3-way segmented theme selector: 跟随系统 / 深色 / 浅色
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "界面主题极性",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = sb.text,
+                        )
+                        Text(
+                            text = themeSubtitle,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = sb.textMuted,
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1313,129 +1390,66 @@ private fun SettingsTabScreen(
                             }
                         }
                     }
-
-                    // 4 authentic v7.2 token swatches
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val swatches = if (isDark) {
-                            listOf("bg" to "#191a1d", "panel" to "#1e1f22", "brand" to "#f2bb7c", "run" to "#91bce7")
-                        } else {
-                            listOf("bg" to "#e3e0d9", "panel" to "#eeece6", "brand" to "#77400d", "run" to "#2f5080")
-                        }
-                        val colors = listOf(sb.bg, sb.panel, sb.brand, sb.sigRun)
-                        swatches.forEachIndexed { i, (name, hex) ->
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(sb.bg)
-                                    .border(1.dp, sb.line, RoundedCornerShape(6.dp))
-                                    .padding(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(14.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(colors[i])
-                                        .border(1.dp, sb.line, RoundedCornerShape(3.dp)),
-                                )
-                                Text(name, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = sb.text)
-                                Text(hex, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, color = sb.textFaint)
-                            }
-                        }
-                    }
                 }
             }
 
-            SectionLabel(title = "文件落盘与列表降噪", top = 4)
+            SectionLabel(title = "文件落盘与列表降噪", top = 2)
             InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.FolderOpen,
-                    title = "默认本地保存目录",
-                    subtitle = "/storage/emulated/0/Download/SchrodingerBox/",
-                    trailing = {
-                        SbEngineTag(
-                            text = "已存 $savedDownloadsCount 份",
-                            textColor = sb.good,
-                            backgroundColor = sb.goodSoft,
-                            borderColor = sb.line,
-                        )
-                    },
-                )
-                HorizontalDivider(Modifier.padding(start = 50.dp), thickness = 1.dp, color = sb.lineSubtle)
-                SettingsCardRow(
-                    icon = Icons.Rounded.Tune,
-                    title = "首页列表降噪策略",
-                    subtitle = if (isLegacyHost) {
-                        "兼容模式：旧版桌面端未宣告 thread_index_v1，仅对已加载会话做基础过滤"
-                    } else {
-                        "已开启：仅展示用户主动发起的顶层主会话，派生子会话与定时任务收拢至二级面板"
-                    },
-                )
-            }
-
-            SectionLabel(title = "桌面端主机与保活连接", top = 4)
-            InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.Computer,
-                    title = "主机连接",
-                    subtitle = currentHost?.let { host ->
-                        val stateText = if (currentStatus?.connected == true) "已连接" else "未连接"
-                        "${host.displayName} · $stateText（共 ${hosts.size} 台）"
-                    } ?: "未配对主机",
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = sb.textFaint,
-                        )
-                    },
-                    action = onOpenHosts,
-                )
-                HorizontalDivider(Modifier.padding(start = 50.dp), thickness = 1.dp, color = sb.lineSubtle)
-                SettingsCardRow(
-                    icon = Icons.Rounded.QrCodeScanner,
-                    title = "扫码添加新主机",
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = sb.textFaint,
-                        )
-                    },
-                    action = onAddHost,
-                )
-                if (currentHost != null) {
-                    HorizontalDivider(Modifier.padding(start = 50.dp), thickness = 1.dp, color = sb.lineSubtle)
-                    SettingsCardRow(
-                        icon = Icons.Rounded.Refresh,
-                        title = "立即重连当前主机",
-                        action = onReconnect,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "默认本地保存目录",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = sb.text,
+                    )
+                    Text(
+                        text = downloadLocationText,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = sb.textMuted,
+                    )
+                    Text(
+                        text = "已落盘 $savedDownloadsCount 个文件",
+                        fontSize = 12.sp,
+                        color = sb.good,
+                        modifier = Modifier.padding(top = 2.dp),
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
             }
 
             InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.NotificationsActive,
-                    title = "后台保活与推送通知",
-                    subtitle = "前台服务保持 mTLS / WSS 中继连接，子会话待审批与提问通知直达对应线程",
-                )
-                HorizontalDivider(Modifier.padding(start = 50.dp), thickness = 1.dp, color = sb.lineSubtle)
-                SettingsCardRow(
-                    icon = Icons.Rounded.Info,
-                    title = "关于薛定谔的魔盒",
-                    subtitle = "SchrodingerBox Mobile v2 · mTLS 端到端加密控制端",
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "首页列表降噪策略",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = sb.text,
+                    )
+                    Text(
+                        text = if (isLegacyHost) {
+                            "兼容模式：旧版桌面端未宣告 thread_index_v1，仅对已加载会话做基础过滤"
+                        } else {
+                            "已开启：仅展示用户主动发起的顶层主会话，派生子会话与定时任务收拢至会话内二级抽屉"
+                        },
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = sb.textMuted,
+                    )
+                }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
         }
     }
 }

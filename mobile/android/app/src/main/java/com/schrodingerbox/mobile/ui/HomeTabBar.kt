@@ -69,19 +69,29 @@ internal fun HomeTabBar(
     val sb = sbColors()
 
     Surface(Modifier.fillMaxWidth(), color = sb.panel) {
-        Column(Modifier.navigationBarsPadding()) {
+        // P2-R1-02: Border-box exact 56dp height (1dp hairline included inside the 56dp total)
+        Column(
+            Modifier
+                .navigationBarsPadding()
+                .height(56.dp),
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
                     .background(sb.line),
             )
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
                 Row(
                     modifier = Modifier
                         .widthIn(max = 600.dp)
                         .fillMaxWidth()
-                        .height(56.dp)
+                        .fillMaxHeight()
                         .selectableGroup(),
                 ) {
                     SbHomeTab.entries.forEach { tab ->

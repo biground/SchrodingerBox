@@ -47,9 +47,15 @@ internal fun UnifiedDiffViewer(
         file.hunks.flatMap { hunk ->
             val header = listOf(RenderedDiffRow(true, null, null, "", hunk.header))
             val body = hunk.lines.map { line ->
+                // P1-R1-20: Support Rust `Added`/`Removed` alongside legacy aliases
                 val prefix = when {
-                    line.kind.equals("Add", ignoreCase = true) || line.kind == "+" -> "+"
-                    line.kind.equals("Remove", ignoreCase = true) || line.kind.equals("Delete", ignoreCase = true) || line.kind == "-" -> "-"
+                    line.kind.equals("Added", ignoreCase = true) ||
+                        line.kind.equals("Add", ignoreCase = true) ||
+                        line.kind == "+" -> "+"
+                    line.kind.equals("Removed", ignoreCase = true) ||
+                        line.kind.equals("Remove", ignoreCase = true) ||
+                        line.kind.equals("Delete", ignoreCase = true) ||
+                        line.kind == "-" -> "-"
                     else -> " "
                 }
                 RenderedDiffRow(

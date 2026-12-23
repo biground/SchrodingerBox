@@ -73,7 +73,8 @@ internal fun ComposerRow(
         },
         modifier = modifier,
     ) { measurables, constraints ->
-        val action = 40.dp.roundToPx()
+        // P2-R1-06: Exact 42dp composer base height matching Demo `.composer-box`
+        val action = 42.dp.roundToPx()
         val textInset = 12.dp.roundToPx()
         val actionInset = 5.dp.roundToPx()
         val width = constraints.maxWidth
@@ -108,6 +109,7 @@ internal fun ComposerRow(
 internal fun FloatingIslandComposer(
     text: String,
     enabled: Boolean,
+    canStop: Boolean = true,
     isRunning: Boolean,
     isSending: Boolean,
     placeholder: String,
@@ -143,10 +145,10 @@ internal fun FloatingIslandComposer(
             plus = {
                 IconButton(
                     onClick = onOpenPlusMenu,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(42.dp),
                     enabled = !isSending,
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "控制与工具", modifier = Modifier.size(20.dp), tint = sb.textMuted)
+                    Icon(Icons.Rounded.Add, contentDescription = "控制与工具", modifier = Modifier.size(19.dp), tint = sb.textMuted)
                 }
             },
             text = {
@@ -189,7 +191,7 @@ internal fun FloatingIslandComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (isRunning && text.isBlank()) {
+                    if (isRunning && canStop && text.isBlank()) {
                         Box(
                             modifier = Modifier
                                 .size(32.dp)
@@ -233,8 +235,8 @@ internal fun FloatingIslandComposer(
 }
 
 /**
- * 1:1 with `.quick-cfg` in `android-v2-design-demo.html`:
- * Compact 32dp+ upward-expanding model & thinking bar on `sb.panel` with 1px `sb.line`.
+ * 1:1 with `.quick-cfg` in `android-v2-design-demo.html` (`P2-R1-06`, `P1-R1-16`):
+ * Compact 32dp upward-expanding model & thinking bar gated by `canChangeConfig`.
  */
 @Composable
 internal fun QuickConfigUpwardBar(
@@ -242,10 +244,12 @@ internal fun QuickConfigUpwardBar(
     currentModel: String?,
     currentThinking: String?,
     availableModels: List<String>,
+    canChangeConfig: Boolean = true,
     onUpdateConfig: (modelId: String?, thinkingLevel: String?) -> Unit,
 ) {
     val sb = sbColors()
     var expanded by remember { mutableStateOf(false) }
+    val effectiveExpanded = expanded && canChangeConfig
     val thinkingOptions = listOf(
         "off" to "关闭",
         "low" to "低",
@@ -260,7 +264,7 @@ internal fun QuickConfigUpwardBar(
         ?: "默认"
 
     UpwardPanel(
-        expanded = expanded,
+        expanded = effectiveExpanded,
         dismiss = { expanded = false },
         modifier = Modifier
             .fillMaxWidth()
@@ -271,14 +275,14 @@ internal fun QuickConfigUpwardBar(
             shape = RoundedCornerShape(8.dp),
             color = sb.panel,
             border = BorderStroke(1.dp, sb.line),
-            shadowElevation = if (expanded) 6.dp else 0.dp,
+            shadowElevation = if (effectiveExpanded) 6.dp else 0.dp,
         ) {
             Column {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 34.dp)
-                        .clickable(role = Role.Button) { expanded = !expanded }
+                        .heightIn(min = 32.dp)
+                        .clickable(enabled = canChangeConfig, role = Role.Button) { expanded = !expanded }
                         .padding(horizontal = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -305,15 +309,17 @@ internal fun QuickConfigUpwardBar(
                         color = sb.textMuted,
                         maxLines = 1,
                     )
-                    Icon(
-                        if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = sb.textFaint,
-                    )
+                    if (canChangeConfig) {
+                        Icon(
+                            if (effectiveExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = sb.textFaint,
+                        )
+                    }
                 }
 
-                if (expanded) {
+                if (effectiveExpanded) {
                     HorizontalDivider(thickness = 1.dp, color = sb.line)
                     Column(
                         modifier = Modifier

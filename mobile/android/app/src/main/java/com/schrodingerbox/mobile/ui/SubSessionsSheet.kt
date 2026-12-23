@@ -37,7 +37,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +92,8 @@ internal fun SubSessionsSheet(
     onSelectFilter: (SubSessionFilterMode) -> Unit,
     onToggleExpand: (String) -> Unit,
     onLoadMore: (String) -> Unit,
+    onLoadMoreAutomation: () -> Unit,
+    onLoadMoreLegacy: () -> Unit,
     onRefresh: () -> Unit,
     onOpenRoot: () -> Unit,
     onOpenChild: (RemoteThreadIndexRow, List<ThreadRef>) -> Unit,
@@ -155,26 +160,38 @@ internal fun SubSessionsSheet(
     }
 
     val rootPage = state.childrenByParent[state.rootThreadId]
-    val totalCount = rootPage?.rows?.sumOf { 1 + (it.childCount ?: 0) } ?: 0
+    val countKnown = rootPage != null && !rootPage.isLoading && rootPage.errorMessage == null
+    val totalCount = rootPage?.rows?.sumOf { 1 + (it.childCount ?: 0) }
     val pendingCount = rootPage?.rows?.sumOf {
         (if (it.selfNeedsAttention) 1 else 0) + (it.attentionChildCount ?: 0)
-    } ?: 0
+    }
     val runningCount = rootPage?.rows?.sumOf {
         (if (it.summary.state.isRunning) 1 else 0) + (it.runningChildCount ?: 0)
-    } ?: 0
+    }
 
-    val headerSubtitle = when (state.filterMode) {
-        SubSessionFilterMode.AUTOMATION -> "当前工作区定时与自动运行会话 · 点击直接查看"
-        else -> "$pendingCount 待处理 · $runningCount 运行中 · 点击任意节点切入"
+    // P1-R1-14: Never misrepresent loading/error/truncated counts as authoritative 0 or complete totals!
+    val headerTitle = when {
+        state.filterMode == SubSessionFilterMode.AUTOMATION -> {
+            if (state.isLoadingAutomation && state.automationRows.isEmpty()) "定时与自动会话"
+            else if (state.automationHasMore) "定时与自动会话 (${state.automationRows.size}+)"
+            else "定时与自动会话 (${state.automationRows.size})"
+        }
+        !countKnown || totalCount == null -> "子会话层级面板"
+        rootPage?.hasMore == true || state.isLegacyIncomplete -> "子会话层级面板 (${totalCount}+)"
+        else -> "子会话层级面板 ($totalCount)"
+    }
+
+    val headerSubtitle = when {
+        state.filterMode == SubSessionFilterMode.AUTOMATION -> "当前工作区定时与自动运行会话 · 点击直接查看"
+        state.isLegacyIncomplete -> "旧版主机局部子树 · 统计可能不完整，支持继续扫描"
+        !countKnown -> "正在加载子会话层级…"
+        rootPage?.hasMore == true -> "当前已加载 ${pendingCount ?: 0} 待处理 · ${runningCount ?: 0} 运行中（存在更多分页）"
+        else -> "${pendingCount ?: 0} 待处理 · ${runningCount ?: 0} 运行中 · 点击任意节点切入"
     }
 
     SbSheet(dismiss = onDismiss, containerColor = sb.floating) {
         SheetHeader(
-            title = if (state.filterMode == SubSessionFilterMode.AUTOMATION) {
-                "定时与自动会话 (${state.automationRows.size})"
-            } else {
-                "子会话层级面板 ($totalCount)"
-            },
+            title = headerTitle,
             subtitle = headerSubtitle,
             dismiss = onDismiss,
             action = {
@@ -184,7 +201,7 @@ internal fun SubSessionsSheet(
             },
         )
 
-        // Filter strip: 全部子会话 / 待处理 / 定时与自动
+        // Filter strip: 全部子会话 / 待处理 / 定时与自动 (disable unsupported automation on legacy hosts)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -192,7 +209,12 @@ internal fun SubSessionsSheet(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            SubSessionFilterMode.entries.forEach { mode ->
+            val availableModes = if (state.isLegacyIncomplete) {
+                listOf(SubSessionFilterMode.ALL, SubSessionFilterMode.ATTENTION)
+            } else {
+                SubSessionFilterMode.entries
+            }
+            availableModes.forEach { mode ->
                 val active = state.filterMode == mode
                 val shape = RoundedCornerShape(6.dp)
                 Box(
@@ -216,10 +238,12 @@ internal fun SubSessionsSheet(
             }
         }
 
+        // P2-R1-07: Use weight(1f, fill = false) governed by SbSheet's 78% maxHeight (no 520dp hard cap!)
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 240.dp, max = 520.dp)
+                .weight(1f, fill = false)
+                .heightIn(min = 220.dp)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -264,12 +288,27 @@ internal fun SubSessionsSheet(
                             },
                         )
                     }
+                    // P1-R1-11: Automation tab pagination
+                    if (state.automationHasMore) {
+                        item("auto-load-more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                if (state.isLoadingMoreAutomation) {
+                                    DeliveryLoadingMark(16)
+                                } else {
+                                    TextButton(onClick = onLoadMoreAutomation) {
+                                        Text("加载更多定时会话", fontSize = 12.5.sp, color = sb.accentInk)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
-                // Top root session node (1:1 with demo `.tree-node`)
+                // Top root session node (1:1 with demo `.tree-node`, honest label when path truncated `P1-R1-14`)
                 item("root-node") {
                     val isAtRoot = activeThreadId == state.rootThreadId
                     val shape = RoundedCornerShape(8.dp)
+                    val rootPrefix = if (state.rootPathComplete) "主会话" else "最高可见上级"
                     Surface(
                         onClick = {
                             if (!isAtRoot) onOpenRoot() else onDismiss()
@@ -290,7 +329,7 @@ internal fun SubSessionsSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = "主会话 · ${state.rootTitle}",
+                                    text = "$rootPrefix · ${state.rootTitle}",
                                     modifier = Modifier.weight(1f),
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -299,7 +338,7 @@ internal fun SubSessionsSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 SbEngineTag(
-                                    text = if (isAtRoot) "当前所在" else "切回主会话",
+                                    text = if (isAtRoot) "当前所在" else if (state.rootPathComplete) "切回主会话" else "切回上级",
                                     textColor = if (isAtRoot) sb.accentInk else sb.textMuted,
                                     borderColor = if (isAtRoot) sb.wishBorder else sb.line,
                                 )
@@ -374,6 +413,21 @@ internal fun SubSessionsSheet(
                         }
                     }
                 }
+
+                // P1-R1-13: Legacy host continuation scan button
+                if (state.isLegacyIncomplete && state.legacyHasMore) {
+                    item("legacy-scan-more") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            if (state.isLoadingMoreLegacy) {
+                                DeliveryLoadingMark(16)
+                            } else {
+                                TextButton(onClick = onLoadMoreLegacy) {
+                                    Text("继续扫描更多历史会话以补全子树", fontSize = 12.5.sp, color = sb.accentInk)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             item("bottom-spacer") {
@@ -430,21 +484,24 @@ private fun SubTreeNodeCard(
             .fillMaxWidth()
             .padding(start = clampedIndent)
             .drawBehind {
+                // P2-R1-07: L-shaped tree connector starting at -10dp with 4dp bottom-left corner radius
                 if (depth > 0) {
                     val strokePx = 1.dp.toPx()
                     val x = (-10).dp.toPx()
+                    val topY = (-10).dp.toPx()
                     val midY = size.height * 0.5f
-                    drawLine(
+                    val endX = (-1).dp.toPx()
+                    val r = 4.dp.toPx().coerceAtMost((midY - topY) / 2f).coerceAtMost((endX - x) / 2f)
+                    val path = Path().apply {
+                        moveTo(x, topY)
+                        lineTo(x, midY - r)
+                        quadraticTo(x, midY, x + r, midY)
+                        lineTo(endX, midY)
+                    }
+                    drawPath(
+                        path = path,
                         color = sb.lineStrong,
-                        start = Offset(x, (-8).dp.toPx()),
-                        end = Offset(x, midY),
-                        strokeWidth = strokePx,
-                    )
-                    drawLine(
-                        color = sb.lineStrong,
-                        start = Offset(x, midY),
-                        end = Offset((-1).dp.toPx(), midY),
-                        strokeWidth = strokePx,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
                     )
                 }
             },

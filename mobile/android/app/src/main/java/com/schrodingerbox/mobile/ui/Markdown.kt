@@ -69,7 +69,6 @@ internal fun MarkdownContent(
     compact: Boolean = false,
     selectable: Boolean = true,
 ) {
-    val sb = sbColors()
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     Column(Modifier.fillMaxWidth()) {
         blocks.forEachIndexed { index, block ->
@@ -85,77 +84,87 @@ internal fun MarkdownContent(
                     )
                 )
             }
-            when (block.kind) {
-                "code" -> MarkdownCodeBlock(block.text, block.language)
-                "table" -> {
-                    val rows = remember(block.text) {
-                        block.text.lines()
-                            .filterNot { it.matches(Regex("[| :\\-]+")) }
-                            .map { it.trim().trim('|').split('|').map(String::trim) }
-                    }
-                    Column(
-                        Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .border(1.dp, sb.lineStrong, RoundedCornerShape(6.dp))
-                            .horizontalScroll(rememberScrollState()),
+            MarkdownBlockItem(block = block, compact = compact, selectable = selectable)
+        }
+    }
+}
+
+@Composable
+internal fun MarkdownBlockItem(
+    block: MarkdownBlock,
+    compact: Boolean = false,
+    selectable: Boolean = true,
+) {
+    val sb = sbColors()
+    when (block.kind) {
+        "code" -> MarkdownCodeBlock(block.text, block.language)
+        "table" -> {
+            val rows = remember(block.text) {
+                block.text.lines()
+                    .filterNot { it.matches(Regex("[| :\\-]+")) }
+                    .map { it.trim().trim('|').split('|').map(String::trim) }
+            }
+            Column(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .border(1.dp, sb.lineStrong, RoundedCornerShape(6.dp))
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                rows.forEachIndexed { rowIdx, row ->
+                    Row(
+                        Modifier.background(if (rowIdx == 0) sb.panel else sb.bg),
                     ) {
-                        rows.forEachIndexed { rowIdx, row ->
-                            Row(
-                                Modifier.background(if (rowIdx == 0) sb.panel else sb.bg),
-                            ) {
-                                row.forEach { cell ->
-                                    Text(
-                                        text = inlineMarkdown(cell),
-                                        modifier = Modifier
-                                            .widthIn(min = 84.dp, max = 220.dp)
-                                            .padding(horizontal = 9.dp, vertical = 7.dp),
-                                        fontSize = 12.5.sp,
-                                        color = sb.text,
-                                        fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                }
-                            }
-                            if (rowIdx < rows.lastIndex) {
-                                HorizontalDivider(thickness = 1.dp, color = sb.line)
-                            }
+                        row.forEach { cell ->
+                            Text(
+                                text = inlineMarkdown(cell),
+                                modifier = Modifier
+                                    .widthIn(min = 84.dp, max = 220.dp)
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                fontSize = 12.5.sp,
+                                color = sb.text,
+                                fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                            )
                         }
                     }
-                }
-                "rule" -> HorizontalDivider(thickness = 1.dp, color = sb.line)
-                else -> {
-                    val heading = block.kind.toIntOrNull()
-                    val paragraph: @Composable () -> Unit = {
-                        Text(
-                            text = inlineMarkdown(block.text),
-                            modifier = if (block.kind == "quote") {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(sb.panel)
-                                    .border(1.dp, sb.line, RoundedCornerShape(6.dp))
-                                    .padding(10.dp)
-                            } else {
-                                Modifier
-                            },
-                            fontSize = when (heading) {
-                                1 -> 19.sp
-                                2 -> 17.sp
-                                3 -> 15.5.sp
-                                else -> if (compact) 13.5.sp else ChatTypography.size
-                            },
-                            lineHeight = if (compact) 21.sp else when (heading) {
-                                1 -> 26.sp
-                                2 -> 24.sp
-                                else -> ChatTypography.lineHeight
-                            },
-                            letterSpacing = if (compact) TextUnit.Unspecified else ChatTypography.tracking,
-                            fontWeight = if (heading != null) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (heading != null) sb.accentInk else sb.text,
-                        )
+                    if (rowIdx < rows.lastIndex) {
+                        HorizontalDivider(thickness = 1.dp, color = sb.line)
                     }
-                    if (selectable) SelectionContainer { paragraph() } else paragraph()
                 }
             }
+        }
+        "rule" -> HorizontalDivider(thickness = 1.dp, color = sb.line)
+        else -> {
+            val heading = block.kind.toIntOrNull()
+            val paragraph: @Composable () -> Unit = {
+                Text(
+                    text = inlineMarkdown(block.text),
+                    modifier = if (block.kind == "quote") {
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(sb.panel)
+                            .border(1.dp, sb.line, RoundedCornerShape(6.dp))
+                            .padding(10.dp)
+                    } else {
+                        Modifier
+                    },
+                    fontSize = when (heading) {
+                        1 -> 19.sp
+                        2 -> 17.sp
+                        3 -> 15.5.sp
+                        else -> if (compact) 13.5.sp else ChatTypography.size
+                    },
+                    lineHeight = if (compact) 21.sp else when (heading) {
+                        1 -> 26.sp
+                        2 -> 24.sp
+                        else -> ChatTypography.lineHeight
+                    },
+                    letterSpacing = if (compact) TextUnit.Unspecified else ChatTypography.tracking,
+                    fontWeight = if (heading != null) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (heading != null) sb.accentInk else sb.text,
+                )
+            }
+            if (selectable) SelectionContainer { paragraph() } else paragraph()
         }
     }
 }

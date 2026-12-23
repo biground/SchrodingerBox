@@ -107,19 +107,19 @@ internal fun ComputersTabScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 8.dp),
+                        .height(48.dp)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
                     Column(Modifier.weight(1f)) {
                         Text("已配对桌面主机", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
                         Text("mTLS 双向证书认证 · 共 ${hosts.size} 台", fontSize = 11.5.sp, color = sb.textMuted)
                     }
-                    IconButton(onClick = onAddHost, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onAddHost, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Rounded.Add, contentDescription = "扫码添加主机", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
                 }
@@ -394,12 +394,12 @@ private fun HostDetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 8.dp),
+                        .height(48.dp)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
                     Text(
@@ -580,6 +580,8 @@ private fun HostDetailScreen(
                             val perms = buildList {
                                 if (capabilities.canCreateThread) add("新建会话")
                                 if (capabilities.canSendMessage) add("发送消息")
+                                if (capabilities.canStop) add("停止运行")
+                                if (capabilities.canChangeConfig) add("切换配置")
                                 if (capabilities.canApprove) add("远程审批")
                                 if (capabilities.canAnswerQuestion) add("回答提问")
                                 if (capabilities.canReadFiles) add("只读文件")
