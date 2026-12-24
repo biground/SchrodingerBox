@@ -613,7 +613,8 @@ pub fn list_workspace_dir_for_tree(
         };
 
         if ft.is_dir() {
-            if !show_ignored && is_ignored_workspace_dir(&name) {
+            // A refresh may hide ignored siblings but must keep the selected chain visible.
+            if !show_ignored && target_name != Some(key) && is_ignored_workspace_dir(&name) {
                 skipped_ignored_dirs += 1;
                 continue;
             }
@@ -640,7 +641,8 @@ pub fn list_workspace_dir_for_tree(
             .iter()
             .any(|e| e.relative_path.rsplit('/').next() == Some(name))
         && let Ok(meta) = std::fs::symlink_metadata(target_dir.join(name))
-        && (meta.is_file() || (meta.is_dir() && (show_ignored || !is_ignored_workspace_dir(name))))
+        && !meta.is_symlink()
+        && (meta.is_file() || meta.is_dir())
     {
         if entries.len() == DEFAULT_MAX_DIR_CHILDREN {
             entries.pop();
@@ -770,7 +772,9 @@ pub fn read_artifact_markdown_preview(
     Err(FileBrowseError::PathEscapesWorkspace(raw_path.to_string()))
 }
 
-fn is_trusted_agy_artifact_path(canon_path: &Path) -> bool {
+/// Matches the Agy artifact directory layout. Callers granting read access must check
+/// the canonical target as in `read_artifact_markdown_preview`.
+pub fn is_trusted_agy_artifact_path(canon_path: &Path) -> bool {
     let parts: Vec<String> = canon_path
         .components()
         .filter_map(|c| match c {
@@ -1078,6 +1082,9 @@ mod tests {
         }
         let top = list_workspace_dir_children(&root, "").unwrap();
         assert!(!top.entries.iter().any(|e| e.name == "dist"));
+        let filtered = list_workspace_dir_for_tree(&root, "", false, Some(rel)).unwrap();
+        assert_eq!(filtered.reveal_child(rel), Some("dist"));
+        assert!(!filtered.entries.iter().any(|e| e.name == "node_modules"));
         let top = list_workspace_dir_for_tree(&root, "", true, Some(rel)).unwrap();
         assert_eq!(top.reveal_child(rel), Some("dist"));
         assert_eq!(top.reveal_child("dist2/android/file.apk"), None);

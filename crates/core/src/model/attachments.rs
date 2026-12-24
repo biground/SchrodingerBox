@@ -91,6 +91,12 @@ impl FilePathAttachment {
             .unwrap_or_else(|| self.path.clone())
     }
 
+    /// Transcript chips infer directory icons from extensions. Only an explicit trailing
+    /// separator reliably marks a directory without I/O (e.g. LICENSE is a file).
+    pub fn can_reveal(&self) -> bool {
+        !self.path.is_empty() && !self.path.ends_with(['/', '\\'])
+    }
+
     /// Returns `true` when two attachments refer to the same path for composer deduplication.
     pub fn matches_same_path(&self, other: &Self) -> bool {
         Self::matches_path_str(&self.path, &other.path)
@@ -778,6 +784,16 @@ mod tests {
             compose_prompt_with_file_paths("请审查这些文件  ", &[f1, f2]),
             "请审查这些文件\n\n/tmp/项目 目录/report final.pdf\n/tmp/项目 目录/assets"
         );
+    }
+
+    #[test]
+    fn wo_143_extensionless_attachment_paths_can_be_revealed() {
+        let (_, paths) = split_trailing_file_paths(
+            "查看\n\nC:\\repo\\Dockerfile\n/repo/LICENSE\n/repo/Makefile\n/repo/custom\n/repo/folder/\nC:\\",
+        );
+        assert_eq!(paths.len(), 6);
+        assert!(paths[..4].iter().all(FilePathAttachment::can_reveal));
+        assert!(paths[4..].iter().all(|p| !p.can_reveal()));
     }
 
     #[test]

@@ -8050,7 +8050,7 @@ fn render_evidence_chips(
                 .border_color(slip.chip_border)
                 .hover(|s| s.bg(slip.chip_hover))
                 .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
-                .when(!file.is_dir, |chip| {
+                .when(file.can_reveal(), |chip| {
                     chip.cursor_pointer().on_click(move |_, window, cx| {
                         let _ = file_shell.update(cx, |this, cx| {
                             this.reveal_transcript_file(

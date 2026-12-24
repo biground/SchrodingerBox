@@ -28,7 +28,7 @@ use super::WorkbenchShell;
 impl WorkbenchShell {
     /// Returns the active local workspace root eligible for file browsing, or `None` when a remote
     /// host thread or remote new-thread draft is active or no local workspace is selected.
-    pub(super) fn eligible_local_files_root(&self) -> Option<String> {
+    pub(crate) fn eligible_local_files_root(&self) -> Option<String> {
         let is_remote = self.store.is_remote_composer_target();
         let ws_path = self.store.active_thread_workspace().map(|w| w.path.as_str());
         RightPanelFilesState::eligible_local_root(is_remote, ws_path)
@@ -277,6 +277,7 @@ impl WorkbenchShell {
         let sub = reveal.sub_tab();
         let path = reveal.asset.display_path.clone();
         let show_ignored = reveal.needs_ignored_dirs();
+        self.right_files.invalidate_tree_reveal();
         self.set_files_sub_tab(sub, window, cx);
         self.right_files.clear_preview();
         self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
@@ -304,9 +305,10 @@ impl WorkbenchShell {
             if show_ignored && !self.right_files.show_ignored {
                 self.right_files.show_ignored = true;
                 self.refresh_right_panel_files_tree(cx);
+            } else {
+                // Re-read the chain even if a stale snapshot predates the build.
+                self.spawn_right_files_dir_load(root, String::new(), Some(path), cx);
             }
-            // Re-read the chain even if a stale snapshot predates the build.
-            self.spawn_right_files_dir_load(root, String::new(), Some(path), cx);
         }
         cx.notify();
     }
@@ -317,15 +319,6 @@ impl WorkbenchShell {
             self.right_files
                 .expanded_dirs
                 .retain(|dir| !dir.split('/').any(is_ignored_workspace_dir));
-            if self
-                .right_files
-                .revealed_file
-                .as_ref()
-                .is_some_and(FileReveal::needs_ignored_dirs)
-            {
-                self.right_files.revealed_file = None;
-                self.right_files.selected_path = None;
-            }
         }
         self.refresh_right_panel_files_tree(cx);
     }
@@ -338,12 +331,31 @@ impl WorkbenchShell {
             cx.notify();
             return;
         };
-        let expanded: Vec<String> = self.right_files.expanded_dirs.iter().cloned().collect();
+        let target = self
+            .right_files
+            .revealed_file
+            .as_ref()
+            .and_then(|file| file.workspace_target(self.right_files.selected_path.as_deref()))
+            .map(str::to_owned);
+        self.right_files.invalidate_tree_reveal();
+        // The reveal itself reloads its ancestors in order. Refresh other expanded folders
+        // independently, without racing a second request for the same directory.
+        let expanded: Vec<String> = self
+            .right_files
+            .expanded_dirs
+            .iter()
+            .filter(|dir| {
+                !target
+                    .as_ref()
+                    .is_some_and(|path| std::path::Path::new(path).starts_with(dir))
+            })
+            .cloned()
+            .collect();
         self.right_files.loaded_dirs.clear();
         self.right_files.loading_dirs.clear();
         self.right_files.dir_tasks.clear();
         self.right_files.root_error = None;
-        self.spawn_right_files_dir_load(root.clone(), String::new(), None, cx);
+        self.spawn_right_files_dir_load(root.clone(), String::new(), target, cx);
         for dir in expanded {
             self.spawn_right_files_dir_load(root.clone(), dir, None, cx);
         }
@@ -379,7 +391,12 @@ impl WorkbenchShell {
     ) {
         self.right_files.loading_dirs.insert(dir_rel.clone());
         let show_ignored = self.right_files.show_ignored;
-        let selected = self.right_files.selected_path.clone();
+        let request = reveal_path.as_ref().map(|_| {
+            let generation = self.right_files.reveal_requests.start(&dir_rel);
+            let thread = self.store.active_display_thread().map(|t| t.id.clone());
+            (generation, thread)
+        });
+        let selected = reveal_path.clone();
         let root_path = PathBuf::from(&expected_root);
         let dir_for_bg = dir_rel.clone();
         let dir_for_cb = dir_rel.clone();
@@ -402,10 +419,23 @@ impl WorkbenchShell {
                 {
                     return;
                 }
+                // An old callback must not remove a newer task for the same directory,
+                // install a stale listing or change selection/scroll state.
+                if let Some((generation, thread)) = request
+                    && !this.right_files.reveal_requests.finish(
+                        generation,
+                        &dir_for_cb,
+                        thread.as_deref(),
+                        this.store.active_display_thread().map(|t| t.id.as_str()),
+                    )
+                {
+                    return;
+                }
                 this.right_files.loading_dirs.remove(&dir_for_cb);
                 this.right_files.dir_tasks.remove(&dir_for_cb);
-                let reveal_path = reveal_path
-                    .filter(|path| this.right_files.selected_path.as_ref() == Some(path));
+                if reveal_path.is_some() && reveal_path != this.right_files.selected_path {
+                    return;
+                }
                 match result {
                     Ok(listing) => {
                         if dir_for_cb.is_empty() {
