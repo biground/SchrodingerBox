@@ -9,14 +9,24 @@ pub mod config;
 pub mod runtime;
 
 use nsh_base::theme;
-use nsh_core::{element::desktop::window as app_window, prelude::*};
+use nsh_core::{
+    element::desktop::{on_app_quit, window as app_window},
+    prelude::*,
+};
 
 use crate::config::{APP_DISPLAY_NAME, APP_SLOGAN, APP_WINDOW_TITLE};
-use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot};
+use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot, shutdown_core};
 
 /// Root NSH desktop component for SchrodingerBox (`sb-nsh`).
 #[component]
 pub fn App() -> impl IntoElement {
+    // Register graceful CoreRuntime teardown on app quit before platform backends
+    // (notably Windows `nsh-platform-windows::run_app`) call `std::process::exit`.
+    on_app_quit(|| {
+        let _ = shutdown_core();
+        async {}
+    });
+
     let snapshot = bootstrap_snapshot().unwrap_or_else(BootstrapSnapshot::fallback);
     let width = snapshot.width;
     let height = snapshot.height;
@@ -99,7 +109,7 @@ mod tests {
     use crate::config::{AutomationConfig, LaunchConfig};
     use crate::runtime::{
         bootstrap_snapshot, build_bootstrap_context, clear_cli_lifecycle_override,
-        install_bootstrap, shutdown_core, take_initial_core,
+        install_bootstrap, shutdown_core, take_initial_core, test_bootstrap_lock,
     };
 
     #[test]
@@ -127,6 +137,7 @@ mod tests {
 
     #[test]
     fn bootstrap_context_installs_snapshot_and_clears_on_shutdown() {
+        let _guard = test_bootstrap_lock();
         let launch = LaunchConfig::parse_args(
             &[
                 "--width".to_owned(),
@@ -136,7 +147,8 @@ mod tests {
             ],
             false,
         );
-        let automation = AutomationConfig::parse_args(&["--scenario".to_owned(), "empty".to_owned()]);
+        let automation =
+            AutomationConfig::parse_args(&["--scenario".to_owned(), "empty".to_owned()]);
         install_bootstrap(build_bootstrap_context(launch, automation, None, None));
 
         let snap = bootstrap_snapshot().expect("bootstrap snapshot should be installed");
@@ -151,7 +163,8 @@ mod tests {
         let cleared = bootstrap_snapshot().expect("bootstrap snapshot should remain installed");
         assert!(!cleared.lifecycle_mode_explicit);
 
-        shutdown_core();
+        assert!(!shutdown_core());
         assert!(bootstrap_snapshot().is_none());
+        assert!(!shutdown_core());
     }
 }

@@ -14,9 +14,7 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
-    use workbench_app_nsh::config::{
-        APP_ID, APP_WINDOW_TITLE, AutomationConfig, LaunchConfig,
-    };
+    use workbench_app_nsh::config::{APP_ID, APP_WINDOW_TITLE, AutomationConfig, LaunchConfig};
     use workbench_app_nsh::runtime::{
         arm_parent_exit_watchdog, build_bootstrap_context, install_bootstrap,
         maybe_run_stress_generator, shutdown_core, spawn_core_runtime,
@@ -63,7 +61,9 @@ fn main() -> std::process::ExitCode {
         },
     ));
 
-    shutdown_core();
+    // Idempotent fallback for Unix platforms or early exits before `App` mounts
+    // (`on_app_quit` in `App` handles normal quit teardown before Windows calls `std::process::exit`).
+    let _ = shutdown_core();
     exit_code
 }
 

@@ -116,10 +116,7 @@ impl LaunchConfig {
         let native_env = std::env::var("WORKBENCH_NATIVE_TITLEBAR")
             .ok()
             .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes"
-                )
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
         let mut cfg = Self::parse_args(&args, native_env);
         cfg.backdrop = backdrop_from_env();
@@ -559,9 +556,16 @@ mod tests {
         let resolved = default_cfg
             .resolved_db_path()
             .expect("default mode uses SQLite persistence");
-        assert!(
-            resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
-                || resolved.ends_with("workbench.db")
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("workbench.db")
+        );
+        assert_eq!(
+            resolved
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("gpui-harness-workbench")
         );
 
         let custom_args: Vec<String> = [
