@@ -379,40 +379,44 @@ private fun SessionsBoardPage(
     val latestHeaderCount by rememberUpdatedState(headerItemCount)
     val latestIsScopeLoading by rememberUpdatedState(isScopeLoading)
 
-    // P2-R5-01 / P2-R10-03: Pause scroll writeback while cold-start deep-page anchor restore is
-    // in flight, notify ViewModel whenever the user actively scrolls (including during an in-flight
-    // background refresh), and save stable `threadId` + index + offset once data is loaded!
+    // P2-R5-01 / P2-R10-03 / P2-R11-02: Pause scroll writeback while an active restore target is
+    // pending, but distinguish genuine cold-start restore (`coldOrExplicitRestoring`) from an
+    // unconsumed ordinary background adjustment target so active user scrolling ALWAYS notifies
+    // ViewModel and immediately revokes any stale background adjustment!
     LaunchedEffect(listState) {
         var lastObservedPos: Pair<Int, Int>? = null
         snapshotFlow {
             val cur = latestHomeState
-            val restoring = cur.isRestoringAnchor ||
-                cur.pendingAnchorThreadId != null ||
-                cur.pendingAnchorIndex != null
+            val hasPendingTarget = cur.pendingAnchorThreadId != null || cur.pendingAnchorIndex != null
+            val coldOrExplicitRestoring = cur.isRestoringAnchor ||
+                (hasPendingTarget && !cur.pendingAnchorIsBackgroundAdjust)
+            val anyRestoring = cur.isRestoringAnchor || hasPendingTarget
             listOf(
                 listState.firstVisibleItemIndex,
                 listState.firstVisibleItemScrollOffset,
                 listState.isScrollInProgress,
                 latestIsScopeLoading,
-                restoring,
+                anyRestoring,
+                coldOrExplicitRestoring,
             )
         }.collect { snap ->
             val idx = snap[0] as Int
             val off = snap[1] as Int
             val dragging = snap[2] as Boolean
             val loading = snap[3] as Boolean
-            val restoring = snap[4] as Boolean
+            val anyRestoring = snap[4] as Boolean
+            val coldOrExplicitRestoring = snap[5] as Boolean
             val curPos = idx to off
             val posChanged = lastObservedPos != null && lastObservedPos != curPos
             if (dragging || posChanged) {
                 revealedKey = null
             }
             val movedWhileLoading = loading && posChanged
-            if (!restoring && (dragging || movedWhileLoading)) {
+            if (!coldOrExplicitRestoring && (dragging || movedWhileLoading)) {
                 onNotifyUserScrolled()
             }
             lastObservedPos = curPos
-            if (restoring || loading || latestVisibleRows.isEmpty()) return@collect
+            if (anyRestoring || loading || latestVisibleRows.isEmpty()) return@collect
             val rowIdx = idx - latestHeaderCount
             val anchorThreadId = latestVisibleRows.getOrNull(rowIdx)?.summary?.threadId
             onSaveScrollAnchor(anchorThreadId, idx, off)
