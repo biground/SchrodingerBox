@@ -57,6 +57,12 @@ pub fn shell_sidebar_max_width(vw: f32, docked_right_width: f32) -> f32 {
 /// Computes exact three-column responsive shell geometry matching `A/layout/view.rs:90-135`.
 pub fn compute_shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> ShellMetrics {
     let mut frame = layout.metrics(vw, vh);
+    // F7 / P1-1: keep wide viewports closed when `right_panel_user_open == None` (no CLI/user
+    // override and cold-start auto-open has not triggered), rather than letting `LayoutState`
+    // default-open at >= 1200 DIP.
+    if !frame.is_drawer_mode && layout.right_panel_user_open.is_none() {
+        frame.right_panel_visible = false;
+    }
     frame.controls_slot = WindowControlsSlot::SystemTitlebar;
     frame.outer_gap = 0.0;
     frame.right_panel_is_drawer = frame.right_panel_visible && vw < DOCK_MIN_WIDTH;

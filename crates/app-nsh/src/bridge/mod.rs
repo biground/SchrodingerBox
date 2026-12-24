@@ -62,9 +62,9 @@ mod tests {
         ApprovalDetail, ApprovalTargetKind, DraftAnnotation, DraftPayload, FilePathAttachment,
         HarnessKind, InitialStoreSnapshot, InteractionCard, InteractionPayload,
         InteractionResolution, LocalSessionImportOutcome, LocalSessionScanSummary,
-        SequencedTranscriptItem, StopTurnOutcome, ThreadReference, ThreadRunState,
-        ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
-        TranscriptPage, TurnMetrics, WorkbenchStore,
+        PendingInteractionKind, PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome,
+        ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord,
+        ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, WorkbenchStore,
     };
     use workbench_core::peer::{
         IssuedPairingCode, PairingPayload, PeerCapabilities, PeerPermissionGrant, RemoteDirEntry,
@@ -2128,6 +2128,251 @@ mod tests {
             other => panic!("expected assistant item, got {other:?}"),
         };
         assert_eq!(content, "tok1-tok2-tok3-tok4-tok5-");
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_1_cold_start_1560_pending_auto_opens_right_panel_end_to_end() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let snapshot_with_pending = || {
+            let mut thr = make_active_thread_store("thr-pending").threads.remove(0);
+            thr.pending_interactions.push(PendingInteractionRef {
+                id: "pi-1".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "审批请求".to_owned(),
+            });
+            let mut snap = empty_initial_snapshot();
+            snap.threads_page.threads = vec![thr];
+            snap
+        };
+
+        // 1. Wide viewport (1600 DIP) + pending > 0 + right_panel_override == None -> auto-opens!
+        let ui_open = UiStore::new(
+            WorkbenchStore::empty_for_persistence(),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Custom,
+            1600.0,
+            900.0,
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(!ui_open.signals.right_panel_open.get_untracked());
+        assert_eq!(ui_open.layout.borrow().right_panel_user_open, None);
+        assert!(
+            !crate::shell::compute_shell_metrics(&ui_open.layout.borrow(), 1600.0, 900.0)
+                .right_panel_visible
+        );
+
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui_open,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(snapshot_with_pending()),
+            })],
+            0,
+        );
+        assert!(
+            ui_open.signals.right_panel_open.get_untracked(),
+            "vw >= 1560 + pending > 0 + no override must auto-open right panel on InitialStateLoaded"
+        );
+        assert!(
+            crate::shell::compute_shell_metrics(&ui_open.layout.borrow(), 1600.0, 900.0)
+                .right_panel_visible
+        );
+
+        // 2. Viewport 1440 DIP (< 1560) + pending > 0 + None -> stays closed.
+        let ui_1440 = UiStore::new(
+            WorkbenchStore::empty_for_persistence(),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Custom,
+            1440.0,
+            900.0,
+            false,
+            None,
+            false,
+            false,
+        );
+        let mut drv_1440 = PumpDriver::new();
+        let _ = drv_1440.process_frames(
+            &ui_1440,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(snapshot_with_pending()),
+            })],
+            0,
+        );
+        assert!(!ui_1440.signals.right_panel_open.get_untracked());
+        assert!(
+            !crate::shell::compute_shell_metrics(&ui_1440.layout.borrow(), 1440.0, 900.0)
+                .right_panel_visible
+        );
+
+        // 3. Viewport 1600 DIP + pending == 0 + None -> stays closed.
+        let ui_no_pending = UiStore::new(
+            WorkbenchStore::empty_for_persistence(),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Custom,
+            1600.0,
+            900.0,
+            false,
+            None,
+            false,
+            false,
+        );
+        let mut drv_np = PumpDriver::new();
+        let _ = drv_np.process_frames(
+            &ui_no_pending,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+            })],
+            0,
+        );
+        assert!(!ui_no_pending.signals.right_panel_open.get_untracked());
+
+        // 4. Viewport 1600 DIP + pending > 0 + explicit override Some(false) -> stays closed.
+        let ui_override_false = UiStore::new(
+            WorkbenchStore::empty_for_persistence(),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Custom,
+            1600.0,
+            900.0,
+            false,
+            Some(false),
+            false,
+            false,
+        );
+        let mut drv_of = PumpDriver::new();
+        let _ = drv_of.process_frames(
+            &ui_override_false,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(snapshot_with_pending()),
+            })],
+            0,
+        );
+        assert!(!ui_override_false.signals.right_panel_open.get_untracked());
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p2_1_p2_3_stale_events_notify_observers_and_new_thread_blocks_late_tail_page() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let mut model = make_active_thread_store("thr-old");
+        model.active_thread_id = Some("thr-old".to_owned());
+        let ui = make_test_ui_store(model);
+
+        let observed = Rc::new(RefCell::new(0usize));
+        {
+            let obs_c = Rc::clone(&observed);
+            ui.event_observers.register("p2_1_observer", move |_, _| {
+                *obs_c.borrow_mut() += 1;
+            });
+        }
+
+        // User explicitly clicks NewThread -> sets `LatestSelectionTarget::NewThread`.
+        handle_intent(
+            &ui,
+            UiIntent::NewThread {
+                workspace_id: None,
+                harness: None,
+            },
+        );
+        assert!(matches!(
+            *ui.latest_selection.borrow(),
+            Some(crate::store::LatestSelectionTarget::NewThread { .. })
+        ));
+        assert_eq!(ui.model.borrow().active_thread_id, None);
+
+        // Late ThreadTailPageLoaded for `thr-old` MUST NOT steal focus from blank NewThread!
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::ThreadTailPageLoaded {
+                        thread: make_active_thread_store("thr-old").threads.remove(0),
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-old".to_owned(),
+                            items: Vec::new(),
+                            total_items: 0,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                    },
+                }),
+                // Late ThreadSelected for `thr-old` while in NewThread -> ignored & observer notified.
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::ThreadSelected {
+                        thread: make_active_thread_store("thr-old").threads.remove(0),
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-old".to_owned(),
+                            items: Vec::new(),
+                            total_items: 0,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        draft: None,
+                        usage: None,
+                    },
+                }),
+                // Stale SearchResults -> dropped & observer STILL notified (`P2-1`).
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::SearchResults(ThreadSearchPage {
+                        query: "stale".to_owned(),
+                        inbox_only: false,
+                        threads: Vec::new(),
+                        results: Vec::new(),
+                        total_matches: 0,
+                        page: 0,
+                        page_size: 20,
+                        has_more: false,
+                    }),
+                }),
+            ],
+            0,
+        );
+
+        assert_eq!(
+            ui.model.borrow().active_thread_id,
+            None,
+            "late ThreadTailPageLoaded / ThreadSelected must never steal focus from NewThread"
+        );
+        assert_eq!(
+            *observed.borrow(),
+            3,
+            "all 3 events (including stale/dropped ones) must still invoke NotifyObservers"
+        );
 
         owner.dispose();
     }

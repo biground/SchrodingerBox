@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use nsh_core::prelude::{batch, spawn, timer};
+use nsh_core::prelude::{batch, spawn, timer, use_context};
 use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, SubmitOrigin, compose_prompt_with_file_paths,
@@ -375,14 +375,37 @@ pub fn flush_all_dirty_drafts(ui: &UiStore) -> Vec<(String, u64)> {
     };
 
     let mut flushed = Vec::new();
+    let mut unsent_keys = Vec::new();
     for payload in payloads {
         let dk = payload.draft_key.clone();
         let ver = payload.version;
-        if let Some(core) = ui.core.as_ref()
-            && core.try_send(UiCommand::SaveDraft { payload }).is_ok()
-        {
+        let sent = if let Some(core) = ui.core.as_ref() {
+            if core
+                .try_send(UiCommand::SaveDraft {
+                    payload: payload.clone(),
+                })
+                .is_ok()
+            {
+                true
+            } else {
+                // P2-2: fall back to `dispatch_core_command` so backpressured `SaveDraft` is
+                // retained in the FIFO queue instead of silently dropped.
+                dispatch_core_command(ui, UiCommand::SaveDraft { payload }).is_ok()
+            }
+        } else {
+            false
+        };
+        if sent {
             flushed.push((dk, ver));
+        } else {
+            unsent_keys.push(dk);
         }
+    }
+    if !unsent_keys.is_empty() && *ui.shutdown_closing.borrow() {
+        ui.transient.borrow_mut().startup_error = Some(format!(
+            "退出时草稿未能立即发送保存：{}",
+            unsent_keys.join(", ")
+        ));
     }
     flushed
 }
@@ -430,34 +453,55 @@ pub fn begin_graceful_quit(ui: &UiStore, call_nsh_quit: bool) {
     let core_opt = ui.core.clone();
 
     // 3. Live NSH async teardown: keep pump alive to observe `DraftSaved`, then wait off-engine
-    //    `shutdown_core()` completion before calling `desktop::quit()` (`F3`).
+    //    `shutdown_core()` completion before calling `desktop::quit()` (`F3`, `P2-2`).
     if call_nsh_quit && nsh_core::element::try_os().is_some() {
         let ui_weak_waiters = waiters;
         let core_async = core_opt;
         let shutdown_sig = ui.signals.shutdown_closing;
+        let ui_weak = ui
+            .app_owner
+            .run(|| use_context::<Rc<UiStore>>().map(|arc| Rc::downgrade(&arc)));
         ui.app_owner.run(move || {
             spawn(async move {
                 let deadline = Instant::now() + Duration::from_millis(GRACEFUL_EXIT_DRAFT_WAIT_MS);
-                for (_dk, _ver, rx) in ui_weak_waiters {
+                let mut unconfirmed: Vec<String> = Vec::new();
+                for (dk, _ver, rx) in ui_weak_waiters {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        break;
+                        unconfirmed.push(format!("{dk}(timeout)"));
+                        continue;
                     }
                     // Poll non-blockingly in short slices while the event pump remains alive on
                     // the engine thread to receive `CoreEvent::DraftSaved`.
                     loop {
                         match rx.try_recv() {
-                            Ok(_applied) => break,
-                            Err(flume::TryRecvError::Disconnected) => break,
+                            Ok(true) => break,
+                            Ok(false) => {
+                                unconfirmed.push(format!("{dk}(applied=false)"));
+                                break;
+                            }
+                            Err(flume::TryRecvError::Disconnected) => {
+                                unconfirmed.push(format!("{dk}(disconnected)"));
+                                break;
+                            }
                             Err(flume::TryRecvError::Empty) => {
                                 let rem = deadline.saturating_duration_since(Instant::now());
                                 if rem.is_zero() {
+                                    unconfirmed.push(format!("{dk}(timeout)"));
                                     break;
                                 }
                                 timer(rem.min(Duration::from_millis(10))).await;
                             }
                         }
                     }
+                }
+                if !unconfirmed.is_empty()
+                    && let Some(store) = ui_weak.as_ref().and_then(std::rc::Weak::upgrade)
+                {
+                    store.transient.borrow_mut().startup_error = Some(format!(
+                        "退出时部分草稿未确认落盘：{}",
+                        unconfirmed.join(", ")
+                    ));
                 }
 
                 if let Some(core) = core_async {
@@ -650,7 +694,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             // F2: flush dirty drafts before switching target so unconfirmed edits are saved.
             let _ = flush_all_dirty_drafts(ui);
             let generation = ui.next_request_generation();
-            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget {
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
                 host_id: host_id.clone(),
                 shared_workspace_id: shared_workspace_id.clone(),
                 thread_id: thread_id.clone(),
@@ -702,7 +746,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             harness,
         } => {
             let _ = flush_all_dirty_drafts(ui);
-            *ui.latest_selection.borrow_mut() = None;
+            let generation = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() =
+                Some(LatestSelectionTarget::NewThread { generation });
             {
                 let mut model = ui.model.borrow_mut();
                 if let Some(ws) = workspace_id {
@@ -1493,7 +1539,7 @@ fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) {
 fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
     if let Some(local_id) = tab_key.strip_prefix("local:") {
         let generation = ui.next_request_generation();
-        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget {
+        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
             host_id: None,
             shared_workspace_id: None,
             thread_id: local_id.to_owned(),
@@ -1513,7 +1559,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
         && let Some((host_id, thread_id)) = rest.split_once(':')
     {
         let generation = ui.next_request_generation();
-        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget {
+        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
             host_id: Some(host_id.to_owned()),
             shared_workspace_id: None,
             thread_id: thread_id.to_owned(),

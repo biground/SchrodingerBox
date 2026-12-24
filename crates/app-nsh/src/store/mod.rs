@@ -141,13 +141,44 @@ pub struct ActivePageRequest {
     pub generation: u64,
 }
 
-/// Latest user selection intent across local threads, remote threads, and jump-to-seq (`F4`).
+/// Latest user selection intent across local threads, remote threads, jump-to-seq, and explicit
+/// new-thread empty state (`F4`, `P2-3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LatestSelectionTarget {
-    pub host_id: Option<String>,
-    pub shared_workspace_id: Option<String>,
-    pub thread_id: String,
-    pub generation: u64,
+pub enum LatestSelectionTarget {
+    Thread {
+        host_id: Option<String>,
+        shared_workspace_id: Option<String>,
+        thread_id: String,
+        generation: u64,
+    },
+    /// User explicitly navigated to the blank new-thread composer (`UiIntent::NewThread`);
+    /// late `ThreadSelected` / `ThreadTailPageLoaded` / `RemoteThreadOpened` replies must NOT
+    /// steal focus back to an older session.
+    NewThread { generation: u64 },
+}
+
+impl LatestSelectionTarget {
+    pub fn matches_local(&self, tid: &str) -> bool {
+        matches!(
+            self,
+            Self::Thread {
+                host_id: None,
+                thread_id,
+                ..
+            } if thread_id == tid
+        )
+    }
+
+    pub fn matches_remote(&self, hid: &str, tid: &str) -> bool {
+        matches!(
+            self,
+            Self::Thread {
+                host_id: Some(host_id),
+                thread_id,
+                ..
+            } if host_id == hid && thread_id == tid
+        )
+    }
 }
 
 /// Async waiter woken when `CoreEvent::DraftSaved` confirms `(draft_key, target_version)` (`F3`).
@@ -436,13 +467,25 @@ impl UiStore {
         match right_panel_override {
             Some(true) => layout.ensure_right_panel_visible(initial_width),
             Some(false) => layout.close_right_panel(initial_width),
-            // F7: without explicit override, start closed and defer the one-shot
-            // `vw >= 1560 && has_pending` cold-start check until initial data is ready.
-            None => layout.close_right_panel(initial_width),
+            // F7 / P1-1: without explicit CLI/user override, stay initially closed WITHOUT
+            // writing `right_panel_user_open = Some(false)` so the one-shot cold-start
+            // `vw >= 1560 && has_pending` check in `maybe_apply_cold_start_right_panel` stays armed.
+            None => {
+                layout.right_panel_narrow_suppressed = false;
+                layout.right_panel_user_open = None;
+                if initial_width < 760.0 {
+                    layout.active_drawer = None;
+                }
+            }
         }
-        let right_open = layout
-            .metrics(initial_width, initial_height)
-            .right_panel_visible;
+        let right_open = match right_panel_override {
+            Some(_) => {
+                layout
+                    .metrics(initial_width, initial_height)
+                    .right_panel_visible
+            }
+            None => false,
+        };
         let initial_route = RightPanelRoute::from_tab(
             initial_tab,
             ReviewSubTab::Pending,

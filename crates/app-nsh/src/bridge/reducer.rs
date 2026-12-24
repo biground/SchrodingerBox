@@ -28,7 +28,6 @@ use crate::theme::{
     remote_thread_pref_key, retain_session_tabs_preference, set_session_tab_active_preference,
     set_thread_unread_preference,
 };
-use crate::window::TrayCommand;
 
 use super::stream::{LocalStreamFlush, RemoteStreamFlush, StreamDeltaKind};
 
@@ -58,7 +57,6 @@ pub enum EffectRequest {
     ClearRemoteStreamScope,
     NotifyObservers(Box<CoreEvent>),
     StopPump,
-    Tray(TrayCommand),
 }
 
 /// Commits one coalesced [`LocalStreamFlush`] into `UiStore::model` and marks only the
@@ -291,12 +289,13 @@ pub fn reduce(
             usage,
         } => {
             let tid = thread.id.clone();
-            // F4: check whether user has already selected a newer different target.
+            // F4 / P2-3: check whether user has already selected a newer different target or
+            // explicitly entered NewThread empty state.
             let stale_selection = ui
                 .latest_selection
                 .borrow()
                 .as_ref()
-                .is_some_and(|sel| sel.host_id.is_some() || sel.thread_id != tid);
+                .is_some_and(|sel| !sel.matches_local(&tid));
             if stale_selection {
                 // Non-active late response: update summary only, never steal active focus.
                 let mut model = ui.model.borrow_mut();
@@ -308,46 +307,46 @@ pub fn reduce(
                     existing.pending_interactions = thread.pending_interactions;
                 }
                 dirty.sidebar = true;
-                return;
-            }
-
-            {
-                let mut model = ui.model.borrow_mut();
-                model.apply_thread_tail_page(thread, tail_page, draft);
-                if let Some(usage_snap) = usage {
-                    model.apply_thread_usage_updated(&tid, usage_snap);
+            } else {
+                {
+                    let mut model = ui.model.borrow_mut();
+                    model.apply_thread_tail_page(thread, tail_page, draft);
+                    if let Some(usage_snap) = usage {
+                        model.apply_thread_usage_updated(&tid, usage_snap);
+                    }
                 }
+                let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
+                let pref_key = local_thread_pref_key(&tid);
+                let _ = clear_thread_unread_preference(&pref_key);
+                // F6: persist opened & active tab symmetrically with close/reopen.
+                let _ = open_session_tab_preference(pref_key.clone(), None);
+                let _ = set_session_tab_active_preference(Some(pref_key.clone()));
+                let _ = ui.sync_preferences_from_authoritative();
+                ui.session_tabs.borrow_mut().open_tab(pref_key);
+                effects.push(EffectRequest::ClearRemoteStreamScope);
+                dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
+                dirty.mark_refresh_mounted_thread(Origin::Local, tid);
+                dirty.evict_non_resident_rows = true;
+                dirty.sidebar = true;
+                dirty.session_tabs = true;
+                dirty.composer = true;
+                dirty.workspace = true;
+                dirty.usage = true;
+                dirty.prompt_rail = true;
+                dirty.active_thread_changed = true;
             }
-            let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
-            let pref_key = local_thread_pref_key(&tid);
-            let _ = clear_thread_unread_preference(&pref_key);
-            // F6: persist opened & active tab symmetrically with close/reopen.
-            let _ = open_session_tab_preference(pref_key.clone(), None);
-            let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-            let _ = ui.sync_preferences_from_authoritative();
-            ui.session_tabs.borrow_mut().open_tab(pref_key);
-            effects.push(EffectRequest::ClearRemoteStreamScope);
-            dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
-            dirty.mark_refresh_mounted_thread(Origin::Local, tid);
-            dirty.evict_non_resident_rows = true;
-            dirty.sidebar = true;
-            dirty.session_tabs = true;
-            dirty.composer = true;
-            dirty.workspace = true;
-            dirty.usage = true;
-            dirty.prompt_rail = true;
-            dirty.active_thread_changed = true;
         }
         CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
             let tid = thread.id.clone();
-            // F4: if the user switched away (e.g. rollback reply for A arriving after switching to B,
-            // or while viewing a remote thread), NEVER steal focus or overwrite `active_thread_id`.
+            // F4 / P2-3: if the user switched away (e.g. rollback reply for A arriving after
+            // switching to B, viewing a remote thread, or entering NewThread empty state),
+            // NEVER steal focus or overwrite `active_thread_id`.
             let is_current_local_target = {
                 let latest_matches = ui
                     .latest_selection
                     .borrow()
                     .as_ref()
-                    .is_none_or(|sel| sel.host_id.is_none() && sel.thread_id == tid);
+                    .is_none_or(|sel| sel.matches_local(&tid));
                 let model = ui.model.borrow();
                 let active_matches = model.active_remote_thread.is_none()
                     && (model.active_thread_id.is_none()
@@ -387,30 +386,28 @@ pub fn reduce(
             }
         }
         CoreEvent::SearchResults(page) => {
-            // F4: route strictly by `ActiveSearchRequest` ownership; palette search NEVER pollutes
-            // `WorkbenchStore`'s sidebar search state, and stale/closed responses are dropped.
+            // F4 / P2-1: route strictly by `ActiveSearchRequest` ownership without skipping
+            // `NotifyObservers`; palette search NEVER pollutes sidebar state.
             let active_req = ui.active_search.borrow().clone();
             match active_req {
                 Some(req) => {
                     let matches_request = req.query == page.query
                         && req.inbox_only == page.inbox_only
                         && req.page == page.page;
-                    if !matches_request {
-                        return;
-                    }
-                    match req.consumer {
-                        SearchConsumer::Palette => {
-                            if !ui.overlays.borrow().palette_open {
-                                return;
+                    if matches_request {
+                        match req.consumer {
+                            SearchConsumer::Palette => {
+                                if ui.overlays.borrow().palette_open {
+                                    ui.transient.borrow_mut().palette_search_results = Some(page);
+                                    dirty.overlay = true;
+                                    dirty.transient = true;
+                                }
                             }
-                            ui.transient.borrow_mut().palette_search_results = Some(page);
-                            dirty.overlay = true;
-                            dirty.transient = true;
-                        }
-                        SearchConsumer::Sidebar => {
-                            let append = page.page > 0;
-                            ui.model.borrow_mut().apply_search_page(page, append);
-                            dirty.sidebar = true;
+                            SearchConsumer::Sidebar => {
+                                let append = page.page > 0;
+                                ui.model.borrow_mut().apply_search_page(page, append);
+                                dirty.sidebar = true;
+                            }
                         }
                     }
                 }
@@ -432,12 +429,12 @@ pub fn reduce(
                     dirty.workspace = true;
                     dirty.transient = true;
                 }
-                return;
-            }
-            let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
-            if prepended > 0 {
-                dirty.mark_thread_list_rebuild(Origin::Local, tid);
-                dirty.prompt_rail = true;
+            } else {
+                let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
+                if prepended > 0 {
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                    dirty.prompt_rail = true;
+                }
             }
         }
         CoreEvent::NewerTranscriptPageLoaded(page) => {
@@ -451,12 +448,12 @@ pub fn reduce(
                     dirty.workspace = true;
                     dirty.transient = true;
                 }
-                return;
-            }
-            let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
-            if appended > 0 {
-                dirty.mark_thread_list_rebuild(Origin::Local, tid);
-                dirty.prompt_rail = true;
+            } else {
+                let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
+                if appended > 0 {
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                    dirty.prompt_rail = true;
+                }
             }
         }
         CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
@@ -1195,47 +1192,49 @@ pub fn reduce(
             subscription_id,
         } => {
             let tid = thread.thread_id.clone();
-            // F4: ignore late remote open if user already switched to a newer different target.
-            let stale_selection = ui.latest_selection.borrow().as_ref().is_some_and(|sel| {
-                sel.host_id.as_deref() != Some(host_id.as_str()) || sel.thread_id != tid
-            });
+            // F4 / P2-1 / P2-3: ignore late remote open if user already switched to a newer
+            // different target or NewThread empty state, while still notifying observers.
+            let stale_selection = ui
+                .latest_selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|sel| !sel.matches_remote(&host_id, &tid));
             if stale_selection {
                 dirty.sidebar = true;
-                return;
+            } else {
+                let origin = Origin::Remote {
+                    host: host_id.clone(),
+                };
+                ui.model
+                    .borrow_mut()
+                    .apply_remote_thread_opened_with_pending(
+                        host_id.clone(),
+                        thread,
+                        snapshot,
+                        pending_interactions,
+                        subscription_id,
+                    );
+                let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
+                let pref_key = remote_thread_pref_key(&host_id, &tid);
+                let _ = clear_thread_unread_preference(&pref_key);
+                // F6: persist remote tab open symmetrically with close/reopen.
+                let _ = open_session_tab_preference(pref_key.clone(), None);
+                let _ = set_session_tab_active_preference(Some(pref_key.clone()));
+                let _ = ui.sync_preferences_from_authoritative();
+                ui.session_tabs.borrow_mut().open_tab(pref_key);
+                effects.push(EffectRequest::RebindRemoteStreamScope {
+                    host_id: host_id.clone(),
+                    thread_id: tid.clone(),
+                });
+                dirty.mark_thread_list_rebuild(origin.clone(), tid.clone());
+                dirty.mark_refresh_mounted_thread(origin, tid);
+                dirty.evict_non_resident_rows = true;
+                dirty.sidebar = true;
+                dirty.session_tabs = true;
+                dirty.composer = true;
+                dirty.workspace = true;
+                dirty.active_thread_changed = true;
             }
-
-            let origin = Origin::Remote {
-                host: host_id.clone(),
-            };
-            ui.model
-                .borrow_mut()
-                .apply_remote_thread_opened_with_pending(
-                    host_id.clone(),
-                    thread,
-                    snapshot,
-                    pending_interactions,
-                    subscription_id,
-                );
-            let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
-            let pref_key = remote_thread_pref_key(&host_id, &tid);
-            let _ = clear_thread_unread_preference(&pref_key);
-            // F6: persist remote tab open symmetrically with close/reopen.
-            let _ = open_session_tab_preference(pref_key.clone(), None);
-            let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-            let _ = ui.sync_preferences_from_authoritative();
-            ui.session_tabs.borrow_mut().open_tab(pref_key);
-            effects.push(EffectRequest::RebindRemoteStreamScope {
-                host_id: host_id.clone(),
-                thread_id: tid.clone(),
-            });
-            dirty.mark_thread_list_rebuild(origin.clone(), tid.clone());
-            dirty.mark_refresh_mounted_thread(origin, tid);
-            dirty.evict_non_resident_rows = true;
-            dirty.sidebar = true;
-            dirty.session_tabs = true;
-            dirty.composer = true;
-            dirty.workspace = true;
-            dirty.active_thread_changed = true;
         }
         CoreEvent::RemoteThreadUpdated {
             host_id,
