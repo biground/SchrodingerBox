@@ -2,6 +2,7 @@
 members = [
     "crates/core",
     "crates/app",
+    "crates/app-nsh",
     "crates/cli",
     "crates/relay",
 ]
@@ -22,6 +23,11 @@ gpui-component = { version = "0.13.0", features = ["syntect"] }
 gpui-kit-assets = { version = "0.13.0", features = ["gpui-pre"] }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["editor", "highlight", "plot", "rich-editor"] }
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["svg", "animation"] }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["shader", "editor", "highlight", "plot", "rich-editor", "svg", "webp"] }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["shader", "editor", "highlight", "plot", "rich-editor", "svg"] }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["shader", "editor", "highlight", "plot", "rich-editor", "svg", "webp"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
@@ -45,3 +51,7 @@ strip = "symbols"
 gpui-pre = { path = "third_party/gpui-pre/gpui-pre" }
 gpui-pre-d3d11 = { path = "third_party/gpui-pre/gpui-pre-d3d11" }
 gpui-pre-wgpu = { path = "third_party/gpui-pre/gpui-pre-wgpu" }
+
+[patch."https://github.com/longbridge/nsh.git"]
+nsh-base = { path = "third_party/nsh/nsh-base" }
+nsh-platform-windows = { path = "third_party/nsh/nsh-platform-windows" }

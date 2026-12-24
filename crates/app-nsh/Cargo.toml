@@ -1,0 +1,28 @@
+[package]
+name = "workbench-app-nsh"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "workbench_app_nsh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sb-nsh"
+path = "src/main.rs"
+
+[dependencies]
+workbench-core = { path = "../core" }
+flume.workspace = true
+nsh-core.workspace = true
+nsh-base.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos.workspace = true

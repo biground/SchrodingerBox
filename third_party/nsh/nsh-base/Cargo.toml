@@ -1,0 +1,88 @@
+[package]
+name = "nsh-base"
+description = "Behavior and infrastructure foundations of NSH apps' UI (`nsh/base`), unstyled: navigation, safe areas, dialogs, the keyboard and the status bar."
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+homepage = "https://nsh.dev"
+repository = "https://github.com/longbridge/nsh"
+
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "deny"
+private_interfaces = "deny"
+
+[features]
+default = ["editor", "highlight", "plot", "rich-editor", "term"]
+# `Editor` and `DiffView`, which draws with the Editor's text measure.
+editor = ["dep:ropey", "dep:imara-diff", "dep:unicode-linebreak", "dep:regex-cursor", "dep:regex-syntax"]
+# `RichEditor` and its schema, session and plugin classes.
+rich-editor = []
+# `Terminal` and its emulator on `vte` (pure Rust, no C).
+term = ["dep:vte"]
+# The charts: `nsh/base/plot`.
+plot = []
+# Built-in syntax highlighting of `TextView`'s code blocks (syntect).
+highlight = ["dep:syntect", "dep:two-face"]
+# `EmojiPicker`, with Unicode's emoji and their English names embedded (about
+# 440 kB of code and data in a release runner); without it `nsh/base` has no
+# `EmojiPicker`.
+emoji-picker = []
+# A Rust app's web runtime: one `nsh_part_<name>` export per part, so `nsh
+# package` splits the parts the app makes by name into side modules.
+web-gates = []
+# `TextView`'s formulas typeset natively (RaTeX), with the KaTeX fonts
+# embedded (about 230 kB); without it a formula shows as its TeX, or as the
+# app's `renderMath`.
+math = ["dep:ratex-parser", "dep:ratex-layout", "dep:ratex-types", "dep:ratex-font", "dep:skrifa", "dep:zstd"]
+
+[dependencies]
+zstd = { version = "0.14", default-features = false, optional = true }
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335" }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+rustc-hash = "2.1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+markdown = "1.0.0"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3.0"
+regex = "1"
+regex-cursor = { version = "0.1.5", optional = true }
+regex-syntax = { version = "0.8", optional = true }
+ropey = { version = "1.6", optional = true }
+unicode-segmentation = "1.13"
+unicode-linebreak = { version = "0.1.5", optional = true }
+imara-diff = { version = "0.2", optional = true }
+unicode-width = "0.2.2"
+vte = { version = "0.15", default-features = false, optional = true }
+log = "0.4"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "dump-load"], optional = true }
+ratex-parser = { version = "0.1.15", optional = true }
+ratex-layout = { version = "0.1.15", optional = true }
+ratex-types = { version = "0.1.15", optional = true }
+ratex-font = { version = "0.1.15", optional = true }
+skrifa = { version = "0.44", default-features = false, features = ["std"], optional = true }
+
+# The syntaxes' data: the native runtimes keep it in their binaries; the web
+# runtime leaves it out and fetches the page's copy on first use (`syntax.rs`).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The local time zone (`Local`): the web runtime asks the page instead.
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"], optional = true }
+# Keep pure-Rust `regex-fancy` (instead of upstream `regex-onig`) so workspace
+# feature unification with `gpui-component` preserves `syntect::parsing::ParseState: Send`
+# and avoids pulling C `onig_sys` on Windows MSVC.
+
+[dev-dependencies]
+# The declarations tests read the specs' text (nsh-core `declarations`), and
+# dock/layout tests exercise terminal cell-grid layout (`terminal-layout`).
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", features = ["declarations", "terminal-layout"] }
+# The components' tests run them headless (`tests/base`), without QuickJS.
+nsh-engine = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false }
+
+[[test]]
+name = "base"
+path = "tests/base/main.rs"
+required-features = ["editor", "plot", "rich-editor"]
