@@ -557,7 +557,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // read again equal to the one at its place (a whole read: an HTML or
     // app document given again, a Markdown text read from its start) takes
     // that one's allocation here, so its row is left as it is.
-    let kept = std::cell::RefCell::new(Vec::<SharedBlock>::new());
+    let kept = std::cell::RefCell::new(Vec::<(SharedBlock, Option<u32>)>::new());
     // The document as it shows: its search matches marked (`search.rs`).
     // Ranges are of the text they were given for: once the text changes,
     // they show no more until the app gives new ones.
@@ -587,10 +587,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
             let count = d.blocks.len();
-            let main_bases = has_annotations.then(|| document_block_bases(d).0);
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
+            let mut plain_cursor = 0u32;
+            let mut next_kept = Vec::with_capacity(count);
             let rows = d
                 .blocks
                 .iter()
@@ -602,14 +603,22 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     }
                     let tasks_before = tasks;
                     tasks += block.tasks();
-                    let block = match kept.get(index) {
-                        Some(old) if old == block => old.clone(),
-                        _ => block.clone(),
+                    let (block, cached_units) = match kept.get(index) {
+                        Some((old, u)) if old == block => (old.clone(), *u),
+                        _ => (block.clone(), None),
                     };
-                    let plain_base = main_bases
-                        .as_ref()
-                        .and_then(|bases| bases.get(index).copied())
-                        .unwrap_or(0);
+                    let (plain_base, next_units) = if has_annotations {
+                        if plain_cursor > 0 {
+                            plain_cursor = plain_cursor.saturating_add(2);
+                        }
+                        let start = plain_cursor;
+                        let u = cached_units.unwrap_or_else(|| block_units(&block));
+                        plain_cursor = plain_cursor.saturating_add(u);
+                        (start, Some(u))
+                    } else {
+                        (0, None)
+                    };
+                    next_kept.push((block.clone(), next_units));
                     Row {
                         index,
                         tasks_before,
@@ -620,8 +629,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     }
                 })
                 .collect::<Vec<_>>();
-            kept.clear();
-            kept.extend(rows.iter().map(|r| r.block.clone()));
+            *kept = next_kept;
             rows
         })
     });
@@ -646,6 +654,19 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             kept.clone()
         })
     });
+    // Tracked footnote UTF-16 base offsets so footnote leaves re-register with
+    // fresh `plain_base` whenever main-body text grows or edits shift them.
+    let footnote_bases = computed(move || {
+        if !has_annotations {
+            return Vec::new();
+        }
+        document.with(|d| {
+            if d.footnotes.is_empty() {
+                return Vec::new();
+            }
+            document_block_bases(d).1
+        })
+    });
     if let Some(ann) = &annotations {
         let fb_blocks = blocks.clone();
         ann.set_block_reveal(Some(Rc::new(move |range: TextViewRange| {
@@ -659,9 +680,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 }
                 TextViewAnnotations::resolve_block_target(d, range.start)
             });
-            if let Some(target) = target
-                && let Some(el) = fb_blocks.borrow().get(&target).copied()
-            {
+            let el = target.and_then(|t| fb_blocks.borrow().get(&t).copied());
+            if let Some(el) = el {
                 el.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
             }
         })));
@@ -865,7 +885,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 note_annotations.clone(),
             );
             cx.task.set(tasks.get());
-            let note_bases = document.with_untracked(|d| document_block_bases(d).1);
+            let note_bases = footnote_bases.get();
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()

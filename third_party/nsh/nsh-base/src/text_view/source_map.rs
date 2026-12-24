@@ -306,6 +306,26 @@ impl RewriteMap {
         let (prev_orig, prev_rew) = &self.edits[idx - 1];
         prev_orig.end + (pos - prev_rew.end)
     }
+
+    /// Maps a single byte offset in `N_lf` (pre-rewrite) forward into the
+    /// rewritten text's coordinate space (used to project streaming `valid_len`).
+    pub(crate) fn to_rewritten(&self, orig_pos: usize) -> usize {
+        if self.edits.is_empty() {
+            return orig_pos;
+        }
+        let idx = self.edits.partition_point(|(orig, _)| orig.end <= orig_pos);
+        if let Some((orig, rew)) = self.edits.get(idx)
+            && orig_pos >= orig.start
+            && orig_pos < orig.end
+        {
+            return rew.start;
+        }
+        if idx == 0 {
+            return orig_pos;
+        }
+        let (prev_orig, prev_rew) = &self.edits[idx - 1];
+        prev_rew.end + (orig_pos - prev_orig.end)
+    }
 }
 
 /// Builder for one [`BlockMap`]'s relative pieces and non-ASCII character index.
@@ -786,50 +806,73 @@ impl SourceMap {
         let pos = self
             .by_source
             .partition_point(|&i| self.blocks[i].source_end() <= byte);
+        let mut inside_pos = false;
         if let Some(&idx) = self.by_source.get(pos) {
             let block = &self.blocks[idx];
             if byte >= block.source_base && byte <= block.source_end() {
+                inside_pos = true;
                 if let Some(p) = self.plain_at_in_block(block, byte, side) {
                     return Some(p);
+                }
+                // `byte` lies in leading or trailing Hidden syntax of `block`
+                // with no visible piece in `side`'s direction inside `block`:
+                // clamp to this block's own visible boundary rather than jumping
+                // backward to the start of `block` on trailing syntax.
+                match side {
+                    Affinity::Downstream => {
+                        if let Some(p) = last_visible_plain(block) {
+                            return Some(p);
+                        }
+                    }
+                    Affinity::Upstream => {
+                        if let Some(p) = first_visible_plain(block) {
+                            return Some(p);
+                        }
+                    }
                 }
             }
         }
         // Check adjacent blocks when `byte` sits on a boundary or in inter-block markup.
         match side {
             Affinity::Downstream => {
-                for &idx in &self.by_source[pos..] {
+                let start = if inside_pos {
+                    (pos + 1).min(self.by_source.len())
+                } else {
+                    pos
+                };
+                for &idx in &self.by_source[start..] {
                     let block = &self.blocks[idx];
                     if let Some(p) = first_visible_plain(block) {
                         return Some(p);
                     }
                 }
-                if pos > 0 {
-                    for &idx in self.by_source[..pos].iter().rev() {
-                        let block = &self.blocks[idx];
-                        if byte == block.source_end() {
-                            if let Some(p) = last_visible_plain(block) {
-                                return Some(p);
-                            }
-                        }
+                // Trailing whitespace / EOF after the last block: resolve to the last visible plain offset.
+                for &idx in self.by_source[..pos].iter().rev() {
+                    let block = &self.blocks[idx];
+                    if let Some(p) = last_visible_plain(block) {
+                        return Some(p);
                     }
                 }
                 None
             }
             Affinity::Upstream => {
-                if pos > 0 {
-                    for &idx in self.by_source[..pos].iter().rev() {
-                        let block = &self.blocks[idx];
-                        if let Some(p) = last_visible_plain(block) {
-                            return Some(p);
-                        }
+                for &idx in self.by_source[..pos].iter().rev() {
+                    let block = &self.blocks[idx];
+                    if let Some(p) = last_visible_plain(block) {
+                        return Some(p);
                     }
                 }
-                for &idx in &self.by_source[pos..] {
+                let start = if inside_pos {
+                    (pos + 1).min(self.by_source.len())
+                } else {
+                    pos
+                };
+                for &idx in &self.by_source[start..] {
                     let block = &self.blocks[idx];
-                    if byte == block.source_base {
-                        if let Some(p) = first_visible_plain(block) {
-                            return Some(p);
-                        }
+                    if byte == block.source_base
+                        && let Some(p) = first_visible_plain(block)
+                    {
+                        return Some(p);
                     }
                 }
                 None
@@ -1447,5 +1490,82 @@ let y = 2;
             .markdown_with_source_map("line1\nline2");
         assert_eq!(lb_doc.plain_text(), "line1\nline2");
         assert_eq!(lb_map.source_ranges(TextViewRange::new(6, 11)), vec![6..11]);
+    }
+
+    #[test]
+    fn latex_display_formula_expansion_preserves_subsequent_source_offsets() {
+        // `\[x^2\]` (7 bytes) rewrites to `$$\nx^2\n$$` (9 bytes, +2 expansion).
+        // `valid_len` must live in the rewritten coordinate space so `"After"`
+        // is never truncated.
+        let md = "\\[x^2\\]\n\nAfter";
+        let parser = Parser::new();
+        let (doc, map) = parser.markdown_with_source_map(md);
+        let plain = doc.plain_text();
+        assert_eq!(plain, "x^2\n\nAfter");
+
+        let after_src = md.find("After").unwrap();
+        let after_plain = plain.find("After").unwrap() as u32;
+        assert_eq!(
+            map.source_ranges(TextViewRange::new(after_plain, after_plain + 5)),
+            vec![after_src..after_src + 5]
+        );
+        assert_eq!(
+            map.plain_ranges(after_src..after_src + 5),
+            vec![TextViewRange::new(after_plain, after_plain + 5)]
+        );
+        assert_eq!(&md[after_src..after_src + 5], "After");
+
+        // Incremental append with `\[x^2\]` expansion must match whole parse exactly.
+        let mut inc = Incremental::default();
+        for (i, _) in md.char_indices() {
+            if i == 0 {
+                continue;
+            }
+            let _ = inc.parse_with_map(&parser, &SharedString::from(md[..i].to_owned()), i as u64);
+        }
+        let (inc_parsed, inc_map) = inc.parse_with_map(&parser, &SharedString::from(md), 99);
+        assert_eq!(inc_parsed.document().plain_text(), plain);
+        assert_eq!(
+            inc_map.source_ranges(TextViewRange::new(after_plain, after_plain + 5)),
+            vec![after_src..after_src + 5]
+        );
+
+        // Multi-segment container document with expanding `\[x^2\]` + footnote before and after.
+        let ext_parser = Parser::new().extension(crate::text_view::MarkdownExtension::container(
+            "note", "note",
+        ));
+        let multi = "\\[x^2\\]\n\n:::note\nInside[^1]\n:::\n\nAfter container.\n\n[^1]: Footnote body";
+        let (mdoc, mmap) = ext_parser.markdown_with_source_map(multi);
+        let mplain = mdoc.plain_text();
+        for needle in ["Inside", "After container.", "Footnote body"] {
+            let ns = multi.find(needle).unwrap();
+            let np = super::super::search::units(&mplain[..mplain.find(needle).unwrap()]);
+            let nl = super::super::search::units(needle);
+            assert_eq!(
+                mmap.source_ranges(TextViewRange::new(np, np + nl)),
+                vec![ns..ns + needle.len()],
+                "needle `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_at_trailing_hidden_syntax_and_trailing_newline_eof() {
+        // "**中**": **=[0..2), 中=[2..5), **=[5..7)
+        // Byte 6 is inside trailing `**`: Downstream must stay at 1 (not jump back to 0!).
+        let (_, bold_map) = parse_map("**中**");
+        assert_eq!(bold_map.plain_at(0, Affinity::Downstream), Some(0));
+        assert_eq!(bold_map.plain_at(6, Affinity::Downstream), Some(1));
+        assert_eq!(bold_map.plain_at(6, Affinity::Upstream), Some(1));
+        assert_eq!(bold_map.plain_at(7, Affinity::Downstream), Some(1));
+        assert_eq!(bold_map.plain_at(7, Affinity::Upstream), Some(1));
+
+        // Trailing newline at EOF: `plain_at(source_len)` is symmetric with `source_at(plain_len)`.
+        let md = "text\n";
+        let (_, nl_map) = parse_map(md);
+        assert_eq!(nl_map.plain_len(), 4);
+        assert_eq!(nl_map.plain_at(md.len(), Affinity::Downstream), Some(4));
+        assert_eq!(nl_map.plain_at(md.len(), Affinity::Upstream), Some(4));
+        assert_eq!(nl_map.source_at(4, Affinity::Upstream), Some(4));
     }
 }

@@ -954,13 +954,10 @@ impl TextViewAnnotations {
                 return;
             }
             if let Some(anchor) = anchor {
-                // If inside a horizontally scrolling table, ensure the cell is horizontally visible first.
-                if h_scroll.is_some() {
-                    anchor
-                        .element
-                        .reveal(RevealOptions::default().horizontal(ScrollAlignment::Nearest));
-                }
                 if let Some(cb) = on_reveal {
+                    // Hand `horizontal_scroll` + measured `page_bounds` to the host
+                    // without invoking `element.reveal(horizontal)` first, since
+                    // `RevealOptions::default()` forces `vertical = Start`.
                     let this_async = this.clone();
                     spawn(async move {
                         let page_bounds = this_async.page_bounds_for_range(range).await;
@@ -976,7 +973,7 @@ impl TextViewAnnotations {
                         cb(RevealTarget {
                             range,
                             request_id,
-                            anchor: current_anchor.or(Some(anchor)),
+                            anchor: current_anchor,
                             page_bounds,
                             horizontal_scroll: h_scroll,
                         });
@@ -1143,11 +1140,17 @@ impl TextViewAnnotations {
                         }
                     }
                     None => {
+                        let new_id = hit.as_ref().map(|h| h.id.clone());
+                        // If left button arrived already held from outside this leaf
+                        // or from another highlight, mark as dragged so release cannot
+                        // misfire `on_press`.
+                        let entered_while_pressed =
+                            inner.hover_leaf != Some(leaf_id) || inner.hover_id != new_id;
                         inner.press_candidate = Some(PressCandidate {
                             leaf_id,
-                            id: hit.as_ref().map(|h| h.id.clone()),
+                            id: new_id,
                             start_page: e.page_position,
-                            dragged: inner.selection_dragging,
+                            dragged: inner.selection_dragging || entered_while_pressed,
                         });
                     }
                 }
@@ -1517,23 +1520,28 @@ mod tests {
             ));
         }
 
-        // Simulate parse counter: setting highlights and toggling active never parses!
-        let parse_count = std::cell::Cell::new(0usize);
+        // Bind a parsed SourceMap and verify highlight/active updates never replace
+        // or invalidate the SourceMap (zero Markdown re-parse).
+        let (doc, map) = crate::text_view::Parser::new().markdown_with_source_map("hello world");
+        let map = Rc::new(map);
+        ann.set_source_map(Some(map.clone()));
+        assert_eq!(doc.plain_text(), "hello world");
+
         ann.set_highlights(1, highlights);
-        assert_eq!(parse_count.get(), 0);
+        assert!(Rc::ptr_eq(&ann.source_map().unwrap(), &map));
         // Only the 100 + 20 = 120 touched leaves should be dirty, NOT all 1000.
         assert_eq!(ann.last_dirty_leaves().len(), 120);
 
         // Switching active to `ann-000` (spans leaf 0 and leaf 1): dirty set must be ONLY those 2 leaves!
         ann.set_active(Some("ann-000".into()));
-        assert_eq!(parse_count.get(), 0);
+        assert!(Rc::ptr_eq(&ann.source_map().unwrap(), &map));
         assert_eq!(ann.last_dirty_leaves(), vec![leaf_ids[0], leaf_ids[1]]);
         assert_eq!(ann.leaf_segments(leaf_ids[0])[0].color, active_color);
         assert_eq!(ann.leaf_segments(leaf_ids[1])[0].color, active_color);
 
         // Switching active to `ann-001` (leaf 10 only): dirty set must be old (0, 1) + new (10) = 3 leaves!
         ann.set_active(Some("ann-001".into()));
-        assert_eq!(parse_count.get(), 0);
+        assert!(Rc::ptr_eq(&ann.source_map().unwrap(), &map));
         assert_eq!(
             ann.last_dirty_leaves(),
             vec![leaf_ids[0], leaf_ids[1], leaf_ids[10]]
@@ -1717,5 +1725,84 @@ mod tests {
             map.plain_range_to_local(TextViewRange::new(20, 24), leaf_plain),
             8..12
         );
+    }
+
+    #[test]
+    fn footnote_bases_track_main_block_growth_and_mouse_drag_suppresses_press() {
+        // Verify footnote `plain_base` shifts when main body grows while footnote body stays unchanged.
+        let p = crate::text_view::Parser::new();
+        let before: Parsed = p.markdown("Body[^1]\n\n[^1]: Note").into();
+        let after: Parsed = p.markdown("Body extended[^1]\n\n[^1]: Note").into();
+        let (_, bases_before) = document_block_bases(&before);
+        let (_, bases_after) = document_block_bases(&after);
+        assert_eq!(before.footnotes, after.footnotes);
+        assert_eq!(bases_before, vec![vec![9]]);
+        assert_eq!(bases_after, vec![vec![18]]);
+
+        // Verify drag-selection or entering a leaf with left button already pressed
+        // never triggers `on_press`, whereas a clean click on a hovered highlight fires once.
+        let ann = TextViewAnnotations::new();
+        let c: Hsla = rgb(0xfbbf24).into();
+        let leaf_id = ann.register_leaf(
+            TextViewRange::new(0, 10),
+            LocalMap::Identity,
+            Rc::from([]),
+            None,
+            None,
+            Edges::<Points>::zero(),
+            None,
+        );
+        ann.set_highlights(1, vec![hl("h1", 0, 10, 1, c, None, None)]);
+        // Seed a hit rect directly on the mounted leaf (no layout engine needed in unit test).
+        {
+            let mut inner = ann.inner.borrow_mut();
+            let leaf = inner.leaves.iter_mut().find(|l| l.id == leaf_id).unwrap();
+            leaf.hit_rects.push(HitRect {
+                bounds: Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(80.0), px(20.0))),
+                segment_index: 0,
+            });
+        }
+        let presses = Rc::new(std::cell::Cell::new(0usize));
+        let presses_cb = presses.clone();
+        ann.on_press(move |_| presses_cb.set(presses_cb.get() + 1));
+
+        let pt = Point::new(px(10.0), px(10.0));
+        let mk_mouse = |pos: Point<Points>, pressed: Option<MouseButton>, button: Option<MouseButton>| {
+            let mut e = MouseEvent::default();
+            e.position = pos;
+            e.page_position = pos;
+            e.pressed_button = pressed;
+            e.button = button;
+            e
+        };
+
+        // 1) Dragging into the leaf from outside with left button already down: must NOT fire press.
+        ann.handle_mouse_move(leaf_id, &mk_mouse(pt, Some(MouseButton::Left), None));
+        ann.handle_mouse_up(leaf_id, &mk_mouse(pt, None, Some(MouseButton::Left)));
+        assert_eq!(presses.get(), 0);
+
+        // 2) Hovering cleanly, then clicking without moving: fires once.
+        ann.handle_mouse_move(leaf_id, &mk_mouse(pt, None, None));
+        ann.handle_mouse_up(leaf_id, &mk_mouse(pt, None, Some(MouseButton::Left)));
+        assert_eq!(presses.get(), 1);
+
+        // 3) Hovering, then dragging >4px while pressed: must NOT fire press.
+        ann.handle_mouse_move(leaf_id, &mk_mouse(pt, None, None));
+        ann.handle_mouse_move(leaf_id, &mk_mouse(pt, Some(MouseButton::Left), None));
+        ann.handle_mouse_move(
+            leaf_id,
+            &mk_mouse(Point::new(px(25.0), px(10.0)), Some(MouseButton::Left), None),
+        );
+        ann.handle_mouse_up(
+            leaf_id,
+            &mk_mouse(Point::new(px(25.0), px(10.0)), None, Some(MouseButton::Left)),
+        );
+        assert_eq!(presses.get(), 1);
+
+        // 4) Active text selection suppresses press.
+        ann.set_selection_state(true, false);
+        ann.handle_mouse_move(leaf_id, &mk_mouse(pt, None, None));
+        ann.handle_mouse_up(leaf_id, &mk_mouse(pt, None, Some(MouseButton::Left)));
+        assert_eq!(presses.get(), 1);
     }
 }

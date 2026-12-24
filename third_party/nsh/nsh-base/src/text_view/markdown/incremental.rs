@@ -1695,6 +1695,11 @@ impl Prefix {
                 }
             }
         }
+        let rewritten_valid_len = if repair_clean {
+            source.len()
+        } else {
+            tail_rewrite.to_rewritten(unchanged)
+        };
         let mut tree = tree(parser, &source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
         if let Some((last, before)) = nodes.split_last() {
@@ -1712,7 +1717,7 @@ impl Prefix {
                 let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
                 converter.source = tree.source;
                 if need_map {
-                    converter.enable_maps(vec![0], vec![unchanged]);
+                    converter.enable_maps(vec![0], vec![rewritten_valid_len]);
                 }
                 if let Some(read) = Edit::read(
                     &mut converter,
@@ -1785,7 +1790,7 @@ impl Prefix {
         converter.source = converted;
         converter.slugger = std::mem::take(&mut self.slugger);
         if need_map {
-            converter.enable_maps(vec![0], vec![unchanged]);
+            converter.enable_maps(vec![0], vec![rewritten_valid_len]);
         }
         let mut done = Vec::new();
         converter.blocks_into(&nodes[..count], &mut done);

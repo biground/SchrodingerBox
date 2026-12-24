@@ -109,13 +109,16 @@ pub(super) fn parse_whole_with_maps_in(
     let with_definitions: Vec<String>;
     let mut trees = Vec::new();
     parse_trees(parser, source, &segments, &mut trees);
+    let orig_lens: Vec<usize> = seg_bases.iter().map(|r| r.len()).collect();
     let mut tree_valid_lens: Vec<usize> = seg_bases
         .iter()
         .map(|r| valid_len.saturating_sub(r.start).min(r.len()))
         .collect();
+    let mut definitions_appended = false;
     if trees.len() > 1 {
         let definitions = definitions(&trees);
         if !definitions.is_empty() {
+            definitions_appended = true;
             with_definitions = seg_bases
                 .iter()
                 .map(|r| format!("{}\n\n{definitions}", &source[r.clone()]))
@@ -133,6 +136,9 @@ pub(super) fn parse_whole_with_maps_in(
     }
 
     let mut converter = Converter::new(parser, &trees, conversion);
+    if definitions_appended {
+        converter.rebind_footnote_definitions(&trees, &orig_lens);
+    }
     converter.enable_maps(
         seg_bases.iter().map(|r| r.start).collect(),
         tree_valid_lens,
@@ -151,12 +157,14 @@ pub(super) fn parse_whole_with_maps_in(
 }
 
 /// [`prepare`] returning the rewritten text, its [`RewriteMap`] back to `source`,
-/// and the prefix byte length unchanged by streaming repair.
+/// and the prefix byte length unchanged by streaming repair (expressed in the
+/// rewritten text's coordinate space).
 fn prepare_with_map<'s>(
     parser: &Parser,
     mut source: Cow<'s, str>,
 ) -> (Cow<'s, str>, RewriteMap, usize) {
     let mut valid_len = source.len();
+    let mut repaired_changed = false;
     if parser.options.streaming {
         let repaired = match repair_streaming(&source) {
             Cow::Owned(repaired) => Some(repaired),
@@ -168,6 +176,7 @@ fn prepare_with_map<'s>(
                 .zip(repaired.bytes())
                 .take_while(|(a, b)| a == b)
                 .count();
+            repaired_changed = true;
             source = Cow::Owned(repaired);
         }
     }
@@ -181,6 +190,11 @@ fn prepare_with_map<'s>(
             source = Cow::Owned(rewritten);
         }
     }
+    let valid_len = if repaired_changed {
+        rewrite_map.to_rewritten(valid_len)
+    } else {
+        source.len()
+    };
     (source, rewrite_map, valid_len)
 }
 
@@ -679,6 +693,55 @@ impl<'a> Converter<'a> {
             converter.collect(tree.source, idx, &tree.root);
         }
         converter
+    }
+
+    /// Rebinds footnote definitions to their original segment trees (ignoring
+    /// appended definition copies past `orig_lens[idx]`) when multi-segment
+    /// container documents re-parse segments with appended definitions.
+    fn rebind_footnote_definitions(&mut self, trees: &'a [Tree<'a>], orig_lens: &[usize]) {
+        self.footnote_definitions.clear();
+        for (idx, (tree, &orig_len)) in trees.iter().zip(orig_lens).enumerate() {
+            self.collect_footnotes_in_limit(tree.source, idx, orig_len, &tree.root, 0);
+        }
+    }
+
+    fn collect_footnotes_in_limit(
+        &mut self,
+        source: &'a str,
+        tree_idx: usize,
+        orig_len: usize,
+        node: &'a Node,
+        depth: usize,
+    ) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        match node {
+            Node::FootnoteDefinition(def) => {
+                if def
+                    .position
+                    .as_ref()
+                    .is_some_and(|p| p.start.offset < orig_len)
+                {
+                    self.footnote_definitions
+                        .entry(&def.identifier)
+                        .or_insert((source, tree_idx, orig_len, def));
+                    for child in &def.children {
+                        self.collect_footnotes_in_limit(source, tree_idx, orig_len, child, depth + 1);
+                    }
+                }
+            }
+            Node::Root(_)
+            | Node::Blockquote(_)
+            | Node::List(_)
+            | Node::ListItem(_)
+            | Node::MdxJsxFlowElement(_) => {
+                for child in node.children().into_iter().flatten() {
+                    self.collect_footnotes_in_limit(source, tree_idx, orig_len, child, depth + 1);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Enables side-channel [`BlockMap`] collection for this converter.
