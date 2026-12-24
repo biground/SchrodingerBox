@@ -98,8 +98,8 @@ mod tests {
 
     use crate::config::{AutomationConfig, LaunchConfig};
     use crate::runtime::{
-        bootstrap_snapshot, build_bootstrap_context, install_bootstrap, shutdown_core,
-        take_initial_core,
+        bootstrap_snapshot, build_bootstrap_context, clear_cli_lifecycle_override,
+        install_bootstrap, shutdown_core, take_initial_core,
     };
 
     #[test]
@@ -127,16 +127,29 @@ mod tests {
 
     #[test]
     fn bootstrap_context_installs_snapshot_and_clears_on_shutdown() {
-        let launch = LaunchConfig::parse_args(&["--width".to_owned(), "1280".to_owned()], false);
+        let launch = LaunchConfig::parse_args(
+            &[
+                "--width".to_owned(),
+                "1280".to_owned(),
+                "--lifecycle-mode".to_owned(),
+                "background_host".to_owned(),
+            ],
+            false,
+        );
         let automation = AutomationConfig::parse_args(&["--scenario".to_owned(), "empty".to_owned()]);
         install_bootstrap(build_bootstrap_context(launch, automation, None, None));
 
         let snap = bootstrap_snapshot().expect("bootstrap snapshot should be installed");
         assert_eq!(snap.width, 1280.0);
         assert_eq!(snap.scenario, ReplayScenario::EmptyState);
+        assert!(snap.lifecycle_mode_explicit);
         assert!(!snap.core_connected);
         assert!(snap.db_path.is_none());
         assert!(take_initial_core().is_none());
+
+        clear_cli_lifecycle_override();
+        let cleared = bootstrap_snapshot().expect("bootstrap snapshot should remain installed");
+        assert!(!cleared.lifecycle_mode_explicit);
 
         shutdown_core();
         assert!(bootstrap_snapshot().is_none());

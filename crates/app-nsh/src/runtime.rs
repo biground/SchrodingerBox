@@ -32,6 +32,7 @@ pub struct BootstrapSnapshot {
     pub height: f32,
     pub db_path: Option<PathBuf>,
     pub scenario: ReplayScenario,
+    pub lifecycle_mode_explicit: bool,
     pub core_connected: bool,
     pub control_pipe_name: Option<String>,
 }
@@ -47,6 +48,7 @@ impl BootstrapSnapshot {
             height: launch.height,
             db_path: None,
             scenario: automation.scenario,
+            lifecycle_mode_explicit: launch.lifecycle_mode_explicit,
             core_connected: false,
             control_pipe_name: None,
         }
@@ -159,6 +161,15 @@ pub fn shared_core() -> Option<Arc<CoreHandle>> {
         .and_then(|ctx| ctx.core.clone())
 }
 
+/// Marks that the user explicitly changed `background_host_mode` at runtime so any initial
+/// `--lifecycle-mode` CLI override no longer supersedes subsequent window reopens.
+pub fn clear_cli_lifecycle_override() {
+    let mut guard = BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = guard.as_mut() {
+        ctx.launch.lifecycle_mode_explicit = false;
+    }
+}
+
 /// Reads a snapshot of the installed bootstrap metadata and live `CoreRuntime` status.
 pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
     let guard = BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +185,7 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
         height: ctx.launch.height,
         db_path: ctx.db_path.clone(),
         scenario: ctx.automation.scenario,
+        lifecycle_mode_explicit: ctx.launch.lifecycle_mode_explicit,
         core_connected,
         control_pipe_name,
     })

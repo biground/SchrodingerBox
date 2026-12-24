@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use nsh_core::keymap::Modifiers;
 use workbench_core::layout::{RightPanelTab, WindowChromeMode};
 use workbench_core::process::LifecycleMode;
 use workbench_core::replay::{
@@ -27,6 +28,42 @@ pub const APP_ID: &str = "dev.schrodingerbox.workbench";
 /// Product slogan displayed in shell status/empty surfaces.
 pub const APP_SLOGAN: &str = "你永远不知道，你的下一个token会变成什么";
 
+/// Window backdrop material preference resolved from `WORKBENCH_BACKDROP` / `WORKBENCH_MICA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowBackdrop {
+    Acrylic,
+    Mica,
+    Opaque,
+}
+
+/// Selects the window backdrop from `WORKBENCH_BACKDROP` and legacy `WORKBENCH_MICA`.
+/// Explicit `WORKBENCH_BACKDROP` overrides the legacy `WORKBENCH_MICA` toggle.
+pub fn select_backdrop(setting: &str, legacy_mica: &str) -> WindowBackdrop {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "blurred" | "acrylic" => WindowBackdrop::Acrylic,
+        "mica" => WindowBackdrop::Mica,
+        "opaque" => WindowBackdrop::Opaque,
+        // Mutter without a blur extension exposes readable windows behind us.
+        _ if cfg!(target_os = "linux") => WindowBackdrop::Opaque,
+        _ => match legacy_mica.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => WindowBackdrop::Opaque,
+            _ => WindowBackdrop::Acrylic,
+        },
+    }
+}
+
+/// Resolves the window backdrop preference from `WORKBENCH_BACKDROP` and `WORKBENCH_MICA`.
+pub fn backdrop_from_env() -> WindowBackdrop {
+    if cfg!(any(windows, target_os = "linux")) {
+        select_backdrop(
+            &std::env::var("WORKBENCH_BACKDROP").unwrap_or_default(),
+            &std::env::var("WORKBENCH_MICA").unwrap_or_default(),
+        )
+    } else {
+        WindowBackdrop::Opaque
+    }
+}
+
 /// Startup window, theme, and process lifecycle options parsed from CLI arguments and environment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchConfig {
@@ -35,6 +72,7 @@ pub struct LaunchConfig {
     pub width: f32,
     pub height: f32,
     pub chrome_mode: WindowChromeMode,
+    pub backdrop: WindowBackdrop,
     pub initial_tab: RightPanelTab,
     pub sidebar_collapsed: bool,
     pub right_panel_override: Option<bool>,
@@ -55,6 +93,11 @@ impl Default for LaunchConfig {
             } else {
                 WindowChromeMode::Custom
             },
+            backdrop: if cfg!(any(windows, target_os = "linux")) {
+                select_backdrop("", "")
+            } else {
+                WindowBackdrop::Opaque
+            },
             initial_tab: RightPanelTab::Info,
             sidebar_collapsed: false,
             right_panel_override: None,
@@ -66,7 +109,8 @@ impl Default for LaunchConfig {
 }
 
 impl LaunchConfig {
-    /// Parses launch flags from process arguments and `WORKBENCH_NATIVE_TITLEBAR`.
+    /// Parses launch flags from process arguments and `WORKBENCH_NATIVE_TITLEBAR`,
+    /// `WORKBENCH_BACKDROP`, and `WORKBENCH_MICA`.
     pub fn from_env_and_args() -> Self {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let native_env = std::env::var("WORKBENCH_NATIVE_TITLEBAR")
@@ -77,7 +121,9 @@ impl LaunchConfig {
                     "1" | "true" | "yes"
                 )
             });
-        Self::parse_args(&args, native_env)
+        let mut cfg = Self::parse_args(&args, native_env);
+        cfg.backdrop = backdrop_from_env();
+        cfg
     }
 
     /// Parses launch flags from an explicit argument slice.
@@ -412,6 +458,28 @@ pub fn macos_data_dir(home: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Formats shortcut labels for the active platform (`Ctrl+` -> `⌘+` on macOS).
+pub fn shortcut_label(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        text.replace("Ctrl+", "⌘+")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Returns `true` when `(key, mods)` matches the platform fullscreen shortcut
+/// (`Ctrl+Cmd+F` on macOS, bare `F11` on Windows/Linux).
+pub fn is_fullscreen_shortcut(key: &str, mods: &Modifiers) -> bool {
+    if mods.alt || mods.shift || mods.alt_graph {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        mods.ctrl && mods.cmd && key.eq_ignore_ascii_case("f")
+    } else {
+        !mods.ctrl && !mods.cmd && key.eq_ignore_ascii_case("f11")
+    }
+}
+
 /// Returns a display-friendly local host label derived from environment variables.
 pub fn local_host_label() -> String {
     std::env::var("COMPUTERNAME")
@@ -580,7 +648,7 @@ mod tests {
             "--sidebar-collapsed",
             "--right-open",
             "--lifecycle-mode",
-            "background-host",
+            "background_host",
             "--watch-parent-pid",
             "4242",
         ]
@@ -598,5 +666,73 @@ mod tests {
         assert_eq!(cfg.lifecycle_mode, LifecycleMode::BackgroundHost);
         assert!(cfg.lifecycle_mode_explicit);
         assert_eq!(cfg.watch_parent_pid, Some(4242));
+
+        let desktop_args: Vec<String> = ["--lifecycle-mode", "desktop_coupled"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let desktop_cfg = LaunchConfig::parse_args(&desktop_args, true);
+        assert_eq!(desktop_cfg.chrome_mode, WindowChromeMode::Native);
+        assert_eq!(desktop_cfg.lifecycle_mode, LifecycleMode::DesktopCoupled);
+        assert!(desktop_cfg.lifecycle_mode_explicit);
+
+        let invalid_args: Vec<String> = ["--lifecycle-mode", "background-host"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let invalid_cfg = LaunchConfig::parse_args(&invalid_args, false);
+        assert_eq!(invalid_cfg.lifecycle_mode, LifecycleMode::DesktopCoupled);
+        assert!(!invalid_cfg.lifecycle_mode_explicit);
+    }
+
+    #[test]
+    fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch() {
+        let default = if cfg!(target_os = "linux") {
+            WindowBackdrop::Opaque
+        } else {
+            WindowBackdrop::Acrylic
+        };
+        assert_eq!(select_backdrop("", ""), default);
+        assert_eq!(select_backdrop("unknown", "1"), default);
+        assert_eq!(select_backdrop(" Blurred ", "off"), WindowBackdrop::Acrylic);
+        assert_eq!(select_backdrop("", "0"), WindowBackdrop::Opaque);
+        assert_eq!(select_backdrop("mica", "0"), WindowBackdrop::Mica);
+        assert_eq!(select_backdrop(" Acrylic ", "off"), WindowBackdrop::Acrylic);
+        assert_eq!(select_backdrop("opaque", "1"), WindowBackdrop::Opaque);
+    }
+
+    #[test]
+    fn fullscreen_shortcut_and_labels_follow_platform() {
+        let plain = Modifiers::default();
+        let ctrl_cmd = Modifiers {
+            ctrl: true,
+            cmd: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            is_fullscreen_shortcut("F11", &plain),
+            !cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            is_fullscreen_shortcut("f", &ctrl_cmd),
+            cfg!(target_os = "macos")
+        );
+        assert!(!is_fullscreen_shortcut("f", &plain));
+        assert!(!is_fullscreen_shortcut("f11", &ctrl_cmd));
+        assert!(!is_fullscreen_shortcut(
+            "f",
+            &Modifiers {
+                shift: true,
+                ..ctrl_cmd
+            }
+        ));
+
+        let expected = if cfg!(target_os = "macos") {
+            "⌘+Shift+M"
+        } else {
+            "Ctrl+Shift+M"
+        };
+        assert_eq!(shortcut_label("Ctrl+Shift+M"), expected);
+        assert_eq!(shortcut_label("Esc"), "Esc");
     }
 }
