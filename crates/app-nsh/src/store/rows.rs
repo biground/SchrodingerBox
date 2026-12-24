@@ -11,7 +11,7 @@ use nsh_core::element::create_root;
 use nsh_core::prelude::*;
 
 /// Origin scope disambiguating local threads from identically named remote threads.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
     Local,
     Remote { host: String },
