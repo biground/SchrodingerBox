@@ -61,7 +61,75 @@ impl CoreWorker {
         Ok(self.codex_client.as_ref().expect("codex client present"))
     }
 
+    // Queue the request before allowing a subsequent launch, but never make
+    // the event consumer wait behind its own full queue for an RPC response.
+    pub(super) fn interrupt_codex_turn(
+        &mut self,
+        id: &str,
+        native_id: &str,
+        turn_id: &str,
+        watchdog: bool,
+    ) -> Result<(), String> {
+        let client = self.codex_client.as_ref().ok_or("Codex 未连接")?;
+        let generation = client.connection_generation();
+        let reply = client
+            .enqueue_interrupt(native_id, turn_id)
+            .map_err(|e| e.to_string())?;
+        // Preserve immediate acknowledgement/error ordering for responsive
+        // transports. Skip even the short grace period under backpressure.
+        if !client.events().is_full()
+            && let Some(result) = reply.wait(Duration::from_millis(20))
+        {
+            return result.map_err(|e| e.to_string());
+        }
+        self.pending_codex_interrupts.push(PendingCodexInterrupt {
+            thread_id: id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            generation,
+            watchdog,
+            deadline: Instant::now() + Duration::from_secs(if watchdog { 2 } else { 10 }),
+            reply,
+        });
+        Ok(())
+    }
+
+    // The worker already ticks on every input and at least every 200ms while
+    // connected. Poll replies here so disconnect never has to join a waiter.
+    pub(super) fn poll_codex_interrupts(&mut self, now: i64) {
+        let mut i = 0;
+        while i < self.pending_codex_interrupts.len() {
+            let pending = &self.pending_codex_interrupts[i];
+            let result = pending.reply.wait(Duration::ZERO);
+            if result.is_none() && Instant::now() < pending.deadline {
+                i += 1;
+                continue;
+            }
+            let pending = self.pending_codex_interrupts.swap_remove(i);
+            if self
+                .codex_client
+                .as_ref()
+                .is_none_or(|c| c.connection_generation() != pending.generation)
+            {
+                continue;
+            }
+            let error = match result {
+                Some(Ok(())) => continue,
+                Some(Err(err)) => err.to_string(),
+                None => "Codex 中断请求超时".to_owned(),
+            };
+            let id = &pending.thread_id;
+            if pending.watchdog {
+                self.watchdog_interrupt_failed(id, &pending.turn_id, &error);
+            } else if self.interrupting_turns.get(id) == Some(&pending.turn_id) {
+                self.interrupting_turns.remove(id);
+                self.drain_pending_watches_for_parent(id, now);
+                self.drain_thread_mailbox_on_idle(id, now);
+            }
+        }
+    }
+
     pub(super) fn shutdown_codex(&mut self) {
+        self.pending_codex_interrupts.clear();
         if let Some(rx) = self.reclaim_done_rx.take() {
             let _ = rx.recv_timeout(Duration::from_secs(4));
         }
@@ -1291,7 +1359,9 @@ impl CoreWorker {
             && !turn.turn_id.trim().is_empty()
             && let Some(ref client) = self.codex_client
         {
-            let _ = client.turn_interrupt(&turn.native_thread_id, &turn.turn_id);
+            // Archiving ignores the interrupt result. Preserve wire order without
+            // waiting for a reply before submitting the archive request.
+            let _ = client.enqueue_interrupt(&turn.native_thread_id, &turn.turn_id);
         }
         self.interrupting_turns.remove(local_tid);
         self.compacting_threads.remove(local_tid);

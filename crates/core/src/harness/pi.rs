@@ -1271,8 +1271,8 @@ pub enum PiEvent {
     TurnEnd {
         usage_tokens: Option<u64>,
     },
-    /// Internal signal emitted after `set_model` succeeds so the command worker can read back
-    /// `get_session_stats` and refresh the active context window (`P-03`).
+    /// Model-change notification from an adapter. Synchronous set_model returns
+    /// its result directly to avoid blocking the queue's own consumer.
     ModelChanged {
         provider: String,
         model_id: String,
@@ -2188,6 +2188,14 @@ impl PiClient {
         Ok(())
     }
 
+    // StopTurn ignores the response. Keep the abort ordered before the next
+    // prompt, without waiting on a reader that might be blocked publishing.
+    pub(crate) fn enqueue_abort(&self) -> Result<(), HarnessError> {
+        self.bump_revision();
+        let seq = self.rpc.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_raw_line(json!({"id": format!("wb-pi-{seq}"), "type": "abort"}).to_string())
+    }
+
     /// Switches the active model (`set_model`).
     pub fn set_model(
         &self,
@@ -2198,17 +2206,8 @@ impl PiClient {
         payload.insert("provider".to_string(), Value::String(provider.to_string()));
         payload.insert("modelId".to_string(), Value::String(model_id.to_string()));
         let data = self.request("set_model", payload, DEFAULT_RPC_TIMEOUT)?;
-        let parsed =
-            parse_pi_native_model(&data).or_else(|| data.get("model").and_then(parse_pi_native_model));
-        push_event(
-            &self.event_tx,
-            PiEvent::ModelChanged {
-                provider: provider.to_string(),
-                model_id: model_id.to_string(),
-                model: parsed.clone(),
-            },
-        );
-        Ok(parsed)
+        Ok(parse_pi_native_model(&data)
+            .or_else(|| data.get("model").and_then(parse_pi_native_model)))
     }
 
     /// Switches the active thinking level (`set_thinking_level`).

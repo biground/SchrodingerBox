@@ -850,7 +850,38 @@ impl CoreWorker {
             return Ok(false);
         }
 
-        let (snapshot, native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+        let (mut snapshot, mut native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+        if native_status == AgyNativeStatus::Idle
+            && self.has_agy_target_watch(local_tid)
+            && matches!(
+                evaluate_shared_process_reclaim(std::slice::from_ref(&snapshot)),
+                ReclaimDecision::Allowed
+            )
+        {
+            // Idle may be observed between watch polls. Sync the last reply and
+            // settle local/remote watchers before detaching this session.
+            self.poll_agy_observers(vec![local_tid.to_owned()], true, now);
+            if !self.agy_clients.contains_key(local_tid) {
+                return Ok(false);
+            }
+            // Settlement can dispatch new work or change the native gate.
+            (snapshot, native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+            if self.has_agy_target_watch(local_tid) {
+                if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
+                    timer.record_check(Instant::now(), native_status);
+                }
+                return Ok(false);
+            }
+            if auto_triggered
+                && self.agy_idle_reclaim_timeout.is_some_and(|timeout| {
+                    self.agy_last_activity_at
+                        .get(local_tid)
+                        .is_some_and(|timer| !timer.due(Instant::now(), timeout))
+                })
+            {
+                return Ok(false);
+            }
+        }
         if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
             timer.record_check(Instant::now(), native_status);
         }
@@ -916,7 +947,9 @@ impl CoreWorker {
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);
                 self.agy_background_trackers.remove(local_tid);
-                self.agy_inflight_tools_by_wire_id.remove(local_tid);
+                // A foreground turn may have ended under Unknown. This is our
+                // last chance to settle its running cards after confirmed Idle.
+                self.settle_idle_agy_tools(local_tid, now);
                 self.agy_wake_observers.remove(local_tid);
                 self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
 
@@ -1232,6 +1265,7 @@ impl CoreWorker {
                 self.codex_hosted_threads.clear();
                 self.compacting_threads.clear();
                 self.interrupting_turns.clear();
+                self.pending_codex_interrupts.clear();
                 self.active_background_tasks.clear();
                 self.cancelled_codex_turns.clear();
                 self.codex_cancelled_unconfirmed_launches.clear();

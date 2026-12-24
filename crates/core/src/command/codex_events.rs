@@ -34,10 +34,12 @@ impl ToolOutput {
                 Err(err) => eprintln!("Failed to spool Codex tool output: {err}"),
             }
         }
-        // A failed disk write can split a code point. Keep only complete writes
-        // from the spool, plus a bounded tail if the temp directory is unavailable.
-        let tail = self.emergency_tail.get_or_insert_with(String::new);
-        crate::model::append_tool_preview(tail, delta);
+        // A partial write may split a code point. Only read completed writes
+        // from disk and keep the entire remaining stream for SQLite, even when
+        // the server omits aggregatedOutput. Only the live preview is capped.
+        self.emergency_tail
+            .get_or_insert_with(String::new)
+            .push_str(delta);
     }
 
     pub(super) fn finish(mut self) -> std::io::Result<String> {

@@ -36,7 +36,7 @@ use crate::theme::ToolCategory;
 /// Live card budget only. Item completion replaces it with the SQLite-backed card.
 pub(crate) const STREAM_TOOL_PREVIEW_BYTES: usize = 256 * 1024;
 
-pub(crate) fn append_tool_preview(preview: &mut String, delta: &str) {
+fn append_tool_preview(preview: &mut String, delta: &str) {
     let room = STREAM_TOOL_PREVIEW_BYTES.saturating_sub(preview.len());
     preview.push_str(truncate_utf8_bytes(delta, room).0);
 }

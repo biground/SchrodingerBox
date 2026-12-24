@@ -1238,6 +1238,7 @@ struct PiEnsureOutcome {
     resumed_session_id: Option<String>,
     resume_latency_ms: Option<u64>,
     empty_config_restored: bool,
+    model_change: Option<PiEvent>,
 }
 
 struct PendingPiInteraction {
@@ -1317,6 +1318,15 @@ struct CodexPreparedThread {
     cold_resume_info: Option<(String, u64)>,
     newly_started: bool,
     reported_permission_mode: Option<String>,
+}
+
+struct PendingCodexInterrupt {
+    thread_id: String,
+    turn_id: String,
+    generation: u64,
+    watchdog: bool,
+    deadline: Instant,
+    reply: crate::harness::codex::InterruptReply,
 }
 
 enum WorkerAsyncResult {
@@ -1649,6 +1659,7 @@ struct CoreWorker {
     codex_hosted_threads: HashSet<String>,
     compacting_threads: HashSet<String>,
     interrupting_turns: HashMap<String, String>,
+    pending_codex_interrupts: Vec<PendingCodexInterrupt>,
     active_background_tasks: HashMap<String, HashSet<String>>,
     reclaim_done_rx: Option<Receiver<ReclaimTeardownOutcome>>,
     reclaim_worker: Option<JoinHandle<()>>,

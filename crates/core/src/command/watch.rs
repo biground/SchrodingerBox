@@ -981,6 +981,18 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn watchdog_interrupt_failed(&mut self, id: &str, turn_id: &str, error: &str) {
+        if self
+            .watchdog
+            .interrupts
+            .get(id)
+            .is_some_and(|(expected, _, _)| expected == turn_id)
+        {
+            self.watchdog.interrupts.remove(id);
+            self.watchdog_stop_failed(id, error);
+        }
+    }
+
     fn watchdog_stop_failed(&mut self, id: &str, error: &str) {
         self.cancel_observation(id);
         if self.has_active_foreground_turn(id) {
@@ -1005,28 +1017,17 @@ impl CoreWorker {
             HarnessKind::Codex => {
                 // Codex hosts unrelated turns in the same process. Only the matching
                 // interrupted event can confirm that this particular turn stopped.
-                let client = self.codex_client.as_ref().ok_or("Codex 未连接")?;
                 let turn = self
                     .active_turns
                     .get(id)
                     .filter(|t| !t.turn_id.is_empty())
                     .ok_or("Codex 回合尚未受理")?;
-                client
-                    .request(
-                        "turn/interrupt",
-                        serde_json::json!({
-                            "threadId": turn.native_thread_id, "turnId": turn.turn_id,
-                        }),
-                        timeout,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let native_id = turn.native_thread_id.clone();
+                let turn_id = turn.turn_id.clone();
+                self.interrupt_codex_turn(id, &native_id, &turn_id, true)?;
                 self.watchdog.interrupts.insert(
                     id.clone(),
-                    (
-                        turn.turn_id.clone(),
-                        terminal,
-                        Instant::now() + Duration::from_secs(10),
-                    ),
+                    (turn_id, terminal, Instant::now() + Duration::from_secs(10)),
                 );
                 return Ok(());
             }

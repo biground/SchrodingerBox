@@ -2500,6 +2500,43 @@ pub enum CodexEvent {
 type PendingRpcMap = Arc<Mutex<HashMap<i64, Sender<Result<Value, HarnessError>>>>>;
 type PendingServerRequestMap = Arc<Mutex<HashMap<String, Value>>>;
 
+/// A submitted interrupt owns only its reply, never the client or its writer.
+/// Dropping it on timeout or shutdown unregisters the pending RPC.
+pub(crate) struct InterruptReply {
+    id: i64,
+    pending: PendingRpcMap,
+    rx: Receiver<Result<Value, HarnessError>>,
+}
+
+impl InterruptReply {
+    pub(crate) fn wait(&self, timeout: Duration) -> Option<Result<(), HarnessError>> {
+        if timeout.is_zero() {
+            return match self.rx.try_recv() {
+                Ok(result) => Some(result.map(|_| ())),
+                Err(flume::TryRecvError::Empty) => None,
+                Err(flume::TryRecvError::Disconnected) => {
+                    Some(Err(HarnessError::new("Codex interrupt transport closed")))
+                }
+            };
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(result) => Some(result.map(|_| ())),
+            Err(flume::RecvTimeoutError::Timeout) => None,
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                Some(Err(HarnessError::new("Codex interrupt transport closed")))
+            }
+        }
+    }
+}
+
+impl Drop for InterruptReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 enum WriterCommand {
     Line(String),
     Shutdown,
@@ -3121,13 +3158,11 @@ impl CodexClient {
             .unwrap_or_default()
     }
 
-    /// Sends a JSON-RPC 2.0 request and waits up to `timeout` for its correlated response.
-    pub fn request(
+    fn enqueue_request(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> Result<Value, HarnessError> {
+    ) -> Result<(i64, Receiver<Result<Value, HarnessError>>), HarnessError> {
         let Some(ref tx) = self.writer_tx else {
             return Err(HarnessError::new("codex stdio client is shut down"));
         };
@@ -3159,6 +3194,33 @@ impl CodexClient {
             )));
         }
 
+        Ok((id, resp_rx))
+    }
+
+    pub(crate) fn enqueue_interrupt(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<InterruptReply, HarnessError> {
+        let (id, rx) = self.enqueue_request(
+            "turn/interrupt",
+            json!({ "threadId": thread_id, "turnId": turn_id }),
+        )?;
+        Ok(InterruptReply {
+            id,
+            pending: Arc::clone(&self.pending),
+            rx,
+        })
+    }
+
+    /// Sends a JSON-RPC 2.0 request and waits up to `timeout` for its correlated response.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
+        let (id, resp_rx) = self.enqueue_request(method, params)?;
         match resp_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(flume::RecvTimeoutError::Timeout) => {

@@ -144,6 +144,7 @@ impl CoreWorker {
             });
         }
 
+        self.poll_codex_interrupts(now);
         self.tick_agy_background_and_wake_observers(now);
         let _ = expire_timed_out_watches(&mut self.db, now);
         self.drain_all_pending_watches(now);
@@ -1258,6 +1259,7 @@ pub(super) fn run_worker_loop(
         codex_hosted_threads: HashSet::new(),
         compacting_threads: HashSet::new(),
         interrupting_turns: HashMap::new(),
+        pending_codex_interrupts: Vec::new(),
         active_background_tasks: HashMap::new(),
         reclaim_done_rx: None,
         reclaim_worker: None,

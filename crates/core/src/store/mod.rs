@@ -523,6 +523,49 @@ fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     format!("{prefix}-{now_ms:x}-{n}")
 }
 
+// Only IDs minted by next_unique_id("thr", ...) require a live local row.
+// Remote, provisional and other namespaced draft keys have separate owners.
+fn is_persisted_thread_key(key: &str) -> bool {
+    let Some((epoch, seq)) = key.strip_prefix("thr-").and_then(|id| id.split_once('-')) else {
+        return false;
+    };
+    let (Ok(timestamp), Ok(counter)) = (u64::from_str_radix(epoch, 16), seq.parse::<u64>()) else {
+        return false;
+    };
+    key == format!("thr-{timestamp:x}-{counter}")
+}
+
+// A late ordinary or coalesced SaveDraft can follow a committed purge.
+// The guard and UPSERT are atomic. Archived threads still own their drafts.
+fn upsert_draft_row(
+    conn: &Connection,
+    key: &str,
+    text: &str,
+    version: i64,
+    refs: &str,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE NOT ?6 OR EXISTS (SELECT 1 FROM threads WHERE id = ?1)
+         ON CONFLICT(draft_key) DO UPDATE SET
+            text = excluded.text,
+            version = excluded.version,
+            references_json = excluded.references_json,
+            updated_at_ms = excluded.updated_at_ms
+         WHERE excluded.version >= drafts.version",
+        params![
+            key,
+            text,
+            version,
+            refs,
+            now_ms,
+            is_persisted_thread_key(key)
+        ],
+    )
+}
+
 fn clone_transcript_item_with_id(item: &TranscriptItem, new_id: String) -> TranscriptItem {
     match item {
         TranscriptItem::UserMessage {
@@ -4463,6 +4506,52 @@ impl WorkbenchDb {
         })
     }
 
+    /// Recover the last persisted tool projection if a transient snapshot cannot be read.
+    pub(crate) fn recover_tool_card(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Option<crate::model::ToolCallRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.payload_json, b.content FROM transcript_items t
+                 LEFT JOIN payload_blobs b ON b.thread_id = t.thread_id AND b.item_id = t.item_id
+                 WHERE t.thread_id = ?1 AND t.item_id = ?2",
+                params![thread_id, item_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        let Some((json, blob)) = row else {
+            return Ok(None);
+        };
+        let TranscriptItem::ToolCall(mut card) = serde_json::from_str(&json)? else {
+            return Ok(None);
+        };
+        if let Some(full) = blob {
+            match &mut card.payload {
+                ToolPayload::Command { output, .. }
+                | ToolPayload::ReadResult {
+                    preview: output, ..
+                }
+                | ToolPayload::Text { detail: output } => {
+                    // A newer short output can supersede an old blob.
+                    if *output == truncate_inline_preview(&full, INLINE_PAYLOAD_PREVIEW_BYTES) {
+                        *output = full;
+                    }
+                }
+                ToolPayload::Diff { files } => {
+                    if let Ok(original) = serde_json::from_str::<Vec<UnifiedDiffFile>>(&full)
+                        && *files == inline_diff_preview(&original)
+                    {
+                        *files = original;
+                    }
+                }
+            }
+        }
+        Ok(Some(card))
+    }
+
     /// Stores a large command output or unified Diff out-of-line in `payload_blobs`.
     pub fn put_payload_blob(
         &mut self,
@@ -4673,17 +4762,7 @@ impl WorkbenchDb {
             return Ok(deleted > 0);
         }
 
-        let changed = tx.execute(
-            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(draft_key) DO UPDATE SET
-                text = excluded.text,
-                version = excluded.version,
-                references_json = excluded.references_json,
-                updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.version >= drafts.version",
-            params![key, payload.text, version, refs, now_ms],
-        )?;
+        let changed = upsert_draft_row(&tx, key, &payload.text, version, refs, now_ms)?;
         if changed > 0 {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_key = ?1",
@@ -4880,17 +4959,7 @@ impl WorkbenchDb {
             )?;
             return Ok(deleted > 0);
         }
-        let changed = self.conn.execute(
-            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(draft_key) DO UPDATE SET
-                text = excluded.text,
-                version = excluded.version,
-                references_json = excluded.references_json,
-                updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.version >= drafts.version",
-            params![key, text, version, refs, now_ms],
-        )?;
+        let changed = upsert_draft_row(&self.conn, key, text, version, refs, now_ms)?;
         Ok(changed > 0)
     }
 
@@ -7199,6 +7268,27 @@ fn insert_transcript_item_in_tx(
     Ok(next_seq)
 }
 
+fn inline_diff_preview(files: &[UnifiedDiffFile]) -> Vec<UnifiedDiffFile> {
+    files
+        .iter()
+        .map(|f| UnifiedDiffFile {
+            path: f.path.clone(),
+            hunks: f
+                .hunks
+                .iter()
+                .take(1)
+                .map(|h| crate::model::DiffHunk {
+                    header: h.header.clone(),
+                    lines: h.lines.iter().take(12).cloned().collect(),
+                })
+                .collect(),
+            additions: f.additions,
+            deletions: f.deletions,
+            confirmed: f.confirmed,
+        })
+        .collect()
+}
+
 fn split_oversized_tool_payload(
     item: &TranscriptItem,
 ) -> (TranscriptItem, Option<(PayloadBlobKind, String)>) {
@@ -7256,24 +7346,7 @@ fn split_oversized_tool_payload(
             if serialized_len > INLINE_PAYLOAD_PREVIEW_BYTES {
                 let full_json = serde_json::to_string(files).unwrap_or_default();
                 let mut compact = rec.clone();
-                let preview_files: Vec<UnifiedDiffFile> = files
-                    .iter()
-                    .map(|f| UnifiedDiffFile {
-                        path: f.path.clone(),
-                        hunks: f
-                            .hunks
-                            .iter()
-                            .take(1)
-                            .map(|h| crate::model::DiffHunk {
-                                header: h.header.clone(),
-                                lines: h.lines.iter().take(12).cloned().collect(),
-                            })
-                            .collect(),
-                        additions: f.additions,
-                        deletions: f.deletions,
-                        confirmed: f.confirmed,
-                    })
-                    .collect();
+                let preview_files = inline_diff_preview(files);
                 compact.payload = ToolPayload::Diff {
                     files: preview_files,
                 };

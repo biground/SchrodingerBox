@@ -98,6 +98,21 @@ impl CoreWorker {
         }
     }
 
+    // Model changes originate on CoreWorker itself. Return the event to its
+    // caller, never send to the bounded queue that the caller must drain.
+    pub(super) fn set_pi_model(
+        client: &PiClient,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<PiEvent, HarnessError> {
+        let model = client.set_model(provider, model_id)?;
+        Ok(PiEvent::ModelChanged {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            model,
+        })
+    }
+
     pub(super) fn refresh_pi_catalog_from(&mut self, client: &PiClient) {
         if let Ok(raw_models) = client.get_available_models()
             && !raw_models.is_empty()
@@ -145,6 +160,7 @@ impl CoreWorker {
                 resumed_session_id: None,
                 resume_latency_ms: None,
                 empty_config_restored: false,
+                model_change: None,
             });
         }
         if self
@@ -301,6 +317,7 @@ impl CoreWorker {
         // M2-03: empty (message-free) Pi sessions restart at global defaults in Pi; explicitly
         // restore persisted model & thinking level from JSONL v3 entries / SQLite metadata.
         let mut empty_config_restored = false;
+        let mut model_change = None;
         let is_empty_session = pre_inspection
             .as_ref()
             .is_some_and(|(_, i)| i.is_empty_session)
@@ -343,9 +360,12 @@ impl CoreWorker {
                         && m.id.eq_ignore_ascii_case(model_id)
                 });
                 if !state_matches {
-                    if let Err(err) = client.set_model(provider, model_id) {
-                        let _ = client.shutdown(Duration::from_secs(2));
-                        return Err(err);
+                    match Self::set_pi_model(&client, provider, model_id) {
+                        Ok(event) => model_change = Some(event),
+                        Err(err) => {
+                            let _ = client.shutdown(Duration::from_secs(2));
+                            return Err(err);
+                        }
                     }
                     empty_config_restored = true;
                 }
@@ -486,6 +506,7 @@ impl CoreWorker {
             resumed_session_id: if is_cold_resume { native_sid } else { None },
             resume_latency_ms,
             empty_config_restored,
+            model_change,
         })
     }
 
@@ -513,6 +534,7 @@ impl CoreWorker {
             Some(started_at),
         ) {
             Ok(outcome) => {
+                let mut model_change = outcome.model_change;
                 // On initial creation of an empty Pi session (not a cold resume), persist any
                 // thread-level model & thinking overrides into the native JSONL v3 file right away.
                 if !outcome.cold_resumed
@@ -522,8 +544,9 @@ impl CoreWorker {
                     if let Some(ref model_ref) = thread.model_id {
                         match split_pi_model_ref(model_ref, &self.pi_catalog) {
                             Some((provider, id)) => {
-                                if let Err(err) = client.set_model(&provider, &id) {
-                                    config_err = Some(err);
+                                match Self::set_pi_model(client, &provider, &id) {
+                                    Ok(event) => model_change = Some(event),
+                                    Err(err) => config_err = Some(err),
                                 }
                             }
                             None => {
@@ -561,6 +584,9 @@ impl CoreWorker {
                     } else {
                         self.touch_pi_activity(&thread.id);
                     }
+                }
+                if let Some(event) = model_change {
+                    self.handle_pi_event(thread.id.clone(), event);
                 }
             }
             Err(err) => {
@@ -695,15 +721,13 @@ impl CoreWorker {
         let explicit_model = model_id.clone();
         let explicit_thinking = thinking_level;
 
+        let mut model_change = None;
         let setup_res: Result<(), (HarnessError, bool)> = (|| {
             let ensured = self
                 .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
                 .map_err(|err| (err, false))?;
-            let refreshed_meta = self
-                .db
-                .get_thread_metadata(&thread.id, now)
-                .ok()
-                .flatten();
+            model_change = ensured.model_change;
+            let refreshed_meta = self.db.get_thread_metadata(&thread.id, now).ok().flatten();
             let effective_model = explicit_model
                 .clone()
                 .or_else(|| refreshed_meta.as_ref().and_then(|m| m.model_id.clone()))
@@ -752,7 +776,8 @@ impl CoreWorker {
                         false,
                     ));
                 };
-                let _ = client.set_model(&provider, &id).map_err(|err| (err, false))?;
+                model_change =
+                    Some(Self::set_pi_model(client, &provider, &id).map_err(|err| (err, false))?);
             }
             if should_apply_thinking && let Some(level) = effective_thinking {
                 let wire_level = validate_pi_thinking_level(
@@ -782,6 +807,11 @@ impl CoreWorker {
             Ok(())
         })();
 
+        // prompt_with_images advances the revision. Refresh against that
+        // revision so the stats task isn't discarded as a stale response.
+        if let Some(event) = model_change {
+            self.handle_pi_event(thread.id.clone(), event);
+        }
         match setup_res {
             Ok(()) => {
                 self.touch_pi_activity(&thread.id);
@@ -2375,7 +2405,7 @@ impl CoreWorker {
         if let Some(mut client) = self.pi_clients.remove(local_tid) {
             let _ = client.cancel_all_pending_extension_ui();
             if active_turn.is_some() {
-                let _ = client.abort();
+                let _ = client.enqueue_abort();
             }
             let _ = client.shutdown(Duration::from_secs(2));
             let _ = self.db.append_journal_event(

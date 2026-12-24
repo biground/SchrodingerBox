@@ -666,6 +666,7 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
+        let mut model_change = None;
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
             if !self.active_pi_turns.contains_key(thread_id)
@@ -675,9 +676,10 @@ impl CoreWorker {
                     let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog) else {
                         return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
                     };
-                    client
-                        .set_model(&provider, &id)
-                        .map_err(|err| err.to_string())?;
+                    model_change = Some(
+                        Self::set_pi_model(client, &provider, &id)
+                            .map_err(|err| err.to_string())?,
+                    );
                     applied_live_pi = true;
                 }
                 if let Some(level) = thinking_level {
@@ -711,6 +713,9 @@ impl CoreWorker {
             }
             Ok(())
         })();
+        if let Some(event) = model_change {
+            self.handle_pi_event(thread_id.to_owned(), event);
+        }
         match live_result {
             Ok(()) => self
                 .db
@@ -774,12 +779,13 @@ impl CoreWorker {
         self.agy_last_emitted_bg_status.remove(id);
         self.agy_aborted_prompt_ids.remove(id);
         self.pi_aborted_turn_tokens.remove(id);
-        self.last_completed_turn_ids.remove(id);
         if !self.agy_usage_in_flight.contains(id) {
             self.agy_usage_generations.remove(id);
         }
-        // Unarchive can race late Codex frames. Preserve cancellation guards
-        // and the incremental billing baseline until permanent deletion.
+        self.pending_codex_interrupts
+            .retain(|pending| pending.thread_id != id);
+        // Unarchive can race late Codex frames. Keep the previous turn ID,
+        // cancellation guards and billing baseline until permanent deletion.
         if deleted {
             // The driver flushes coalesced drafts after each command. Discard
             // a pending save before it can recreate a purged draft.
@@ -789,6 +795,7 @@ impl CoreWorker {
             self.dismiss_watchdog_alert(id);
             self.active_delegations_by_child.remove(id);
             self.in_flight_watch_wakes.remove(id);
+            self.last_completed_turn_ids.remove(id);
             self.cancelled_codex_turns.remove(id);
             self.codex_cancelled_unconfirmed_launches.remove(id);
             self.codex_last_billed_totals.remove(id);
@@ -1046,9 +1053,13 @@ impl CoreWorker {
                 }
                 if let Some(ref turn) = active_turn
                     && !turn.turn_id.trim().is_empty()
-                    && let Some(ref client) = self.codex_client
-                    && client
-                        .turn_interrupt(&turn.native_thread_id, &turn.turn_id)
+                    && self
+                        .interrupt_codex_turn(
+                            &thread_id,
+                            &turn.native_thread_id,
+                            &turn.turn_id,
+                            false,
+                        )
                         .is_ok()
                 {
                     self.interrupting_turns
@@ -1065,7 +1076,7 @@ impl CoreWorker {
                                 .or_default()
                                 .push_back((stopped_pi.turn_token, stopped_pi.agent_started));
                         }
-                        let _ = client.abort();
+                        let _ = client.enqueue_abort();
                     }
                     self.touch_pi_activity(&thread_id);
                 }

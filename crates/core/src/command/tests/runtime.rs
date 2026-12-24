@@ -1,4 +1,5 @@
 use super::super::*;
+use super::prediction::{register_codex, user_turn};
 use super::wait_event;
 use crate::model::{InteractionResolution, PayloadBlobKind, PayloadSliceRange, WorkbenchStore};
 
@@ -53,16 +54,334 @@ fn wo147_large_tool_stream_spills_and_final_output_is_lossless() {
 }
 
 #[test]
-fn wo147_unwritable_spool_preserves_utf8_prefix_and_bounds_emergency_tail() {
+fn wo147_unwritable_spool_preserves_utf8_prefix_and_complete_tail() {
     let dir = tempfile::tempdir().unwrap();
     let mut stream = codex_events::ToolOutput::default();
     stream.spool = tempfile::spooled_tempfile_in(4, dir.path().join("missing"));
     stream.append("head");
     stream.append("失败");
-    stream.append(&"大".repeat(crate::model::STREAM_TOOL_PREVIEW_BYTES));
-    let output = stream.finish().unwrap();
-    assert!(output.starts_with("head失败"));
-    assert!(output.len() <= 4 + crate::model::STREAM_TOOL_PREVIEW_BYTES);
+    let tail = "大".repeat(crate::model::STREAM_TOOL_PREVIEW_BYTES);
+    stream.append(&tail);
+    assert_eq!(stream.finish().unwrap(), format!("head失败{tail}"));
+}
+
+#[test]
+fn wo147_unwritable_spool_persists_entire_command_without_aggregate() {
+    let (mut worker, thread, _, _, _) = user_turn(HarnessKind::Codex);
+    register_codex(&mut worker, &thread.id, TurnPrediction::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut stream = codex_events::ToolOutput::default();
+    stream.spool = tempfile::spooled_tempfile_in(4, dir.path().join("missing"));
+    worker
+        .active_turns
+        .get_mut(&thread.id)
+        .unwrap()
+        .in_flight_tool_output
+        .insert("cmd".into(), stream);
+    let body = "中文".repeat(350_000);
+    for delta in ["head", &body, "尾部"] {
+        worker.handle_codex_event(CodexEvent::CommandOutputDelta {
+            thread_id: "native".into(),
+            turn_id: "t".into(),
+            item_id: "cmd".into(),
+            delta: delta.to_string(),
+        });
+    }
+    worker.handle_codex_event(CodexEvent::ItemCompleted {
+        thread_id: "native".into(),
+        turn_id: "t".into(),
+        item: CodexThreadItem::CommandExecution {
+            id: "cmd".into(),
+            command: "echo".into(),
+            cwd: None,
+            status: ToolStatus::Succeeded,
+            aggregated_output: None,
+            exit_code: Some(0),
+            duration_ms: Some(20),
+        },
+    });
+    let expected = format!("head{body}尾部");
+    let range = PayloadSliceRange::Bytes {
+        offset: 0,
+        limit: expected.len(),
+    };
+    let stored = worker
+        .db
+        .read_payload_slice(&thread.id, "cmd", range)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.content.as_bytes(), expected.as_bytes());
+}
+
+#[test]
+fn wo147_unarchive_preserves_prior_turn_for_disconnect_reconciliation() {
+    let (mut worker, thread, _, _, now) = user_turn(HarnessKind::Codex);
+    let id = thread.id;
+    worker
+        .last_completed_turn_ids
+        .insert(id.clone(), "prior".into());
+    worker.handle_command(UiCommand::ArchiveThread {
+        thread_id: id.clone(),
+    });
+    worker.handle_command(UiCommand::UnarchiveThread {
+        thread_id: id.clone(),
+        include_descendants: true,
+    });
+    assert!(worker.db.get_thread_archived_at_ms(&id).unwrap().is_none());
+    register_codex(&mut worker, &id, TurnPrediction::default());
+    let turn = worker.active_turns.get_mut(&id).unwrap();
+    turn.turn_id.clear();
+    turn.prompt_text = "继续".into();
+    worker.handle_codex_disconnect("EOF".into(), vec![], now + 1);
+    let check = &worker.pending_disconnect_checks[&id];
+    assert_eq!(check.prior_turn_id.as_deref(), Some("prior"));
+    let turns = parse_codex_thread_read_turns(&serde_json::json!({
+        "thread": {"id": "native", "turns": [{"id":"prior", "status":"completed",
+            "items":[{"id":"u", "type":"userMessage", "content":[{"type":"text","text":"继续"}]}]
+        }]}
+    }));
+    assert_eq!(turns.len(), 1);
+    let mut without_prior = check.clone();
+    without_prior.prior_turn_id = None;
+    assert!(matches!(
+        reconcile_disconnect_against_native_turns(&without_prior, &turns),
+        DisconnectReconcileOutcome::AlreadyAccepted { .. }
+    ));
+    assert!(matches!(
+        reconcile_disconnect_against_native_turns(check, &turns),
+        DisconnectReconcileOutcome::NotFound { .. }
+    ));
+    worker.handle_command(UiCommand::ArchiveThread {
+        thread_id: id.clone(),
+    });
+    worker.handle_command(UiCommand::PurgeAllArchivedThreads);
+    assert!(!worker.last_completed_turn_ids.contains_key(&id));
+}
+
+#[test]
+fn wo147_late_draft_cannot_resurrect_purged_thread() {
+    let (mut worker, thread, _, _, _) = user_turn(HarnessKind::Codex);
+    let id = thread.id;
+    worker.handle_command(UiCommand::ArchiveThread {
+        thread_id: id.clone(),
+    });
+    let mut payload = DraftPayload::empty_for(Some(&id), 1);
+    payload.text = "归档未丢失".into();
+    worker.handle_command(UiCommand::SaveDraft {
+        payload: payload.clone(),
+    });
+    assert!(worker.db.load_draft(Some(&id)).unwrap().is_some());
+    worker.handle_command(UiCommand::PurgeAllArchivedThreads);
+    payload.version = 2;
+    worker.handle_command(UiCommand::SaveDraft {
+        payload: payload.clone(),
+    });
+    assert!(worker.db.load_draft(Some(&id)).unwrap().is_none());
+    worker.shared.stash_draft(payload);
+    worker.flush_drafts();
+    assert!(worker.db.load_draft(Some(&id)).unwrap().is_none());
+    assert!(
+        !worker
+            .db
+            .save_draft_versioned(Some(&id), "late", 3, "[]", unix_epoch_ms())
+            .unwrap()
+    );
+    for key in [
+        None,
+        Some("remote::host::thr-af-1"),
+        Some("thr-files-1"),
+        Some("thr-AB-01"),
+    ] {
+        let mut other = DraftPayload::empty_for(key, 3);
+        other.text = "保留".into();
+        worker.handle_command(UiCommand::SaveDraft {
+            payload: other.clone(),
+        });
+        assert_eq!(worker.db.load_draft(key).unwrap().unwrap(), other);
+    }
+}
+
+#[test]
+fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
+    use std::io::{BufRead, BufReader, Write, pipe};
+    let (tx, done) = flume::bounded(1);
+    let worker_thread = thread::spawn(move || {
+        let (mut worker, thread, _, _, _) = user_turn(HarnessKind::Pi);
+        let (requests, writer) = pipe().unwrap();
+        let (reader, mut server) = pipe().unwrap();
+        let client = PiClient::from_io(reader, writer);
+        let capacity = crate::harness::pi::DEFAULT_EVENT_QUEUE_CAPACITY;
+        let peer = thread::spawn(move || {
+            let mut lines = BufReader::new(requests).lines();
+            let model: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(model["type"], "set_model");
+            // Fill the consumer's own queue immediately before its RPC reply.
+            for _ in 0..capacity {
+                server.write_all(b"{\"type\":\"agent_start\"}\n").unwrap();
+            }
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({
+                    "type":"response","id":model["id"],"success":true,
+                    "data":{"provider":"test","id":"model","contextWindow":8888}
+                })
+            )
+            .unwrap();
+            let stats: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(stats["type"], "get_session_stats");
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({
+                    "type":"response","id":stats["id"],"success":true,"data":{}
+                })
+            )
+            .unwrap();
+        });
+        worker.pi_catalog.push(PiNativeModel {
+            provider: "test".into(),
+            id: "model".into(),
+            name: None,
+            reasoning: false,
+            api: None,
+            context_window: Some(4096),
+            supports_image: None,
+        });
+        let id = thread.id;
+        worker.pi_clients.insert(id.clone(), client);
+        worker.handle_command(UiCommand::UpdateThreadConfig {
+            thread_id: id.clone(),
+            model_id: Some("test/model".into()),
+            thinking_level: None,
+        });
+        let events = worker.pi_clients[&id].event_receiver();
+        assert!(events.is_full());
+        for _ in 0..capacity {
+            assert!(matches!(events.try_recv(), Ok(PiEvent::AgentStart)));
+        }
+        // EOF and the asynchronous stats result can arrive in either order.
+        let mut refreshed = false;
+        for _ in 0..2 {
+            if let PiEvent::SessionStatsResolved {
+                fallback_window_tokens,
+                ..
+            } = events.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(fallback_window_tokens, Some(8888));
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(refreshed);
+        peer.join().unwrap();
+        worker.shutdown_all_pi();
+        tx.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(8))
+        .expect("Pi model update blocked the consumer");
+    worker_thread.join().unwrap();
+}
+
+#[test]
+fn wo147_full_codex_queue_does_not_block_stop_turn_or_stale_failure() {
+    use std::io::{BufRead, BufReader, Write, pipe};
+    for stale in [false, true] {
+        let (mut worker, thread, _, _, now) = user_turn(HarnessKind::Codex);
+        let id = thread.id;
+        register_codex(&mut worker, &id, TurnPrediction::default());
+        let (requests, writer) = pipe().unwrap();
+        let (reader, mut server) = pipe().unwrap();
+        let client = CodexClient::from_io(reader, writer, None);
+        let events = client.clone_event_receiver();
+        worker.codex_client = Some(client);
+        let capacity = crate::harness::codex::DEFAULT_EVENT_QUEUE_CAPACITY;
+        let peer = thread::spawn(move || {
+            let event = serde_json::json!({
+                "method":"turn/completed",
+                "params":{"threadId":"other","turn":{"id":"old","status":"completed"}}
+            });
+            for _ in 0..=capacity {
+                writeln!(server, "{event}").unwrap();
+            }
+            let req: serde_json::Value =
+                serde_json::from_str(&BufReader::new(requests).lines().next().unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(req["method"], "turn/interrupt");
+            let error = serde_json::json!({
+                "jsonrpc":"2.0", "id":req["id"], "error":{"code":-1, "message":"already stopped"}
+            });
+            writeln!(server, "{error}").unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !events.is_full() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let start = Instant::now();
+        worker.handle_command(UiCommand::StopTurn {
+            thread_id: id.clone(),
+        });
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(worker.interrupting_turns[&id], "t");
+        if stale {
+            worker.interrupting_turns.insert(id.clone(), "new".into());
+        }
+        // The reader can now publish its last reliable event and parse the error.
+        events.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.pending_codex_interrupts.is_empty() {
+            assert!(Instant::now() < deadline);
+            worker.poll_codex_interrupts(now);
+            thread::sleep(Duration::from_millis(1));
+        }
+        if stale {
+            assert_eq!(worker.interrupting_turns[&id], "new");
+        } else {
+            assert!(!worker.interrupting_turns.contains_key(&id));
+        }
+        peer.join().unwrap();
+        worker.shutdown_codex();
+    }
+}
+
+#[test]
+fn wo147_full_pi_queue_does_not_delay_abort_or_shutdown() {
+    use std::io::{BufRead, BufReader, Write, pipe};
+    let (mut worker, thread, _, _, _) = user_turn(HarnessKind::Pi);
+    let id = thread.id;
+    let (requests, writer) = pipe().unwrap();
+    let (reader, mut server) = pipe().unwrap();
+    worker
+        .pi_clients
+        .insert(id.clone(), PiClient::from_io(reader, writer));
+    worker.handle_pi_event(id.clone(), PiEvent::AgentStart);
+    let revision = worker.pi_clients[&id].current_revision();
+    let peer = thread::spawn(move || {
+        for _ in 0..=crate::harness::pi::DEFAULT_EVENT_QUEUE_CAPACITY {
+            server.write_all(b"{\"type\":\"agent_start\"}\n").unwrap();
+        }
+        let request: serde_json::Value =
+            serde_json::from_str(&BufReader::new(requests).lines().next().unwrap().unwrap())
+                .unwrap();
+        assert_eq!(request["type"], "abort");
+        assert!(request["id"].as_str().unwrap().starts_with("wb-pi-"));
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !worker.pi_clients[&id].event_receiver().is_full() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let start = Instant::now();
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: id.clone(),
+    });
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(worker.pi_clients[&id].current_revision() > revision);
+    worker.shutdown_all_pi();
+    peer.join().unwrap();
 }
 
 #[test]

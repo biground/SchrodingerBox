@@ -6997,6 +6997,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         codex_hosted_threads: HashSet::new(),
         compacting_threads: HashSet::new(),
         interrupting_turns: HashMap::new(),
+        pending_codex_interrupts: Vec::new(),
         active_background_tasks: HashMap::new(),
         reclaim_done_rx: None,
         reclaim_worker: None,
@@ -7311,6 +7312,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         codex_hosted_threads: HashSet::new(),
         compacting_threads: HashSet::new(),
         interrupting_turns: HashMap::new(),
+        pending_codex_interrupts: Vec::new(),
         active_background_tasks: HashMap::new(),
         reclaim_done_rx: None,
         reclaim_worker: None,
@@ -8781,4 +8783,274 @@ fn wo_115_compact_empty_end_turn_emits_system_notice_receipt() {
         !notices2.iter().any(|m| m.contains("上下文压缩已完成")),
         "non-empty /compact turn must not duplicate completion SystemNotice"
     );
+}
+
+#[test]
+fn wo147_idle_reclaim_settles_local_and_remote_target_watches_between_polls() {
+    for remote in [false, true] {
+        let (mut worker, thread, now) = agy_worker_with_active_turn();
+        let id = thread.id;
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Unknown));
+        let parent = worker
+            .db
+            .create_thread(
+                &thread.workspace_id,
+                "parent",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let local_watch = if remote {
+            worker.remote_watch_subscribers.insert(
+                id.clone(),
+                vec![RemoteWatchSubscriber {
+                    caller_host_id: "offline-test-peer".into(),
+                    target_thread_id: id.clone(),
+                    notify_thread_id: parent.id,
+                    delegation_request_id: None,
+                    expires_at_ms: i64::MAX,
+                }],
+            );
+            None
+        } else {
+            let watch = worker
+                .register_watch_and_maybe_drain(
+                    &RegisterWatchRequest {
+                        delegation_request_id: None,
+                        target_thread_id: id.clone(),
+                        target_host_id: None,
+                        notify_thread_id: parent.id,
+                        timeout_ms: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            Some(watch.record().id.clone())
+        };
+        worker.handle_agy_event(
+            id.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call", "toolCallId":"orphan", "name":"run_command",
+                "kind":"execute", "status":"in_progress", "rawInput":{"CommandLine":"echo ok"}
+            })),
+        );
+        complete_agy_prompt(&mut worker, &id);
+        assert_eq!(only_agy_tool(&worker, &id).status, ToolStatus::Running);
+        assert!(worker.has_agy_target_watch(&id));
+        worker.agy_clients.insert(
+            id.clone(),
+            AgyClient::from_io(std::io::empty(), std::io::sink()),
+        );
+        worker.agy_wake_poll_interval = Duration::from_secs(60);
+        worker
+            .agy_wake_observers
+            .entry(id.clone())
+            .or_default()
+            .mark_idle_poll(Instant::now());
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        worker.tick_agy_background_and_wake_observers(now + 1);
+        assert!(worker.has_agy_target_watch(&id));
+        worker.agy_idle_reclaim_timeout = Some(Duration::from_secs(300));
+        worker.agy_last_activity_at.insert(
+            id.clone(),
+            reclaim::SessionIdleTimer::new(Instant::now() - Duration::from_secs(61), true),
+        );
+        worker.check_agy_auto_idle_reclaim(now + 2);
+        assert!(!worker.agy_clients.contains_key(&id));
+        assert!(!worker.has_agy_target_watch(&id));
+        assert_eq!(only_agy_tool(&worker, &id).status, ToolStatus::Succeeded);
+        if let Some(watch_id) = local_watch {
+            let settled = get_watch(&worker.db, &watch_id).unwrap().unwrap();
+            assert_eq!(settled.state, WatchState::PendingDelivery);
+            assert_eq!(
+                settled.terminal_outcome,
+                Some(WatchTerminalOutcome::Succeeded)
+            );
+            worker.on_target_thread_terminal(&id, WatchTerminalOutcome::Succeeded, None, now + 3);
+            assert_eq!(get_watch(&worker.db, &watch_id).unwrap().unwrap(), settled);
+        }
+        worker.shutdown_all_agy();
+    }
+}
+
+#[test]
+fn wo147_unknown_tools_share_session_file_across_turns_and_merge_late_output() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Unknown));
+    for n in 0..4 {
+        if n != 0 {
+            let (mut source, other, _) = agy_worker_with_active_turn();
+            let turn = source.active_agy_turns.remove(&other.id).unwrap();
+            worker.active_agy_turns.insert(tid.clone(), turn);
+        }
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call", "toolCallId":format!("tool-{n}"),
+                "name":"run_command", "kind":"execute","status":"in_progress",
+                "rawInput":{"CommandLine":format!("echo {n}")},
+                "rawOutput":"大".repeat(100_000)
+            })),
+        );
+        complete_agy_prompt(&mut worker, &tid);
+    }
+    let tools = &worker.agy_inflight_tools_by_wire_id[&tid];
+    let first = &tools["tool-0"].saved_payload.as_ref().unwrap().0;
+    assert_eq!(tools.len(), 4);
+    assert!(
+        tools
+            .values()
+            .all(|tool| Arc::ptr_eq(first, &tool.saved_payload.as_ref().unwrap().0))
+    );
+    let file = Arc::downgrade(first);
+    let original_size = first.metadata().unwrap().len();
+    // A replacement with the same byte count should reuse the middle slot.
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"tool-1",
+            "rawOutput":"新".repeat(100_000)
+        })),
+    );
+    assert_eq!(
+        file.upgrade().unwrap().metadata().unwrap().len(),
+        original_size
+    );
+    for n in [2, 0, 3, 1] {
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":format!("tool-{n}"),
+                "status":"completed", "rawOutput":format!("done {n}")
+            })),
+        );
+    }
+    assert!(file.upgrade().is_none());
+    let cards = worker
+        .db
+        .load_transcript_tail(&tid, 32)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.item {
+            TranscriptItem::ToolCall(card) => Some(card),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cards.len(), 4);
+    for (n, card) in cards.iter().enumerate() {
+        assert_eq!(card.status, ToolStatus::Succeeded);
+        assert!(
+            matches!(&card.payload, ToolPayload::Command { command, output, .. }
+            if *command == format!("echo {n}") && *output == format!("done {n}"))
+        );
+    }
+}
+
+#[test]
+fn wo147_broken_agy_snapshot_preserves_card_and_explicit_or_idle_terminal() {
+    for mode in ["completed", "failed", "idle"] {
+        let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+        let id = only_agy_tool(&worker, &tid).id;
+        let large = "原始输出".repeat(30_000);
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1","rawOutput":large
+            })),
+        );
+        let state = &worker.agy_inflight_tools_by_wire_id[&tid]["tc-bg-1"];
+        state.saved_payload.as_ref().unwrap().0.set_len(1).unwrap();
+        if mode == "idle" {
+            complete_agy_prompt(&mut worker, &tid);
+        } else {
+            let mut patch = serde_json::json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1","status":mode
+            });
+            if mode == "failed" {
+                patch["rawOutput"] = "late error".into();
+            }
+            worker.handle_agy_event(tid.clone(), agy_tool_event(patch));
+        }
+        let card = only_agy_tool(&worker, &tid);
+        assert_eq!(card.id, id);
+        assert_eq!(
+            card.status,
+            if mode == "failed" {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Succeeded
+            }
+        );
+        assert!(
+            matches!(&card.payload, ToolPayload::Command { command, output, .. }
+            if command == "echo hello" && (mode != "failed" || output == "late error"))
+        );
+        if mode != "failed" {
+            let range = crate::model::PayloadSliceRange::Bytes {
+                offset: 0,
+                limit: large.len(),
+            };
+            assert_eq!(
+                worker
+                    .db
+                    .read_payload_slice(&tid, &id, range)
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                large
+            );
+        }
+        assert!(
+            worker
+                .db
+                .read_journal_events(Some(&tid), 0, 100)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.event_type == "agy.tool.snapshot_read_failed")
+        );
+    }
+}
+
+#[test]
+fn wo147_broken_diff_snapshot_restores_full_hunks_before_confirming() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let diff = format!(
+        "@@ -0,0 +1,20 @@\n{}",
+        format!("+{}\n", "文".repeat(5000)).repeat(20)
+    );
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"diff", "kind":"edit",
+            "status":"in_progress", "name":"edit",
+            "content":[{"type":"diff", "path":"notes.txt", "diff":diff}]
+        })),
+    );
+    let tool = &worker.agy_inflight_tools_by_wire_id[&tid]["diff"];
+    let id = tool.item_id.clone();
+    tool.saved_payload.as_ref().unwrap().0.set_len(0).unwrap();
+    // The second status frame merges from the newly spooled, recovered diff.
+    for _ in 0..2 {
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":"diff", "status":"completed"
+            })),
+        );
+        let card = worker.db.recover_tool_card(&tid, &id).unwrap().unwrap();
+        assert_eq!(card.status, ToolStatus::Succeeded);
+        let ToolPayload::Diff { files } = card.payload else {
+            panic!("missing diff")
+        };
+        assert_eq!(
+            files,
+            vec![UnifiedDiffFile::from_unified_diff("notes.txt", &diff, true)]
+        );
+    }
 }
