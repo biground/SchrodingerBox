@@ -211,7 +211,7 @@ impl PumpDriver {
         for eff in effects {
             match eff {
                 EffectRequest::RebindRemoteStreamScope { host_id, thread_id } => {
-                    if let Some(prev) = self.remote_stream.bind_scope(host_id, thread_id) {
+                    if let Some(prev) = self.remote_stream.ensure_scope(&host_id, &thread_id) {
                         let mut late_dirty = DirtyFlags::default();
                         self.commit_remote_flushes(ui, vec![prev], enqueued_at, &mut late_dirty);
                         ui.commit_dirty(&late_dirty);
