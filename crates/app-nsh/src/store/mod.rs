@@ -2,29 +2,34 @@
 //!
 //! Shared across both visible windows (`workbench` and `settings`) via `provide_context(Rc<UiStore>)`.
 //! Only `bridge::reducer` and `bridge::dispatch` write to `model`; views read fine-grained
-//! signals, per-row [`RowSlot`] revisions, and read-only [`selectors`].
+//! signals, per-row [`RowSlot`] revisions, [`TransientPayloads`], and read-only [`selectors`].
 
 pub mod rows;
 pub mod selectors;
 pub mod signals;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreHandle, UiCommand};
 use workbench_core::layout::{LayoutState, WindowChromeMode};
-use workbench_core::model::{CodexRateLimitsSnapshot, WorkbenchStore};
+use workbench_core::model::{
+    CodexRateLimitsSnapshot, LocalSessionScanSummary, ThreadReferenceExcerpt, WorkbenchStore,
+};
+use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntry};
 use workbench_core::theme::ThemeMode;
 use workbench_core::watch::WatchdogAlertEntry;
 
 use crate::bridge::recovery::PumpMetrics;
+use crate::contracts::{EventObserverRegistry, IntentHandlerRegistry};
 use crate::shell::esc_stack::{BlockingModalState, EscStackState};
 use crate::shell::session_tabs::SessionTabsState;
 use crate::shell::shortcuts::ShellShortcutGuard;
-use crate::theme::{FocusRingRegistry, ToastController, UiPreferences};
-use crate::window::SettingsOpenCoordinator;
+use crate::theme::{FocusRingRegistry, ToastController, UiPreferences, current_ui_preferences};
+use crate::window::{SettingsOpenCoordinator, TrayCommand};
 
 pub use rows::{Origin, RowKey, RowSlot, RowStore};
 pub use selectors::{
@@ -44,6 +49,70 @@ pub struct BtwStreamState {
     pub finished: bool,
     pub ok: bool,
     pub error: Option<String>,
+}
+
+/// Preserved payload for `CoreEvent::PermissionedPairingCodeGenerated` (`215`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionedPairingCodePayload {
+    pub invite_id: String,
+    pub code: String,
+    pub expires_at_ms: i64,
+    pub grant_digest: String,
+}
+
+/// Preserved payload for `CoreEvent::RemoteWorkspaceDirLoaded` (`211`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorkspaceDirSnapshot {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub entries: Vec<RemoteDirEntry>,
+}
+
+/// Preserved payload for `CoreEvent::RemoteWorkspaceFileLoaded` (`211`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorkspaceFileSnapshot {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub content: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Preserved payload for `CoreEvent::NextPromptsReady` (`208`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextPromptsSnapshot {
+    pub thread_id: String,
+    pub user_item_id: String,
+    pub user_item_seq: i64,
+    pub candidates: Vec<String>,
+}
+
+/// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`) so
+/// `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
+#[derive(Debug, Clone, Default)]
+pub struct TransientPayloads {
+    pub last_pairing_code: Option<IssuedPairingCode>,
+    pub last_permissioned_pairing_code: Option<PermissionedPairingCodePayload>,
+    pub last_cancelled_invite: Option<(String, bool)>,
+    pub peer_grants: Vec<PeerPermissionGrant>,
+    pub remote_workspace_dir: Option<RemoteWorkspaceDirSnapshot>,
+    pub remote_workspace_file: Option<RemoteWorkspaceFileSnapshot>,
+    pub thread_descendant_counts: BTreeMap<String, usize>,
+    pub last_local_sessions_scan: Option<LocalSessionScanSummary>,
+    pub next_prompts: Option<NextPromptsSnapshot>,
+    pub prediction_tail_pending: BTreeMap<String, bool>,
+    pub last_reference_excerpt: Option<ThreadReferenceExcerpt>,
+}
+
+/// Queued command retained after [`workbench_core::command::CommandSendError::Backpressure`].
+#[derive(Debug, Clone)]
+pub struct BackpressuredCommand {
+    pub command: UiCommand,
+    pub idempotent: bool,
+    pub attempts: u8,
 }
 
 /// Overlay / modal / menu visibility flags consolidated in one place so `ShellShortcutGuard`,
@@ -151,14 +220,23 @@ pub struct UiStore {
     pub overlays: RefCell<OverlayFlags>,
     pub session_tabs: RefCell<SessionTabsState>,
     pub settings_coordinator: RefCell<SettingsOpenCoordinator>,
-    pub pending_backpressure: RefCell<Vec<UiCommand>>,
+    pub pending_backpressure: RefCell<Vec<BackpressuredCommand>>,
     pub codex_rate_limits: RefCell<Option<CodexRateLimitsSnapshot>>,
     pub watchdog_alerts: RefCell<Vec<WatchdogAlertEntry>>,
     pub btw_streams: RefCell<BTreeMap<String, BtwStreamState>>,
+    pub transient: RefCell<TransientPayloads>,
+    pub needs_page_reload: RefCell<BTreeSet<(Origin, String)>>,
+    pub event_observers: Rc<EventObserverRegistry>,
+    pub intent_handlers: Rc<IntentHandlerRegistry>,
+    pub tray_tx: RefCell<Option<flume::Sender<TrayCommand>>>,
+    pub pump_flush_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    pub backpressure_retry_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    pub shutdown_closing: RefCell<bool>,
     pub explicit_exit_requested: RefCell<bool>,
     pub lifecycle_mode_explicit: RefCell<bool>,
     pub initial_state_loaded: RefCell<bool>,
     pub cold_start_auto_open_checked: RefCell<bool>,
+    reveal_request_seq: RefCell<u64>,
 }
 
 impl UiStore {
@@ -240,26 +318,50 @@ impl UiStore {
             codex_rate_limits: RefCell::new(None),
             watchdog_alerts: RefCell::new(Vec::new()),
             btw_streams: RefCell::new(BTreeMap::new()),
+            transient: RefCell::new(TransientPayloads::default()),
+            needs_page_reload: RefCell::new(BTreeSet::new()),
+            event_observers: Rc::new(EventObserverRegistry::new()),
+            intent_handlers: Rc::new(IntentHandlerRegistry::new()),
+            tray_tx: RefCell::new(None),
+            pump_flush_hook: RefCell::new(None),
+            backpressure_retry_hook: RefCell::new(None),
+            shutdown_closing: RefCell::new(false),
             explicit_exit_requested: RefCell::new(false),
             lifecycle_mode_explicit: RefCell::new(lifecycle_mode_explicit),
             initial_state_loaded: RefCell::new(false),
             cold_start_auto_open_checked: RefCell::new(false),
+            reveal_request_seq: RefCell::new(0),
         }
     }
 
-    /// Synchronizes `signals.active_thread` from `model` after reduction.
-    pub fn sync_active_thread_signal(&self) {
-        let next = {
-            let model = self.model.borrow();
-            if let Some(remote) = model.active_remote_thread.as_ref() {
-                ActiveThreadSignal::remote(remote.host_id.clone(), remote.summary.thread_id.clone())
-            } else if let Some(tid) = model.active_thread_id.as_ref() {
-                ActiveThreadSignal::local(tid.clone())
-            } else {
-                ActiveThreadSignal::default()
-            }
-        };
-        self.signals.active_thread.set(next);
+    /// Generates the next monotonic request ID for [`crate::contracts::RevealAnnotationRequest`].
+    pub fn next_reveal_request_id(&self) -> u64 {
+        let mut seq = self.reveal_request_seq.borrow_mut();
+        *seq = seq.saturating_add(1);
+        *seq
+    }
+
+    /// Synchronizes `self.preferences` Signal from the single authoritative
+    /// `theme/preferences.rs` state (`P1-7`).
+    pub fn sync_preferences_from_authoritative(&self) -> UiPreferences {
+        let authoritative = current_ui_preferences();
+        self.preferences.set(authoritative.clone());
+        authoritative
+    }
+
+    /// Marks `(origin, thread_id)` as requiring a transcript page reload because a streaming
+    /// flush targeted a non-resident thread (`P1-3`).
+    pub fn mark_thread_needs_page_reload(&self, origin: Origin, thread_id: String) -> bool {
+        self.needs_page_reload
+            .borrow_mut()
+            .insert((origin, thread_id))
+    }
+
+    /// Clears any pending page-reload flag once the thread's authoritative page has been loaded.
+    pub fn clear_thread_needs_page_reload(&self, origin: &Origin, thread_id: &str) -> bool {
+        self.needs_page_reload
+            .borrow_mut()
+            .remove(&(origin.clone(), thread_id.to_owned()))
     }
 
     /// Publishes row-level and domain-level dirty updates inside a single reactive `batch`.
@@ -330,6 +432,9 @@ impl UiStore {
         batch(|| {
             {
                 let mut rows = self.rows.borrow_mut();
+                for (origin, thread_id) in &dirty.disposed_threads {
+                    let _ = rows.dispose_thread(origin, thread_id);
+                }
                 for (origin, thread_id, keys) in rebuilt {
                     rows.sync_thread_keys(origin, thread_id, keys);
                 }

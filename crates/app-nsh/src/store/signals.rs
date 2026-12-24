@@ -8,10 +8,13 @@ use workbench_core::layout::{
 };
 use workbench_core::theme::ThemeMode;
 
-use crate::contracts::{RightPanelRoute, SessionSubTab};
+use crate::contracts::{
+    RevealAnnotationRequest, RightPanelRoute, SessionSubTab, ToastActionIntent,
+};
+use crate::shell::shortcuts::ShellFocusRegion;
 use crate::window::{SettingsSection, render_pipeline_label};
 
-use super::rows::RowKey;
+use super::rows::{Origin, RowKey};
 
 /// Active thread identity tracked as a small comparable signal value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -48,6 +51,8 @@ impl ActiveThreadSignal {
 pub struct DomainSignals {
     /// Coarse lifecycle / bootstrap revision (connection status, initial load).
     pub app_rev: Signal<u64>,
+    /// Controls whether the primary `workbench` window is open (`P1-1`, tray reopenable).
+    pub workbench_open: Signal<bool>,
     /// Active light/dark theme polarity.
     pub theme_mode: Signal<ThemeMode>,
     /// Controls whether the independent secondary `settings` window is open.
@@ -88,6 +93,8 @@ pub struct DomainSignals {
     pub overlay_rev: Signal<u64>,
     /// Floating single-slot Toast revision.
     pub toast_rev: Signal<u64>,
+    /// Typed action attached to the active Toast pill (`P2`).
+    pub toast_action: Signal<Option<ToastActionIntent>>,
     /// Static/runtime rendering pipeline diagnostic label (`render_pipeline_label()`).
     pub pipeline_label: Signal<SharedString>,
     /// Topbar compact memory monitor summary label (updated only on visible change).
@@ -106,6 +113,14 @@ pub struct DomainSignals {
     pub aux_rev: Signal<u64>,
     /// Settings window non-streaming domain revision.
     pub settings_rev: Signal<u64>,
+    /// Pending annotation reveal request preserved for `210` (`P1-8`).
+    pub pending_reveal_annotation: Signal<Option<RevealAnnotationRequest>>,
+    /// Current keyboard landmark tracked by `F6` / `Shift+F6`.
+    pub active_focus_region: Signal<Option<ShellFocusRegion>>,
+    /// Revision bumped whenever Stage 2 transient payloads update (`P1-8`).
+    pub transient_rev: Signal<u64>,
+    /// Revision bumped when a non-resident thread flush flags a needed page reload (`P1-3`).
+    pub needs_page_reload_rev: Signal<u64>,
 }
 
 impl DomainSignals {
@@ -120,6 +135,7 @@ impl DomainSignals {
     ) -> Self {
         Self {
             app_rev: signal(0),
+            workbench_open: signal(true),
             theme_mode: signal(theme_mode),
             settings_open: signal(false),
             settings_section: signal(SettingsSection::Appearance),
@@ -140,6 +156,7 @@ impl DomainSignals {
             update_pill_label: signal(None),
             overlay_rev: signal(0),
             toast_rev: signal(0),
+            toast_action: signal(None),
             pipeline_label: signal(SharedString::from(render_pipeline_label())),
             memory_summary_label: signal(None),
             viewport_width: signal(initial_width),
@@ -149,6 +166,10 @@ impl DomainSignals {
             prompt_rail_rev: signal(0),
             aux_rev: signal(0),
             settings_rev: signal(0),
+            pending_reveal_annotation: signal(None),
+            active_focus_region: signal(None),
+            transient_rev: signal(0),
+            needs_page_reload_rev: signal(0),
         }
     }
 
@@ -197,6 +218,12 @@ impl DomainSignals {
             if dirty.settings {
                 bump(self.settings_rev);
             }
+            if dirty.transient {
+                bump(self.transient_rev);
+            }
+            if dirty.needs_page_reload {
+                bump(self.needs_page_reload_rev);
+            }
         });
     }
 }
@@ -222,13 +249,17 @@ pub struct DirtyFlags {
     pub prompt_rail: bool,
     pub aux: bool,
     pub settings: bool,
+    pub transient: bool,
+    pub needs_page_reload: bool,
     pub active_thread_changed: bool,
     /// Specific rows whose text content updated (only bumps that row's `content_rev`).
     pub row_content_bumps: Vec<RowKey>,
     /// Specific rows whose metadata/status changed (only bumps that row's `meta_rev`).
     pub row_meta_bumps: Vec<RowKey>,
     /// Threads whose ordered row key list changed (append/prepend/truncate/replace).
-    pub thread_list_rebuilds: Vec<(super::rows::Origin, String)>,
+    pub thread_list_rebuilds: Vec<(Origin, String)>,
+    /// Archived or closed threads whose `RowSlot` owners must be disposed (`P2`).
+    pub disposed_threads: Vec<(Origin, String)>,
 }
 
 impl DirtyFlags {
@@ -246,10 +277,13 @@ impl DirtyFlags {
             || self.prompt_rail
             || self.aux
             || self.settings
+            || self.transient
+            || self.needs_page_reload
             || self.active_thread_changed
             || !self.row_content_bumps.is_empty()
             || !self.row_meta_bumps.is_empty()
-            || !self.thread_list_rebuilds.is_empty())
+            || !self.thread_list_rebuilds.is_empty()
+            || !self.disposed_threads.is_empty())
     }
 
     pub fn mark_row_content(&mut self, key: RowKey) {
@@ -264,10 +298,17 @@ impl DirtyFlags {
         }
     }
 
-    pub fn mark_thread_list_rebuild(&mut self, origin: super::rows::Origin, thread: String) {
+    pub fn mark_thread_list_rebuild(&mut self, origin: Origin, thread: String) {
         let target = (origin, thread);
         if !self.thread_list_rebuilds.contains(&target) {
             self.thread_list_rebuilds.push(target);
+        }
+    }
+
+    pub fn mark_dispose_thread(&mut self, origin: Origin, thread: String) {
+        let target = (origin, thread);
+        if !self.disposed_threads.contains(&target) {
+            self.disposed_threads.push(target);
         }
     }
 }

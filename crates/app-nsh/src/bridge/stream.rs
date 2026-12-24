@@ -3,8 +3,9 @@
 //! Coalesces only adjacent deltas sharing identical `(origin, thread, item, kind)`:
 //! - Local prose uses `StreamDeltaBatcher::new(16, 256)`.
 //! - Local reasoning (`is_summary` preserved) and tool output stay strictly isolated from prose.
-//! - Remote streaming uses 16 ms / 4096 B scoped to `(host_id, thread_id, kind)`.
-//! - Any non-matching event (`Upsert`, `TurnStopped`, switch, lag, quit) calls `flush_all_now` first.
+//! - Remote streaming uses 16 ms / 4096 B scoped to `(host_id, thread_id, kind)` with lazy
+//!   scope binding so same-batch `RemoteThreadOpened + Delta` never drops tokens (`P1-2`).
+//! - Any non-matching event (`Upsert`, `TurnStopped`, switch, lag, quit) flushes all buffers first.
 
 use workbench_core::model::{StreamBatchFlush, StreamDeltaBatcher};
 use workbench_core::peer::RemoteThreadViewUpdate;
@@ -168,7 +169,6 @@ impl LocalStreamCoalescer {
             1 => {
                 let f = flushes.into_iter().next().expect("1 flush");
                 if self.batcher.has_pending() {
-                    // Flushed previous `(thread, item)`, new delta remains buffered.
                     emitted.push(LocalStreamFlush {
                         thread_id: f.thread_id,
                         item_id: f.item_id,
@@ -182,7 +182,6 @@ impl LocalStreamCoalescer {
                     self.pending_min_seq = Some(seq);
                     self.pending_max_seq = Some(seq);
                 } else {
-                    // Combined buffer flushed (byte or time threshold reached).
                     emitted.push(LocalStreamFlush {
                         thread_id: f.thread_id,
                         item_id: f.item_id,
@@ -264,7 +263,10 @@ impl LocalStreamCoalescer {
     }
 }
 
-/// Independent remote streaming delta batcher bound to a single `(host_id, thread_id)` scope.
+/// Independent remote streaming delta batcher scoped to `(host_id, thread_id)`.
+///
+/// Never silently discards buffered text when switching scopes: [`Self::bind_scope`],
+/// [`Self::clear`], and [`Self::ensure_scope`] all return any flushed previous-scope text (`P1-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteStreamBatchState {
     batcher: StreamDeltaBatcher,
@@ -290,20 +292,31 @@ impl Default for RemoteStreamBatchState {
 }
 
 impl RemoteStreamBatchState {
-    pub fn bind_scope(&mut self, host_id: impl Into<String>, thread_id: impl Into<String>) {
-        let _ = self.batcher.flush_now();
-        self.pending_kind = None;
-        self.pending_min_seq = None;
-        self.pending_max_seq = None;
+    /// Binds to `(host_id, thread_id)`, returning any pending flush from the previous scope.
+    pub fn bind_scope(
+        &mut self,
+        host_id: impl Into<String>,
+        thread_id: impl Into<String>,
+    ) -> Option<RemoteStreamFlush> {
+        let flushed = self.flush_now();
         self.scope = Some((host_id.into(), thread_id.into()));
+        flushed
     }
 
-    pub fn clear(&mut self) {
-        let _ = self.batcher.flush_now();
-        self.pending_kind = None;
-        self.pending_min_seq = None;
-        self.pending_max_seq = None;
+    /// Ensures the active scope matches `(host_id, thread_id)`, lazily binding or switching
+    /// scopes while returning any buffered flush from the previous scope (`P1-2`).
+    pub fn ensure_scope(&mut self, host_id: &str, thread_id: &str) -> Option<RemoteStreamFlush> {
+        if self.matches_scope(host_id, thread_id) {
+            return None;
+        }
+        self.bind_scope(host_id.to_owned(), thread_id.to_owned())
+    }
+
+    /// Clears the bound scope and returns any pending buffered flush so callers never drop text.
+    pub fn clear(&mut self) -> Option<RemoteStreamFlush> {
+        let flushed = self.flush_now();
         self.scope = None;
+        flushed
     }
 
     pub fn matches_scope(&self, host_id: &str, thread_id: &str) -> bool {
@@ -324,6 +337,9 @@ impl RemoteStreamBatchState {
         self.batcher.remaining_flush_ms(now_ms)
     }
 
+    /// Lazily binds/switches `(host_id, thread_id)` and buffers `delta`, emitting any prior
+    /// mismatched scope/kind/item flush first (`P1-2`: zero silent drops on same-batch Open+Delta).
+    #[allow(clippy::too_many_arguments)]
     pub fn push_delta(
         &mut self,
         seq: u64,
@@ -334,10 +350,13 @@ impl RemoteStreamBatchState {
         delta: &str,
         now_ms: u64,
     ) -> Vec<RemoteStreamFlush> {
-        if delta.is_empty() || !self.matches_scope(host_id, thread_id) {
+        if delta.is_empty() {
             return Vec::new();
         }
         let mut emitted = Vec::new();
+        if let Some(prev_scope_flush) = self.ensure_scope(host_id, thread_id) {
+            emitted.push(prev_scope_flush);
+        }
         if self.batcher.has_pending()
             && self.pending_kind != Some(kind)
             && let Some(prev) = self.flush_now()

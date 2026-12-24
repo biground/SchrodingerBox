@@ -1,13 +1,15 @@
 //! Frozen Stage 2 parallel slot contracts (`WO-200 §6.5`).
 //!
-//! Defines [`FeatureCtx`], right-panel routes, command palette registration, and
-//! every typed slot factory so `206`..=`216` can replace their own `features/<domain>/`
-//! directories with zero parent-file edits and zero cross-ticket conflicts.
+//! Defines [`FeatureCtx`], right-panel routes, command palette registration, extensible
+//! [`EventObserverRegistry`] & [`IntentHandlerRegistry`] (so Stage 2 domains subscribe to
+//! domain events and register intent/Esc callbacks during `install(cx)` without ever editing
+//! `205` parent files), and every typed slot factory.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
+use workbench_core::command::CoreEvent;
 use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{InteractionCard, TranscriptItem};
 
@@ -158,6 +160,108 @@ impl PaletteCommandRegistry {
     }
 }
 
+/// Observer callback registered by Stage 2 features during `install(cx)` to react to specific
+/// `CoreEvent`s after `205`'s reducer has committed model & signal updates (`P1-8`).
+pub type CoreEventObserver = Rc<dyn Fn(&UiStore, &CoreEvent)>;
+
+/// Registry of Stage 2 read-only `CoreEvent` observers (avoids any Stage 2 edit to `reducer.rs`).
+#[derive(Default)]
+pub struct EventObserverRegistry {
+    observers: RefCell<Vec<(&'static str, CoreEventObserver)>>,
+}
+
+impl EventObserverRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a named observer (idempotent by `name` to avoid duplicate registration).
+    pub fn register(&self, name: &'static str, observer: impl Fn(&UiStore, &CoreEvent) + 'static) {
+        let mut list = self.observers.borrow_mut();
+        if let Some((_, slot)) = list.iter_mut().find(|(n, _)| *n == name) {
+            *slot = Rc::new(observer);
+        } else {
+            list.push((name, Rc::new(observer)));
+        }
+    }
+
+    /// Notifies all registered observers in registration order without holding a borrow across calls.
+    pub fn notify(&self, ui: &UiStore, event: &CoreEvent) {
+        let snapshot: Vec<CoreEventObserver> = self
+            .observers
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        for cb in snapshot {
+            cb(ui, event);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.observers.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.observers.borrow().is_empty()
+    }
+}
+
+/// Optional intent handler registered by Stage 2 features during `install(cx)`.
+/// Returns `true` when the handler fully handled the intent.
+pub type CustomIntentHandler = Rc<dyn Fn(&UiStore, &UiIntent) -> bool>;
+
+/// Registry of Stage 2 intent handlers invoked by `bridge::dispatch::handle_intent` (`P1-8`).
+#[derive(Default)]
+pub struct IntentHandlerRegistry {
+    handlers: RefCell<Vec<(&'static str, CustomIntentHandler)>>,
+}
+
+impl IntentHandlerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a named intent handler (idempotent by `name`).
+    pub fn register(
+        &self,
+        name: &'static str,
+        handler: impl Fn(&UiStore, &UiIntent) -> bool + 'static,
+    ) {
+        let mut list = self.handlers.borrow_mut();
+        if let Some((_, slot)) = list.iter_mut().find(|(n, _)| *n == name) {
+            *slot = Rc::new(handler);
+        } else {
+            list.push((name, Rc::new(handler)));
+        }
+    }
+
+    /// Dispatches `intent` to registered Stage 2 handlers in registration order.
+    pub fn dispatch(&self, ui: &UiStore, intent: &UiIntent) -> bool {
+        let snapshot: Vec<CustomIntentHandler> = self
+            .handlers
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        let mut handled = false;
+        for cb in snapshot {
+            if cb(ui, intent) {
+                handled = true;
+            }
+        }
+        handled
+    }
+
+    pub fn len(&self) -> usize {
+        self.handlers.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.borrow().is_empty()
+    }
+}
+
 /// Settings sections owned by `215` (`features/settings_extra`) and mounted into `214`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsExtraSection {
@@ -229,6 +333,8 @@ pub struct FeaturePorts {
     pub aux: Rc<dyn AuxSlotPort>,
     pub settings_extra: Rc<dyn SettingsExtraPagesPort>,
     pub palette_commands: Rc<PaletteCommandRegistry>,
+    pub event_observers: Rc<EventObserverRegistry>,
+    pub intent_handlers: Rc<IntentHandlerRegistry>,
 }
 
 /// Execution context passed into every Stage 2 feature's `mount(cx)` / `install(cx)` entry point.
@@ -244,6 +350,24 @@ impl FeatureCtx {
     /// Emits a typed [`UiIntent`] to `205`'s centralized dispatcher/reducer.
     pub fn dispatch(&self, intent: UiIntent) {
         (self.emit)(intent);
+    }
+
+    /// Registers a Stage 2 read-only `CoreEvent` observer (call inside `install(cx)`).
+    pub fn register_event_observer(
+        &self,
+        name: &'static str,
+        observer: impl Fn(&UiStore, &CoreEvent) + 'static,
+    ) {
+        self.ports.event_observers.register(name, observer);
+    }
+
+    /// Registers a Stage 2 custom/overlay intent handler (call inside `install(cx)`).
+    pub fn register_intent_handler(
+        &self,
+        name: &'static str,
+        handler: impl Fn(&UiStore, &UiIntent) -> bool + 'static,
+    ) {
+        self.ports.intent_handlers.register(name, handler);
     }
 
     /// Creates a child [`FeatureCtx`] scoped to a different visible window while sharing

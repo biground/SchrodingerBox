@@ -1,9 +1,9 @@
-//! Per-row reactive slots created dynamically under the app owner (`WO-200 §6.4`).
+//! Per-row reactive slots created lazily under the app owner (`WO-200 §6.4`).
 //!
 //! Guarantees:
-//! - Inactive rows never relayout or re-render when an active streaming item receives tokens.
-//! - Every [`RowSlot`] owns its own [`Owner`] created via [`create_root`] and calls
-//!   [`Owner::dispose`] upon virtualization recycle, thread eviction, or app shutdown.
+//! - Inactive or unvisited historical rows never pre-allocate permanent `RowSlot` owners.
+//! - Every [`RowSlot`] owns its own [`Owner`] created via [`create_root`] on demand and calls
+//!   [`Owner::dispose`] upon virtualization recycle, thread archive/close, or app shutdown.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,7 +55,7 @@ pub struct RowSlot {
     pub meta_rev: Signal<u64>,
 }
 
-/// Manages dynamic [`RowSlot`] instances and per-thread ordered row key lists.
+/// Manages lazy [`RowSlot`] instances and per-thread ordered row key lists.
 pub struct RowStore {
     app_owner: Owner,
     slots: HashMap<RowKey, RowSlot>,
@@ -75,6 +75,11 @@ impl RowStore {
     /// Returns the number of live [`RowSlot`] entries.
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Returns the number of live thread key list signals.
+    pub fn thread_list_count(&self) -> usize {
+        self.thread_keys.len()
     }
 
     /// Returns an existing [`RowSlot`] without creating one.
@@ -135,6 +140,10 @@ impl RowStore {
 
     /// Synchronizes the ordered row list for `(origin, thread)`, notifying only when the key
     /// sequence actually changes and disposing any evicted row slots for that thread.
+    ///
+    /// Per `WO-200 §6.4`: does **not** eagerly create `RowSlot` owners for unvisited historical
+    /// rows; slots are created lazily when mounted or updated via [`Self::ensure_slot`] /
+    /// [`Self::bump_content`] / [`Self::bump_meta`].
     pub fn sync_thread_keys(&mut self, origin: Origin, thread: String, next_keys: Vec<RowKey>) {
         let next_set: HashSet<&RowKey> = next_keys.iter().collect();
         let stale: Vec<RowKey> = self
@@ -145,10 +154,6 @@ impl RowStore {
             .collect();
         for key in stale {
             let _ = self.dispose_row(&key);
-        }
-
-        for key in &next_keys {
-            let _ = self.ensure_slot(key.clone());
         }
 
         let sig = self.ensure_thread_keys_signal(origin, thread);
@@ -219,6 +224,14 @@ mod tests {
         let key_a = RowKey::local("thr-1", "msg-1");
         let key_b = RowKey::local("thr-1", "msg-2");
         let key_remote = RowKey::remote("host-b", "thr-1", "msg-1");
+
+        // Syncing thread keys must NOT eagerly allocate RowSlot owners for unvisited rows.
+        rows.sync_thread_keys(
+            Origin::Local,
+            "thr-1".to_owned(),
+            vec![key_a.clone(), key_b.clone()],
+        );
+        assert_eq!(rows.slot_count(), 0);
 
         let slot_a = rows.ensure_slot(key_a.clone());
         let slot_b = rows.ensure_slot(key_b.clone());

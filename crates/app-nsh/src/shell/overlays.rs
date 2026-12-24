@@ -38,11 +38,12 @@ pub fn render_global_overlays(cx: FeatureCtx) -> AnyElement {
         };
         let lightbox_overlay = features::message_extras::mount_lightbox(cx.clone());
         let toast_item = store.toast.borrow().current().cloned();
+        let has_typed_action = store.signals.toast_action.get().is_some();
 
         let toast_el: Option<AnyElement> = toast_item.map(|item| {
             let cx_dismiss = cx.clone();
             let cx_action = cx.clone();
-            let has_action = item.action.is_some();
+            let has_action = item.action.is_some() && has_typed_action;
             let top = main_shell_toast_top_offset_px(prefs.session_nav_mode);
             if has_action {
                 render_toast_overlay_with_action_at_top(
@@ -50,7 +51,7 @@ pub fn render_global_overlays(cx: FeatureCtx) -> AnyElement {
                     &item,
                     "main-shell",
                     move || cx_dismiss.dispatch(UiIntent::DismissToast),
-                    Some(move || cx_action.dispatch(UiIntent::ReopenClosedTab)),
+                    Some(move || cx_action.dispatch(UiIntent::InvokeToastAction)),
                     top,
                 )
                 .into_element()

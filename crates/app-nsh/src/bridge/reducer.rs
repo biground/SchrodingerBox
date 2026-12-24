@@ -1,9 +1,10 @@
-//! Single authoritative event reducer for `UiStore` (`WO-200 §6.2`).
+//! Single authoritative event reducer for `UiStore` (`WO-200 §6.2`, `P1-3`, `P1-7`, `P1-8`).
 //!
 //! All `CoreEvent` variants flow through an exhaustive `match` here, mutating
-//! `UiStore::model` under a short `RefCell` borrow and accumulating fine-grained
-//! [`DirtyFlags`] plus ordered [`EffectRequest`] items executed strictly **after**
-//! the model borrow is released and signals are published in one `batch`.
+//! `UiStore::model` / `UiStore::transient` under short `RefCell` borrows, returning explicit
+//! [`StreamFlushOutcome`] for stream flushes (never fabricating applied state on non-resident
+//! threads), syncing preferences from the single authoritative store, and notifying registered
+//! Stage 2 `EventObserverRegistry` observers after publication.
 
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
@@ -11,14 +12,27 @@ use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult};
 use workbench_core::peer::RemoteThreadViewUpdate;
 use workbench_core::process::LifecycleMode;
 
-use crate::store::{BtwStreamState, DirtyFlags, Origin, RowKey, UiStore};
+use crate::store::{
+    BtwStreamState, DirtyFlags, NextPromptsSnapshot, Origin, PermissionedPairingCodePayload,
+    RemoteWorkspaceDirSnapshot, RemoteWorkspaceFileSnapshot, RowKey, UiStore,
+};
 use crate::theme::{
     ToastTone, TurnOutcome, clear_thread_unread_preference, hydrate_harness_defaults_if_unset,
     local_thread_pref_key, remote_thread_pref_key, set_thread_unread_preference,
 };
-use crate::window::{TrayCommand, sync_quit_mode_for_lifecycle};
+use crate::window::{TrayCommand, sync_quit_mode_for_lifecycle, tray::sync_nsh_tray};
 
 use super::stream::{LocalStreamFlush, RemoteStreamFlush, StreamDeltaKind};
+
+/// Explicit result of applying one coalesced streaming flush (`P1-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamFlushOutcome {
+    /// Applied to an in-memory resident transcript item; safe to advance `last_applied`.
+    Applied,
+    /// Target thread or item was not resident; caller must NOT advance `last_applied` or
+    /// `committed_chunks`, and `(origin, thread_id)` has been flagged for page reload.
+    NeedsPageReload { origin: Origin, thread_id: String },
+}
 
 /// Ordered side-effect queued during pure model reduction and executed after `batch` publish.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,13 +55,20 @@ pub enum EffectRequest {
         local_id: Option<String>,
         remote: Option<(String, String)>,
     },
+    NotifyObservers(Box<CoreEvent>),
     StopPump,
     Tray(TrayCommand),
 }
 
 /// Commits one coalesced [`LocalStreamFlush`] into `UiStore::model` and marks only the
 /// affected row's `content_rev` (or rebuilds the thread's row list on append).
-pub fn apply_local_stream_flush(ui: &UiStore, flush: &LocalStreamFlush, dirty: &mut DirtyFlags) {
+///
+/// Returns [`StreamFlushOutcome::NeedsPageReload`] when the target thread is non-resident (`P1-3`).
+pub fn apply_local_stream_flush(
+    ui: &UiStore,
+    flush: &LocalStreamFlush,
+    dirty: &mut DirtyFlags,
+) -> StreamFlushOutcome {
     let apply_result = {
         let mut model = ui.model.borrow_mut();
         match flush.kind {
@@ -67,21 +88,35 @@ pub fn apply_local_stream_flush(ui: &UiStore, flush: &LocalStreamFlush, dirty: &
     let row_key = RowKey::local(flush.thread_id.clone(), flush.item_id.clone());
     match apply_result {
         Some(StreamApplyResult::UpdatedExisting { .. }) => {
-            // Pure row-local update: zero sidebar/settings/composer invalidation.
             dirty.mark_row_content(row_key);
+            StreamFlushOutcome::Applied
         }
         Some(StreamApplyResult::AppendedNew { .. }) => {
             dirty.mark_thread_list_rebuild(Origin::Local, flush.thread_id.clone());
             dirty.mark_row_content(row_key);
+            StreamFlushOutcome::Applied
         }
         None => {
-            // Non-resident thread: do not fabricate blank transcript items (`WO-200 §6.2`).
+            // Non-resident thread: flag page reload explicitly, never fabricate blank transcript (`P1-3`).
+            if ui.mark_thread_needs_page_reload(Origin::Local, flush.thread_id.clone()) {
+                dirty.needs_page_reload = true;
+            }
+            StreamFlushOutcome::NeedsPageReload {
+                origin: Origin::Local,
+                thread_id: flush.thread_id.clone(),
+            }
         }
     }
 }
 
 /// Commits one coalesced [`RemoteStreamFlush`] into the open remote thread view.
-pub fn apply_remote_stream_flush(ui: &UiStore, flush: &RemoteStreamFlush, dirty: &mut DirtyFlags) {
+///
+/// Returns [`StreamFlushOutcome::NeedsPageReload`] when the remote view is not resident (`P1-3`).
+pub fn apply_remote_stream_flush(
+    ui: &UiStore,
+    flush: &RemoteStreamFlush,
+    dirty: &mut DirtyFlags,
+) -> StreamFlushOutcome {
     let update = flush.to_view_update();
     let apply_result = ui.model.borrow_mut().apply_remote_thread_stream_delta(
         &flush.host_id,
@@ -99,23 +134,35 @@ pub fn apply_remote_stream_flush(ui: &UiStore, flush: &RemoteStreamFlush, dirty:
     match apply_result {
         Some(StreamApplyResult::UpdatedExisting { .. }) => {
             dirty.mark_row_content(row_key);
+            StreamFlushOutcome::Applied
         }
         Some(StreamApplyResult::AppendedNew { .. }) => {
             dirty.mark_thread_list_rebuild(origin, flush.thread_id.clone());
             dirty.mark_row_content(row_key);
+            StreamFlushOutcome::Applied
         }
-        None => {}
+        None => {
+            if ui.mark_thread_needs_page_reload(origin.clone(), flush.thread_id.clone()) {
+                dirty.needs_page_reload = true;
+            }
+            StreamFlushOutcome::NeedsPageReload {
+                origin,
+                thread_id: flush.thread_id.clone(),
+            }
+        }
     }
 }
 
 /// Single authoritative reducer translating one [`CoreEvent`] into `WorkbenchStore` mutations,
-/// fine-grained [`DirtyFlags`], and ordered [`EffectRequest`] items.
+/// Stage 2 transient payload updates, fine-grained [`DirtyFlags`], and ordered [`EffectRequest`] items.
 pub fn reduce(
     ui: &UiStore,
     event: CoreEvent,
     dirty: &mut DirtyFlags,
     effects: &mut Vec<EffectRequest>,
 ) {
+    let observer_clone = (!ui.event_observers.is_empty()).then(|| event.clone());
+
     match event {
         CoreEvent::InitialStateLoaded(snapshot) => {
             if !snapshot.harness_defaults.is_empty() {
@@ -141,12 +188,13 @@ pub fn reduce(
             effects.push(EffectRequest::SyncLifecycleMode(mode));
             effects.push(EffectRequest::AdvanceRecoveryInitialStateLoaded);
 
-            let prefs_snapshot = ui.preferences.get_untracked();
+            // P1-7: always read latest authoritative persisted preferences instead of stale Signal.
+            let authoritative_prefs = ui.sync_preferences_from_authoritative();
             {
                 let model = ui.model.borrow();
                 let mut tabs = ui.session_tabs.borrow_mut();
-                tabs.sync_from_preferences(&prefs_snapshot);
-                tabs.reconcile_with_store(&model);
+                tabs.sync_from_preferences(&authoritative_prefs);
+                let _ = tabs.reconcile_with_store(&model);
             }
 
             dirty.app = true;
@@ -165,7 +213,7 @@ pub fn reduce(
             }
             {
                 let model = ui.model.borrow();
-                ui.session_tabs.borrow_mut().reconcile_with_store(&model);
+                let _ = ui.session_tabs.borrow_mut().reconcile_with_store(&model);
             }
             effects.push(EffectRequest::AdvanceRecoveryPinnedHydrated);
             dirty.sidebar = true;
@@ -199,8 +247,11 @@ pub fn reduce(
             ui.model
                 .borrow_mut()
                 .apply_thread_tail_page(thread, tail_page, None);
+            let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
             let pref_key = local_thread_pref_key(&tid);
-            clear_thread_unread_preference(&pref_key);
+            let _ = clear_thread_unread_preference(&pref_key);
+            let _ = ui.sync_preferences_from_authoritative();
+            ui.session_tabs.borrow_mut().open_tab(pref_key);
             dirty.mark_thread_list_rebuild(Origin::Local, tid);
             dirty.sidebar = true;
             dirty.session_tabs = true;
@@ -223,8 +274,11 @@ pub fn reduce(
                     model.apply_thread_usage_updated(&tid, usage_snap);
                 }
             }
+            let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
             let pref_key = local_thread_pref_key(&tid);
-            clear_thread_unread_preference(&pref_key);
+            let _ = clear_thread_unread_preference(&pref_key);
+            let _ = ui.sync_preferences_from_authoritative();
+            ui.session_tabs.borrow_mut().open_tab(pref_key);
             effects.push(EffectRequest::ClearRemoteStreamScope);
             effects.push(EffectRequest::AdvanceRecoveryActiveThread {
                 local_id: Some(tid.clone()),
@@ -244,6 +298,7 @@ pub fn reduce(
             ui.model
                 .borrow_mut()
                 .apply_thread_tail_page(thread, tail_page, None);
+            let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
             dirty.mark_thread_list_rebuild(Origin::Local, tid);
             dirty.sidebar = true;
             dirty.workspace = true;
@@ -284,9 +339,7 @@ pub fn reduce(
                 dirty.mark_row_meta(RowKey::local(tid, item_id));
             }
         }
-        CoreEvent::DraftSaved { .. } => {
-            // Draft acknowledgement does not mutate transcript or sidebar state.
-        }
+        CoreEvent::DraftSaved { .. } => {}
         CoreEvent::ThreadConfigUpdated {
             thread_id,
             model_id,
@@ -458,7 +511,7 @@ pub fn reduce(
                 min_seq: 0,
                 max_seq: 0,
             };
-            apply_local_stream_flush(ui, &flush, dirty);
+            let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
         CoreEvent::ReasoningDelta {
             thread_id,
@@ -479,7 +532,7 @@ pub fn reduce(
                 min_seq: 0,
                 max_seq: 0,
             };
-            apply_local_stream_flush(ui, &flush, dirty);
+            let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
         CoreEvent::ToolOutputDelta {
             thread_id,
@@ -495,7 +548,7 @@ pub fn reduce(
                 min_seq: 0,
                 max_seq: 0,
             };
-            apply_local_stream_flush(ui, &flush, dirty);
+            let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
         CoreEvent::PayloadBlobStored { meta } => {
             ui.model
@@ -660,6 +713,7 @@ pub fn reduce(
             if !is_active && let Some(outcome) = terminal_outcome {
                 let key = local_thread_pref_key(&thread_id);
                 let _ = set_thread_unread_preference(key, outcome);
+                let _ = ui.sync_preferences_from_authoritative();
             }
             dirty.sidebar = true;
             dirty.session_tabs = true;
@@ -695,8 +749,10 @@ pub fn reduce(
             dirty.composer = true;
             dirty.settings = true;
         }
-        CoreEvent::ThreadReferenceExcerptReady(_) => {
+        CoreEvent::ThreadReferenceExcerptReady(excerpt) => {
+            ui.transient.borrow_mut().last_reference_excerpt = Some(excerpt);
             dirty.composer = true;
+            dirty.transient = true;
         }
         CoreEvent::BackgroundHostModeChanged { enabled } => {
             ui.model.borrow_mut().set_background_host_mode(enabled);
@@ -735,14 +791,67 @@ pub fn reduce(
             dirty.peers = true;
             dirty.settings = true;
         }
-        CoreEvent::PairingCodeGenerated(_)
-        | CoreEvent::PermissionedPairingCodeGenerated { .. }
-        | CoreEvent::PeerInviteCancelled { .. }
-        | CoreEvent::PeerGrantUpdated { .. }
-        | CoreEvent::PeerGrantRevoked { .. }
-        | CoreEvent::PeerGrantsLoaded { .. } => {
+        CoreEvent::PairingCodeGenerated(code) => {
+            ui.transient.borrow_mut().last_pairing_code = Some(code);
             dirty.peers = true;
             dirty.settings = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PermissionedPairingCodeGenerated {
+            invite_id,
+            code,
+            expires_at_ms,
+            grant_digest,
+        } => {
+            ui.transient.borrow_mut().last_permissioned_pairing_code =
+                Some(PermissionedPairingCodePayload {
+                    invite_id,
+                    code,
+                    expires_at_ms,
+                    grant_digest,
+                });
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PeerInviteCancelled {
+            invite_id,
+            cancelled,
+        } => {
+            ui.transient.borrow_mut().last_cancelled_invite = Some((invite_id, cancelled));
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PeerGrantUpdated { grant } => {
+            let mut tr = ui.transient.borrow_mut();
+            if let Some(existing) = tr
+                .peer_grants
+                .iter_mut()
+                .find(|g| g.peer_id == grant.peer_id)
+            {
+                *existing = grant;
+            } else {
+                tr.peer_grants.push(grant);
+            }
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PeerGrantRevoked { peer_id } => {
+            ui.transient
+                .borrow_mut()
+                .peer_grants
+                .retain(|g| g.peer_id != peer_id);
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PeerGrantsLoaded { grants } => {
+            ui.transient.borrow_mut().peer_grants = grants;
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.transient = true;
         }
         CoreEvent::PeerPaired { peers, .. } | CoreEvent::PairedPeersLoaded(peers) => {
             ui.model.borrow_mut().set_paired_peers(peers);
@@ -835,6 +944,9 @@ pub fn reduce(
             subscription_id,
         } => {
             let tid = thread.thread_id.clone();
+            let origin = Origin::Remote {
+                host: host_id.clone(),
+            };
             ui.model
                 .borrow_mut()
                 .apply_remote_thread_opened_with_pending(
@@ -844,8 +956,11 @@ pub fn reduce(
                     pending_interactions,
                     subscription_id,
                 );
+            let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
             let pref_key = remote_thread_pref_key(&host_id, &tid);
-            clear_thread_unread_preference(&pref_key);
+            let _ = clear_thread_unread_preference(&pref_key);
+            let _ = ui.sync_preferences_from_authoritative();
+            ui.session_tabs.borrow_mut().open_tab(pref_key);
             effects.push(EffectRequest::RebindRemoteStreamScope {
                 host_id: host_id.clone(),
                 thread_id: tid.clone(),
@@ -854,7 +969,7 @@ pub fn reduce(
                 local_id: None,
                 remote: Some((host_id.clone(), tid.clone())),
             });
-            dirty.mark_thread_list_rebuild(Origin::Remote { host: host_id }, tid);
+            dirty.mark_thread_list_rebuild(origin, tid);
             dirty.sidebar = true;
             dirty.session_tabs = true;
             dirty.composer = true;
@@ -914,6 +1029,9 @@ pub fn reduce(
             reason,
             ..
         } => {
+            let origin = Origin::Remote {
+                host: host_id.clone(),
+            };
             if ui
                 .model
                 .borrow_mut()
@@ -926,7 +1044,8 @@ pub fn reduce(
                     reason,
                 )
             {
-                dirty.mark_thread_list_rebuild(Origin::Remote { host: host_id }, thread_id);
+                let _ = ui.clear_thread_needs_page_reload(&origin, &thread_id);
+                dirty.mark_thread_list_rebuild(origin, thread_id);
                 dirty.sidebar = true;
                 dirty.workspace = true;
             }
@@ -938,6 +1057,7 @@ pub fn reduce(
                 .apply_remote_thread_closed(&host_id, &thread_id)
             {
                 effects.push(EffectRequest::ClearRemoteStreamScope);
+                dirty.mark_dispose_thread(Origin::Remote { host: host_id }, thread_id);
                 dirty.sidebar = true;
                 dirty.composer = true;
                 dirty.workspace = true;
@@ -968,9 +1088,41 @@ pub fn reduce(
                 dirty.composer = true;
             }
         }
-        CoreEvent::RemoteWorkspaceDirLoaded { .. }
-        | CoreEvent::RemoteWorkspaceFileLoaded { .. } => {
+        CoreEvent::RemoteWorkspaceDirLoaded {
+            host_id,
+            shared_workspace_id,
+            relative_path,
+            entries,
+        } => {
+            ui.transient.borrow_mut().remote_workspace_dir = Some(RemoteWorkspaceDirSnapshot {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+                entries,
+            });
             dirty.workspace = true;
+            dirty.transient = true;
+        }
+        CoreEvent::RemoteWorkspaceFileLoaded {
+            host_id,
+            shared_workspace_id,
+            relative_path,
+            content,
+            total_bytes,
+            truncated,
+            is_binary,
+        } => {
+            ui.transient.borrow_mut().remote_workspace_file = Some(RemoteWorkspaceFileSnapshot {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+                content,
+                total_bytes,
+                truncated,
+                is_binary,
+            });
+            dirty.workspace = true;
+            dirty.transient = true;
         }
         CoreEvent::RemoteThreadChangesLoaded {
             host_id,
@@ -1053,14 +1205,25 @@ pub fn reduce(
             dirty.sidebar = true;
             dirty.session_tabs = true;
         }
-        CoreEvent::ThreadDescendantCount { .. } => {
+        CoreEvent::ThreadDescendantCount {
+            thread_id,
+            active_descendant_count,
+        } => {
+            ui.transient
+                .borrow_mut()
+                .thread_descendant_counts
+                .insert(thread_id, active_descendant_count);
             dirty.overlay = true;
+            dirty.transient = true;
         }
         CoreEvent::ThreadArchived {
             archived_thread_ids,
             archived_threads,
             ..
         } => {
+            for tid in &archived_thread_ids {
+                dirty.mark_dispose_thread(Origin::Local, tid.clone());
+            }
             ui.model
                 .borrow_mut()
                 .apply_threads_archived(&archived_thread_ids, archived_threads);
@@ -1089,8 +1252,10 @@ pub fn reduce(
                 .apply_archived_threads_loaded(archived_threads);
             dirty.settings = true;
         }
-        CoreEvent::LocalSessionsScanned(_) => {
+        CoreEvent::LocalSessionsScanned(summary) => {
+            ui.transient.borrow_mut().last_local_sessions_scan = Some(summary);
             dirty.overlay = true;
+            dirty.transient = true;
         }
         CoreEvent::LocalSessionsImported(outcome) => {
             ui.model
@@ -1158,8 +1323,28 @@ pub fn reduce(
             dirty.peers = true;
             dirty.settings = true;
         }
-        CoreEvent::NextPromptsReady { .. } | CoreEvent::PredictionTailPending { .. } => {
+        CoreEvent::NextPromptsReady {
+            thread_id,
+            user_item_id,
+            user_item_seq,
+            candidates,
+        } => {
+            ui.transient.borrow_mut().next_prompts = Some(NextPromptsSnapshot {
+                thread_id,
+                user_item_id,
+                user_item_seq,
+                candidates,
+            });
             dirty.composer = true;
+            dirty.transient = true;
+        }
+        CoreEvent::PredictionTailPending { thread_id, pending } => {
+            ui.transient
+                .borrow_mut()
+                .prediction_tail_pending
+                .insert(thread_id, pending);
+            dirty.composer = true;
+            dirty.transient = true;
         }
         CoreEvent::WatchdogStatusUpdated { alerts } => {
             *ui.watchdog_alerts.borrow_mut() = alerts;
@@ -1178,6 +1363,10 @@ pub fn reduce(
             dirty.app = true;
         }
     }
+
+    if let Some(ev) = observer_clone {
+        effects.push(EffectRequest::NotifyObservers(Box::new(ev)));
+    }
 }
 
 fn remote_update_item_id(update: &RemoteThreadViewUpdate) -> Option<&str> {
@@ -1191,7 +1380,8 @@ fn remote_update_item_id(update: &RemoteThreadViewUpdate) -> Option<&str> {
     }
 }
 
-/// Applies non-pump UI effects (Toast, lifecycle mode sync) after signals have been published.
+/// Applies non-pump UI effects (Toast, lifecycle + tray sync, Stage 2 observers) after
+/// signals have been published.
 pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
     match effect {
         EffectRequest::ShowToast {
@@ -1211,14 +1401,22 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
             } else {
                 let _ = ui.toast.borrow_mut().show(tone, message);
             }
+            ui.signals.toast_action.set(None);
             let next = ui.signals.toast_rev.get_untracked().saturating_add(1);
             ui.signals.toast_rev.set(next);
         }
         EffectRequest::SyncLifecycleMode(mode) => {
             sync_quit_mode_for_lifecycle(mode);
+            if let Some(tx) = ui.tray_tx.borrow().clone() {
+                let hidden = ui.signals.main_window_hidden.get_untracked();
+                sync_nsh_tray(mode, hidden, tx);
+            }
         }
         EffectRequest::DispatchCommand(cmd) => {
             let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+        }
+        EffectRequest::NotifyObservers(ev) => {
+            ui.event_observers.notify(ui, &ev);
         }
         _ => {}
     }

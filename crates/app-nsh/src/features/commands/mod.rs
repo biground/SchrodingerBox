@@ -22,6 +22,8 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
     };
     let cx_close = cx.clone();
 
+    // Sibling scrim backdrop + centered foreground dialog so pressing inside the card never
+    // bubbles onto the backdrop to dismiss it (`P2`).
     view()
         .test_id("slot-commands-213")
         .absolute()
@@ -29,19 +31,30 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
         .bottom(px(0.))
         .left(px(0.))
         .right(px(0.))
-        .bg(theme.scrim)
         .flex()
         .items_center()
         .justify_center()
-        .on_press(move || {
-            if overlays.import_sessions_open {
-                cx_close.dispatch(UiIntent::CloseImportModal);
-            } else {
-                cx_close.dispatch(UiIntent::ClosePalette);
-            }
-        })
         .child(
             view()
+                .test_id("slot-commands-backdrop-213")
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .bg(theme.scrim)
+                .on_press(move || {
+                    if overlays.import_sessions_open {
+                        cx_close.dispatch(UiIntent::CloseImportModal);
+                    } else {
+                        cx_close.dispatch(UiIntent::ClosePalette);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("slot-commands-card-213")
+                .relative()
                 .w(px(520.))
                 .p(px(16.))
                 .rounded(theme.r_shell)

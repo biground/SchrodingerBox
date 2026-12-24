@@ -99,6 +99,22 @@ pub fn record_render_latency(sample: RenderLatencySample) {
     }
 }
 
+/// Backfills `presented_at` for all unpresented samples with `sample.seq <= through_seq`
+/// so `217` benchmarks can measure real enqueue-to-present p95/p99 without editing the pump.
+pub fn mark_render_latency_presented(through_seq: u64, presented_at: Instant) -> usize {
+    let Ok(mut samples) = latency_samples_cell().lock() else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for sample in samples.iter_mut() {
+        if sample.presented_at.is_none() && sample.seq <= through_seq {
+            sample.presented_at = Some(presented_at);
+            updated += 1;
+        }
+    }
+    updated
+}
+
 /// Drains all recorded latency samples for benchmark reporting (`217`).
 pub fn take_render_latency_samples() -> Vec<RenderLatencySample> {
     latency_samples_cell()

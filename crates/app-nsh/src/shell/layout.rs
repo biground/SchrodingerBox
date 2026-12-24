@@ -5,16 +5,17 @@
 //! - `DRAWER_WIDTH = 440.0`, `TREE_WIDTH = 248.0`, `RAIL_WIDTH = 56.0`,
 //!   `MIN_CANVAS = 784.0`, `DOCK_MIN_WIDTH = 1280.0`, `COLD_START_AUTO_OPEN_RIGHT_MIN_WIDTH = 1560.0`
 //! - Right panel switches to overlay drawer when `vw < 1280.0` (`width = min(440, vw - 48)`).
-//! - Sidebar auto-collapses to 56 DIP rail when docked right panel leaves `< TREE_WIDTH + MIN_CANVAS + docked`.
-//! - Topbar degrades gracefully across 5 tiers (`compact < 900.0`).
+//! - Right-panel splitter sits strictly inside the right panel's left edge (`right_panel_width - 8`)
+//!   so it never overlaps the transcript scrollbar or Prompt Anchor Rail (`P2`).
+//! - Drawer scrim uses a sibling backdrop so clicks inside the drawer never bubble to close it (`P2`).
 
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
 use workbench_core::layout::{
-    LayoutMetrics, LayoutState, MAIN_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-    WindowChromeMode, WindowControlsSlot, effective_main_content_width, effective_sidebar_width,
-    main_content_resizable,
+    LayoutMetrics, LayoutState, MAIN_CONTENT_DEFAULT_WIDTH, MAIN_CONTENT_MIN_WIDTH, MAIN_MIN_WIDTH,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot,
+    effective_main_content_width, effective_sidebar_width, main_content_resizable,
 };
 
 use crate::contracts::{FeatureCtx, UiIntent};
@@ -26,8 +27,9 @@ use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT};
 
 use super::overlays::render_global_overlays;
 use super::splitter::{
-    MAIN_CONTENT_SPLITTER_OUTER_OFFSET_DIP, SPLITTER_HIT_WIDTH_DIP, render_vertical_splitter,
-    step_main_content_width, step_right_panel_width, step_sidebar_width,
+    MAIN_CONTENT_SPLITTER_OUTER_OFFSET_DIP, SPLITTER_HIT_WIDTH_DIP, drag_right_panel_width,
+    drag_sidebar_width_delta, render_vertical_splitter, step_main_content_width,
+    step_right_panel_width, step_sidebar_width,
 };
 use super::topbar::render_topbar;
 
@@ -208,23 +210,34 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
                 let panel = features::workspace::mount(cx.clone());
                 if metrics.right_panel_is_drawer {
                     let close_cx = cx.clone();
+                    // Sibling scrim backdrop + sibling foreground drawer so pressing inside the
+                    // drawer body never bubbles onto the scrim to dismiss it (`P2`).
                     let drawer = view()
-                        .test_id("shell-right-drawer-backdrop")
+                        .test_id("shell-right-drawer-layer")
                         .absolute()
                         .top(px(TOPBAR_HEIGHT))
                         .bottom(px(0.))
                         .left(px(0.))
                         .right(px(0.))
-                        .bg(theme.scrim)
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .on_press(move || close_cx.dispatch(UiIntent::CloseRightPanel))
+                        .child(
+                            view()
+                                .test_id("shell-right-drawer-backdrop")
+                                .absolute()
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .bg(theme.scrim)
+                                .on_press(move || close_cx.dispatch(UiIntent::CloseRightPanel)),
+                        )
                         .child(
                             view()
                                 .test_id("shell-right-drawer")
+                                .absolute()
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .right(px(0.))
                                 .w(px(metrics.right_panel_width))
-                                .h_full()
                                 .bg(theme.panel)
                                 .border_l_1()
                                 .border_color(theme.line)
@@ -256,6 +269,7 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
 
         let sidebar_splitter = metrics.sidebar_resizable.then(|| {
             let store_k = Rc::clone(&store);
+            let store_d = Rc::clone(&store);
             let store_r = Rc::clone(&store);
             let docked = if metrics.right_panel_is_drawer {
                 0.0
@@ -263,25 +277,40 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
                 metrics.right_panel_width
             };
             let cur_w = metrics.sidebar_width;
+            // Offset strictly into sidebar's outer right edge (never intruding on main canvas).
             render_vertical_splitter(
                 "sidebar-resizer",
                 &theme,
-                Some(metrics.sidebar_width - SPLITTER_HIT_WIDTH_DIP / 2.0),
+                Some((metrics.sidebar_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
                 None,
                 move |key| {
                     let next = {
                         let mut layout = store_k.layout.borrow_mut();
                         step_sidebar_width(&mut layout, vw, docked, cur_w, key)
                     };
-                    set_sidebar_width_preference(next);
+                    let _ = set_sidebar_width_preference(next);
+                    let _ = store_k.sync_preferences_from_authoritative();
                     store_k
+                        .signals
+                        .sidebar_width
+                        .set(next.unwrap_or(TREE_WIDTH));
+                },
+                move |dx| {
+                    let next = {
+                        let mut layout = store_d.layout.borrow_mut();
+                        drag_sidebar_width_delta(&mut layout, vw, docked, cur_w, dx)
+                    };
+                    let _ = set_sidebar_width_preference(next);
+                    let _ = store_d.sync_preferences_from_authoritative();
+                    store_d
                         .signals
                         .sidebar_width
                         .set(next.unwrap_or(TREE_WIDTH));
                 },
                 move || {
                     store_r.layout.borrow_mut().sidebar_desired_width = None;
-                    set_sidebar_width_preference(None);
+                    let _ = set_sidebar_width_preference(None);
+                    let _ = store_r.sync_preferences_from_authoritative();
                     store_r.signals.sidebar_width.set(TREE_WIDTH);
                 },
             )
@@ -289,18 +318,29 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
 
         let right_splitter = metrics.right_panel_resizable.then(|| {
             let store_k = Rc::clone(&store);
+            let store_d = Rc::clone(&store);
             let store_r = Rc::clone(&store);
+            let start_w = metrics.right_panel_width;
+            // Outward-offset strictly into the right panel's left edge (`right_panel_width - 8`)
+            // so it never overlaps the transcript scrollbar or Prompt Anchor Rail (`P2`).
             render_vertical_splitter(
                 "right-panel-resizer",
                 &theme,
                 None,
-                Some(metrics.right_panel_width - SPLITTER_HIT_WIDTH_DIP / 2.0),
+                Some((metrics.right_panel_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
                 move |key| {
                     let next = {
                         let mut layout = store_k.layout.borrow_mut();
                         step_right_panel_width(&mut layout, vw, key)
                     };
                     store_k.signals.right_panel_width.set(next);
+                },
+                move |dx| {
+                    let next = {
+                        let mut layout = store_d.layout.borrow_mut();
+                        drag_right_panel_width(&mut layout, vw, start_w, dx)
+                    };
+                    store_d.signals.right_panel_width.set(next);
                 },
                 move || {
                     let next = {
@@ -314,6 +354,7 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
 
         let main_content_splitter = metrics.main_content_resizable.then(|| {
             let store_k = Rc::clone(&store);
+            let store_d = Rc::clone(&store);
             let store_r = Rc::clone(&store);
             let main_w = metrics.main_width;
             let content_w = metrics.main_content_width;
@@ -329,18 +370,30 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
                         let mut layout = store_k.layout.borrow_mut();
                         step_main_content_width(&mut layout, main_w, content_w, key)
                     };
-                    set_main_content_width_preference(next);
+                    let _ = set_main_content_width_preference(next);
+                    let _ = store_k.sync_preferences_from_authoritative();
                     if let Some(w) = next {
                         store_k.signals.main_content_width.set(w);
                     }
                 },
+                move |dx| {
+                    let max_avail = (main_w - 64.0).max(MAIN_CONTENT_MIN_WIDTH);
+                    let next = (content_w - dx * 2.0)
+                        .clamp(MAIN_CONTENT_MIN_WIDTH, max_avail)
+                        .round();
+                    store_d.layout.borrow_mut().main_content_desired_width = Some(next);
+                    let _ = set_main_content_width_preference(Some(next));
+                    let _ = store_d.sync_preferences_from_authoritative();
+                    store_d.signals.main_content_width.set(next);
+                },
                 move || {
                     store_r.layout.borrow_mut().main_content_desired_width = None;
-                    set_main_content_width_preference(None);
+                    let _ = set_main_content_width_preference(None);
+                    let _ = store_r.sync_preferences_from_authoritative();
                     store_r
                         .signals
                         .main_content_width
-                        .set(workbench_core::layout::MAIN_CONTENT_DEFAULT_WIDTH);
+                        .set(MAIN_CONTENT_DEFAULT_WIDTH);
                 },
             )
         });

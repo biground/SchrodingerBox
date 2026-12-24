@@ -2,7 +2,8 @@
 //!
 //! Feature views never mutate [`crate::store::UiStore`]'s underlying `WorkbenchStore`
 //! directly; they emit a [`UiIntent`] routed exclusively through `205`'s single
-//! reducer/dispatcher pipeline.
+//! reducer/dispatcher pipeline (with optional Stage 2 custom handlers registered via
+//! [`super::ports::IntentHandlerRegistry`]).
 
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
@@ -67,6 +68,55 @@ pub struct RollbackEditPayload {
     pub new_content: String,
 }
 
+/// Complete reveal-annotation request retained in `UiStore` for `210` to consume (`P1-8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealAnnotationRequest {
+    pub request_id: u64,
+    pub thread_id: String,
+    pub item_id: String,
+    pub annotation_id: String,
+}
+
+/// Explicit overlay/menu target closed by the 18-layer `Esc` stack or outside click (`P1-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayDismissTarget {
+    CommandPalette,
+    MentionMenu,
+    SlashMenu,
+    HeaderMoreMenu,
+    WorkspaceQuickMenu,
+    NewThreadMenu,
+    AddWorkspaceMenu,
+    WorkspaceContextMenu,
+    ThreadContextMenu,
+    ComposerMenu,
+    DangerousConfirm,
+    SlashTemplateModal,
+    PeerManagerModal,
+    AnnotationPopover,
+    ResponsiveDrawer,
+}
+
+/// Typed action attached to an active Toast button so clicking never hardcodes one behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastActionIntent {
+    ReopenClosedTab,
+    RetryBackpressuredCommands,
+    Custom {
+        domain: &'static str,
+        action: String,
+    },
+}
+
+/// Unfocused transcript selection quick actions (`Ctrl+C`, `Q`, `A`, `B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnfocusedSelectionAction {
+    Copy,
+    Quote,
+    Annotate,
+    SendToBtw,
+}
+
 /// Single cross-domain intent bus consumed by `205`'s dispatcher/reducer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiIntent {
@@ -82,6 +132,10 @@ pub enum UiIntent {
         workspace_id: Option<String>,
         harness: Option<HarnessKind>,
     },
+    /// Opens the new-thread harness picker menu (`Ctrl+Shift+N`).
+    OpenNewThreadMenu,
+    /// Opens the local workspace picker menu / folder chooser (`Ctrl+O`).
+    OpenWorkspacePicker,
     /// Submits a composer draft (plain, annotated, media, or remote).
     SendDraft(SendDraftPayload),
     /// Steers an active turn or queues a follow-up prompt when busy.
@@ -109,12 +163,24 @@ pub enum UiIntent {
     OpenImportModal,
     /// Closes the local external session import modal.
     CloseImportModal,
+    /// Dismisses a specific menu, popover, modal, or drawer layer from the 18-layer Esc stack.
+    DismissOverlay(OverlayDismissTarget),
+    /// Clears any active clearable transcript text selection (Esc layer 18).
+    ClearSelection,
     /// Switches the active top session tab to `tab_key`.
     SwitchSessionTab { tab_key: String },
+    /// Cycles top session tabs (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+    CycleSessionTab { reverse: bool },
+    /// Jumps to 1-based top session tab shortcut (`Ctrl+1..9`).
+    JumpSessionTab { one_based: usize },
     /// Closes the specified top session tab and pushes it onto the undo stack.
     CloseSessionTab { tab_key: String },
     /// Restores the most recently closed top session tab (`Ctrl+Shift+T` / undo Toast).
     ReopenClosedTab,
+    /// Steps keyboard focus across visible shell landmarks (`F6` / `Shift+F6`).
+    StepF6Region { reverse: bool },
+    /// Invokes unfocused selection quick action (`Ctrl+C`, `Q`, `A`, `B`).
+    TriggerSelectionAction(UnfocusedSelectionAction),
     /// Resolves a local or remote approval interaction card.
     ResolveApproval(ApprovalDecision),
     /// Submits or cancels a local or remote structured question card.
@@ -128,7 +194,7 @@ pub enum UiIntent {
         fork_from_item_id: Option<String>,
         remote_host_id: Option<String>,
     },
-    /// Scrolls to and highlights an annotation anchor inside the active transcript.
+    /// Scrolls to and highlights an annotation anchor inside the active transcript (`210`).
     RevealAnnotation {
         thread_id: String,
         item_id: String,
@@ -139,16 +205,24 @@ pub enum UiIntent {
         thread_id: Option<String>,
         conclusion_markdown: String,
     },
-    /// Persists and applies an updated [`UiPreferences`] snapshot.
+    /// Persists and applies an updated [`UiPreferences`] snapshot atomically to disk & store.
     UpdatePreferences(Box<UiPreferences>),
     /// Toggles close-to-tray background host mode (`1002` / Settings -> Background).
     ToggleBackgroundMode,
-    /// Requests an explicit, full application exit (flushes drafts, removes tray, stops core).
+    /// Requests an explicit, full application exit (flushes streams/drafts, removes tray, stops core).
     ExplicitQuit,
     /// Dismisses the active non-blocking Toast pill.
     DismissToast,
+    /// Executes the active Toast's attached [`ToastActionIntent`].
+    InvokeToastAction,
     /// Opens the active workspace in the OS file manager or terminal.
     OpenWorkspaceInOs { open_terminal: bool },
     /// Directly dispatches a typed [`UiCommand`] to `CoreRuntime`.
     DispatchCore(Box<UiCommand>),
+    /// Extensible Stage 2 domain intent routed to handlers registered in `FeatureCtx::install`.
+    Custom {
+        domain: &'static str,
+        action: String,
+        payload: Option<String>,
+    },
 }

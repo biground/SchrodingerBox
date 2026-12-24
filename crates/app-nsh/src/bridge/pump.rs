@@ -3,9 +3,14 @@
 //! - Sleeps strictly on `rx.recv_async().await` when idle (zero polling, zero idle redraw).
 //! - Drains bounded batches (up to `PUMP_MAX_BATCH_FRAMES = 128` frames or `2 ms` budget),
 //!   preserving overflow frames in a local front-fed FIFO and yielding via a short `timer`.
-//! - Arms a single tail `timer` on the first pending buffered delta (never pushed back per token)
-//!   and flushes immediately on any non-matching event, thread switch, lag, or shutdown.
-//! - Also pumps real [`TrayCommand`] events from `tray_rx` (closing `R-204` note 1).
+//! - Lazily binds remote stream scope on `RemoteThreadOpened` or incoming remote deltas (`P1-2`).
+//! - Only advances `last_applied` / `committed_chunks` when a flush returns
+//!   [`StreamFlushOutcome::Applied`] (`P1-3`).
+//! - Isolates post-lag/post-gap incremental deltas by domain until authoritative snapshots
+//!   arrive, and preserves `overflow` frames across `ack_resync()` (`P1-4`).
+//! - Registers a synchronous flush hook for graceful exit (`P1-5`) and schedules bounded
+//!   backpressure retries (`P1-6`).
+//! - Pumps live [`TrayCommand`] events from `tray_rx`, reopening `workbench_open` on restore (`P1-1`).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -22,12 +27,12 @@ use crate::contracts::{RenderLatencySample, UiIntent, record_render_latency};
 use crate::store::{DirtyFlags, UiStore};
 use crate::window::{TrayCommand, sync_nsh_tray};
 
-use super::dispatch::{dispatch_core_command, handle_intent};
+use super::dispatch::{dispatch_core_command, handle_intent, retry_backpressured_commands};
 use super::ingress::{CoreIngress, build_startup_commands};
 use super::recovery::{RecoveryCoordinator, SeqCheck, SequenceTracker};
 use super::reducer::{
-    EffectRequest, apply_local_stream_flush, apply_remote_stream_flush, apply_ui_effect_immediate,
-    reduce,
+    EffectRequest, StreamFlushOutcome, apply_local_stream_flush, apply_remote_stream_flush,
+    apply_ui_effect_immediate, reduce,
 };
 use super::stream::{LocalStreamCoalescer, RemoteStreamBatchState, StreamDeltaKind};
 
@@ -37,6 +42,8 @@ pub const PUMP_MAX_BATCH_FRAMES: usize = 128;
 pub const PUMP_BATCH_BUDGET: Duration = Duration::from_millis(2);
 /// Short yield interval when more frames remain queued after hitting the batch budget.
 pub const PUMP_YIELD_DELAY: Duration = Duration::from_millis(1);
+/// One-shot retry delay for backpressured commands (`P1-6`).
+pub const BACKPRESSURE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Deterministic core pump engine shared by the live NSH async task and unit tests.
 pub struct PumpDriver {
@@ -89,10 +96,7 @@ impl PumpDriver {
         }
     }
 
-    /// Processes a slice of incoming [`SubscriberFrame`] items in strict FIFO order.
-    ///
-    /// Returns `(needs_ack_resync, follow_up_commands)` so the caller executes `rx.ack_resync()`
-    /// strictly **before** sending recovery commands (`WO-200 §6.3`).
+    /// Processes a batch of incoming [`SubscriberFrame`] items in strict FIFO order.
     pub fn process_frames(
         &mut self,
         ui: &UiStore,
@@ -110,30 +114,23 @@ impl PumpDriver {
             }
             match frame {
                 SubscriberFrame::Lagged { missed_from_seq } => {
-                    // 1. Flush all already-received buffered deltas BEFORE handling Lagged.
+                    // 1. Flush all already-received buffered deltas BEFORE entering recovery.
                     self.flush_all_streams(ui, &mut dirty);
-                    self.remote_stream.clear();
+                    if let Some(rem_flush) = self.remote_stream.clear() {
+                        self.commit_remote_flushes(ui, vec![rem_flush], enqueued_at, &mut dirty);
+                    }
 
+                    // 2. Arm post-lag sequence baseline so the first post-ack frame does not
+                    //    falsely increment `gap` (`P1-4`).
+                    self.tracker.arm_post_lag_baseline();
                     {
                         let mut metrics = ui.metrics.borrow_mut();
                         metrics.lagged = metrics.lagged.saturating_add(1);
                         metrics.pending_bytes = 0;
                     }
 
-                    // 2. Capture active local/remote target for post-ack single-flight reload.
-                    let (active_local, active_remote) = {
-                        let model = ui.model.borrow();
-                        let remote = model.active_remote_thread.as_ref().map(|r| {
-                            (
-                                r.host_id.clone(),
-                                r.summary.thread_id.clone(),
-                                (!r.shared_workspace_id.is_empty())
-                                    .then(|| r.shared_workspace_id.clone()),
-                            )
-                        });
-                        (model.active_thread_id.clone(), remote)
-                    };
-
+                    // 3. Capture active local/remote target for post-ack single-flight reload.
+                    let (active_local, active_remote) = active_reload_targets(ui);
                     let cmd = {
                         let mut metrics = ui.metrics.borrow_mut();
                         self.recovery.begin_resync(
@@ -161,18 +158,7 @@ impl PumpDriver {
                             // WITHOUT calling `ack_resync()` (`WO-200 §6.3`).
                             self.flush_all_streams(ui, &mut dirty);
                             if !self.recovery.is_recovering() {
-                                let (active_local, active_remote) = {
-                                    let model = ui.model.borrow();
-                                    let remote = model.active_remote_thread.as_ref().map(|r| {
-                                        (
-                                            r.host_id.clone(),
-                                            r.summary.thread_id.clone(),
-                                            (!r.shared_workspace_id.is_empty())
-                                                .then(|| r.shared_workspace_id.clone()),
-                                        )
-                                    });
-                                    (model.active_thread_id.clone(), remote)
-                                };
+                                let (active_local, active_remote) = active_reload_targets(ui);
                                 let cmd = {
                                     let mut metrics = ui.metrics.borrow_mut();
                                     self.recovery.begin_resync(
@@ -185,6 +171,15 @@ impl PumpDriver {
                                 outcome.commands.push(cmd);
                             }
                         }
+                    }
+
+                    // P1-4: isolate incremental deltas targeting domains awaiting authoritative
+                    // post-lag snapshots so they never stack onto stale baselines.
+                    if self.recovery.should_isolate_event(&seq_event.event) {
+                        let mut metrics = ui.metrics.borrow_mut();
+                        metrics.isolated_during_recovery =
+                            metrics.isolated_during_recovery.saturating_add(1);
+                        continue;
                     }
 
                     self.apply_sequenced_event(
@@ -210,30 +205,45 @@ impl PumpDriver {
         // Release all model borrows and publish accumulated dirty domains in ONE reactive `batch`.
         ui.commit_dirty(&dirty);
 
-        // Execute ordered post-publish effects.
+        // Execute ordered post-publish effects (checking active recovery generation; `P1-4`).
         let prefs_snapshot = ui.preferences.get_untracked();
+        let active_gen = self.recovery.current_generation();
         for eff in effects {
             match eff {
                 EffectRequest::RebindRemoteStreamScope { host_id, thread_id } => {
-                    self.remote_stream.bind_scope(host_id, thread_id);
+                    if let Some(prev) = self.remote_stream.bind_scope(host_id, thread_id) {
+                        let mut late_dirty = DirtyFlags::default();
+                        self.commit_remote_flushes(ui, vec![prev], enqueued_at, &mut late_dirty);
+                        ui.commit_dirty(&late_dirty);
+                    }
                 }
                 EffectRequest::ClearRemoteStreamScope => {
-                    self.remote_stream.clear();
+                    if let Some(prev) = self.remote_stream.clear() {
+                        let mut late_dirty = DirtyFlags::default();
+                        self.commit_remote_flushes(ui, vec![prev], enqueued_at, &mut late_dirty);
+                        ui.commit_dirty(&late_dirty);
+                    }
                 }
                 EffectRequest::AdvanceRecoveryInitialStateLoaded => {
-                    if let Some(cmd) = self.recovery.on_initial_state_loaded(&prefs_snapshot) {
+                    if let Some(cmd) = self
+                        .recovery
+                        .on_initial_state_loaded(active_gen, &prefs_snapshot)
+                    {
                         outcome.commands.push(cmd);
                     }
                 }
                 EffectRequest::AdvanceRecoveryPinnedHydrated => {
-                    if let Some(cmd) = self.recovery.on_pinned_threads_hydrated() {
+                    if let Some(cmd) = self.recovery.on_pinned_threads_hydrated(active_gen) {
                         outcome.commands.push(cmd);
                     }
                 }
                 EffectRequest::AdvanceRecoveryActiveThread { local_id, remote } => {
                     let remote_ref = remote.as_ref().map(|(h, t)| (h.as_str(), t.as_str()));
-                    self.recovery
-                        .on_active_thread_reloaded(local_id.as_deref(), remote_ref);
+                    self.recovery.on_active_thread_reloaded(
+                        active_gen,
+                        local_id.as_deref(),
+                        remote_ref,
+                    );
                 }
                 EffectRequest::StopPump => {
                     self.stopped = true;
@@ -267,7 +277,11 @@ impl PumpDriver {
                 item_id,
                 delta,
             } => {
-                // Flush remote stream first if switching origin.
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_remote_stream(ui, dirty);
                 let flushes = self.local_stream.push_delta(
                     seq,
@@ -285,6 +299,11 @@ impl PumpDriver {
                 delta,
                 is_summary,
             } => {
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_remote_stream(ui, dirty);
                 let kind = if is_summary {
                     StreamDeltaKind::ReasoningSummary
@@ -301,6 +320,11 @@ impl PumpDriver {
                 item_id,
                 delta,
             } => {
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_remote_stream(ui, dirty);
                 let flushes = self.local_stream.push_delta(
                     seq,
@@ -318,7 +342,14 @@ impl PumpDriver {
                 update: RemoteThreadViewUpdate::StreamTextDelta { item_id, delta },
                 ..
             } => {
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_local_stream(ui, dirty);
+                // P1-2: push_delta lazily binds/switches `(host_id, thread_id)` so same-batch
+                // `RemoteThreadOpened + Delta` is never dropped.
                 let flushes = self.remote_stream.push_delta(
                     seq,
                     &host_id,
@@ -341,6 +372,11 @@ impl PumpDriver {
                     },
                 ..
             } => {
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_local_stream(ui, dirty);
                 let kind = if is_summary {
                     StreamDeltaKind::ReasoningSummary
@@ -358,6 +394,11 @@ impl PumpDriver {
                 update: RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta },
                 ..
             } => {
+                if delta.is_empty() {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
                 self.flush_local_stream(ui, dirty);
                 let flushes = self.remote_stream.push_delta(
                     seq,
@@ -373,7 +414,20 @@ impl PumpDriver {
             other => {
                 // Any non-delta event flushes all buffered text BEFORE applying (`WO-200 §6.2`).
                 self.flush_all_streams(ui, dirty);
+                // P1-2: bind remote scope immediately in-band on `RemoteThreadOpened` so any
+                // subsequent delta in the exact same pump batch sees the bound scope at once.
+                let opened_remote_scope = match &other {
+                    CoreEvent::RemoteThreadOpened {
+                        host_id, thread, ..
+                    } => Some((host_id.clone(), thread.thread_id.clone())),
+                    _ => None,
+                };
                 reduce(ui, other, dirty, effects);
+                if let Some((host_id, thread_id)) = opened_remote_scope
+                    && let Some(prev) = self.remote_stream.bind_scope(host_id, thread_id)
+                {
+                    self.commit_remote_flushes(ui, vec![prev], enqueued_at, dirty);
+                }
                 let mut metrics = ui.metrics.borrow_mut();
                 self.tracker.mark_applied(seq, &mut metrics);
             }
@@ -388,20 +442,26 @@ impl PumpDriver {
         dirty: &mut DirtyFlags,
     ) {
         for flush in flushes {
-            apply_local_stream_flush(ui, &flush, dirty);
-            let reduced_at = Instant::now();
-            {
-                let mut metrics = ui.metrics.borrow_mut();
-                metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
-                self.tracker.mark_applied(flush.max_seq, &mut metrics);
+            match apply_local_stream_flush(ui, &flush, dirty) {
+                StreamFlushOutcome::Applied => {
+                    let reduced_at = Instant::now();
+                    {
+                        let mut metrics = ui.metrics.borrow_mut();
+                        metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
+                        self.tracker.mark_applied(flush.max_seq, &mut metrics);
+                    }
+                    record_render_latency(RenderLatencySample {
+                        seq: flush.max_seq,
+                        enqueued_at,
+                        reduced_at,
+                        presented_at: None,
+                        merged_chunks: flush.merged_chunks,
+                    });
+                }
+                StreamFlushOutcome::NeedsPageReload { .. } => {
+                    // P1-3: non-resident thread was NOT applied; do NOT advance applied watermark.
+                }
             }
-            record_render_latency(RenderLatencySample {
-                seq: flush.max_seq,
-                enqueued_at,
-                reduced_at,
-                presented_at: None,
-                merged_chunks: flush.merged_chunks,
-            });
         }
     }
 
@@ -413,26 +473,36 @@ impl PumpDriver {
         dirty: &mut DirtyFlags,
     ) {
         for flush in flushes {
-            apply_remote_stream_flush(ui, &flush, dirty);
-            let reduced_at = Instant::now();
-            {
-                let mut metrics = ui.metrics.borrow_mut();
-                metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
-                self.tracker.mark_applied(flush.max_seq, &mut metrics);
+            match apply_remote_stream_flush(ui, &flush, dirty) {
+                StreamFlushOutcome::Applied => {
+                    let reduced_at = Instant::now();
+                    {
+                        let mut metrics = ui.metrics.borrow_mut();
+                        metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
+                        self.tracker.mark_applied(flush.max_seq, &mut metrics);
+                    }
+                    record_render_latency(RenderLatencySample {
+                        seq: flush.max_seq,
+                        enqueued_at,
+                        reduced_at,
+                        presented_at: None,
+                        merged_chunks: flush.merged_chunks,
+                    });
+                }
+                StreamFlushOutcome::NeedsPageReload { .. } => {
+                    // P1-3: non-resident remote view was NOT applied; do NOT advance applied watermark.
+                }
             }
-            record_render_latency(RenderLatencySample {
-                seq: flush.max_seq,
-                enqueued_at,
-                reduced_at,
-                presented_at: None,
-                merged_chunks: flush.merged_chunks,
-            });
         }
     }
 
     fn flush_local_stream(&mut self, ui: &UiStore, dirty: &mut DirtyFlags) {
-        if let Some(flush) = self.local_stream.flush_now() {
-            apply_local_stream_flush(ui, &flush, dirty);
+        if let Some(flush) = self.local_stream.flush_now()
+            && matches!(
+                apply_local_stream_flush(ui, &flush, dirty),
+                StreamFlushOutcome::Applied
+            )
+        {
             let mut metrics = ui.metrics.borrow_mut();
             metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
             self.tracker.mark_applied(flush.max_seq, &mut metrics);
@@ -440,8 +510,12 @@ impl PumpDriver {
     }
 
     fn flush_remote_stream(&mut self, ui: &UiStore, dirty: &mut DirtyFlags) {
-        if let Some(flush) = self.remote_stream.flush_now() {
-            apply_remote_stream_flush(ui, &flush, dirty);
+        if let Some(flush) = self.remote_stream.flush_now()
+            && matches!(
+                apply_remote_stream_flush(ui, &flush, dirty),
+                StreamFlushOutcome::Applied
+            )
+        {
             let mut metrics = ui.metrics.borrow_mut();
             metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
             self.tracker.mark_applied(flush.max_seq, &mut metrics);
@@ -459,18 +533,30 @@ impl PumpDriver {
         let mut dirty = DirtyFlags::default();
         let mut flushed = false;
         if let Some(local) = self.local_stream.poll_flush(now_ms) {
-            apply_local_stream_flush(ui, &local, &mut dirty);
-            let mut metrics = ui.metrics.borrow_mut();
-            metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
-            self.tracker.mark_applied(local.max_seq, &mut metrics);
-            flushed = true;
+            if matches!(
+                apply_local_stream_flush(ui, &local, &mut dirty),
+                StreamFlushOutcome::Applied
+            ) {
+                let mut metrics = ui.metrics.borrow_mut();
+                metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
+                self.tracker.mark_applied(local.max_seq, &mut metrics);
+                flushed = true;
+            } else {
+                flushed = !dirty.is_empty();
+            }
         }
         if let Some(remote) = self.remote_stream.poll_flush(now_ms) {
-            apply_remote_stream_flush(ui, &remote, &mut dirty);
-            let mut metrics = ui.metrics.borrow_mut();
-            metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
-            self.tracker.mark_applied(remote.max_seq, &mut metrics);
-            flushed = true;
+            if matches!(
+                apply_remote_stream_flush(ui, &remote, &mut dirty),
+                StreamFlushOutcome::Applied
+            ) {
+                let mut metrics = ui.metrics.borrow_mut();
+                metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
+                self.tracker.mark_applied(remote.max_seq, &mut metrics);
+                flushed = true;
+            } else {
+                flushed |= !dirty.is_empty();
+            }
         }
         {
             let mut metrics = ui.metrics.borrow_mut();
@@ -482,6 +568,20 @@ impl PumpDriver {
         }
         flushed
     }
+}
+
+fn active_reload_targets(
+    ui: &UiStore,
+) -> (Option<String>, Option<(String, String, Option<String>)>) {
+    let model = ui.model.borrow();
+    let remote = model.active_remote_thread.as_ref().map(|r| {
+        (
+            r.host_id.clone(),
+            r.summary.thread_id.clone(),
+            (!r.shared_workspace_id.is_empty()).then(|| r.shared_workspace_id.clone()),
+        )
+    });
+    (model.active_thread_id.clone(), remote)
 }
 
 /// Commands and resync actions emitted by one [`PumpDriver::process_frames`] step.
@@ -506,9 +606,34 @@ pub fn install_core_pump(ingress: CoreIngress, ui: Rc<UiStore>) {
 pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) {
     let driver = Rc::new(RefCell::new(PumpDriver::new()));
     let tail_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let retry_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+
+    // Register synchronous flush hook on UiStore so graceful exit can drain buffered text (`P1-5`).
+    {
+        let drv_flush = Rc::clone(&driver);
+        let ui_flush = Rc::clone(&ui);
+        *ui.pump_flush_hook.borrow_mut() = Some(Rc::new(move || {
+            let mut dirty = DirtyFlags::default();
+            drv_flush
+                .borrow_mut()
+                .flush_all_streams(&ui_flush, &mut dirty);
+            ui_flush.commit_dirty(&dirty);
+        }));
+    }
+
+    // Register backpressure retry hook so `dispatch_core_command` arms the bounded retry timer
+    // immediately even when no Core events arrive (`P1-6`).
+    {
+        let retry_hook = Rc::clone(&retry_task);
+        let ui_hook = Rc::clone(&ui);
+        *ui.backpressure_retry_hook.borrow_mut() = Some(Rc::new(move || {
+            arm_backpressure_retry_if_needed(&retry_hook, &ui_hook);
+        }));
+    }
 
     let driver_loop = Rc::clone(&driver);
     let tail_loop = Rc::clone(&tail_task);
+    let retry_loop = Rc::clone(&retry_task);
     let ui_loop = Rc::clone(&ui);
 
     spawn(async move {
@@ -546,7 +671,6 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                 }
             }
 
-            // If channel still has frames after hitting budget, preserve strict FIFO order.
             let hit_budget = batch_frames.len() >= PUMP_MAX_BATCH_FRAMES
                 || turn_start.elapsed() >= PUMP_BATCH_BUDGET;
             if hit_budget && let Some(extra) = rx.try_recv() {
@@ -561,9 +685,9 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
             };
 
             // 4. Execute `ack_resync()` strictly BEFORE post-ack recovery commands (`WO-200 §6.3`).
+            //    Preserve already-pulled `overflow` frames for ordered dedup/isolation (`P1-4`).
             if outcome.needs_ack_resync {
                 rx.ack_resync();
-                overflow.clear();
                 for cmd in outcome.post_ack_commands {
                     let _ = dispatch_core_command(&ui_loop, cmd);
                 }
@@ -572,21 +696,30 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                 let _ = dispatch_core_command(&ui_loop, cmd);
             }
 
-            // 5. Arm single tail flush timer when buffered text exists (never pushed back per token).
+            // 5. Retry any backpressured commands on pump turns and arm a bounded one-shot retry
+            //    timer if queue remains non-empty (`P1-6`).
+            if !ui_loop.pending_backpressure.borrow().is_empty() {
+                let _ = retry_backpressured_commands(&ui_loop);
+                arm_backpressure_retry_if_needed(&retry_loop, &ui_loop);
+            }
+
+            // 6. Arm single tail flush timer when buffered text exists (never pushed back per token).
             arm_tail_timer_if_needed(&driver_loop, &tail_loop, &ui_loop);
 
             if driver_loop.borrow().stopped {
                 break;
             }
 
-            // 6. Yield briefly if overflow remains so engine can commit & present frames.
+            // 7. Yield briefly if overflow remains so engine can commit & present frames.
             if !overflow.is_empty() {
                 timer(PUMP_YIELD_DELAY).await;
             }
         }
 
-        // Flush any remaining deltas on clean exit and cancel outstanding tail timer.
         if let Some(task) = tail_loop.borrow_mut().take() {
+            task.cancel();
+        }
+        if let Some(task) = retry_loop.borrow_mut().take() {
             task.cancel();
         }
         let mut dirty = DirtyFlags::default();
@@ -595,6 +728,31 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
             .flush_all_streams(&ui_loop, &mut dirty);
         ui_loop.commit_dirty(&dirty);
     });
+}
+
+fn arm_backpressure_retry_if_needed(
+    retry_task: &Rc<RefCell<Option<Spawned<()>>>>,
+    ui: &Rc<UiStore>,
+) {
+    if ui.pending_backpressure.borrow().is_empty() || retry_task.borrow().is_some() {
+        return;
+    }
+    let slot_c = Rc::clone(retry_task);
+    let ui_c = Rc::clone(ui);
+    let spawned = spawn(async move {
+        loop {
+            timer(BACKPRESSURE_RETRY_DELAY).await;
+            if *ui_c.shutdown_closing.borrow() {
+                break;
+            }
+            let _ = retry_backpressured_commands(&ui_c);
+            if ui_c.pending_backpressure.borrow().is_empty() {
+                break;
+            }
+        }
+        let _ = slot_c.borrow_mut().take();
+    });
+    *retry_task.borrow_mut() = Some(spawned);
 }
 
 fn arm_tail_timer_if_needed(
@@ -611,7 +769,6 @@ fn arm_tail_timer_if_needed(
             return;
         }
         if tail_task.borrow().is_some() {
-            // Tail timer already armed from first buffered delta: do NOT push back per token.
             return;
         }
         let now_ms = drv.now_ms();
@@ -657,10 +814,12 @@ fn arm_tail_timer_if_needed(
     *tail_task.borrow_mut() = Some(spawned);
 }
 
-/// Spawns the live system tray command consumer (`R-204` note 1 closure).
+/// Spawns the live system tray command consumer (`R-204` note 1 & `P1-1`).
 ///
 /// Consumes `TrayCommand` from `tray_rx` via `recv_async().await` (zero polling) and routes:
-/// - `OpenWorkbench`: unhides & focuses the main window and refreshes tray tooltip;
+/// - `OpenWorkbench`: sets `workbench_open = true`, `main_window_hidden = false`, focuses the
+///   workbench window (reopening it cleanly if it was closed in `BackgroundHost` mode), and
+///   refreshes the tray tooltip;
 /// - `ToggleBackgroundHostMode`: dispatches `UiIntent::ToggleBackgroundMode` and resyncs tray;
 /// - `QuitCompletely`: dispatches `UiIntent::ExplicitQuit`.
 pub fn spawn_tray_pump(
@@ -673,7 +832,10 @@ pub fn spawn_tray_pump(
         while let Ok(cmd) = tray_rx.recv_async().await {
             match cmd {
                 TrayCommand::OpenWorkbench => {
-                    ui.signals.main_window_hidden.set(false);
+                    batch(|| {
+                        ui.signals.main_window_hidden.set(false);
+                        ui.signals.workbench_open.set(true);
+                    });
                     on_restore_workbench();
                     let mode = if ui.signals.background_host_mode.get_untracked() {
                         LifecycleMode::BackgroundHost
@@ -684,13 +846,6 @@ pub fn spawn_tray_pump(
                 }
                 TrayCommand::ToggleBackgroundHostMode => {
                     handle_intent(&ui, UiIntent::ToggleBackgroundMode);
-                    let mode = if ui.signals.background_host_mode.get_untracked() {
-                        LifecycleMode::BackgroundHost
-                    } else {
-                        LifecycleMode::DesktopCoupled
-                    };
-                    let hidden = ui.signals.main_window_hidden.get_untracked();
-                    sync_nsh_tray(mode, hidden, tray_tx.clone());
                 }
                 TrayCommand::QuitCompletely => {
                     handle_intent(&ui, UiIntent::ExplicitQuit);

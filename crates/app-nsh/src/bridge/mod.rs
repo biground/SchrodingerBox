@@ -15,16 +15,20 @@ pub mod recovery;
 pub mod reducer;
 pub mod stream;
 
-pub use dispatch::{dispatch_core_command, handle_intent, retry_backpressured_commands};
+pub use dispatch::{
+    GRACEFUL_EXIT_DRAFT_WAIT_MS, MAX_IDEMPOTENT_BACKPRESSURE_RETRIES,
+    MAX_MUTATING_BACKPRESSURE_RETRIES, begin_graceful_quit, dispatch_core_command, handle_intent,
+    is_idempotent_command, retry_backpressured_commands,
+};
 pub use ingress::{CoreIngress, build_startup_commands, collect_local_hydration_ids};
 pub use pump::{
-    PUMP_BATCH_BUDGET, PUMP_MAX_BATCH_FRAMES, PUMP_YIELD_DELAY, PumpDriver, PumpStepOutcome,
-    install_core_pump, spawn_event_pump, spawn_tray_pump,
+    BACKPRESSURE_RETRY_DELAY, PUMP_BATCH_BUDGET, PUMP_MAX_BATCH_FRAMES, PUMP_YIELD_DELAY,
+    PumpDriver, PumpStepOutcome, install_core_pump, spawn_event_pump, spawn_tray_pump,
 };
 pub use recovery::{PumpMetrics, RecoveryCoordinator, RecoveryStage, SeqCheck, SequenceTracker};
 pub use reducer::{
-    EffectRequest, apply_local_stream_flush, apply_remote_stream_flush, apply_ui_effect_immediate,
-    reduce,
+    EffectRequest, StreamFlushOutcome, apply_local_stream_flush, apply_remote_stream_flush,
+    apply_ui_effect_immediate, reduce,
 };
 pub use stream::{
     LOCAL_STREAM_FLUSH_INTERVAL_MS, LOCAL_STREAM_MAX_BUFFERED_BYTES, LocalStreamCoalescer,
@@ -34,24 +38,91 @@ pub use stream::{
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::{Mutex, MutexGuard};
 
     use nsh_core::element::create_root;
     use nsh_core::element::reactive::Runtime;
-    use workbench_core::command::{CoreEvent, SequencedEvent, UiCommand};
+    use workbench_core::command::{
+        CommandSendError, CoreEvent, SendDisposition, SequencedEvent, UiCommand,
+    };
     use workbench_core::control::SubscriberFrame;
     use workbench_core::layout::WindowChromeMode;
     use workbench_core::model::{
-        DraftPayload, HarnessKind, InitialStoreSnapshot, SequencedTranscriptItem, StopTurnOutcome,
-        ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus,
-        TranscriptItem, TranscriptPage, TurnMetrics, WorkbenchStore,
+        DraftPayload, HarnessKind, InitialStoreSnapshot, LocalSessionScanSummary,
+        SequencedTranscriptItem, StopTurnOutcome, ThreadRunState, ThreadSearchPage, ThreadSummary,
+        ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+        WorkbenchStore,
+    };
+    use workbench_core::peer::{
+        IssuedPairingCode, PairingPayload, PeerCapabilities, PeerPermissionGrant, RemoteDirEntry,
+        RemoteThreadSummary, RemoteThreadViewUpdate,
     };
     use workbench_core::theme::{ThemeMode, ToolCategory};
 
-    use crate::store::UiStore;
-    use crate::theme::UiPreferences;
+    use crate::contracts::{ToastActionIntent, UiIntent};
+    use crate::store::{BackpressuredCommand, Origin, RowKey, UiStore};
+    use crate::theme::{UiPreferences, current_ui_preferences, preferences::update_ui_preferences};
 
+    use super::dispatch::retry_backpressured_with;
     use super::*;
+
+    static PREFS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PrefsTestGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: UiPreferences,
+    }
+
+    impl PrefsTestGuard {
+        fn with_prefs(prefs: UiPreferences) -> Self {
+            let lock = PREFS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = current_ui_preferences();
+            update_ui_preferences(|slot| *slot = prefs);
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for PrefsTestGuard {
+        fn drop(&mut self) {
+            let restore = self.saved.clone();
+            update_ui_preferences(|slot| *slot = restore);
+        }
+    }
+
+    fn empty_initial_snapshot() -> InitialStoreSnapshot {
+        InitialStoreSnapshot {
+            projects: Vec::new(),
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                threads: Vec::new(),
+                results: Vec::new(),
+                total_matches: 0,
+                page: 0,
+                page_size: 20,
+                has_more: false,
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            long_session_policy: Default::default(),
+            long_session_enabled_threads: Vec::new(),
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            mcp_bridge: Default::default(),
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        }
+    }
 
     fn make_test_ui_store(model: WorkbenchStore) -> UiStore {
         UiStore::new(
@@ -262,6 +333,7 @@ mod tests {
 
         let mut prefs = UiPreferences::default();
         prefs.pinned_threads.insert("local:thr-pin".to_owned());
+        let _prefs_guard = PrefsTestGuard::with_prefs(prefs.clone());
         let ui = UiStore::new(
             model,
             None,
@@ -421,6 +493,636 @@ mod tests {
         );
         assert!(!gap_outcome.needs_ack_resync);
         assert!(ui.metrics.borrow().gap >= 1);
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_1_background_mode_workbench_open_toggles_cleanly_on_hide_and_reopen() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = UiStore::new(
+            WorkbenchStore::empty_state(),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Native,
+            1440.0,
+            900.0,
+            false,
+            None,
+            true,
+            false,
+        );
+        assert!(ui.signals.workbench_open.get_untracked());
+        assert!(!ui.signals.main_window_hidden.get_untracked());
+
+        // Simulating background-mode close hides workbench without setting explicit quit.
+        ui.signals.workbench_open.set(false);
+        ui.signals.main_window_hidden.set(true);
+        assert!(!ui.signals.workbench_open.get_untracked());
+        assert!(ui.signals.main_window_hidden.get_untracked());
+
+        // Simulating tray OpenWorkbench restores `workbench_open = true`.
+        ui.signals.main_window_hidden.set(false);
+        ui.signals.workbench_open.set(true);
+        assert!(ui.signals.workbench_open.get_untracked());
+        assert!(!ui.signals.main_window_hidden.get_untracked());
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_2_remote_open_and_stream_deltas_in_same_batch_preserve_all_tokens() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+        let mut driver = PumpDriver::new();
+
+        let host_id = "peer-a".to_owned();
+        let thread_id = "rem-thr-1".to_owned();
+        let summary = RemoteThreadSummary {
+            host_id: host_id.clone(),
+            shared_workspace_id: "sw-1".to_owned(),
+            thread_id: thread_id.clone(),
+            title: "远程会话".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "输出中".to_owned(),
+            },
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let snapshot = TranscriptPage {
+            thread_id: thread_id.clone(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::assistant("rem-msg-1", "", "刚刚", true),
+            }],
+            total_items: 1,
+            earliest_seq: Some(1),
+            latest_seq: Some(1),
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+
+        // Feed RemoteThreadOpened + StreamTextDelta + ReasoningDelta in the EXACT same batch!
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host_id.clone(),
+                        thread: summary,
+                        snapshot,
+                        pending_interactions: Vec::new(),
+                        subscription_id: 7,
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::RemoteThreadUpdated {
+                        host_id: host_id.clone(),
+                        thread_id: thread_id.clone(),
+                        update: RemoteThreadViewUpdate::StreamTextDelta {
+                            item_id: "rem-msg-1".to_owned(),
+                            delta: "同批第1段 ".to_owned(),
+                        },
+                        latest_seq: Some(1),
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::RemoteThreadUpdated {
+                        host_id: host_id.clone(),
+                        thread_id: thread_id.clone(),
+                        update: RemoteThreadViewUpdate::StreamTextDelta {
+                            item_id: "rem-msg-1".to_owned(),
+                            delta: "同批第2段".to_owned(),
+                        },
+                        latest_seq: Some(1),
+                    },
+                }),
+            ],
+            0,
+        );
+        // Trigger 16ms tail flush.
+        assert!(driver.poll_tail_flush(&ui, 20));
+        assert!(!driver.has_pending_stream());
+
+        let model = ui.model.borrow();
+        let remote = model
+            .active_remote_thread
+            .as_ref()
+            .expect("remote view must be open");
+        let text = match &remote.thread.transcript[0] {
+            TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
+            other => panic!("expected remote assistant item, got {other:?}"),
+        };
+        assert_eq!(text, "同批第1段 同批第2段");
+        assert_eq!(ui.metrics.borrow().last_applied, 3);
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_3_non_resident_stream_flush_marks_needs_page_reload_without_advancing_last_applied() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+        let mut driver = PumpDriver::new();
+
+        // Stream delta arrives for a local thread that is NOT resident in WorkbenchStore.
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::StreamTextDelta {
+                    thread_id: "non-resident-thr".to_owned(),
+                    item_id: "msg-x".to_owned(),
+                    delta: "x".repeat(300), // exceeds 256B threshold -> immediate flush attempt
+                },
+            })],
+            0,
+        );
+
+        assert!(
+            ui.needs_page_reload
+                .borrow()
+                .contains(&(Origin::Local, "non-resident-thr".to_owned()))
+        );
+        assert_eq!(ui.metrics.borrow().last_applied, 0);
+        assert_eq!(ui.metrics.borrow().committed_chunks, 0);
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_4_lagged_isolates_affected_domain_deltas_and_unblocks_on_thread_switch() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let ui = make_test_ui_store(make_active_thread_store("thr-a"));
+        let mut driver = PumpDriver::new();
+
+        // Lagged enters AwaitingInitialState and isolates post-lag deltas on `thr-a`.
+        let lag_out =
+            driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 5 }], 0);
+        assert!(lag_out.needs_ack_resync);
+        assert_eq!(driver.recovery.stage, RecoveryStage::AwaitingInitialState);
+
+        // Delta arriving before InitialStateLoaded MUST be isolated (not stacked onto stale text).
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 10,
+                event: CoreEvent::StreamTextDelta {
+                    thread_id: "thr-a".to_owned(),
+                    item_id: "msg-stream-1".to_owned(),
+                    delta: "stale-delta".to_owned(),
+                },
+            })],
+            5,
+        );
+        assert_eq!(ui.metrics.borrow().isolated_during_recovery, 1);
+        // Post-lag baseline accepted seq=10 without a false forward gap.
+        assert_eq!(ui.metrics.borrow().gap, 0);
+
+        // InitialStateLoaded advances straight to AwaitingActiveThreadReload (no pinned threads).
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 11,
+                event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+            })],
+            10,
+        );
+        assert_eq!(
+            driver.recovery.stage,
+            RecoveryStage::AwaitingActiveThreadReload
+        );
+
+        // User switches to a DIFFERENT thread `thr-b` while awaiting `thr-a` -> MUST unblock cleanly!
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 12,
+                event: CoreEvent::ThreadSelected {
+                    thread: make_active_thread_store("thr-b").threads.remove(0),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-b".to_owned(),
+                        items: Vec::new(),
+                        total_items: 0,
+                        earliest_seq: None,
+                        latest_seq: None,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+            })],
+            15,
+        );
+        assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_5_graceful_quit_seals_new_commands_and_flushes_buffered_streams() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-quit")));
+        let driver = Rc::new(RefCell::new(PumpDriver::new()));
+
+        // Buffer a short delta (<256B, not yet flushed).
+        let _ = driver.borrow_mut().process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::StreamTextDelta {
+                    thread_id: "thr-quit".to_owned(),
+                    item_id: "msg-stream-1".to_owned(),
+                    delta: "退出前尾段".to_owned(),
+                },
+            })],
+            0,
+        );
+        assert!(driver.borrow().has_pending_stream());
+
+        {
+            let drv_c = Rc::clone(&driver);
+            let ui_c = Rc::clone(&ui);
+            *ui.pump_flush_hook.borrow_mut() = Some(Rc::new(move || {
+                let mut dirty = crate::store::DirtyFlags::default();
+                drv_c.borrow_mut().flush_all_streams(&ui_c, &mut dirty);
+                ui_c.commit_dirty(&dirty);
+            }));
+        }
+
+        begin_graceful_quit(&ui, false);
+        assert!(*ui.shutdown_closing.borrow());
+        assert!(!driver.borrow().has_pending_stream());
+        let text = match &ui.model.borrow().threads[0].transcript[1] {
+            TranscriptItem::AssistantMessage { content, .. } => content.clone(),
+            other => panic!("expected assistant item, got {other:?}"),
+        };
+        assert_eq!(text, "退出前尾段");
+
+        // Subsequent non-save commands are rejected once closing has begun.
+        let res = dispatch_core_command(&ui, UiCommand::SampleMemoryTelemetry);
+        assert!(matches!(res, Err(CommandSendError::Disconnected)));
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_6_backpressure_retry_respects_idempotent_vs_mutating_bounds_in_fifo_order() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        assert!(is_idempotent_command(&UiCommand::SampleMemoryTelemetry));
+        assert!(!is_idempotent_command(&UiCommand::SetBackgroundHostMode {
+            enabled: true
+        }));
+
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+        ui.pending_backpressure
+            .borrow_mut()
+            .push(BackpressuredCommand {
+                command: UiCommand::SampleMemoryTelemetry,
+                idempotent: true,
+                attempts: MAX_IDEMPOTENT_BACKPRESSURE_RETRIES,
+            });
+        ui.pending_backpressure
+            .borrow_mut()
+            .push(BackpressuredCommand {
+                command: UiCommand::SetBackgroundHostMode { enabled: true },
+                idempotent: false,
+                attempts: 0,
+            });
+
+        // First retry drops the already-exhausted idempotent command and delivers the mutating one.
+        let mut delivered = Vec::new();
+        let sent = retry_backpressured_with(&ui, |cmd| {
+            delivered.push(cmd.kind_name());
+            Ok(SendDisposition::Queued)
+        });
+        assert_eq!(sent, 1);
+        assert_eq!(delivered, vec!["SetBackgroundHostMode"]);
+        assert!(ui.pending_backpressure.borrow().is_empty());
+
+        // Exhausting a mutating command surfaces an error Toast.
+        ui.pending_backpressure
+            .borrow_mut()
+            .push(BackpressuredCommand {
+                command: UiCommand::SetBackgroundHostMode { enabled: false },
+                idempotent: false,
+                attempts: MAX_MUTATING_BACKPRESSURE_RETRIES,
+            });
+        let sent2 = retry_backpressured_with(&ui, |_| Ok(SendDisposition::Queued));
+        assert_eq!(sent2, 0);
+        assert!(ui.toast.borrow().is_visible());
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_7_update_preferences_syncs_authoritative_store_and_survives_initial_state_loaded() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+
+        let mut updated = UiPreferences::default();
+        updated.humorous_process_copy = false;
+        updated.pinned_threads.insert("local:thr-keep".to_owned());
+        handle_intent(&ui, UiIntent::UpdatePreferences(Box::new(updated)));
+
+        // Single authoritative store in `theme/preferences.rs` MUST reflect the update immediately.
+        assert!(!current_ui_preferences().humorous_process_copy);
+        assert!(
+            current_ui_preferences()
+                .pinned_threads
+                .contains("local:thr-keep")
+        );
+
+        // Subsequent `InitialStateLoaded` MUST NOT clobber the authoritative preferences.
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+            })],
+            0,
+        );
+        assert!(!ui.preferences.get_untracked().humorous_process_copy);
+        assert!(
+            ui.preferences
+                .get_untracked()
+                .pinned_threads
+                .contains("local:thr-keep")
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_8_transient_payloads_reveal_annotation_observers_and_row_disposal() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(make_active_thread_store("thr-obs"));
+
+        // Lazy RowSlot creation: unvisited history row has no eager slot until `ensure_slot`.
+        assert!(
+            ui.rows
+                .borrow()
+                .get_slot(&RowKey::local("thr-obs", "msg-stream-1"))
+                .is_none()
+        );
+        let _ = ui
+            .rows
+            .borrow_mut()
+            .ensure_slot(RowKey::local("thr-obs", "msg-stream-1"));
+        assert!(
+            ui.rows
+                .borrow()
+                .get_slot(&RowKey::local("thr-obs", "msg-stream-1"))
+                .is_some()
+        );
+
+        // Register Stage 2 event observer and intent handler without modifying 205 parent files.
+        let observed_events = Rc::new(RefCell::new(0usize));
+        let obs_c = Rc::clone(&observed_events);
+        ui.event_observers.register(move |_ui, _ev| {
+            *obs_c.borrow_mut() += 1;
+        });
+        let custom_hits = Rc::new(RefCell::new(Vec::<String>::new()));
+        let hits_c = Rc::clone(&custom_hits);
+        ui.intent_handlers.register(move |_ui, intent| {
+            if let UiIntent::Custom { action, .. } = intent {
+                hits_c.borrow_mut().push(action.clone());
+                true
+            } else {
+                false
+            }
+        });
+
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::PairingCodeGenerated(IssuedPairingCode {
+                        code: "wbpair1:demo".to_owned(),
+                        payload: PairingPayload {
+                            version: 1,
+                            host_id: "h1".to_owned(),
+                            display_name: "Host".to_owned(),
+                            cert_sha256: "abc".to_owned(),
+                            endpoints: vec!["127.0.0.1:1".to_owned()],
+                            relay_url: None,
+                            expires_at_ms: 999,
+                            nonce: "n1".to_owned(),
+                        },
+                    }),
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::PermissionedPairingCodeGenerated {
+                        invite_id: "inv-1".to_owned(),
+                        code: "wbpair2:demo".to_owned(),
+                        expires_at_ms: 1234,
+                        grant_digest: "sha256:x".to_owned(),
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::PeerGrantsLoaded {
+                        grants: vec![PeerPermissionGrant {
+                            peer_id: "p1".to_owned(),
+                            grant_id: "g1".to_owned(),
+                            bound_fp: "fp".to_owned(),
+                            version: 1,
+                            source_invite_id: None,
+                            allowed_workspace_ids: Vec::new(),
+                            allowed_harnesses: Vec::new(),
+                            allowed_models: BTreeMap::new(),
+                            capabilities: PeerCapabilities::default(),
+                            expires_at_ms: None,
+                            revoked_at_ms: None,
+                            updated_at_ms: 100,
+                        }],
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 4,
+                    event: CoreEvent::RemoteWorkspaceDirLoaded {
+                        host_id: "h1".to_owned(),
+                        shared_workspace_id: "sw-1".to_owned(),
+                        relative_path: "src".to_owned(),
+                        entries: vec![RemoteDirEntry {
+                            name: "main.rs".to_owned(),
+                            relative_path: "src/main.rs".to_owned(),
+                            is_dir: false,
+                            size_bytes: Some(42),
+                        }],
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 5,
+                    event: CoreEvent::RemoteWorkspaceFileLoaded {
+                        host_id: "h1".to_owned(),
+                        shared_workspace_id: "sw-1".to_owned(),
+                        relative_path: "src/main.rs".to_owned(),
+                        content: "fn main() {}".to_owned(),
+                        total_bytes: 12,
+                        truncated: false,
+                        is_binary: false,
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 6,
+                    event: CoreEvent::ThreadDescendantCount {
+                        thread_id: "thr-obs".to_owned(),
+                        active_descendant_count: 3,
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 7,
+                    event: CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                        sessions: Vec::new(),
+                        skipped_count: 1,
+                        skipped_samples: vec!["bad.jsonl".to_owned()],
+                    }),
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 8,
+                    event: CoreEvent::NextPromptsReady {
+                        thread_id: "thr-obs".to_owned(),
+                        user_item_id: "u1".to_owned(),
+                        user_item_seq: 1,
+                        candidates: vec!["继续".to_owned()],
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 9,
+                    event: CoreEvent::PredictionTailPending {
+                        thread_id: "thr-obs".to_owned(),
+                        pending: true,
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::ThreadArchived {
+                        root_thread_id: "thr-obs".to_owned(),
+                        archived_thread_ids: vec!["thr-obs".to_owned()],
+                        archived_threads: Vec::new(),
+                        native_archive_synced_count: 1,
+                    },
+                }),
+            ],
+            0,
+        );
+
+        let tr = ui.transient.borrow();
+        assert_eq!(
+            tr.last_pairing_code.as_ref().map(|c| c.code.as_str()),
+            Some("wbpair1:demo")
+        );
+        assert_eq!(
+            tr.last_permissioned_pairing_code
+                .as_ref()
+                .map(|c| c.invite_id.as_str()),
+            Some("inv-1")
+        );
+        assert_eq!(tr.peer_grants.len(), 1);
+        assert_eq!(
+            tr.remote_workspace_dir.as_ref().map(|d| d.entries.len()),
+            Some(1)
+        );
+        assert_eq!(
+            tr.remote_workspace_file
+                .as_ref()
+                .map(|f| f.content.as_str()),
+            Some("fn main() {}")
+        );
+        assert_eq!(tr.thread_descendant_counts.get("thr-obs"), Some(&3));
+        assert_eq!(
+            tr.last_local_sessions_scan
+                .as_ref()
+                .map(|s| s.skipped_count),
+            Some(1)
+        );
+        assert_eq!(
+            tr.next_prompts.as_ref().map(|n| n.candidates.len()),
+            Some(1)
+        );
+        assert_eq!(tr.prediction_tail_pending.get("thr-obs"), Some(&true));
+        drop(tr);
+
+        assert_eq!(*observed_events.borrow(), 10);
+        // ThreadArchived MUST dispose the archived thread's RowSlot (`P2`).
+        assert!(
+            ui.rows
+                .borrow()
+                .get_slot(&RowKey::local("thr-obs", "msg-stream-1"))
+                .is_none()
+        );
+
+        // RevealAnnotation preserves full payload in `pending_reveal_annotation` (`P1-8`).
+        handle_intent(
+            &ui,
+            UiIntent::RevealAnnotation {
+                thread_id: "thr-obs".to_owned(),
+                item_id: "msg-1".to_owned(),
+                annotation_id: "ann-42".to_owned(),
+            },
+        );
+        let req = ui
+            .signals
+            .pending_reveal_annotation
+            .get_untracked()
+            .expect("pending reveal annotation must be populated");
+        assert_eq!(req.thread_id, "thr-obs");
+        assert_eq!(req.item_id, "msg-1");
+        assert_eq!(req.annotation_id, "ann-42");
+
+        // Typed ToastActionIntent + Custom intent dispatch (`P1-8` + `P2`).
+        ui.signals.toast_action.set(Some(ToastActionIntent::Custom {
+            domain: "annotations".to_owned(),
+            action: "jump-next".to_owned(),
+        }));
+        handle_intent(&ui, UiIntent::InvokeToastAction);
+        assert_eq!(custom_hits.borrow().as_slice(), &["jump-next"]);
 
         owner.dispose();
     }

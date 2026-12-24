@@ -18,10 +18,16 @@ pub mod workspace;
 
 use std::rc::Rc;
 
-use crate::contracts::{FeatureCtx, FeaturePorts, PaletteCommandRegistry};
+use crate::contracts::{
+    EventObserverRegistry, FeatureCtx, FeaturePorts, IntentHandlerRegistry, PaletteCommandRegistry,
+};
 
-/// Builds the frozen [`FeaturePorts`] wiring all cross-domain slot implementations.
-pub fn build_feature_ports() -> FeaturePorts {
+/// Builds the frozen [`FeaturePorts`] wiring all cross-domain slot implementations and sharing
+/// `UiStore`'s live `event_observers` and `intent_handlers` registries.
+pub fn build_feature_ports(
+    event_observers: Rc<EventObserverRegistry>,
+    intent_handlers: Rc<IntentHandlerRegistry>,
+) -> FeaturePorts {
     FeaturePorts {
         cards: cards::card_render_port(),
         message_extras: message_extras::message_extras_port(),
@@ -29,6 +35,8 @@ pub fn build_feature_ports() -> FeaturePorts {
         aux: auxiliary::aux_slot_port(),
         settings_extra: settings_extra::settings_extra_pages_port(),
         palette_commands: Rc::new(PaletteCommandRegistry::new()),
+        event_observers,
+        intent_handlers,
     }
 }
 

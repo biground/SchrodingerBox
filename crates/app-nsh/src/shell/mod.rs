@@ -1,5 +1,6 @@
 //! NSH Window Model v2 root orchestrator (`workbench` + independent `settings` windows,
-//! single `Rc<UiStore>`, sole tray owner, graceful quit sequence; `WO-200 §6.4`).
+//! single `Rc<UiStore>`, sole tray owner, full capture shortcuts & 18-layer Esc routing,
+//! graceful non-blocking quit sequence; `WO-200 §6.4`, `P1-1`, `P1-5`, `P1-8`).
 
 pub mod esc_stack;
 pub mod layout;
@@ -13,26 +14,23 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use nsh_core::desktop::WindowKind;
-use nsh_core::element::desktop::{
-    WindowRef, current_window, on_app_quit, quit, set_tray, window as app_window,
-};
+use nsh_core::element::desktop::{WindowRef, current_window, on_app_quit, window as app_window};
+use nsh_core::keymap::Modifiers;
 use nsh_core::prelude::*;
 use workbench_core::model::WorkbenchStore;
 use workbench_core::process::LifecycleMode;
 
-use crate::bridge::{handle_intent, install_core_pump, spawn_tray_pump};
+use crate::bridge::{begin_graceful_quit, handle_intent, install_core_pump, spawn_tray_pump};
 use crate::config::APP_WINDOW_TITLE;
-use crate::contracts::{FeatureCtx, UiIntent, WindowScope};
+use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent, WindowScope};
 use crate::features;
-use crate::runtime::{
-    BootstrapSnapshot, bootstrap_snapshot, shutdown_core, take_initial_core_ingress,
-};
+use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot, take_initial_core_ingress};
 use crate::store::UiStore;
 use crate::theme::{current_theme_mode, current_ui_preferences, sync_nsh_runtime_theme};
 use crate::window::{
     TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, active_backdrop, build_main_window_attributes,
-    build_settings_window_attributes, initial_lifecycle_mode, sync_quit_mode_for_lifecycle,
-    tray::sync_nsh_tray,
+    build_settings_window_attributes, format_window_title, initial_lifecycle_mode,
+    sync_quit_mode_for_lifecycle, tray::sync_nsh_tray,
 };
 
 pub use esc_stack::{
@@ -60,6 +58,61 @@ pub use splitter::{
     step_sidebar_width,
 };
 pub use topbar::{format_update_pill_label, render_topbar};
+
+/// Maps every executable layer of the 18-layer [`MainWindowEscAction`] priority stack to its
+/// authoritative [`UiIntent`] (`P1-8`: zero silent `_ => {}` swallowing).
+pub fn intent_for_esc_action(action: MainWindowEscAction) -> Option<UiIntent> {
+    match action {
+        MainWindowEscAction::PassThroughIme | MainWindowEscAction::None => None,
+        MainWindowEscAction::CloseCommandPalette => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::CommandPalette,
+        )),
+        MainWindowEscAction::DismissMentionMenu => {
+            Some(UiIntent::DismissOverlay(OverlayDismissTarget::MentionMenu))
+        }
+        MainWindowEscAction::DismissSlashMenu => {
+            Some(UiIntent::DismissOverlay(OverlayDismissTarget::SlashMenu))
+        }
+        MainWindowEscAction::DismissHeaderMoreMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::HeaderMoreMenu,
+        )),
+        MainWindowEscAction::DismissWorkspaceQuickMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::WorkspaceQuickMenu,
+        )),
+        MainWindowEscAction::DismissNewThreadMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::NewThreadMenu,
+        )),
+        MainWindowEscAction::DismissAddWorkspaceMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::AddWorkspaceMenu,
+        )),
+        MainWindowEscAction::DismissWorkspaceContextMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::WorkspaceContextMenu,
+        )),
+        MainWindowEscAction::DismissThreadContextMenu => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::ThreadContextMenu,
+        )),
+        MainWindowEscAction::DismissComposerMenu => {
+            Some(UiIntent::DismissOverlay(OverlayDismissTarget::ComposerMenu))
+        }
+        MainWindowEscAction::CancelDangerousConfirm => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::DangerousConfirm,
+        )),
+        MainWindowEscAction::CloseSlashTemplateModal => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::SlashTemplateModal,
+        )),
+        MainWindowEscAction::ClosePeerManagerModal => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::PeerManagerModal,
+        )),
+        MainWindowEscAction::DismissAnnotationPopover => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::AnnotationPopover,
+        )),
+        MainWindowEscAction::CloseResponsiveDrawer => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::ResponsiveDrawer,
+        )),
+        MainWindowEscAction::DismissToast => Some(UiIntent::DismissToast),
+        MainWindowEscAction::ClearTextSelection => Some(UiIntent::ClearSelection),
+    }
+}
 
 /// Renders the root NSH desktop shell declaring both visible top-level windows
 /// (`workbench` and non-modal `settings`) sharing one [`UiStore`] and one [`CoreIngress`].
@@ -109,12 +162,15 @@ pub fn render_app_root() -> AnyElement {
         install_core_pump(live_ingress, Rc::clone(&ui));
     }
 
-    // Build shared Stage 2 feature ports and install all 11 feature hooks once at app root.
+    // Build shared Stage 2 feature ports sharing `UiStore`'s observer & intent registries.
     let emit: Rc<dyn Fn(UiIntent)> = {
         let ui_emit = Rc::clone(&ui);
         Rc::new(move |intent: UiIntent| handle_intent(&ui_emit, intent))
     };
-    let ports = Rc::new(features::build_feature_ports());
+    let ports = Rc::new(features::build_feature_ports(
+        Rc::clone(&ui.event_observers),
+        Rc::clone(&ui.intent_handlers),
+    ));
     let root_ctx = FeatureCtx {
         store: Rc::clone(&ui),
         emit,
@@ -126,10 +182,11 @@ pub fn render_app_root() -> AnyElement {
     // Per WO-200 §6.4: keep root alive in BackgroundHost mode via `QuitMode::Explicit`.
     sync_quit_mode_for_lifecycle(lifecycle_mode);
 
-    // Track live `WindowRef` for the visible `workbench` window so tray double-click / 1001
-    // restores and focuses it cleanly.
+    // Track live `WindowRef` for the visible `workbench` window; also bind `.open(workbench_open)`
+    // so closing in BackgroundHost mode cleanly unmounts and tray restore remounts & focuses (`P1-1`).
     let workbench_win_ref: Rc<RefCell<Option<WindowRef>>> = Rc::new(RefCell::new(None));
     let (tray_tx, tray_rx) = flume::bounded::<TrayCommand>(TRAY_COMMAND_CHANNEL_CAPACITY);
+    *ui.tray_tx.borrow_mut() = Some(tray_tx.clone());
     sync_nsh_tray(lifecycle_mode, false, tray_tx.clone());
 
     let restore_workbench: Rc<dyn Fn()> = {
@@ -142,17 +199,13 @@ pub fn render_app_root() -> AnyElement {
             }
         })
     };
-    // Close R-204 note 1: live tray_rx command consumer (zero polling).
     spawn_tray_pump(tray_rx, tray_tx.clone(), Rc::clone(&ui), restore_workbench);
 
-    // Register graceful shutdown cleanup on app quit.
+    // Register non-blocking graceful shutdown cleanup on app quit (`P1-5`).
     let ui_quit = Rc::clone(&ui);
     on_app_quit(move || {
         ui_quit.dispose_dynamic_rows();
-        if nsh_core::element::try_os().is_some() {
-            set_tray(None);
-        }
-        let _ = shutdown_core();
+        begin_graceful_quit(&ui_quit, false);
         async {}
     });
 
@@ -162,7 +215,8 @@ pub fn render_app_root() -> AnyElement {
         ui_cleanup.dispose_dynamic_rows();
     });
 
-    // Global capture-phase shortcut hooks bound on the main workbench window.
+    // Primary `workbench` window bound to reactive `workbench_open` (`P1-1`).
+    let workbench_open = ui.signals.workbench_open;
     let workbench_ctx = root_ctx.clone();
     let workbench_win_slot = Rc::clone(&workbench_win_ref);
     let ui_wb_content = Rc::clone(&ui);
@@ -172,21 +226,29 @@ pub fn render_app_root() -> AnyElement {
         .attributes(build_main_window_attributes(snapshot.chrome_mode, backdrop))
         .title(APP_WINDOW_TITLE)
         .default_size(size(px(snapshot.width), px(snapshot.height)))
+        .open(workbench_open)
         .on_open_change({
             let ui_close = Rc::clone(&ui);
+            let win_slot = Rc::clone(&workbench_win_ref);
             let tray_tx_close = tray_tx_wb;
             move |change| {
                 if !change.open {
+                    *win_slot.borrow_mut() = None;
                     let bg = ui_close.signals.background_host_mode.get_untracked();
                     let explicit_exit = *ui_close.explicit_exit_requested.borrow();
                     if bg && !explicit_exit {
-                        ui_close.signals.main_window_hidden.set(true);
-                        ui_close.signals.settings_open.set(false);
+                        batch(|| {
+                            ui_close.signals.workbench_open.set(false);
+                            ui_close.signals.main_window_hidden.set(true);
+                            ui_close.signals.settings_open.set(false);
+                        });
                         sync_nsh_tray(LifecycleMode::BackgroundHost, true, tray_tx_close.clone());
                     } else {
-                        ui_close.signals.settings_open.set(false);
-                        let _ = shutdown_core();
-                        quit();
+                        batch(|| {
+                            ui_close.signals.workbench_open.set(false);
+                            ui_close.signals.settings_open.set(false);
+                        });
+                        begin_graceful_quit(&ui_close, true);
                     }
                 }
             }
@@ -194,6 +256,7 @@ pub fn render_app_root() -> AnyElement {
         .content(move || {
             let win = current_window();
             *workbench_win_slot.borrow_mut() = Some(win.clone());
+            win.focus();
 
             // Sync viewport size into fine-grained signals only when bounds change.
             let ui_bounds = Rc::clone(&ui_wb_content);
@@ -201,8 +264,10 @@ pub fn render_app_root() -> AnyElement {
                 let w = bounds.size.width.0;
                 let h = bounds.size.height.0;
                 if w > 0.0 && h > 0.0 {
-                    ui_bounds.signals.viewport_width.set(w);
-                    ui_bounds.signals.viewport_height.set(h);
+                    batch(|| {
+                        ui_bounds.signals.viewport_width.set(w);
+                        ui_bounds.signals.viewport_height.set(h);
+                    });
                 }
             });
 
@@ -222,6 +287,7 @@ pub fn render_app_root() -> AnyElement {
         .kind(WindowKind::Normal)
         .modal(false)
         .attributes(settings_attrs)
+        .title(move || format_window_title(settings_section.get().label()))
         .default_size(settings_bounds.size)
         .open(settings_open)
         .on_open_change(move |change| {
@@ -233,12 +299,39 @@ pub fn render_app_root() -> AnyElement {
                     .on_closed();
             }
         })
-        .content(move || features::settings_shell::mount(settings_ctx.clone()));
+        .content(move || {
+            install_settings_window_shortcuts(settings_ctx.clone());
+            features::settings_shell::mount(settings_ctx.clone())
+        });
 
     view()
         .child(workbench_window)
         .child(settings_window)
         .into_element()
+}
+
+fn install_settings_window_shortcuts(cx: FeatureCtx) {
+    if nsh_core::element::try_os().is_none() {
+        return;
+    }
+    let opts = KeyOptions {
+        scope: KeyScope::Window,
+        ..Default::default()
+    };
+
+    let cx_esc = cx.clone();
+    on_key_with("escape", opts, move |_| {
+        if !cx_esc.store.overlays.borrow().is_composing {
+            cx_esc.dispatch(UiIntent::CloseSettings);
+        }
+    });
+
+    let cx_close = cx;
+    on_key_with("mod+w", opts, move |_| {
+        if !cx_close.store.overlays.borrow().is_composing {
+            cx_close.dispatch(UiIntent::CloseSettings);
+        }
+    });
 }
 
 fn install_workbench_window_shortcuts(cx: FeatureCtx) {
@@ -250,78 +343,255 @@ fn install_workbench_window_shortcuts(cx: FeatureCtx) {
         ..Default::default()
     };
 
-    let cx_settings = cx.clone();
-    on_key_with("mod+,", opts, move |_| {
-        let guard = cx_settings.store.overlays.borrow().to_shortcut_guard();
-        let mods = nsh_core::keymap::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-        if matches!(
-            decide_global_shell_shortcut(",", &mods, guard),
-            GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenSettings)
-        ) {
-            let section = cx_settings.store.signals.settings_section.get_untracked();
-            cx_settings.dispatch(UiIntent::OpenSettings(section));
-        }
-    });
+    let ctrl_mods = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let ctrl_shift_mods = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
 
-    let cx_palette = cx.clone();
-    on_key_with("mod+k", opts, move |_| {
-        let guard = cx_palette.store.overlays.borrow().to_shortcut_guard();
-        let mods = nsh_core::keymap::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-        if matches!(
-            decide_global_shell_shortcut("k", &mods, guard),
-            GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleCommandPalette)
-        ) {
-            if guard.palette_open {
-                cx_palette.dispatch(UiIntent::ClosePalette);
-            } else {
-                cx_palette.dispatch(UiIntent::OpenPalette {
-                    initial_query: None,
+    // Ctrl+, -> OpenSettings
+    {
+        let cx_c = cx.clone();
+        on_key_with("mod+,", opts, move |_| {
+            let guard = cx_c.store.overlays.borrow().to_shortcut_guard();
+            if matches!(
+                decide_global_shell_shortcut(",", &ctrl_mods, guard),
+                GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenSettings)
+            ) {
+                let section = cx_c.store.signals.settings_section.get_untracked();
+                cx_c.dispatch(UiIntent::OpenSettings(section));
+            }
+        });
+    }
+
+    // Ctrl+K -> ToggleCommandPalette
+    {
+        let cx_c = cx.clone();
+        on_key_with("mod+k", opts, move |_| {
+            let guard = cx_c.store.overlays.borrow().to_shortcut_guard();
+            if matches!(
+                decide_global_shell_shortcut("k", &ctrl_mods, guard),
+                GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleCommandPalette)
+            ) {
+                if guard.palette_open {
+                    cx_c.dispatch(UiIntent::ClosePalette);
+                } else {
+                    cx_c.dispatch(UiIntent::OpenPalette {
+                        initial_query: None,
+                    });
+                }
+            }
+        });
+    }
+
+    // Ctrl+N -> NewThread
+    {
+        let cx_c = cx.clone();
+        on_key_with("mod+n", opts, move |_| {
+            let guard = cx_c.store.overlays.borrow().to_shortcut_guard();
+            if matches!(
+                decide_global_shell_shortcut("n", &ctrl_mods, guard),
+                GlobalShortcutDecision::Trigger(GlobalShellShortcut::NewThread)
+            ) {
+                cx_c.dispatch(UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: None,
                 });
             }
-        }
-    });
+        });
+    }
 
-    let cx_new = cx.clone();
-    on_key_with("mod+n", opts, move |_| {
-        let guard = cx_new.store.overlays.borrow().to_shortcut_guard();
-        let mods = nsh_core::keymap::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-        if matches!(
-            decide_global_shell_shortcut("n", &mods, guard),
-            GlobalShortcutDecision::Trigger(GlobalShellShortcut::NewThread)
-        ) {
-            cx_new.dispatch(UiIntent::NewThread {
-                workspace_id: None,
-                harness: None,
-            });
-        }
-    });
-
-    let cx_esc = cx;
-    on_key_with("escape", opts, move |_| {
-        let drawer_open = cx_esc.store.signals.right_panel_open.get_untracked()
-            && cx_esc.store.signals.viewport_width.get_untracked() < DOCK_MIN_WIDTH;
-        let toast_visible = cx_esc.store.toast.borrow().is_visible();
-        let esc_state = cx_esc
-            .store
-            .overlays
-            .borrow()
-            .to_esc_stack_state(drawer_open, toast_visible);
-        match decide_main_window_esc_from_state(esc_state) {
-            MainWindowEscAction::CloseCommandPalette => cx_esc.dispatch(UiIntent::ClosePalette),
-            MainWindowEscAction::CloseResponsiveDrawer => {
-                cx_esc.dispatch(UiIntent::CloseRightPanel)
+    // Ctrl+Shift+N -> OpenNewThreadMenu (`P1-8`)
+    {
+        let cx_c = cx.clone();
+        on_key_with("shift+mod+n", opts, move |_| {
+            let guard = cx_c.store.overlays.borrow().to_shortcut_guard();
+            if matches!(
+                decide_global_shell_shortcut("n", &ctrl_shift_mods, guard),
+                GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenNewThreadMenu)
+            ) {
+                cx_c.dispatch(UiIntent::OpenNewThreadMenu);
             }
-            MainWindowEscAction::DismissToast => cx_esc.dispatch(UiIntent::DismissToast),
-            _ => {}
+        });
+    }
+
+    // Ctrl+O -> OpenWorkspacePicker (`P1-8`)
+    {
+        let cx_c = cx.clone();
+        on_key_with("mod+o", opts, move |_| {
+            let guard = cx_c.store.overlays.borrow().to_shortcut_guard();
+            if matches!(
+                decide_global_shell_shortcut("o", &ctrl_mods, guard),
+                GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenLocalWorkspace)
+            ) {
+                cx_c.dispatch(UiIntent::OpenWorkspacePicker);
+            }
+        });
+    }
+
+    // Ctrl+Tab / Ctrl+Shift+Tab -> CycleSessionTab (`P1-8`)
+    for (stroke, reverse, mods) in [
+        ("ctrl+tab", false, ctrl_mods),
+        ("shift+ctrl+tab", true, ctrl_shift_mods),
+    ] {
+        let cx_c = cx.clone();
+        on_key_with(stroke, opts, move |_| {
+            let overlays = cx_c.store.overlays.borrow().clone();
+            let nav_mode = cx_c.store.preferences.get_untracked().session_nav_mode;
+            let has_closed = !cx_c.store.session_tabs.borrow().closed_stack.is_empty();
+            if decide_session_tab_shortcut(
+                "Tab",
+                &mods,
+                nav_mode,
+                overlays.is_composing,
+                overlays.to_blocking_modal_state(),
+                overlays.editing_user_message,
+                overlays.diff_editor_open,
+                overlays.composer_focused,
+                has_closed,
+            )
+            .is_some()
+            {
+                cx_c.dispatch(UiIntent::CycleSessionTab { reverse });
+            }
+        });
+    }
+
+    // Ctrl+1..9 -> JumpSessionTab (`P1-8`)
+    for (stroke, key_str, digit) in [
+        ("mod+1", "1", 1usize),
+        ("mod+2", "2", 2usize),
+        ("mod+3", "3", 3usize),
+        ("mod+4", "4", 4usize),
+        ("mod+5", "5", 5usize),
+        ("mod+6", "6", 6usize),
+        ("mod+7", "7", 7usize),
+        ("mod+8", "8", 8usize),
+        ("mod+9", "9", 9usize),
+    ] {
+        let cx_c = cx.clone();
+        on_key_with(stroke, opts, move |_| {
+            let overlays = cx_c.store.overlays.borrow().clone();
+            let nav_mode = cx_c.store.preferences.get_untracked().session_nav_mode;
+            let has_closed = !cx_c.store.session_tabs.borrow().closed_stack.is_empty();
+            if matches!(
+                decide_session_tab_shortcut(
+                    key_str,
+                    &ctrl_mods,
+                    nav_mode,
+                    overlays.is_composing,
+                    overlays.to_blocking_modal_state(),
+                    overlays.editing_user_message,
+                    overlays.diff_editor_open,
+                    overlays.composer_focused,
+                    has_closed,
+                ),
+                Some(SessionTabShortcut::JumpToIndex(_))
+            ) {
+                cx_c.dispatch(UiIntent::JumpSessionTab { one_based: digit });
+            }
+        });
+    }
+
+    // Ctrl+Shift+T -> ReopenClosedTab when composer unfocused (`P1-8`)
+    {
+        let cx_c = cx.clone();
+        on_key_with("shift+mod+t", opts, move |_| {
+            let overlays = cx_c.store.overlays.borrow().clone();
+            let nav_mode = cx_c.store.preferences.get_untracked().session_nav_mode;
+            let has_closed = !cx_c.store.session_tabs.borrow().closed_stack.is_empty();
+            if matches!(
+                decide_session_tab_shortcut(
+                    "t",
+                    &ctrl_shift_mods,
+                    nav_mode,
+                    overlays.is_composing,
+                    overlays.to_blocking_modal_state(),
+                    overlays.editing_user_message,
+                    overlays.diff_editor_open,
+                    overlays.composer_focused,
+                    has_closed,
+                ),
+                Some(SessionTabShortcut::ReopenLastClosed)
+            ) {
+                cx_c.dispatch(UiIntent::ReopenClosedTab);
+            }
+        });
+    }
+
+    // F6 / Shift+F6 -> StepF6Region (`P1-8`)
+    for (stroke, reverse) in [("f6", false), ("shift+f6", true)] {
+        let cx_c = cx.clone();
+        on_key_with(stroke, opts, move |_| {
+            let overlays = cx_c.store.overlays.borrow().clone();
+            if !overlays.is_composing
+                && !overlays.editing_user_message
+                && !has_blocking_modal_overlay(overlays.to_blocking_modal_state())
+            {
+                cx_c.dispatch(UiIntent::StepF6Region { reverse });
+            }
+        });
+    }
+
+    // Escape -> Full 18-layer MainWindowEscAction routing (`P1-8`, zero silent drops)
+    {
+        let cx_esc = cx;
+        on_key_with("escape", opts, move |_| {
+            let drawer_open = cx_esc.store.signals.right_panel_open.get_untracked()
+                && cx_esc.store.signals.viewport_width.get_untracked() < DOCK_MIN_WIDTH;
+            let toast_visible = cx_esc.store.toast.borrow().is_visible();
+            let esc_state = cx_esc
+                .store
+                .overlays
+                .borrow()
+                .to_esc_stack_state(drawer_open, toast_visible);
+            let action = decide_main_window_esc_from_state(esc_state);
+            if let Some(intent) = intent_for_esc_action(action) {
+                cx_esc.dispatch(intent);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esc_action_maps_all_18_layers_with_zero_silent_drops() {
+        // Layers 1..=2 intentionally let native IME / inline editor consume Esc.
+        assert!(intent_for_esc_action(MainWindowEscAction::Noop).is_none());
+        assert!(intent_for_esc_action(MainWindowEscAction::LetEditorHandle).is_none());
+
+        // Layers 3..=18 MUST all map to explicit executable UiIntent variants (`P1-8`).
+        let executable = [
+            MainWindowEscAction::CloseCommandPalette,
+            MainWindowEscAction::DismissMentionMenu,
+            MainWindowEscAction::DismissSlashMenu,
+            MainWindowEscAction::DismissHeaderMoreMenu,
+            MainWindowEscAction::DismissWorkspaceQuickMenu,
+            MainWindowEscAction::DismissNewThreadMenu,
+            MainWindowEscAction::DismissAddWorkspaceMenu,
+            MainWindowEscAction::DismissWorkspaceContextMenu,
+            MainWindowEscAction::DismissThreadContextMenu,
+            MainWindowEscAction::DismissComposerMenu,
+            MainWindowEscAction::CancelDangerousConfirm,
+            MainWindowEscAction::CloseSlashTemplateModal,
+            MainWindowEscAction::ClosePeerManagerModal,
+            MainWindowEscAction::DismissAnnotationPopover,
+            MainWindowEscAction::CloseResponsiveDrawer,
+            MainWindowEscAction::DismissToast,
+            MainWindowEscAction::ClearTextSelection,
+        ];
+        for action in executable {
+            assert!(
+                intent_for_esc_action(action).is_some(),
+                "Esc action {action:?} must not be silently dropped"
+            );
         }
-    });
+    }
 }

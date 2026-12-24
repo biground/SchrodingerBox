@@ -13,15 +13,18 @@ pub use drag::{
     thread_drag_value,
 };
 pub use intent::{
-    ApprovalDecision, QuestionSubmission, RollbackEditPayload, SendDraftPayload, UiIntent,
+    ApprovalDecision, OverlayDismissTarget, QuestionSubmission, RevealAnnotationRequest,
+    RollbackEditPayload, SendDraftPayload, ToastActionIntent, UiIntent, UnfocusedSelectionAction,
 };
 pub use ports::{
-    AuxSlotPort, CardRenderPort, FeatureCtx, FeaturePorts, FilesSubTab, MessageExtrasPort,
+    AuxSlotPort, CardRenderPort, CoreEventObserver, CustomIntentHandler, EventObserverRegistry,
+    FeatureCtx, FeaturePorts, FilesSubTab, IntentHandlerRegistry, MessageExtrasPort,
     PaletteCommandRegistry, PaletteCommandSpec, RailSlotPort, ReviewSubTab, RightPanelRoute,
     SessionSubTab, SettingsExtraPagesPort, SettingsExtraSection, WindowScope,
 };
 pub use viewport::{
     GhostPresentHook, GhostPresentKey, RenderLatencySample, TableViewportHook,
-    apply_table_viewport_hook, ghost_presented, record_render_latency, set_ghost_present_hook,
-    set_table_viewport_hook, take_render_latency_samples,
+    apply_table_viewport_hook, ghost_presented, mark_render_latency_presented,
+    record_render_latency, set_ghost_present_hook, set_table_viewport_hook,
+    take_render_latency_samples,
 };
