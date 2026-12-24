@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,7 +33,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -241,8 +246,24 @@ internal fun SubSessionsSheet(
             }
         }
 
-        // P2-R1-07: Use weight(1f, fill = false) governed by SbSheet's 78% maxHeight (no 520dp hard cap!)
+        // P2-R1-07 / P2-R12-05: Use weight(1f, fill = false) governed by SbSheet's 78% maxHeight
+        // and track the visible Automation reading anchor so silent refreshes cover cross-page shifts!
+        val listState = rememberLazyListState()
+        val latestAutomationRows by rememberUpdatedState(state.automationRows)
+        val latestAnchorSink by rememberUpdatedState(state.automationAnchorSink)
+        LaunchedEffect(listState, state.filterMode) {
+            if (state.filterMode != SubSessionFilterMode.AUTOMATION) return@LaunchedEffect
+            snapshotFlow {
+                latestAutomationRows.getOrNull(listState.firstVisibleItemIndex)?.summary
+                    ?.let { it.threadId to it.updatedAtMs }
+            }.collect { anchor ->
+                if (anchor != null) {
+                    latestAnchorSink?.onVisible(anchor.first, anchor.second)
+                }
+            }
+        }
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
