@@ -1,9 +1,10 @@
 package com.schrodingerbox.mobile.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,13 +29,11 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,62 +57,55 @@ import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.HomeUiState
 import com.schrodingerbox.mobile.data.PairedHostRecord
 import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
+import com.schrodingerbox.mobile.data.RemoteThreadIndexRow
 import com.schrodingerbox.mobile.data.RemoteThreadSummary
-import com.schrodingerbox.mobile.data.ThreadRunState
-import com.schrodingerbox.mobile.ui.theme.SbStyle
+import com.schrodingerbox.mobile.ui.theme.sbColors
 
-/**
- * 1:1 parity with dudu Sidebar.kt:
- * 79% width (max 360dp), 28dp right corners, brand header + new session "+",
- * capsule search bar, workspace filter + session list, and bottom host selector + settings.
- */
 @Composable
 internal fun SbSidebar(
     currentHost: PairedHostRecord?,
     homeState: HomeUiState,
-    pinnedIds: Set<String>,
+    isPinned: (hostId: String, threadId: String) -> Boolean,
     onNewSession: () -> Unit,
     onOpenSearch: () -> Unit,
     onSelectWorkspace: (String?) -> Unit,
     onOpenThread: (RemoteThreadSummary) -> Unit,
-    onTogglePin: (String) -> Unit,
+    onTogglePin: (hostId: String, threadId: String) -> Unit,
     onOpenComputers: () -> Unit,
     onOpenSettings: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val width = (LocalConfiguration.current.screenWidthDp * 0.79f).coerceAtMost(360f).dp
+    val sb = sbColors()
+    val width = (LocalConfiguration.current.screenWidthDp * 0.79f).coerceAtMost(350f).dp
     var collapsedWorkspaces by remember { mutableStateOf(setOf<String>()) }
-    val selectedColor = if (isSystemInDarkTheme()) {
-        MaterialTheme.colorScheme.surfaceContainerHighest
-    } else {
-        SbStyle.SelectedRowLight
-    }
 
-    val groupedThreads = remember(homeState.threads, homeState.workspaces, pinnedIds) {
-        val sorted = homeState.threads.sortedWith(
-            compareByDescending<RemoteThreadSummary> { it.threadId in pinnedIds }
-                .thenByDescending { it.updatedAtMs }
+    // P1-R1-15: Sidebar exclusively consumes top-level `mainRows`, never ALL/DELEGATED filter views
+    val groupedRows = remember(homeState.mainRows, homeState.workspaces) {
+        val sorted = homeState.mainRows.sortedWith(
+            compareByDescending<RemoteThreadIndexRow> { isPinned(it.summary.hostId, it.summary.threadId) }
+                .thenByDescending { it.summary.updatedAtMs }
         )
-        sorted.groupBy { it.sharedWorkspaceId }
+        sorted.groupBy { it.summary.sharedWorkspaceId }
     }
 
     ModalDrawerSheet(
         modifier = Modifier.width(width),
-        drawerContainerColor = MaterialTheme.colorScheme.background,
-        drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+        drawerContainerColor = sb.panel,
+        drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
     ) {
         // Header: Brand title + New session button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 24.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
+                .padding(start = 20.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "薛定谔的魔盒",
                 modifier = Modifier.weight(1f),
-                fontSize = 21.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
+                color = sb.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -121,40 +114,46 @@ internal fun SbSidebar(
                     onClose()
                     onNewSession()
                 },
-                enabled = homeState.capabilities?.canCreateThread != false && homeState.workspaces.isNotEmpty(),
+                enabled = homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty(),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "新建会话", modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = "新建会话",
+                    modifier = Modifier.size(20.dp),
+                    tint = if (homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty()) sb.text else sb.textGhost,
+                )
             }
         }
 
-        // Capsule search trigger
+        // Restrained hairline search trigger
         Surface(
             onClick = {
                 onClose()
                 onOpenSearch()
             },
-            modifier = Modifier.padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(50),
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier.padding(horizontal = 14.dp),
+            shape = RoundedCornerShape(8.dp),
+            color = sb.inset,
+            border = BorderStroke(1.dp, sb.line),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
-                    .padding(horizontal = 14.dp),
+                    .height(38.dp)
+                    .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
                     Icons.Rounded.Search,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                    tint = sb.textFaint,
                 )
                 Text(
-                    text = "搜索会话内容…",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = "搜索主会话与子会话…",
+                    fontSize = 13.5.sp,
+                    color = sb.textFaint,
                 )
             }
         }
@@ -170,77 +169,75 @@ internal fun SbSidebar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (chosen) selectedColor else Color.Transparent)
+                        .padding(horizontal = 14.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (chosen) sb.accentSoft else Color.Transparent)
+                        .then(if (chosen) Modifier.border(1.dp, sb.wishBorder, RoundedCornerShape(8.dp)) else Modifier)
                         .selectable(chosen, role = Role.Button) {
                             onSelectWorkspace(null)
                             onClose()
                         }
-                        .heightIn(min = 44.dp)
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                        .heightIn(min = 42.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
                         Icons.Rounded.FolderOpen,
                         contentDescription = null,
-                        modifier = Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (chosen) sb.accentInk else sb.textMuted,
                     )
                     Text(
                         text = "全部工作区",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (chosen) sb.accentInk else sb.text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            // Section header
             item("ws-header") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
+                        .padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "工作区",
+                        text = "工作区 · 主会话",
                         modifier = Modifier.weight(1f),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sb.textFaint,
                     )
                 }
             }
 
-            if (homeState.isRefreshing && homeState.threads.isEmpty() && homeState.workspaces.isEmpty()) {
+            if (homeState.isRefreshing && homeState.mainRows.isEmpty() && homeState.workspaces.isEmpty()) {
                 item("loading") {
                     Row(
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         DeliveryLoadingMark(16)
-                        Text(
-                            text = "正在加载会话",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Text("正在加载会话", fontSize = 12.sp, color = sb.textMuted)
                     }
                 }
             }
 
-            // Workspaces and their sessions
             homeState.workspaces.forEach { ws: RemoteSharedWorkspaceInfo ->
                 val isCollapsed = ws.sharedWorkspaceId in collapsedWorkspaces
-                val wsThreads = groupedThreads[ws.sharedWorkspaceId].orEmpty()
+                val wsRows = groupedRows[ws.sharedWorkspaceId].orEmpty()
+                val wsSelected = homeState.selectedWorkspaceId == ws.sharedWorkspaceId
                 item("ws-${ws.sharedWorkspaceId}") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TextButton(
@@ -251,16 +248,13 @@ internal fun SbSidebar(
                                     collapsedWorkspaces + ws.sharedWorkspaceId
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
                             Text(
                                 text = ws.name,
-                                fontSize = 14.sp,
-                                color = if (homeState.selectedWorkspaceId == ws.sharedWorkspaceId) {
-                                    SbStyle.BrandBlue
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                fontSize = 13.sp,
+                                fontWeight = if (wsSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (wsSelected) sb.accentInk else sb.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -270,7 +264,7 @@ internal fun SbSidebar(
                                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                     contentDescription = null,
                                     modifier = Modifier.size(14.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = sb.textFaint,
                                 )
                             }
                         }
@@ -282,90 +276,95 @@ internal fun SbSidebar(
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
-                            Text(
-                                text = "筛选",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Text("筛选", fontSize = 11.5.sp, color = sb.textFaint)
                         }
                     }
                 }
 
                 if (!isCollapsed) {
-                    items(wsThreads.take(8), key = { "drawer-${it.threadId}" }) { thread ->
+                    items(wsRows.take(8), key = { "drawer-${it.summary.hostId}-${it.summary.threadId}" }) { row ->
                         SidebarSessionRow(
-                            thread = thread,
-                            pinned = thread.threadId in pinnedIds,
+                            row = row,
+                            pinned = isPinned(row.summary.hostId, row.summary.threadId),
                             onOpen = {
                                 onClose()
-                                onOpenThread(thread)
+                                onOpenThread(row.summary)
                             },
-                            onTogglePin = { onTogglePin(thread.threadId) },
+                            onTogglePin = { onTogglePin(row.summary.hostId, row.summary.threadId) },
                         )
                     }
                 }
             }
 
-            if (homeState.workspaces.isEmpty() && homeState.threads.isEmpty() && !homeState.isRefreshing) {
+            if (homeState.workspaces.isEmpty() && homeState.mainRows.isEmpty() && !homeState.isRefreshing) {
                 item("empty") {
                     Text(
-                        text = "暂无会话",
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                        text = "暂无主会话",
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                         fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = sb.textMuted,
                     )
                 }
             }
         }
 
+        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+
         // Bottom bar: Host switcher pill + Settings button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilledTonalButton(
+            Surface(
                 onClick = {
                     onClose()
                     onOpenComputers()
                 },
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
+                shape = RoundedCornerShape(8.dp),
+                color = sb.inset,
+                border = BorderStroke(1.dp, sb.line),
             ) {
-                Icon(
-                    Icons.Rounded.Computer,
-                    contentDescription = null,
-                    modifier = Modifier.size(19.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = currentHost?.displayName ?: "选择主机",
-                    modifier = Modifier.weight(1f, fill = false),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    fontSize = 14.sp,
-                )
-                Spacer(Modifier.width(6.dp))
-                Icon(
-                    Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier
+                        .height(38.dp)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Computer,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                        tint = sb.textMuted,
+                    )
+                    Text(
+                        text = currentHost?.displayName ?: "选择主机",
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 13.sp,
+                        color = sb.text,
+                    )
+                    Icon(
+                        Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = sb.textFaint,
+                    )
+                }
             }
-            Spacer(Modifier.width(8.dp))
             IconButton(
                 onClick = {
                     onClose()
                     onOpenSettings()
                 },
+                modifier = Modifier.size(38.dp),
             ) {
-                Icon(Icons.Rounded.Settings, contentDescription = "设置", modifier = Modifier.size(22.dp))
+                Icon(Icons.Rounded.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp), tint = sb.textMuted)
             }
         }
     }
@@ -374,62 +373,71 @@ internal fun SbSidebar(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SidebarSessionRow(
-    thread: RemoteThreadSummary,
+    row: RemoteThreadIndexRow,
     pinned: Boolean,
     onOpen: () -> Unit,
     onTogglePin: () -> Unit,
 ) {
+    val sb = sbColors()
+    val thread = row.summary
     var menuOpen by remember { mutableStateOf(false) }
     val statusKind = when {
-        thread.state.isRunning -> "processing"
-        thread.pendingInteractionCount > 0 || thread.state is ThreadRunState.NeedsAttention -> "unread"
+        row.hasAnyAttention -> "unread"
+        row.hasAnyRunning -> "processing"
         else -> "idle"
     }
 
-    Box(Modifier.padding(horizontal = 16.dp)) {
+    Box(Modifier.padding(horizontal = 14.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(11.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .combinedClickable(
                     onClick = onOpen,
                     onLongClick = { menuOpen = true },
                 )
-                .heightIn(min = 46.dp)
-                .padding(start = 10.dp, end = 4.dp),
+                .heightIn(min = 42.dp)
+                .padding(start = 8.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AgentAvatar(harness = thread.harness, state = statusKind, size = 20)
-            Spacer(Modifier.width(10.dp))
+            AgentAvatar(harness = thread.harness, state = statusKind, size = 18)
+            Spacer(Modifier.width(9.dp))
             Text(
                 text = thread.title.ifBlank { "未命名会话" },
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
+                color = sb.text,
                 overflow = TextOverflow.Ellipsis,
             )
-            Box(Modifier.width(44.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.width(42.dp), contentAlignment = Alignment.CenterEnd) {
                 if (pinned) {
                     Icon(
                         Icons.Rounded.PushPin,
                         contentDescription = "已置顶",
-                        modifier = Modifier.size(15.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp),
+                        tint = sb.accentInk,
                     )
                 } else {
                     Text(
                         text = formatDrawerTime(thread.updatedAtMs).ifBlank { thread.updatedLabel },
                         fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = sb.textFaint,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
             }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+            containerColor = sb.floating,
+        ) {
             DropdownMenuItem(
-                text = { Text(if (pinned) "取消置顶" else "置顶") },
-                leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                text = { Text(if (pinned) "取消置顶" else "置顶", color = sb.text) },
+                leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(17.dp), tint = sb.textMuted) },
                 onClick = {
                     menuOpen = false
                     onTogglePin()

@@ -5,19 +5,14 @@
 
 package com.schrodingerbox.mobile.ui
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,141 +23,101 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FilterList
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.schrodingerbox.mobile.HomeBoardMode
+import com.schrodingerbox.mobile.HomeBoardScope
+import com.schrodingerbox.mobile.HomeScrollAnchor
 import com.schrodingerbox.mobile.HomeUiState
 import com.schrodingerbox.mobile.SbViewModel
 import com.schrodingerbox.mobile.data.HostConnectionStatus
 import com.schrodingerbox.mobile.data.PairedHostRecord
 import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
+import com.schrodingerbox.mobile.data.RemoteThreadIndexRow
 import com.schrodingerbox.mobile.data.RemoteThreadSummary
-import com.schrodingerbox.mobile.data.ThreadRunState
-import com.schrodingerbox.mobile.ui.theme.SbStyle
-import com.schrodingerbox.mobile.ui.theme.chatBorder
-import com.schrodingerbox.mobile.ui.theme.chatSecondary
-import com.schrodingerbox.mobile.ui.theme.settingsCanvas
+import com.schrodingerbox.mobile.data.SbThemePreference
+import com.schrodingerbox.mobile.ui.theme.sbColors
+import com.schrodingerbox.mobile.ui.theme.sbIsDark
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
-private enum class BoardScope(val label: String) {
-    All("全部"),
-    Running("进行中"),
-    Attention("待处理"),
-}
-
-private object BoardLayout {
-    const val PINNED_ROW_HEIGHT = 72
-    const val HORIZONTAL_INSET = 16
-    const val AGENT_SIZE = 14
-    const val TITLE_LINE_HEIGHT = 22
-    const val LINE_SPACING = 6
-}
-
-/**
- * 1:1 parity with dudu Home.kt + BoardFilter.kt + BoardRows.kt + Settings.kt:
- * ModalNavigationDrawer + 4-tab flat bottom bar + Sessions board / Hosts / Search / Settings.
- */
 @Composable
 fun HomeScreen(viewModel: SbViewModel) {
     val hosts by viewModel.hosts.collectAsState()
     val selectedHostId by viewModel.selectedHostId.collectAsState()
     val hostStatuses by viewModel.hostStatuses.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
+    val searchState by viewModel.searchState.collectAsState()
+    val activeTab by viewModel.activeHomeTab.collectAsState()
     val pinnedIds by viewModel.pinnedThreadIds.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
+    val themePref by viewModel.themePreference.collectAsState()
+    val savedDownloadsCount by viewModel.savedDownloadsCount.collectAsState()
 
     val currentHost = hosts.firstOrNull { it.hostId == selectedHostId } ?: hosts.firstOrNull()
     val currentStatus = currentHost?.let { hostStatuses[it.hostId] }
 
-    var activeTab by remember { mutableStateOf(SbHomeTab.Sessions) }
     var showNewSessionSheet by remember { mutableStateOf(false) }
     var showHostPickerSheet by remember { mutableStateOf(false) }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val sb = sbColors()
 
     BackHandler(drawerState.isOpen) {
         scope.launch { drawerState.close() }
     }
     BackHandler(!drawerState.isOpen && activeTab != SbHomeTab.Sessions) {
-        activeTab = SbHomeTab.Sessions
+        viewModel.selectHomeTab(SbHomeTab.Sessions)
     }
 
-    val attentionCount = remember(homeState.threads) {
-        homeState.threads.count { it.pendingInteractionCount > 0 || it.state is ThreadRunState.NeedsAttention }
-    }
     val offlineHostCount = remember(hosts, hostStatuses) {
         if (hosts.isEmpty()) 0
         else hosts.count { host -> hostStatuses[host.hostId]?.connected == false }
@@ -170,33 +125,35 @@ fun HomeScreen(viewModel: SbViewModel) {
 
     ModalNavigationDrawer(
         drawerState = drawerState,
+        scrimColor = sb.scrim,
         drawerContent = {
             SbSidebar(
                 currentHost = currentHost,
                 homeState = homeState,
-                pinnedIds = pinnedIds,
+                isPinned = { hId, tId -> viewModel.isThreadPinned(hId, tId) },
                 onNewSession = { showNewSessionSheet = true },
-                onOpenSearch = { activeTab = SbHomeTab.Search },
+                onOpenSearch = { viewModel.selectHomeTab(SbHomeTab.Search) },
                 onSelectWorkspace = { viewModel.selectWorkspace(it) },
                 onOpenThread = { thread ->
-                    viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId)
+                    viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
                 },
-                onTogglePin = { viewModel.togglePinThread(it) },
+                onTogglePin = { hId, tId -> viewModel.togglePinThread(hId, tId) },
                 onOpenComputers = { showHostPickerSheet = true },
-                onOpenSettings = { activeTab = SbHomeTab.Settings },
+                onOpenSettings = { viewModel.selectHomeTab(SbHomeTab.Settings) },
                 onClose = { scope.launch { drawerState.close() } },
             )
         },
     ) {
         Scaffold(
-            containerColor = MaterialTheme.colorScheme.surface,
+            containerColor = sb.bg,
             contentWindowInsets = WindowInsets(0),
             bottomBar = {
                 HomeTabBar(
                     selection = activeTab,
-                    attentionCount = attentionCount,
+                    attentionCount = homeState.attentionThreadCount,
+                    attentionCountIsExact = homeState.attentionCountIsExact,
                     offlineHostCount = if (currentStatus?.connected == false) offlineHostCount else 0,
-                    onSelect = { activeTab = it },
+                    onSelect = { viewModel.selectHomeTab(it) },
                 )
             },
         ) { insets ->
@@ -211,21 +168,34 @@ fun HomeScreen(viewModel: SbViewModel) {
                         currentHost = currentHost,
                         currentStatus = currentStatus,
                         homeState = homeState,
+                        initialScrollAnchor = remember { viewModel.getHomeScrollAnchor() },
+                        onSaveScrollAnchor = { tid, idx, off -> viewModel.saveHomeScrollAnchor(tid, idx, off) },
+                        onNotifyUserScrolled = { viewModel.notifyHomeUserScrolled() },
+                        onClearHomeAnchorTarget = { viewModel.clearHomeAnchorTarget() },
+                        onFlushScrollAnchor = { viewModel.flushPersistedScrollAnchors() },
                         pinnedIds = pinnedIds,
+                        isPinned = { hId, tId -> viewModel.isThreadPinned(hId, tId) },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenSearch = { activeTab = SbHomeTab.Search },
+                        onOpenSearch = { viewModel.selectHomeTab(SbHomeTab.Search) },
                         onOpenNewSession = { showNewSessionSheet = true },
                         onOpenHostPicker = { showHostPickerSheet = true },
-                        onOpenPairing = { viewModel.openPairing() },
                         onRefresh = { viewModel.refreshHome() },
+                        onLoadMore = { viewModel.loadMoreHomeThreads() },
+                        onRefreshAttention = { viewModel.refreshAttentionList() },
+                        onLoadMoreAttention = { viewModel.loadMoreAttentionThreads() },
+                        onToggleAttentionAllWorkspaces = { viewModel.setAttentionAllWorkspaces(it) },
                         onReconnect = { currentHost?.let { viewModel.reconnectHost(it.hostId) } },
                         onSelectWorkspace = { viewModel.selectWorkspace(it) },
-                        onTogglePin = { viewModel.togglePinThread(it) },
+                        onSelectHarness = { viewModel.selectHarnessFilter(it) },
+                        onSelectBoardMode = { viewModel.selectHomeBoardMode(it) },
+                        onSelectBoardScope = { viewModel.selectHomeBoardScope(it) },
+                        onResetFilters = { viewModel.resetHomeFilters() },
+                        onTogglePin = { hId, tId -> viewModel.togglePinThread(hId, tId) },
                         onStopThread = { thread ->
                             viewModel.stopThreadById(thread.hostId, thread.threadId, thread.sharedWorkspaceId)
                         },
                         onOpenThread = { thread ->
-                            viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId)
+                            viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
                         },
                     )
                     SbHomeTab.Hosts -> ComputersTabScreen(
@@ -240,26 +210,33 @@ fun HomeScreen(viewModel: SbViewModel) {
                         onAddHost = { viewModel.openPairing() },
                     )
                     SbHomeTab.Search -> SearchScreen(
-                        query = homeState.searchQuery,
-                        threads = homeState.threads,
+                        searchState = searchState,
+                        recentMainRows = homeState.mainRows,
                         workspaces = homeState.workspaces,
+                        availableHarnesses = remember(homeState.capabilities, homeState.mainRows) {
+                            (homeState.capabilities?.harnesses.orEmpty() + homeState.mainRows.map { it.summary.harness }).distinct()
+                        },
                         history = searchHistory,
                         onQueryChange = { viewModel.updateSearchQuery(it) },
+                        onSelectHarness = { viewModel.updateSearchFilters(harness = it) },
+                        onSelectWorkspace = { viewModel.updateSearchFilters(workspaceId = it) },
                         onRememberSearch = { viewModel.rememberSearch(it) },
                         onClearHistory = { viewModel.clearSearchHistory() },
+                        onLoadMore = { viewModel.loadMoreSearch() },
                         onOpenThread = { thread ->
-                            viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId)
+                            viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
                         },
-                        onCancel = { activeTab = SbHomeTab.Sessions },
+                        onCancel = {
+                            viewModel.clearSearchFilters()
+                            viewModel.selectHomeTab(SbHomeTab.Sessions)
+                        },
                     )
                     SbHomeTab.Settings -> SettingsTabScreen(
-                        hosts = hosts,
-                        currentHost = currentHost,
-                        currentStatus = currentStatus,
+                        themePreference = themePref,
+                        savedDownloadsCount = savedDownloadsCount,
+                        isLegacyHost = homeState.isLegacyHost,
+                        onSelectTheme = { viewModel.setThemePreference(it) },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenHosts = { activeTab = SbHomeTab.Hosts },
-                        onAddHost = { viewModel.openPairing() },
-                        onReconnect = { currentHost?.let { viewModel.reconnectHost(it.hostId) } },
                     )
                 }
             }
@@ -300,266 +277,531 @@ private fun SessionsBoardPage(
     currentHost: PairedHostRecord?,
     currentStatus: HostConnectionStatus?,
     homeState: HomeUiState,
+    initialScrollAnchor: HomeScrollAnchor,
+    onSaveScrollAnchor: (String?, Int, Int) -> Unit,
+    onNotifyUserScrolled: () -> Unit,
+    onClearHomeAnchorTarget: () -> Unit,
+    onFlushScrollAnchor: () -> Unit,
     pinnedIds: Set<String>,
+    isPinned: (hostId: String, threadId: String) -> Boolean,
     onOpenDrawer: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenNewSession: () -> Unit,
     onOpenHostPicker: () -> Unit,
-    onOpenPairing: () -> Unit,
     onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
+    onRefreshAttention: () -> Unit,
+    onLoadMoreAttention: () -> Unit,
+    onToggleAttentionAllWorkspaces: (Boolean) -> Unit,
     onReconnect: () -> Unit,
     onSelectWorkspace: (String?) -> Unit,
-    onTogglePin: (String) -> Unit,
+    onSelectHarness: (String?) -> Unit,
+    onSelectBoardMode: (HomeBoardMode) -> Unit,
+    onSelectBoardScope: (HomeBoardScope) -> Unit,
+    onResetFilters: () -> Unit,
+    onTogglePin: (hostId: String, threadId: String) -> Unit,
     onStopThread: (RemoteThreadSummary) -> Unit,
     onOpenThread: (RemoteThreadSummary) -> Unit,
 ) {
-    var boardScope by remember { mutableStateOf(BoardScope.All) }
-    var harnessFilter by remember { mutableStateOf<String?>(null) }
+    val sb = sbColors()
+    val boardScope = homeState.boardScope
     var showFilterSheet by remember { mutableStateOf(false) }
-    var pinsExpanded by remember { mutableStateOf(false) }
-    var revealedId by remember { mutableStateOf<String?>(null) }
-    var moreMenu by remember { mutableStateOf(false) }
+    var revealedKey by remember { mutableStateOf<String?>(null) }
     var pulled by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pulled, homeState.isRefreshing) {
-        if (pulled && !homeState.isRefreshing) pulled = false
+    LaunchedEffect(pulled, homeState.isRefreshing, homeState.attentionIsLoading) {
+        if (pulled && !homeState.isRefreshing && !homeState.attentionIsLoading) pulled = false
     }
 
-    val listState = rememberLazyListState()
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .collect { revealedId = null }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollAnchor.firstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = initialScrollAnchor.firstVisibleOffset,
+    )
+    LaunchedEffect(boardScope, homeState.boardMode) { revealedKey = null }
+
+    DisposableEffect(Unit) {
+        onDispose { onFlushScrollAnchor() }
     }
-    LaunchedEffect(boardScope) { revealedId = null }
 
     val wsById = remember(homeState.workspaces) {
         homeState.workspaces.associateBy { it.sharedWorkspaceId }
     }
 
-    val pinnedThreads = remember(homeState.threads, pinnedIds) {
-        homeState.threads.filter { it.threadId in pinnedIds }
+    // P1-R1-15: Pinned shelf strictly consumes top-level `mainRows`!
+    val pinnedRows = remember(homeState.mainRows, pinnedIds) {
+        homeState.mainRows.filter { isPinned(it.summary.hostId, it.summary.threadId) }
     }
 
-    val visibleThreads = remember(homeState.threads, boardScope, harnessFilter) {
-        homeState.threads.filter { t ->
-            val matchScope = when (boardScope) {
-                BoardScope.All -> true
-                BoardScope.Running -> t.state.isRunning
-                BoardScope.Attention -> t.pendingInteractionCount > 0 || t.state is ThreadRunState.NeedsAttention
+    val runningCount = remember(homeState.mainRows, homeState.indexRows, boardScope) {
+        if (boardScope == HomeBoardScope.RUNNING) homeState.indexRows.size
+        else homeState.mainRows.count { it.hasAnyRunning }
+    }
+
+    // P2-R1-04: True folded count = sum of child sub-sessions rolled into main rows + automation runs
+    // (never conflating unclassified sessions; hidden when legacy or unknown)
+    val foldedChildAndAutomationCount = remember(homeState.mainRows, homeState.automationCount, homeState.isLegacyHost) {
+        if (homeState.isLegacyHost) 0
+        else homeState.mainRows.sumOf { it.childCount ?: 0 } + homeState.automationCount
+    }
+
+    // P1-R1-11: Attention scope strictly consumes dedicated `attentionRows` (no silent fallback to stale data on error!)
+    val visibleRows = when (boardScope) {
+        HomeBoardScope.ALL, HomeBoardScope.RUNNING -> homeState.indexRows
+        HomeBoardScope.ATTENTION -> homeState.attentionRows
+    }
+
+    val isScopeLoading = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionIsLoading
+        else -> homeState.isRefreshing
+    }
+    val scopeError = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionError
+        else -> homeState.errorMessage
+    }
+    val scopeHasMore = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionHasMore
+        else -> homeState.hasMore
+    }
+    val scopeIsLoadingMore = when (boardScope) {
+        HomeBoardScope.ATTENTION -> homeState.attentionIsLoadingMore
+        else -> homeState.isLoadingMore
+    }
+
+    val headerItemCount =
+        (if (pinnedRows.isNotEmpty() && boardScope == HomeBoardScope.ALL) 1 else 0) +
+        1 + // "filters"
+        (if (boardScope == HomeBoardScope.ATTENTION && homeState.selectedWorkspaceId != null) 1 else 0) +
+        (if (homeState.isLegacyHost) 1 else 0) +
+        (if (scopeError != null) 1 else 0)
+
+    val latestHomeState by rememberUpdatedState(homeState)
+    val latestVisibleRows by rememberUpdatedState(visibleRows)
+    val latestHeaderCount by rememberUpdatedState(headerItemCount)
+    val latestIsScopeLoading by rememberUpdatedState(isScopeLoading)
+
+    // P2-R5-01 / P2-R10-03 / P2-R11-02: Pause scroll writeback while an active restore target is
+    // pending, but distinguish genuine cold-start restore (`coldOrExplicitRestoring`) from an
+    // unconsumed ordinary background adjustment target so active user scrolling ALWAYS notifies
+    // ViewModel and immediately revokes any stale background adjustment!
+    LaunchedEffect(listState) {
+        var lastObservedPos: Pair<Int, Int>? = null
+        snapshotFlow {
+            val cur = latestHomeState
+            val hasPendingTarget = cur.pendingAnchorThreadId != null || cur.pendingAnchorIndex != null
+            val coldOrExplicitRestoring = cur.isRestoringAnchor ||
+                (hasPendingTarget && !cur.pendingAnchorIsBackgroundAdjust)
+            val anyRestoring = cur.isRestoringAnchor || hasPendingTarget
+            listOf(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+                latestIsScopeLoading,
+                anyRestoring,
+                coldOrExplicitRestoring,
+            )
+        }.collect { snap ->
+            val idx = snap[0] as Int
+            val off = snap[1] as Int
+            val dragging = snap[2] as Boolean
+            val loading = snap[3] as Boolean
+            val anyRestoring = snap[4] as Boolean
+            val coldOrExplicitRestoring = snap[5] as Boolean
+            val curPos = idx to off
+            val posChanged = lastObservedPos != null && lastObservedPos != curPos
+            if (dragging || posChanged) {
+                revealedKey = null
             }
-            val matchHarness = harnessFilter == null || t.harness.equals(harnessFilter, ignoreCase = true)
-            matchScope && matchHarness
+            val movedWhileLoading = loading && posChanged
+            if (!coldOrExplicitRestoring && (dragging || movedWhileLoading)) {
+                onNotifyUserScrolled()
+            }
+            lastObservedPos = curPos
+            if (anyRestoring || loading || latestVisibleRows.isEmpty()) return@collect
+            val rowIdx = idx - latestHeaderCount
+            val anchorThreadId = latestVisibleRows.getOrNull(rowIdx)?.summary?.threadId
+            onSaveScrollAnchor(anchorThreadId, idx, off)
         }
     }
 
-    val hasActiveFilters = homeState.selectedWorkspaceId != null || harnessFilter != null
+    // P2-R5-01 / P2-R10-03: After cold-start multi-page hydration reaches the saved target (or
+    // background refresh shifts the stationary user's row), scroll ONCE by stable `ThreadKey`
+    // (fallback clamped index) and clear the pending target! Never yank an actively scrolling user
+    // on ordinary background refresh adjustments.
+    LaunchedEffect(
+        homeState.isRestoringAnchor,
+        homeState.pendingAnchorThreadId,
+        homeState.pendingAnchorIndex,
+        homeState.pendingAnchorOffset,
+        homeState.pendingAnchorIsBackgroundAdjust,
+        isScopeLoading,
+        visibleRows.size,
+        headerItemCount,
+    ) {
+        val targetThreadId = homeState.pendingAnchorThreadId
+        val targetIndex = homeState.pendingAnchorIndex
+        if (homeState.isRestoringAnchor || isScopeLoading || (targetThreadId == null && targetIndex == null)) {
+            return@LaunchedEffect
+        }
+        if (homeState.pendingAnchorIsBackgroundAdjust && listState.isScrollInProgress) {
+            onClearHomeAnchorTarget()
+            return@LaunchedEffect
+        }
+        if (visibleRows.isEmpty()) {
+            onClearHomeAnchorTarget()
+            return@LaunchedEffect
+        }
+        val byThreadIdx = targetThreadId?.let { tid ->
+            visibleRows.indexOfFirst { it.summary.threadId == tid }.takeIf { it >= 0 }
+        }
+        val resolvedItemIdx = if (byThreadIdx != null) {
+            headerItemCount + byThreadIdx
+        } else {
+            (targetIndex ?: 0).coerceIn(0, (headerItemCount + visibleRows.lastIndex).coerceAtLeast(0))
+        }
+        listState.scrollToItem(resolvedItemIdx, homeState.pendingAnchorOffset.coerceAtLeast(0))
+        onClearHomeAnchorTarget()
+    }
+
+    val hasActiveFilters = homeState.selectedWorkspaceId != null ||
+        homeState.selectedHarness != null ||
+        homeState.boardMode != HomeBoardMode.MAIN
     val hostDisconnected = currentHost != null && currentStatus != null && !currentStatus.connected
+    val canCreateSession = homeState.capabilities?.canCreateAndSend == true && homeState.workspaces.isNotEmpty()
+    val canStopSessions = homeState.capabilities?.canStop == true
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
-        topBar = {
-            CenterAlignedTopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(Icons.Rounded.Menu, contentDescription = "打开侧边栏", modifier = Modifier.size(22.dp))
-                    }
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
-                title = {},
-                actions = {
-                    IconButton(onClick = onOpenSearch) {
-                        Icon(Icons.Rounded.Search, contentDescription = "搜索", modifier = Modifier.size(22.dp))
-                    }
-                    Box {
-                        IconButton(onClick = { revealedId = null; moreMenu = true }) {
-                            Icon(Icons.Rounded.MoreHoriz, contentDescription = "更多", modifier = Modifier.size(22.dp))
-                        }
-                        DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("新建会话") },
-                                leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(18.dp)) },
-                                enabled = homeState.capabilities?.canCreateThread != false && homeState.workspaces.isNotEmpty(),
-                                onClick = {
-                                    moreMenu = false
-                                    onOpenNewSession()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("切换主机") },
-                                leadingIcon = { Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp)) },
-                                onClick = {
-                                    moreMenu = false
-                                    onOpenHostPicker()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("扫码添加主机") },
-                                leadingIcon = { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp)) },
-                                onClick = {
-                                    moreMenu = false
-                                    onOpenPairing()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("刷新列表") },
-                                leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)) },
-                                onClick = {
-                                    moreMenu = false
-                                    onRefresh()
-                                },
-                            )
-                        }
-                    }
-                },
-            )
-        },
-    ) { insets ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(insets),
-        ) {
-            if (hostDisconnected) {
-                BoardConnectionNotice(
-                    hostName = currentHost?.displayName ?: "桌面主机",
-                    onClick = onReconnect,
-                )
+    val appBarSubtitle = buildString {
+        if (currentHost != null) {
+            append(currentHost.displayName)
+            append(" · ")
+        }
+        append(
+            when (homeState.boardMode) {
+                HomeBoardMode.MAIN -> "顶层主会话"
+                else -> homeState.boardMode.label
             }
+        )
+        if (homeState.workspaces.isNotEmpty()) {
+            append(" · ${homeState.workspaces.size} 工作区")
+        }
+    }
 
-            PullToRefreshBox(
-                isRefreshing = pulled && homeState.isRefreshing,
-                onRefresh = {
-                    pulled = true
-                    onRefresh()
-                },
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(sb.bg),
+    ) {
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline, 4dp title inset, no extra More button
+        Surface(color = sb.panel) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .statusBarsPadding()
+                    .height(48.dp),
             ) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    state = listState,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (pinnedThreads.isNotEmpty()) {
-                        item("pins") {
-                            BoardPinnedShelf(
-                                entries = pinnedThreads,
-                                expanded = pinsExpanded,
-                                onToggleExpand = { pinsExpanded = !pinsExpanded },
-                                onOpenThread = {
-                                    revealedId = null
-                                    onOpenThread(it)
-                                },
-                                onUnpin = { onTogglePin(it.threadId) },
-                            )
-                        }
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Menu, contentDescription = "打开侧边栏", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
-
-                    item("filters") {
-                        BoardFilterBar(
-                            scope = boardScope,
-                            filterActive = hasActiveFilters,
-                            onOpenFilters = {
-                                revealedId = null
-                                showFilterSheet = true
-                            },
-                            onSelectScope = { boardScope = it },
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(onClick = onOpenHostPicker)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text(
+                            text = "薛定谔的魔盒",
+                            fontSize = 16.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sb.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        // P2-R3-06: Clean 1:1 text subtitle without extra status dot (matches Demo L913)
+                        Text(
+                            text = appBarSubtitle,
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            color = sb.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Search, contentDescription = "搜索会话", modifier = Modifier.size(19.dp), tint = sb.text)
+                    }
+                    IconButton(
+                        onClick = onOpenNewSession,
+                        enabled = canCreateSession,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = "新建主会话",
+                            modifier = Modifier.size(20.dp),
+                            tint = if (canCreateSession) sb.text else sb.textGhost,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(sb.line),
+                )
+            }
+        }
 
-                    homeState.errorMessage?.let { err ->
-                        item("error") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.error.copy(alpha = 0.08f))
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = err,
-                                    modifier = Modifier.weight(1f),
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                                TextButton(onClick = onRefresh) {
-                                    Text("重试", fontSize = 13.sp, color = SbStyle.BrandBlue)
+        if (hostDisconnected) {
+            BoardConnectionNotice(
+                hostName = currentHost?.displayName ?: "桌面主机",
+                onClick = onReconnect,
+            )
+        }
+
+        PullToRefreshBox(
+            isRefreshing = pulled && isScopeLoading,
+            onRefresh = {
+                pulled = true
+                if (boardScope == HomeBoardScope.ATTENTION) onRefreshAttention() else onRefresh()
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                state = listState,
+            ) {
+                // 1:1 with `.pinned-shelf`
+                if (pinnedRows.isNotEmpty() && boardScope == HomeBoardScope.ALL) {
+                    item("pins") {
+                        BoardPinnedShelf(
+                            entries = pinnedRows,
+                            onOpenThread = {
+                                revealedKey = null
+                                onOpenThread(it.summary)
+                            },
+                            onUnpin = { onTogglePin(it.summary.hostId, it.summary.threadId) },
+                        )
+                    }
+                }
+
+                // 1:1 with `.filter-bar` + `.scope-track` + `.denoise-hint` (honest `N+` when paginated)
+                item("filters") {
+                    BoardFilterBar(
+                        scope = boardScope,
+                        allCount = homeState.mainRows.size.takeIf { homeState.boardMode == HomeBoardMode.MAIN } ?: homeState.indexRows.size,
+                        allHasMore = if (homeState.boardMode == HomeBoardMode.MAIN) homeState.mainHasMore else homeState.hasMore,
+                        runningCount = runningCount,
+                        runningHasMore = if (boardScope == HomeBoardScope.RUNNING) homeState.hasMore else homeState.mainHasMore,
+                        attentionCount = homeState.attentionThreadCount,
+                        attentionIsExact = homeState.attentionCountIsExact,
+                        boardMode = homeState.boardMode,
+                        foldedCount = foldedChildAndAutomationCount,
+                        foldedIsPartial = homeState.mainHasMore || homeState.isLegacyHost,
+                        filterActive = hasActiveFilters,
+                        onOpenFilters = {
+                            revealedKey = null
+                            showFilterSheet = true
+                        },
+                        onSelectScope = onSelectBoardScope,
+                    )
+                }
+
+                // P1-R1-11: Dedicated "此主机全部待处理" scope switcher when viewing Attention with a workspace selected
+                if (boardScope == HomeBoardScope.ATTENTION && homeState.selectedWorkspaceId != null) {
+                    item("attention-scope-toggle") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(sb.panel)
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (homeState.attentionAllWorkspaces) {
+                                    "当前显示此主机全部工作区的待处理会话"
+                                } else {
+                                    "仅显示当前所选工作区的待处理会话"
+                                },
+                                fontSize = 11.5.sp,
+                                color = sb.textMuted,
+                            )
+                            Text(
+                                text = if (homeState.attentionAllWorkspaces) "切回当前工作区" else "查看此主机全部待处理",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = sb.accentInk,
+                                modifier = Modifier.clickable {
+                                    onToggleAttentionAllWorkspaces(!homeState.attentionAllWorkspaces)
+                                },
+                            )
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.lineSubtle))
+                    }
+                }
+
+                if (homeState.isLegacyHost) {
+                    item("legacy-notice") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(sb.beacon)
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SbStatusDot(color = sb.caution, size = 6.dp)
+                            Text(
+                                text = "旧版主机兼容模式 · 仅对已加载会话做基础降噪，统计可能不完整，完整能力需升级桌面端",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = sb.accentInk,
+                            )
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(sb.wishBorder))
+                    }
+                }
+
+                scopeError?.let { err ->
+                    item("error") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(sb.badSoft)
+                                .border(1.dp, sb.bad.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = err,
+                                modifier = Modifier.weight(1f),
+                                fontSize = 12.5.sp,
+                                color = sb.bad,
+                            )
+                            TextButton(onClick = {
+                                if (boardScope == HomeBoardScope.ATTENTION) onRefreshAttention() else onRefresh()
+                            }) {
+                                Text("重试", fontSize = 12.5.sp, color = sb.accentInk, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                if (isScopeLoading && visibleRows.isEmpty()) {
+                    item("loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 72.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            DeliveryLoadingMark(22)
+                        }
+                    }
+                } else if (visibleRows.isEmpty()) {
+                    item("empty") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 68.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = when (boardScope) {
+                                    HomeBoardScope.RUNNING -> "当前没有运行中的会话"
+                                    HomeBoardScope.ATTENTION -> if (scopeError != null) "未能加载待处理会话" else "当前没有待审批或待回答的会话"
+                                    HomeBoardScope.ALL -> when (homeState.boardMode) {
+                                        HomeBoardMode.MAIN -> "暂无顶层主会话"
+                                        else -> "「${homeState.boardMode.label}」下暂无会话"
+                                    }
+                                },
+                                fontSize = 14.5.sp,
+                                color = sb.textMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                            if (scopeHasMore) {
+                                // P1-R1-13: Even if filtered page is empty, keep continuation reachable when server hasMore!
+                                TextButton(onClick = {
+                                    if (boardScope == HomeBoardScope.ATTENTION) onLoadMoreAttention() else onLoadMore()
+                                }) {
+                                    Text("继续向后扫描会话", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else if (homeState.boardMode != HomeBoardMode.MAIN || hasActiveFilters) {
+                                TextButton(onClick = onResetFilters) {
+                                    Text("恢复默认主会话视图", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else if (boardScope == HomeBoardScope.ALL && canCreateSession) {
+                                TextButton(onClick = onOpenNewSession) {
+                                    Text("新建第一个主会话", color = sb.accentInk, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
                     }
+                } else {
+                    items(visibleRows, key = { "${it.summary.hostId}:${it.summary.threadId}" }) { row ->
+                        val thread = row.summary
+                        val itemKey = "${thread.hostId}:${thread.threadId}"
+                        val pinned = isPinned(thread.hostId, thread.threadId)
+                        HomeSwipeRow(
+                            thread = thread,
+                            pinned = pinned,
+                            enabled = true,
+                            onPinToggle = { onTogglePin(thread.hostId, thread.threadId) },
+                            onStop = if (thread.state.isRunning && canStopSessions) {
+                                { onStopThread(thread) }
+                            } else null,
+                            revealed = revealedKey == itemKey,
+                            onReveal = { open ->
+                                if (open) revealedKey = itemKey
+                                else if (revealedKey == itemKey) revealedKey = null
+                            },
+                        ) { closeSwipe ->
+                            ConversationRow(
+                                row = row,
+                                workspaceName = wsById[thread.sharedWorkspaceId]?.name,
+                                showOriginBadge = boardScope == HomeBoardScope.ATTENTION || homeState.boardMode != HomeBoardMode.MAIN,
+                                onClick = {
+                                    if (!closeSwipe()) {
+                                        revealedKey = null
+                                        onOpenThread(thread)
+                                    }
+                                },
+                                onLongClick = { onTogglePin(thread.hostId, thread.threadId) },
+                            )
+                        }
+                    }
 
-                    if (homeState.isRefreshing && homeState.threads.isEmpty()) {
-                        item("loading") {
+                    // P1-R1-11: Pagination available across ALL, RUNNING, AND ATTENTION scopes!
+                    if (scopeHasMore) {
+                        item("load-more") {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 80.dp),
+                                    .padding(vertical = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                DeliveryLoadingMark(22)
-                            }
-                        }
-                    } else if (visibleThreads.isEmpty()) {
-                        item("empty") {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 24.dp, vertical = 72.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    text = when (boardScope) {
-                                        BoardScope.Running -> "当前没有运行中的会话"
-                                        BoardScope.Attention -> "当前没有待审批的会话"
-                                        BoardScope.All -> "暂无会话"
-                                    },
-                                    fontSize = 15.sp,
-                                    color = chatSecondary(),
-                                    textAlign = TextAlign.Center,
-                                )
-                                if (boardScope == BoardScope.All && homeState.workspaces.isNotEmpty()) {
-                                    TextButton(onClick = onOpenNewSession) {
-                                        Text("新建第一个会话", color = SbStyle.BrandBlue, fontSize = 14.sp)
+                                if (scopeIsLoadingMore) {
+                                    DeliveryLoadingMark(18)
+                                } else {
+                                    TextButton(onClick = {
+                                        if (boardScope == HomeBoardScope.ATTENTION) onLoadMoreAttention() else onLoadMore()
+                                    }) {
+                                        Text("加载更多会话", fontSize = 13.sp, color = sb.accentInk)
                                     }
-                                }
-                            }
-                        }
-                    } else {
-                        items(visibleThreads, key = { it.threadId }) { thread ->
-                            val isPinned = thread.threadId in pinnedIds
-                            HomeSwipeRow(
-                                thread = thread,
-                                pinned = isPinned,
-                                enabled = true,
-                                onPinToggle = { onTogglePin(thread.threadId) },
-                                onStop = if (thread.state.isRunning) {
-                                    { onStopThread(thread) }
-                                } else null,
-                                revealed = revealedId == thread.threadId,
-                                onReveal = { open ->
-                                    if (open) revealedId = thread.threadId
-                                    else if (revealedId == thread.threadId) revealedId = null
-                                },
-                            ) { closeSwipe ->
-                                Surface(color = MaterialTheme.colorScheme.surface) {
-                                    ConversationRow(
-                                        thread = thread,
-                                        workspaceName = wsById[thread.sharedWorkspaceId]?.name,
-                                        onClick = {
-                                            if (!closeSwipe()) {
-                                                revealedId = null
-                                                onOpenThread(thread)
-                                            }
-                                        },
-                                        onLongClick = { onTogglePin(thread.threadId) },
-                                    )
                                 }
                             }
                         }
@@ -573,16 +815,18 @@ private fun SessionsBoardPage(
         BoardFilterSheet(
             workspaces = homeState.workspaces,
             selectedWorkspaceId = homeState.selectedWorkspaceId,
-            harnesses = remember(homeState.threads, homeState.capabilities) {
-                (homeState.capabilities?.harnesses.orEmpty() + homeState.threads.map { it.harness }).distinct()
+            harnesses = remember(homeState.mainRows, homeState.capabilities) {
+                (homeState.capabilities?.harnesses.orEmpty() + homeState.mainRows.map { it.summary.harness }).distinct()
             },
-            selectedHarness = harnessFilter,
+            selectedHarness = homeState.selectedHarness,
+            boardMode = homeState.boardMode,
+            automationCount = homeState.automationCount,
+            unclassifiedCount = homeState.unclassifiedCount,
+            isLegacyHost = homeState.isLegacyHost,
             onSelectWorkspace = onSelectWorkspace,
-            onSelectHarness = { harnessFilter = it },
-            onReset = {
-                onSelectWorkspace(null)
-                harnessFilter = null
-            },
+            onSelectHarness = onSelectHarness,
+            onSelectBoardMode = onSelectBoardMode,
+            onReset = onResetFilters,
             onDismiss = { showFilterSheet = false },
         )
     }
@@ -590,13 +834,13 @@ private fun SessionsBoardPage(
 
 @Composable
 private fun BoardConnectionNotice(hostName: String, onClick: () -> Unit) {
-    val dark = isSystemInDarkTheme()
+    val sb = sbColors()
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .height(40.dp),
-        color = if (dark) MaterialTheme.colorScheme.errorContainer else SbStyle.DisconnectBannerLight,
+            .height(38.dp),
+        color = sb.badSoft,
     ) {
         Row(
             modifier = Modifier
@@ -607,349 +851,338 @@ private fun BoardConnectionNotice(hostName: String, onClick: () -> Unit) {
             Icon(
                 Icons.Rounded.ErrorOutline,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(16.dp),
+                tint = sb.bad,
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = "$hostName 未连接，点此重连",
                 modifier = Modifier.weight(1f),
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                color = if (dark) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+                color = sb.text,
             )
-            DeliveryLoadingMark(14)
+            DeliveryLoadingMark(14, sb.bad)
         }
     }
 }
 
 /**
- * 1:1 parity with dudu BoardFilter.kt:
- * 32dp circular filter button + #EFF0F2 track with smoothly sliding white pill.
+ * 1:1 with `.filter-bar` + `.scope-track` + `.denoise-hint` in `android-v2-design-demo.html`.
  */
 @Composable
 private fun BoardFilterBar(
-    scope: BoardScope,
+    scope: HomeBoardScope,
+    allCount: Int,
+    allHasMore: Boolean,
+    runningCount: Int,
+    runningHasMore: Boolean,
+    attentionCount: Int,
+    attentionIsExact: Boolean,
+    boardMode: HomeBoardMode,
+    foldedCount: Int,
+    foldedIsPartial: Boolean,
     filterActive: Boolean,
     onOpenFilters: () -> Unit,
-    onSelectScope: (BoardScope) -> Unit,
+    onSelectScope: (HomeBoardScope) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val track = if (dark) colors.surfaceContainerHighest else SbStyle.ScopeTrackLight
-    val density = LocalDensity.current
-    val places = remember { mutableStateMapOf<BoardScope, Pair<Int, Int>>() }
-    val place = places[scope]
-    var placed by remember { mutableStateOf(false) }
-    val move: AnimationSpec<Int> = if (placed) tween(300, easing = FastOutSlowInEasing) else snap()
-    val pillX by animateIntAsState(place?.first ?: 0, move, label = "scope-pill-x")
-    val pillWidth by animateIntAsState(place?.second ?: 0, move, label = "scope-pill-width")
-    val pillInset = with(density) { 2.dp.roundToPx() }
-    LaunchedEffect(place) { if (place != null) placed = true }
+    val sb = sbColors()
+    val trackShape = RoundedCornerShape(8.dp)
+    val pillShape = RoundedCornerShape(6.dp)
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 50.dp)
-            .padding(start = 8.dp, end = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onOpenFilters, modifier = Modifier.size(48.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .background(
-                        if (filterActive) colors.secondaryContainer
-                        else if (dark) colors.surfaceContainerHigh else track,
-                        CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Rounded.FilterList,
-                    contentDescription = "筛选",
-                    modifier = Modifier.size(18.dp),
-                    tint = if (filterActive) colors.onSecondaryContainer
-                    else if (dark) colors.onSurfaceVariant else SbStyle.ScopeInkLight,
-                )
-            }
-        }
-
+    Column(Modifier.fillMaxWidth().background(sb.bg)) {
         Row(
             modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .padding(vertical = 8.dp)
-                        .clip(CircleShape)
-                        .background(track),
-                ) {
-                    if (place != null) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .offset { IntOffset(pillX + pillInset, 0) }
-                                .width(with(density) { pillWidth.toDp() })
-                                .height(28.dp)
-                                .then(
-                                    if (dark) {
-                                        Modifier.border(1.dp, colors.outline, CircleShape)
-                                    } else {
-                                        Modifier.shadow(
-                                            elevation = 3.dp,
-                                            shape = CircleShape,
-                                            ambientColor = Color.Black.copy(alpha = 0.08f),
-                                            spotColor = Color.Black.copy(alpha = 0.08f),
-                                        )
-                                    }
-                                )
-                                .background(colors.surface, CircleShape),
+            // Segmented scope track (honest `N+` suffix when paginated / partial)
+            Row(
+                modifier = Modifier
+                    .clip(trackShape)
+                    .background(sb.inset)
+                    .border(1.dp, sb.line, trackShape)
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HomeBoardScope.entries.forEach { option ->
+                    val selected = option == scope
+                    val (count, isPartial) = when (option) {
+                        HomeBoardScope.ALL -> allCount to allHasMore
+                        HomeBoardScope.RUNNING -> runningCount to runningHasMore
+                        HomeBoardScope.ATTENTION -> attentionCount to !attentionIsExact
+                    }
+                    val suffix = if (isPartial) "+" else ""
+                    val label = if (count > 0) "${option.label} $count$suffix" else option.label
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(pillShape)
+                            .background(if (selected) sb.panel else Color.Transparent)
+                            .then(if (selected) Modifier.border(1.dp, sb.line, pillShape) else Modifier)
+                            .clickable { onSelectScope(option) }
+                            // P2-R3-07: Match Demo `.scope-btn` 10px horizontal padding & 12.5px font size
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) sb.text else sb.textMuted,
+                            maxLines = 1,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                         )
                     }
                 }
-                Box(Modifier.padding(horizontal = 2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        for (option in BoardScope.entries) {
-                            val selected = option == scope
-                            Box(
-                                modifier = Modifier
-                                    .widthIn(min = 44.dp)
-                                    .heightIn(min = 48.dp)
-                                    .onGloballyPositioned {
-                                        places[option] = it.positionInParent().x.roundToInt() to it.size.width
-                                    }
-                                    .clip(CircleShape)
-                                    .selectable(
-                                        selected = selected,
-                                        interactionSource = remember(option) { MutableInteractionSource() },
-                                        indication = null,
-                                        role = Role.Tab,
-                                        onClick = { onSelectScope(option) },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = option.label,
-                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    color = if (dark) colors.onSurfaceVariant else SbStyle.ScopeInkLight,
-                                    fontWeight = FontWeight.Normal,
-                                )
-                            }
-                        }
-                    }
-                }
+            }
+
+            Spacer(Modifier.weight(1f))
+
+            // Restrained denoise / view mode trigger pill (honest `N+` when main rows are paginated)
+            val hintText = when {
+                boardMode != HomeBoardMode.MAIN -> boardMode.label
+                foldedCount > 0 && foldedIsPartial -> "仅主会话 · 折叠 ${foldedCount}+"
+                foldedCount > 0 -> "仅主会话 · 折叠 $foldedCount"
+                else -> "仅主会话"
+            }
+            Row(
+                modifier = Modifier
+                    .height(28.dp)
+                    .clip(pillShape)
+                    .background(if (filterActive) sb.accentSoft else Color.Transparent)
+                    .then(if (filterActive) Modifier.border(1.dp, sb.wishBorder, pillShape) else Modifier)
+                    .clickable(onClick = onOpenFilters)
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = hintText,
+                    fontSize = 11.sp,
+                    color = if (filterActive) sb.accentInk else sb.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+                Icon(
+                    Icons.Rounded.FilterList,
+                    contentDescription = "筛选与视图",
+                    modifier = Modifier.size(14.dp),
+                    tint = if (filterActive) sb.accentInk else sb.textFaint,
+                )
             }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(sb.lineSubtle),
+        )
     }
 }
 
 /**
- * 1:1 parity with dudu BoardPinnedShelf (7-column compact pinned shelf).
+ * 1:1 with `.pinned-shelf` in `android-v2-design-demo.html`:
+ * Horizontal shelf of 42dp rounded-10dp avatar tiles + 11sp titles on `sb.panel`.
  */
 @Composable
 private fun BoardPinnedShelf(
-    entries: List<RemoteThreadSummary>,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
-    onOpenThread: (RemoteThreadSummary) -> Unit,
-    onUnpin: (RemoteThreadSummary) -> Unit,
+    entries: List<RemoteThreadIndexRow>,
+    onOpenThread: (RemoteThreadIndexRow) -> Unit,
+    onUnpin: (RemoteThreadIndexRow) -> Unit,
 ) {
-    val overflow = entries.size > 7
-    val slots = if (overflow) (if (expanded) entries.size + 1 else 7) else entries.size
-    val rows = (slots + 6) / 7
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = BoardLayout.HORIZONTAL_INSET.dp)
-            .padding(top = 8.dp),
-    ) {
-        for (row in 0 until rows) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                for (column in 0 until 7) {
-                    val index = row * 7 + column
-                    Box(
-                        modifier = Modifier
-                            .width(40.dp)
-                            .height(BoardLayout.PINNED_ROW_HEIGHT.dp),
-                        contentAlignment = Alignment.TopCenter,
-                    ) {
-                        if (overflow && index == 6) {
-                            Column(
-                                modifier = Modifier
-                                    .requiredWidth(54.dp)
-                                    .height(BoardLayout.PINNED_ROW_HEIGHT.dp)
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onClick = onToggleExpand,
-                                    ),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = if (expanded) "收起" else "展开",
-                                        modifier = Modifier.size(20.dp),
-                                        tint = chatSecondary(),
-                                    )
-                                }
-                                Text(
-                                    text = if (expanded) "收起" else "展开",
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        } else {
-                            val itemIdx = if (overflow && index > 6) index - 1 else index
-                            if (itemIdx < entries.size) {
-                                val thread = entries[itemIdx]
-                                Column(
-                                    modifier = Modifier
-                                        .requiredWidth(54.dp)
-                                        .height(BoardLayout.PINNED_ROW_HEIGHT.dp)
-                                        .combinedClickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                            onClick = { onOpenThread(thread) },
-                                            onLongClick = { onUnpin(thread) },
-                                        ),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    TitleAvatar(thread, 40)
-                                    Text(
-                                        text = thread.title,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * 1:1 parity with dudu Home.kt ConversationRow:
- * 66dp height, 16dp horizontal inset, 48dp TitleAvatar with status halo,
- * 17sp title + 14sp relative time on top, 14sp preview + workspace chip + 14dp AgentLogo on bottom,
- * flat 6% black pressShade.
- */
-@Composable
-internal fun ConversationRow(
-    thread: RemoteThreadSummary,
-    workspaceName: String? = null,
-    highlight: String = "",
-    onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val subtitle = buildString {
-        append(thread.state.label())
-        if (!thread.modelId.isNullOrBlank()) {
-            append(" · ")
-            append(thread.modelId)
-        }
-    }
-    val timeText = formatRelativeTime(thread.updatedAtMs, fallback = thread.updatedLabel)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(66.dp)
-            .combinedClickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick,
-                onLongClick = onLongClick,
-            )
-            .pressShade(interaction)
-            .padding(horizontal = BoardLayout.HORIZONTAL_INSET.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TitleAvatar(thread, 48)
-        Spacer(Modifier.width(12.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(BoardLayout.LINE_SPACING.dp),
+    val sb = sbColors()
+    Column(Modifier.fillMaxWidth().background(sb.panel)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                modifier = Modifier.height(BoardLayout.TITLE_LINE_HEIGHT.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = highlightedText(thread.title, highlight),
-                    modifier = Modifier.weight(1f),
-                    fontSize = 17.sp,
-                    lineHeight = 22.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (timeText.isNotEmpty()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = timeText,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        color = muted,
+            entries.forEach { row ->
+                Column(
+                    modifier = Modifier
+                        .width(56.dp)
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { onOpenThread(row) },
+                            onLongClick = { onUnpin(row) },
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    TitleAvatar(
+                        thread = row.summary,
+                        size = 42,
+                        hasPendingDescendant = (row.attentionChildCount ?: 0) > 0,
+                        hasRunningDescendant = (row.runningChildCount ?: 0) > 0,
                     )
-                }
-            }
-            Row(
-                modifier = Modifier.height(20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = highlightedText(subtitle, highlight),
-                    modifier = Modifier.weight(1f),
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = when {
-                        thread.pendingInteractionCount > 0 || thread.state is ThreadRunState.NeedsAttention -> SbStyle.AttentionOrange
-                        thread.state.isRunning -> SbStyle.BrandBlue
-                        else -> muted
-                    },
-                )
-                if (!workspaceName.isNullOrBlank()) {
                     Text(
-                        text = workspaceName.take(10),
+                        text = row.summary.title,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = chatSecondary(),
-                        modifier = Modifier
-                            .border(0.5.dp, chatBorder(), CircleShape)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                        color = sb.textMuted,
                     )
                 }
-                AgentLogo(thread.harness, BoardLayout.AGENT_SIZE)
             }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(sb.lineSubtle),
+        )
+    }
+}
+
+/**
+ * 1:1 with `.thread-row` in `android-v2-design-demo.html`:
+ * `sb.panel` surface, 1px `sb.lineSubtle` hairline divider, 44dp TitleAvatar,
+ * 15.5sp medium title + 12sp mono tabular time, 13sp preview + ~19dp `.sub-micro` rollup pill + 18dp `.eng-tag`.
+ */
+@Composable
+internal fun ConversationRow(
+    row: RemoteThreadIndexRow,
+    workspaceName: String? = null,
+    highlight: String = "",
+    showOriginBadge: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+) {
+    val sb = sbColors()
+    val thread = row.summary
+    val interaction = remember { MutableInteractionSource() }
+    val timeText = formatRelativeTime(thread.updatedAtMs, fallback = thread.updatedLabel)
+
+    val previewText = remember(row, workspaceName) {
+        buildString {
+            if (row.pendingInteractions.isNotEmpty()) {
+                append("待处理：")
+                append(row.pendingInteractions.first().summary.ifBlank { "需要人工确认" })
+            } else {
+                append(thread.state.label())
+                if (!thread.modelId.isNullOrBlank()) {
+                    append(" · ")
+                    append(thread.modelId)
+                }
+                if (!workspaceName.isNullOrBlank()) {
+                    append(" · ")
+                    append(workspaceName)
+                }
+            }
+        }
+    }
+
+    val previewColor = when {
+        row.hasAnyAttention -> sb.accentInk
+        row.hasAnyRunning -> sb.sigRun
+        else -> sb.textMuted
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(sb.panel),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
+                .pressShade(interaction)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TitleAvatar(
+                thread = thread,
+                size = 44,
+                hasPendingDescendant = (row.attentionChildCount ?: 0) > 0,
+                hasRunningDescendant = (row.runningChildCount ?: 0) > 0,
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = highlightedText(thread.title, highlight),
+                        modifier = Modifier.weight(1f),
+                        fontSize = 15.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = sb.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (timeText.isNotEmpty()) {
+                        Text(
+                            text = timeText,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = sb.textFaint,
+                            maxLines = 1,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = highlightedText(previewText, highlight),
+                        modifier = Modifier.weight(1f),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = previewColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (showOriginBadge && row.isDelegated) {
+                        SbEngineTag(
+                            text = "子会话",
+                            textColor = sb.accentInk,
+                            backgroundColor = sb.accentSoft,
+                            borderColor = sb.wishBorder,
+                        )
+                    } else if (showOriginBadge && row.creationOrigin in setOf("scheduled_once", "scheduled_repeat", "automation")) {
+                        SbEngineTag(text = "定时")
+                    }
+
+                    SbSubSessionMicroPill(row = row)
+                    SbEngineTag(text = harnessDisplayName(thread.harness))
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(sb.lineSubtle),
+        )
     }
 }
 
@@ -959,19 +1192,29 @@ private fun BoardFilterSheet(
     selectedWorkspaceId: String?,
     harnesses: List<String>,
     selectedHarness: String?,
+    boardMode: HomeBoardMode,
+    automationCount: Int,
+    unclassifiedCount: Int,
+    isLegacyHost: Boolean,
     onSelectWorkspace: (String?) -> Unit,
     onSelectHarness: (String?) -> Unit,
+    onSelectBoardMode: (HomeBoardMode) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    SbSheet(dismiss = onDismiss, containerColor = settingsCanvas()) {
+    val sb = sbColors()
+    SbSheet(dismiss = onDismiss, containerColor = sb.floating) {
         SheetHeader(
-            title = "筛选会话",
+            title = "视图与会话筛选",
+            subtitle = "默认首页仅显示顶层主动会话；可按需切换查看定时或全部会话",
             dismiss = onDismiss,
             action = {
-                if (selectedWorkspaceId != null || selectedHarness != null) {
-                    TextButton(onClick = onReset) {
-                        Text("重置", color = SbStyle.BrandBlue, fontSize = 14.sp)
+                if (selectedWorkspaceId != null || selectedHarness != null || boardMode != HomeBoardMode.MAIN) {
+                    TextButton(onClick = {
+                        onReset()
+                        onDismiss()
+                    }) {
+                        Text("重置", color = sb.accentInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             },
@@ -980,27 +1223,65 @@ private fun BoardFilterSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            SectionLabel("会话视图分组", top = 2)
+            InsetCard {
+                val modes = if (isLegacyHost) {
+                    listOf(HomeBoardMode.MAIN, HomeBoardMode.ALL, HomeBoardMode.DELEGATED)
+                } else {
+                    HomeBoardMode.entries
+                }
+                modes.forEachIndexed { idx, mode ->
+                    val detail = when (mode) {
+                        HomeBoardMode.MAIN -> "降噪默认：仅用户主动发起的顶层会话"
+                        HomeBoardMode.ALL -> "包含主会话、派生子会话与定时任务"
+                        HomeBoardMode.AUTOMATION -> "定时与外部自动运行" + if (automationCount > 0) "（$automationCount）" else ""
+                        HomeBoardMode.UNCLASSIFIED -> "历史来源未确认的会话" + if (unclassifiedCount > 0) "（$unclassifiedCount）" else ""
+                        HomeBoardMode.DELEGATED -> "全部委派子会话"
+                    }
+                    OptionLine(
+                        title = mode.label,
+                        detail = detail,
+                        trailing = if (boardMode == mode) {
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
+                        } else null,
+                        action = {
+                            onSelectBoardMode(mode)
+                            onDismiss()
+                        },
+                    )
+                    if (idx < modes.lastIndex) {
+                        HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
+                    }
+                }
+            }
+
             if (workspaces.isNotEmpty()) {
                 SectionLabel("工作区", top = 4)
                 InsetCard {
                     OptionLine(
                         title = "全部工作区",
                         trailing = if (selectedWorkspaceId == null) {
-                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                         } else null,
-                        action = { onSelectWorkspace(null) },
+                        action = {
+                            onSelectWorkspace(null)
+                            onDismiss()
+                        },
                     )
                     workspaces.forEach { ws ->
-                        HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                        HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         OptionLine(
                             title = ws.name,
                             trailing = if (selectedWorkspaceId == ws.sharedWorkspaceId) {
-                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                             } else null,
-                            action = { onSelectWorkspace(ws.sharedWorkspaceId) },
+                            action = {
+                                onSelectWorkspace(ws.sharedWorkspaceId)
+                                onDismiss()
+                            },
                         )
                     }
                 }
@@ -1012,123 +1293,260 @@ private fun BoardFilterSheet(
                     OptionLine(
                         title = "全部引擎",
                         trailing = if (selectedHarness == null) {
-                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                         } else null,
-                        action = { onSelectHarness(null) },
+                        action = {
+                            onSelectHarness(null)
+                            onDismiss()
+                        },
                     )
                     harnesses.forEach { h ->
-                        HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                        HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         OptionLine(
                             title = harnessDisplayName(h),
-                            leading = { AgentLogo(h, 20) },
+                            leading = { AgentLogo(h, 18) },
                             trailing = if (selectedHarness.equals(h, ignoreCase = true)) {
-                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                             } else null,
-                            action = { onSelectHarness(h) },
+                            action = {
+                                onSelectHarness(h)
+                                onDismiss()
+                            },
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
         }
     }
 }
 
+/**
+ * 1:1 with Tab 4 (`tab-body-settings`) in `android-v2-design-demo.html` (`P2-R1-13`):
+ * Compact single-row theme entry opening a secondary BottomSheet for System / Dark / Light selection,
+ * accurate API 28 SAF wording, and restrained 3-card layout.
+ */
 @Composable
 private fun SettingsTabScreen(
-    hosts: List<PairedHostRecord>,
-    currentHost: PairedHostRecord?,
-    currentStatus: HostConnectionStatus?,
+    themePreference: SbThemePreference,
+    savedDownloadsCount: Int,
+    isLegacyHost: Boolean,
+    onSelectTheme: (SbThemePreference) -> Unit,
     onOpenDrawer: () -> Unit,
-    onOpenHosts: () -> Unit,
-    onAddHost: () -> Unit,
-    onReconnect: () -> Unit,
 ) {
-    val canvas = settingsCanvas()
-    Scaffold(
-        containerColor = canvas,
-        topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        text = "设置",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = canvas),
-                navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(22.dp))
+    val sb = sbColors()
+    val isDark = sbIsDark()
+    var showThemeSheet by remember { mutableStateOf(false) }
+    val polarityLabel = if (isDark) "深色 · 石墨暖珀 (#191a1d / #f2bb7c)" else "浅色 · 温润纸灰 (#e3e0d9 / #77400d)"
+    val themeSubtitle = when (themePreference) {
+        SbThemePreference.SYSTEM -> "跟随系统 · $polarityLabel"
+        SbThemePreference.DARK, SbThemePreference.LIGHT -> polarityLabel
+    }
+    val downloadLocationText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        "Download/SchrodingerBox/（MediaStore）"
+    } else {
+        "保存时通过系统文件选择器（SAF）指定目录"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(sb.bg),
+    ) {
+        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline
+        Surface(color = sb.panel) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(48.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Menu, contentDescription = "菜单", modifier = Modifier.size(20.dp), tint = sb.text)
                     }
-                },
-            )
-        },
-    ) { insets ->
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text("设置", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = sb.text)
+                        Text(
+                            text = polarityLabel,
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = sb.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(insets)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            SectionLabel(title = "外观与阅读质感 (v7.2)", trailing = if (isDark) "Dark" else "Light", top = 0)
             InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.Computer,
-                    title = "主机连接",
-                    subtitle = currentHost?.let { host ->
-                        val stateText = if (currentStatus?.connected == true) "已连接" else "未连接"
-                        "${host.displayName} · $stateText（共 ${hosts.size} 台）"
-                    } ?: "未配对主机",
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                val pillShape = RoundedCornerShape(6.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showThemeSheet = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "界面主题极性",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = sb.text,
                         )
-                    },
-                    action = onOpenHosts,
-                )
-                HorizontalDivider(Modifier.padding(start = 56.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsCardRow(
-                    icon = Icons.Rounded.QrCodeScanner,
-                    title = "扫码添加新主机",
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Text(
+                            text = themeSubtitle,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = sb.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    },
-                    action = onAddHost,
-                )
-                if (currentHost != null) {
-                    HorizontalDivider(Modifier.padding(start = 56.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                    SettingsCardRow(
-                        icon = Icons.Rounded.Refresh,
-                        title = "立即重连当前主机",
-                        action = onReconnect,
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(pillShape)
+                            .background(sb.inset)
+                            .border(1.dp, sb.lineStrong, pillShape)
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "点此切换",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sb.text,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            SectionLabel(title = "文件落盘与列表降噪", top = 2)
+            InsetCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "默认本地保存目录",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = sb.text,
+                    )
+                    Text(
+                        text = downloadLocationText,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = sb.textMuted,
+                    )
+                    Text(
+                        text = "已落盘 $savedDownloadsCount 个文件",
+                        fontSize = 12.sp,
+                        color = sb.good,
+                        modifier = Modifier.padding(top = 2.dp),
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
             }
 
             InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.NotificationsActive,
-                    title = "后台保活与推送通知",
-                    subtitle = "已通过前台服务保持 WSS 中继长连接，审批与完成通知可直达对应会话",
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "首页列表降噪策略",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = sb.text,
+                    )
+                    Text(
+                        text = if (isLegacyHost) {
+                            "兼容模式：旧版桌面端未宣告 thread_index_v1，仅对已加载会话做基础过滤"
+                        } else {
+                            "已开启：仅展示用户主动发起的顶层主会话，派生子会话与定时任务收拢至会话内二级抽屉"
+                        },
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = sb.textMuted,
+                    )
+                }
             }
 
-            InsetCard {
-                SettingsCardRow(
-                    icon = Icons.Rounded.Info,
-                    title = "关于薛定谔的魔盒",
-                    subtitle = "SchrodingerBox Mobile · mTLS 端到端加密控制端",
-                )
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+
+    if (showThemeSheet) {
+        SbSheet(dismiss = { showThemeSheet = false }, containerColor = sb.floating) {
+            SheetHeader(
+                title = "选择界面主题极性",
+                subtitle = "支持跟随系统自动切换或手动锁定深浅质感",
+                dismiss = { showThemeSheet = false },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                InsetCard {
+                    val options = listOf(
+                        Triple(SbThemePreference.SYSTEM, "跟随系统", "自动匹配 Android 设备当前的深浅色外观"),
+                        Triple(SbThemePreference.DARK, "☾ 深色 · 石墨暖珀", "#191a1d 哑光石墨底色 / #f2bb7c 暖琥珀强调"),
+                        Triple(SbThemePreference.LIGHT, "☀ 浅色 · 温润纸灰", "#e3e0d9 暖纸张底色 / #77400d 复古铜棕强调"),
+                    )
+                    options.forEachIndexed { idx, (pref, title, detail) ->
+                        OptionLine(
+                            title = title,
+                            detail = detail,
+                            trailing = if (themePreference == pref) {
+                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
+                            } else null,
+                            action = {
+                                onSelectTheme(pref)
+                                showThemeSheet = false
+                            },
+                        )
+                        if (idx < options.lastIndex) {
+                            HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
             }
         }
     }

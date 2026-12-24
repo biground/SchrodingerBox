@@ -4,9 +4,9 @@ package com.schrodingerbox.mobile.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,7 +26,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -39,14 +37,11 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,134 +52,121 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.schrodingerbox.mobile.SearchUiState
 import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
+import com.schrodingerbox.mobile.data.RemoteThreadIndexRow
 import com.schrodingerbox.mobile.data.RemoteThreadSummary
-import com.schrodingerbox.mobile.ui.theme.SbStyle
+import com.schrodingerbox.mobile.ui.theme.sbColors
 
 /**
- * 1:1 parity with dudu Search.kt:
- * Capsule search field + blue Cancel, horizontal filter pills (harness / workspace),
- * idle state with search history chips & "常用" card on #F3F4F6 canvas,
- * and highlighted ConversationRow results.
+ * Isolated full-scope search screen (`view = all`): searches top-level sessions,
+ * delegated sub-sessions, and automation runs without mutating Home's main list.
  */
 @Composable
 internal fun SearchScreen(
-    query: String,
-    threads: List<RemoteThreadSummary>,
+    searchState: SearchUiState,
+    recentMainRows: List<RemoteThreadIndexRow>,
     workspaces: List<RemoteSharedWorkspaceInfo>,
+    availableHarnesses: List<String>,
     history: List<String>,
     onQueryChange: (String) -> Unit,
+    onSelectHarness: (String?) -> Unit,
+    onSelectWorkspace: (String?) -> Unit,
     onRememberSearch: (String) -> Unit,
     onClearHistory: () -> Unit,
+    onLoadMore: () -> Unit,
     onOpenThread: (RemoteThreadSummary) -> Unit,
     onCancel: () -> Unit,
 ) {
+    val sb = sbColors()
     val focus = LocalFocusManager.current
-    var selectedHarness by remember { mutableStateOf<String?>(null) }
-    var selectedWorkspaceId by remember { mutableStateOf<String?>(null) }
-    val phrase = query.trim()
-
-    val harnesses = remember(threads) { threads.map { it.harness }.distinct() }
+    val phrase = searchState.query.trim()
     val wsById = remember(workspaces) { workspaces.associateBy { it.sharedWorkspaceId } }
+    val isIdle = phrase.isEmpty() && searchState.selectedHarness == null && searchState.selectedWorkspaceId == null
 
-    val filtered = remember(threads, phrase, selectedHarness, selectedWorkspaceId) {
-        threads.filter { t ->
-            val matchHarness = selectedHarness == null || t.harness.equals(selectedHarness, ignoreCase = true)
-            val matchWs = selectedWorkspaceId == null || t.sharedWorkspaceId == selectedWorkspaceId
-            val matchQuery = phrase.isEmpty() ||
-                t.title.contains(phrase, ignoreCase = true) ||
-                t.harness.contains(phrase, ignoreCase = true) ||
-                (t.modelId?.contains(phrase, ignoreCase = true) == true) ||
-                (wsById[t.sharedWorkspaceId]?.name?.contains(phrase, ignoreCase = true) == true)
-            matchHarness && matchWs && matchQuery
-        }
-    }
-
-    val isIdle = phrase.isEmpty() && selectedHarness == null && selectedWorkspaceId == null
-
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+    Surface(Modifier.fillMaxSize(), color = sb.bg) {
         Column(
             Modifier
                 .statusBarsPadding()
                 .imePadding(),
         ) {
-            // Top search bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                CapsuleSearchField(
-                    value = query,
-                    placeholder = "搜索会话、引擎或工作区",
-                    modifier = Modifier.weight(1f),
-                    onValueChange = onQueryChange,
-                    onSearch = {
-                        if (phrase.isNotEmpty()) onRememberSearch(phrase)
-                        focus.clearFocus()
-                    },
-                )
-                Box(
+            // Top search bar on sb.panel
+            Column(Modifier.fillMaxWidth().background(sb.panel)) {
+                Row(
                     modifier = Modifier
-                        .heightIn(min = 44.dp)
-                        .clickable(role = Role.Button) {
-                            focus.clearFocus()
-                            onQueryChange("")
-                            selectedHarness = null
-                            selectedWorkspaceId = null
-                            onCancel()
-                        },
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("取消", fontSize = 16.sp, maxLines = 1, color = SbStyle.BrandBlue)
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // Filter pills row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                harnesses.forEach { harness ->
-                    val chosen = selectedHarness == harness
-                    SearchFilterPill(
-                        label = harnessDisplayName(harness),
-                        chosen = chosen,
-                        leading = { AgentLogo(harness, 15) },
-                        onClick = { selectedHarness = if (chosen) null else harness },
+                    SearchInputBox(
+                        value = searchState.query,
+                        placeholder = "搜索主会话、子会话标题或工作区…",
+                        modifier = Modifier.weight(1f),
+                        onValueChange = onQueryChange,
+                        onSearch = {
+                            if (phrase.isNotEmpty()) onRememberSearch(phrase)
+                            focus.clearFocus()
+                        },
                     )
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clickable(role = Role.Button) {
+                                focus.clearFocus()
+                                onCancel()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("取消", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, color = sb.accentInk)
+                    }
                 }
-                workspaces.forEach { ws ->
-                    val chosen = selectedWorkspaceId == ws.sharedWorkspaceId
-                    SearchFilterPill(
-                        label = ws.name,
-                        chosen = chosen,
-                        onClick = { selectedWorkspaceId = if (chosen) null else ws.sharedWorkspaceId },
-                    )
-                }
-            }
 
-            Spacer(Modifier.height(8.dp))
+                // Filter pills row
+                if (availableHarnesses.isNotEmpty() || workspaces.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        availableHarnesses.forEach { harness ->
+                            val chosen = searchState.selectedHarness.equals(harness, ignoreCase = true)
+                            SearchFilterPill(
+                                label = harnessDisplayName(harness),
+                                chosen = chosen,
+                                leading = { AgentLogo(harness, 14) },
+                                onClick = { onSelectHarness(if (chosen) null else harness) },
+                            )
+                        }
+                        workspaces.forEach { ws ->
+                            val chosen = searchState.selectedWorkspaceId == ws.sharedWorkspaceId
+                            SearchFilterPill(
+                                label = ws.name,
+                                chosen = chosen,
+                                onClick = { onSelectWorkspace(if (chosen) null else ws.sharedWorkspaceId) },
+                            )
+                        }
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(sb.line))
+            }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (isIdle) {
-                    SearchIdleBody(
+                when {
+                    isIdle -> SearchIdleBody(
                         history = history,
-                        frequent = threads.take(6),
+                        frequent = recentMainRows.take(6),
+                        wsById = wsById,
                         onPickHistory = { term ->
                             onRememberSearch(term)
                             onQueryChange(term)
@@ -192,27 +174,68 @@ internal fun SearchScreen(
                         onClearHistory = onClearHistory,
                         onOpenThread = { row ->
                             focus.clearFocus()
-                            onOpenThread(row)
+                            onOpenThread(row.summary)
                         },
                     )
-                } else if (filtered.isEmpty()) {
-                    SearchEmptyState("没有匹配的会话")
-                } else {
-                    LazyColumn(
+                    searchState.isSearching && searchState.results.isEmpty() -> Box(
+                        Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DeliveryLoadingMark(22)
+                    }
+                    searchState.errorMessage != null -> SearchEmptyState(searchState.errorMessage)
+                    searchState.results.isEmpty() && searchState.hasMore -> Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 110.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SearchMagnifier(40.dp, sb.textGhost)
+                        Text("当前已扫描分页暂无匹配会话", fontSize = 14.sp, color = sb.textMuted)
+                        if (searchState.isLoadingMore) {
+                            DeliveryLoadingMark(18)
+                        } else {
+                            TextButton(onClick = onLoadMore) {
+                                Text("继续向后扫描更多会话", fontSize = 13.sp, color = sb.accentInk)
+                            }
+                        }
+                    }
+                    searchState.results.isEmpty() -> SearchEmptyState("没有匹配的会话或子会话")
+                    else -> LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 24.dp),
                     ) {
-                        items(filtered, key = { "search-${it.threadId}" }) { thread ->
+                        items(searchState.results, key = { "search-${it.summary.hostId}-${it.summary.threadId}" }) { row ->
                             ConversationRow(
-                                thread = thread,
-                                workspaceName = wsById[thread.sharedWorkspaceId]?.name,
+                                row = row,
+                                workspaceName = wsById[row.summary.sharedWorkspaceId]?.name,
                                 highlight = phrase,
+                                showOriginBadge = true,
                                 onClick = {
                                     if (phrase.isNotEmpty()) onRememberSearch(phrase)
                                     focus.clearFocus()
-                                    onOpenThread(thread)
+                                    onOpenThread(row.summary)
                                 },
                             )
+                        }
+                        if (searchState.hasMore) {
+                            item("search-load-more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (searchState.isLoadingMore) {
+                                        DeliveryLoadingMark(18)
+                                    } else {
+                                        TextButton(onClick = onLoadMore) {
+                                            Text("加载更多搜索结果", fontSize = 13.sp, color = sb.accentInk)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -222,49 +245,50 @@ internal fun SearchScreen(
 }
 
 @Composable
-private fun CapsuleSearchField(
+private fun SearchInputBox(
     value: String,
     placeholder: String,
     modifier: Modifier = Modifier,
     onValueChange: (String) -> Unit,
     onSearch: () -> Unit,
 ) {
-    val style = MaterialTheme.typography.bodyLarge.copy(
-        fontSize = 16.sp,
-        color = MaterialTheme.colorScheme.onSurface,
-    )
+    val sb = sbColors()
+    val shape = RoundedCornerShape(10.dp)
+    val style = TextStyle(fontSize = 14.5.sp, color = sb.text)
+
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         modifier = modifier,
         singleLine = true,
         textStyle = style,
-        cursorBrush = SolidColor(SbStyle.BrandBlue),
+        cursorBrush = SolidColor(sb.brand),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch() }),
         decorationBox = { inner ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(42.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(start = 14.dp, end = 6.dp),
+                    .height(38.dp)
+                    .clip(shape)
+                    .background(sb.floating)
+                    .border(1.dp, sb.lineStrong, shape)
+                    .padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
                     Icons.Rounded.Search,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp),
+                    tint = sb.textFaint,
                 )
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (value.isEmpty()) {
                         Text(
                             text = placeholder,
-                            fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp,
+                            color = sb.textGhost,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -272,12 +296,12 @@ private fun CapsuleSearchField(
                     inner()
                 }
                 if (value.isNotEmpty()) {
-                    IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(30.dp)) {
                         Icon(
                             Icons.Rounded.Close,
                             contentDescription = "清除",
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                            tint = sb.textFaint,
                         )
                     }
                 }
@@ -293,34 +317,35 @@ private fun SearchFilterPill(
     leading: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val sb = sbColors()
+    val shape = RoundedCornerShape(6.dp)
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(CircleShape)
-            .background(
-                if (chosen) SbStyle.BrandBlue.copy(alpha = 0.12f)
-                else MaterialTheme.colorScheme.surfaceContainer,
-            )
+            .height(29.dp)
+            .clip(shape)
+            .background(if (chosen) sb.accentSoft else sb.inset)
+            .border(1.dp, if (chosen) sb.brand else sb.line, shape)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         leading?.invoke()
         Text(
             text = label,
-            modifier = Modifier.widthIn(max = 150.dp),
-            fontSize = 14.sp,
+            modifier = Modifier.widthIn(max = 140.dp),
+            fontSize = 12.5.sp,
+            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            color = if (chosen) SbStyle.BrandBlue else MaterialTheme.colorScheme.onSurface,
+            color = if (chosen) sb.accentInk else sb.textMuted,
         )
         if (chosen) {
             Icon(
                 Icons.Rounded.Close,
                 contentDescription = "取消筛选",
-                modifier = Modifier.size(14.dp),
-                tint = SbStyle.BrandBlue,
+                modifier = Modifier.size(13.dp),
+                tint = sb.accentInk,
             )
         }
     }
@@ -329,60 +354,57 @@ private fun SearchFilterPill(
 @Composable
 private fun SearchIdleBody(
     history: List<String>,
-    frequent: List<RemoteThreadSummary>,
+    frequent: List<RemoteThreadIndexRow>,
+    wsById: Map<String, RemoteSharedWorkspaceInfo>,
     onPickHistory: (String) -> Unit,
     onClearHistory: () -> Unit,
-    onOpenThread: (RemoteThreadSummary) -> Unit,
+    onOpenThread: (RemoteThreadIndexRow) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val card = if (dark) colors.surfaceContainerHigh else Color.White
-
+    val sb = sbColors()
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (dark) colors.surfaceContainerLow else SbStyle.SearchBodyLight)
             .verticalScroll(rememberScrollState())
-            .padding(top = 14.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (history.isNotEmpty()) {
-            Column(Modifier.padding(horizontal = 16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 30.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("搜索历史", modifier = Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    IconButton(onClick = onClearHistory, modifier = Modifier.size(38.dp)) {
+                    Text("搜索历史", modifier = Modifier.weight(1f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = sb.textFaint)
+                    IconButton(onClick = onClearHistory, modifier = Modifier.size(32.dp)) {
                         Icon(
                             Icons.Rounded.DeleteOutline,
                             contentDescription = "清空历史",
-                            modifier = Modifier.size(20.dp),
-                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp),
+                            tint = sb.textFaint,
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     history.forEach { term ->
+                        val chipShape = RoundedCornerShape(6.dp)
                         Box(
                             modifier = Modifier
-                                .height(32.dp)
-                                .clip(CircleShape)
-                                .background(card)
+                                .height(30.dp)
+                                .clip(chipShape)
+                                .background(sb.panel)
+                                .border(1.dp, sb.line, chipShape)
                                 .clickable(role = Role.Button) { onPickHistory(term) }
-                                .padding(horizontal = 13.dp),
+                                .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = term,
-                                modifier = Modifier.widthIn(max = 260.dp),
-                                fontSize = 14.sp,
+                                modifier = Modifier.widthIn(max = 240.dp),
+                                fontSize = 13.sp,
+                                color = sb.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -393,55 +415,65 @@ private fun SearchIdleBody(
         }
 
         if (frequent.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .padding(horizontal = 8.dp)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(card)
-                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp),
-            ) {
-                Text("常用", modifier = Modifier.height(28.dp), fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(4.dp))
-                frequent.forEach { thread ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(62.dp)
-                            .clickable(role = Role.Button) { onOpenThread(thread) },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        TitleAvatar(thread, 44)
-                        Text(
-                            text = thread.title,
-                            modifier = Modifier.weight(1f),
-                            fontSize = 16.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        AgentLogo(thread.harness, 16)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("近期主会话", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = sb.textFaint)
+                InsetCard {
+                    frequent.forEachIndexed { idx, row ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onOpenThread(row) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            TitleAvatar(row.summary, 36)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = row.summary.title,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = sb.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        wsById[row.summary.sharedWorkspaceId]?.name,
+                                        row.summary.modelId,
+                                    ).joinToString(" · "),
+                                    fontSize = 11.5.sp,
+                                    color = sb.textFaint,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            SbEngineTag(harnessDisplayName(row.summary.harness))
+                        }
+                        if (idx < frequent.lastIndex) {
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(sb.lineSubtle))
+                        }
                     }
                 }
             }
         } else {
-            SearchEmptyState("输入关键词或使用筛选查找会话")
+            SearchEmptyState("输入关键词检索全部主会话与子会话")
         }
     }
 }
 
 @Composable
 private fun SearchEmptyState(text: String) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val sb = sbColors()
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 120.dp),
+            .padding(top = 110.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SearchMagnifier(44.dp, if (isSystemInDarkTheme()) muted.copy(alpha = 0.5f) else Color(0xFFC9CBD0))
-        Text(text, fontSize = 15.sp, color = muted)
+        SearchMagnifier(40.dp, sb.textGhost)
+        Text(text, fontSize = 14.sp, color = sb.textMuted)
     }
 }
 

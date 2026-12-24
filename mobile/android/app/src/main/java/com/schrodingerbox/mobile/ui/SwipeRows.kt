@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.data.RemoteThreadSummary
+import com.schrodingerbox.mobile.ui.theme.sbColors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -63,12 +64,12 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** Exact swipe block palette from dudu SwipeRevealRow.kt. */
+/** Restrained SB v7.2 swipe action colors. */
 internal object SwipeColors {
-    val complete = Color(0xFF27B3A0)
-    val read = Color(0xFF27AFE7)
-    val blue = Color(0xFF336DF4)
-    val delete = Color(0xFFE0333D)
+    val complete = Color(0xFF1D5940)
+    val read = Color(0xFF2F5080)
+    val accent = Color(0xFF77400D)
+    val delete = Color(0xFF90342E)
 }
 
 internal data class RevealAction(
@@ -284,14 +285,15 @@ internal fun SwipeRevealRow(
 
 @Composable
 private fun RevealBlock(action: RevealAction, modifier: Modifier) {
+    val fg = sbColors().brandFg
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(22.dp), tint = Color.White)
+        Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(20.dp), tint = fg)
         Spacer(Modifier.height(4.dp))
-        Text(action.title, fontSize = 14.sp, lineHeight = 18.sp, color = Color.White, maxLines = 1)
+        Text(action.title, fontSize = 13.sp, lineHeight = 16.sp, color = fg, maxLines = 1)
     }
 }
 
@@ -307,15 +309,16 @@ internal fun HomeSwipeRow(
     onReveal: (Boolean) -> Unit,
     content: @Composable (() -> Boolean) -> Unit,
 ) {
+    val sb = sbColors()
     val trailing = buildList {
         if (thread.state.isRunning && onStop != null) {
-            add(RevealAction("停止", Icons.Rounded.StopCircle, SwipeColors.delete, perform = onStop))
+            add(RevealAction("停止", Icons.Rounded.StopCircle, sb.bad, perform = onStop))
         }
         add(
             RevealAction(
                 title = if (pinned) "取消置顶" else "置顶",
                 icon = Icons.Rounded.PushPin,
-                color = SwipeColors.blue,
+                color = sb.brand,
                 perform = onPinToggle,
             )
         )
@@ -390,13 +393,14 @@ internal fun SwipeMenuRow(
                         color = action.color,
                         modifier = Modifier.width(76.dp).fillMaxHeight(),
                     ) {
+                        val fg = sbColors().brandFg
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(20.dp), tint = Color.White)
+                            Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(19.dp), tint = fg)
                             Spacer(Modifier.height(5.dp))
-                            Text(action.title, color = Color.White, fontSize = 12.sp)
+                            Text(action.title, color = fg, fontSize = 12.sp)
                         }
                     }
                 }

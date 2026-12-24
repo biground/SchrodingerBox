@@ -2,9 +2,10 @@
 
 package com.schrodingerbox.mobile.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,21 +20,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,8 +42,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,115 +49,145 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.FilesDrawerState
 import com.schrodingerbox.mobile.data.RemoteChangeSummary
-import com.schrodingerbox.mobile.data.RemoteReadFileResult
-import com.schrodingerbox.mobile.ui.theme.SbStyle
-import com.schrodingerbox.mobile.ui.theme.chatInk
-import com.schrodingerbox.mobile.ui.theme.chatSecondary
-import com.schrodingerbox.mobile.ui.theme.chatTertiary
+import com.schrodingerbox.mobile.ui.theme.sbColors
+import java.util.Locale
 
 /**
- * 1:1 parity with dudu FilePreview.kt + Changes Sheet, bound to SB read-only files & changes RPCs.
+ * 1:1 with Overlay 2 (`sheet-files`) in `android-v2-design-demo.html`:
+ * Workspace Files & Confirmed Session Changes sheet. Clicking any file or clicking
+ * "查看原件" on a change launches the unified native 4-format file viewer.
  */
 @Composable
 internal fun FilesAndChangesSheet(
     filesState: FilesDrawerState,
     initialTab: Int = 0, // 0 = changes, 1 = workspace files
+    canReadFiles: Boolean,
+    canReadDiff: Boolean,
     onLoadDir: (String) -> Unit,
-    onReadFile: (String) -> Unit,
-    onCloseFile: () -> Unit,
+    onOpenFileViewer: (path: String, siblings: List<String>) -> Unit,
     onRefreshChanges: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var tab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    val sb = sbColors()
+    val defaultTab = when {
+        initialTab == 0 && canReadDiff -> 0
+        initialTab == 1 && canReadFiles -> 1
+        canReadFiles -> 1
+        else -> 0
+    }
+    var tab by remember(initialTab, canReadFiles, canReadDiff) { mutableIntStateOf(defaultTab) }
     var selectedChange by remember { mutableStateOf<RemoteChangeSummary?>(null) }
 
     SbSheet(
         dismiss = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = sb.floating,
     ) {
-        val openedFile = filesState.openedFile
-        when {
-            openedFile != null -> {
-                RemoteFilePreviewBody(
-                    file = openedFile,
-                    onBack = onCloseFile,
-                    onDismiss = onDismiss,
-                )
-            }
-            selectedChange != null -> {
-                val change = selectedChange!!
-                ChangeDiffPreviewBody(
-                    change = change,
-                    onBack = { selectedChange = null },
-                    onDismiss = onDismiss,
-                )
-            }
-            else -> {
-                SheetHeader(
-                    title = if (tab == 0) "文件变更" else "工作区文件",
-                    dismiss = onDismiss,
-                )
+        if (selectedChange != null) {
+            val change = selectedChange!!
+            val changeSiblings = filesState.changes.map { it.relativePath }
+            ChangeDiffPreviewBody(
+                change = change,
+                canReadFiles = canReadFiles,
+                onOpenOriginal = {
+                    selectedChange = null
+                    onDismiss()
+                    onOpenFileViewer(change.relativePath, changeSiblings)
+                },
+                onBack = { selectedChange = null },
+                onDismiss = onDismiss,
+            )
+        } else {
+            SheetHeader(
+                title = if (tab == 0) "会话变更 (${filesState.changes.size})" else "工作区文件与产物",
+                subtitle = "点击文件进入原生 4 格式查看器，支持缩放、分页与本地下载",
+                dismiss = onDismiss,
+            )
 
-                // Segmented pill switch
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .padding(3.dp),
-                ) {
-                    listOf("本次变更 (${filesState.changes.size})", "工作区文件").forEachIndexed { idx, label ->
-                        val active = tab == idx
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(34.dp)
-                                .clip(CircleShape)
-                                .background(if (active) MaterialTheme.colorScheme.surface else Color.Transparent)
-                                .clickable {
-                                    tab = idx
-                                    if (idx == 0) onRefreshChanges() else onLoadDir(filesState.currentPath)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+            // Segmented tab switch
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(sb.inset)
+                    .border(1.dp, sb.line, RoundedCornerShape(8.dp))
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val tabs = listOf(
+                    Triple(0, "本次变更 (${filesState.changes.size})", canReadDiff),
+                    Triple(1, "工作区文件", canReadFiles),
+                )
+                tabs.forEach { (idx, label, enabled) ->
+                    val active = tab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) sb.panel else Color.Transparent)
+                            .then(if (active) Modifier.border(1.dp, sb.line, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable(enabled = enabled) {
+                                tab = idx
+                                if (idx == 0) onRefreshChanges() else onLoadDir(filesState.currentPath)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = when {
+                                !enabled -> sb.textGhost
+                                active -> sb.text
+                                else -> sb.textMuted
+                            },
+                        )
                     }
                 }
+            }
 
-                filesState.errorMessage?.let { err ->
-                    Text(
-                        text = err,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.error,
+            filesState.errorMessage?.let { err ->
+                Text(
+                    text = err,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    fontSize = 12.5.sp,
+                    color = sb.bad,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(min = 240.dp),
+            ) {
+                if (tab == 0) {
+                    val changeSiblings = remember(filesState.changes) { filesState.changes.map { it.relativePath } }
+                    ChangesListBody(
+                        changes = filesState.changes,
+                        isLoading = filesState.isLoadingChanges,
+                        canReadDiff = canReadDiff,
+                        canReadFiles = canReadFiles,
+                        onSelectDiff = { selectedChange = it },
+                        onOpenOriginal = { path ->
+                            onDismiss()
+                            onOpenFileViewer(path, changeSiblings)
+                        },
                     )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 320.dp, max = 560.dp),
-                ) {
-                    if (tab == 0) {
-                        ChangesListBody(
-                            changes = filesState.changes,
-                            isLoading = filesState.isLoadingChanges,
-                            onSelect = { selectedChange = it },
-                        )
-                    } else {
-                        DirectoryBrowserBody(
-                            filesState = filesState,
-                            onLoadDir = onLoadDir,
-                            onReadFile = onReadFile,
-                        )
+                } else {
+                    val dirFileSiblings = remember(filesState.entries) {
+                        filesState.entries.filterNot { it.isDir }.map { it.relativePath }
                     }
+                    DirectoryBrowserBody(
+                        filesState = filesState,
+                        canReadFiles = canReadFiles,
+                        onLoadDir = onLoadDir,
+                        onOpenFile = { path ->
+                            onDismiss()
+                            onOpenFileViewer(path, dirFileSiblings)
+                        },
+                    )
                 }
             }
         }
@@ -174,69 +198,79 @@ internal fun FilesAndChangesSheet(
 private fun ChangesListBody(
     changes: List<RemoteChangeSummary>,
     isLoading: Boolean,
-    onSelect: (RemoteChangeSummary) -> Unit,
+    canReadDiff: Boolean,
+    canReadFiles: Boolean,
+    onSelectDiff: (RemoteChangeSummary) -> Unit,
+    onOpenOriginal: (String) -> Unit,
 ) {
+    val sb = sbColors()
     when {
-        isLoading && changes.isEmpty() -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                DeliveryLoadingMark(22)
-            }
+        !canReadDiff -> Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+            Text("当前配对授权未开启 Diff 变更读取权限", fontSize = 13.5.sp, color = sb.textMuted)
         }
-        changes.isEmpty() -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("当前会话暂无文件变更", fontSize = 14.sp, color = chatSecondary())
-            }
+        isLoading && changes.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            DeliveryLoadingMark(20)
         }
-        else -> {
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(changes, key = { it.relativePath }) { change ->
+        changes.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("当前会话暂无文件变更", fontSize = 13.5.sp, color = sb.textMuted)
+        }
+        else -> LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            items(changes, key = { it.relativePath }) { change ->
+                Surface(
+                    onClick = { onSelectDiff(change) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = sb.panel,
+                    border = BorderStroke(1.dp, sb.line),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onSelect(change) }
-                            .heightIn(min = 56.dp)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 11.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(
-                            Icons.Rounded.Description,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = chatSecondary(),
-                        )
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        FileExtBadge(change.relativePath)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = change.relativePath.substringAfterLast('/'),
-                                fontSize = 15.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = chatInk(),
+                                color = sb.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = change.relativePath,
-                                fontSize = 12.sp,
-                                color = chatTertiary(),
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = sb.textFaint,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                         FileChangeCounts(change.additions, change.deletions)
-                        Icon(
-                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = chatTertiary(),
-                        )
+                        if (canReadFiles) {
+                            IconButton(
+                                onClick = { onOpenOriginal(change.relativePath) },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Visibility,
+                                    contentDescription = "查看文件原件",
+                                    modifier = Modifier.size(17.dp),
+                                    tint = sb.accentInk,
+                                )
+                            }
+                        }
                     }
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 48.dp),
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
                 }
             }
+            item { Spacer(Modifier.height(14.dp)) }
         }
     }
 }
@@ -244,15 +278,24 @@ private fun ChangesListBody(
 @Composable
 private fun DirectoryBrowserBody(
     filesState: FilesDrawerState,
+    canReadFiles: Boolean,
     onLoadDir: (String) -> Unit,
-    onReadFile: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
 ) {
+    val sb = sbColors()
+    if (!canReadFiles) {
+        Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+            Text("当前配对授权未开启工作区文件读取权限", fontSize = 13.5.sp, color = sb.textMuted)
+        }
+        return
+    }
+
     Column(Modifier.fillMaxSize()) {
         // Breadcrumb bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -263,196 +306,192 @@ private fun DirectoryBrowserBody(
                         onLoadDir(parent)
                     },
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(15.dp), tint = sb.accentInk)
                     Spacer(Modifier.width(4.dp))
-                    Text("上级目录", fontSize = 13.sp)
+                    Text("上级目录", fontSize = 12.5.sp, color = sb.accentInk)
                 }
             }
             Text(
                 text = "/${filesState.currentPath}",
                 modifier = Modifier.weight(1f),
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = sb.textFaint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
 
-        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        HorizontalDivider(thickness = 1.dp, color = sb.lineSubtle)
 
         when {
-            filesState.isLoadingDir || filesState.isLoadingFile -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    DeliveryLoadingMark(22)
-                }
+            filesState.isLoadingDir -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                DeliveryLoadingMark(20)
             }
-            filesState.entries.isEmpty() -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("目录为空", fontSize = 14.sp, color = chatSecondary())
-                }
+            filesState.entries.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("目录为空", fontSize = 13.5.sp, color = sb.textMuted)
             }
-            else -> {
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(filesState.entries, key = { it.relativePath }) { entry ->
+            else -> LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(filesState.entries, key = { it.relativePath }) { entry ->
+                    Surface(
+                        onClick = {
+                            if (entry.isDir) onLoadDir(entry.relativePath)
+                            else onOpenFile(entry.relativePath)
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = sb.panel,
+                        border = BorderStroke(1.dp, sb.line),
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    if (entry.isDir) onLoadDir(entry.relativePath)
-                                    else onReadFile(entry.relativePath)
-                                }
-                                .heightIn(min = 52.dp)
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                .padding(horizontal = 11.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(
-                                if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.Description,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                                tint = if (entry.isDir) SbStyle.BrandBlue else chatSecondary(),
-                            )
-                            Text(
-                                text = entry.name,
-                                modifier = Modifier.weight(1f),
-                                fontSize = 15.sp,
-                                color = chatInk(),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (!entry.isDir && entry.sizeBytes != null) {
-                                Text(
-                                    text = formatFileSize(entry.sizeBytes),
-                                    fontSize = 12.sp,
-                                    color = chatTertiary(),
-                                )
+                            if (entry.isDir) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(sb.accentSoft)
+                                        .border(1.dp, sb.wishBorder, RoundedCornerShape(6.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Folder, null, Modifier.size(18.dp), tint = sb.accentInk)
+                                }
+                            } else {
+                                FileExtBadge(entry.name)
                             }
-                            Icon(
-                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = chatTertiary(),
-                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = entry.name,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = sb.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (!entry.isDir && entry.sizeBytes != null) {
+                                    Text(
+                                        text = formatByteSize(entry.sizeBytes),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = sb.textFaint,
+                                    )
+                                }
+                            }
+                            if (entry.isDir) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = sb.textFaint,
+                                )
+                            } else {
+                                SbEngineTag(text = "查看")
+                            }
                         }
-                        HorizontalDivider(
-                            modifier = Modifier.padding(start = 48.dp),
-                            thickness = 0.5.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant,
-                        )
                     }
                 }
+                item { Spacer(Modifier.height(14.dp)) }
             }
         }
     }
 }
 
 @Composable
-private fun RemoteFilePreviewBody(
-    file: RemoteReadFileResult,
-    onBack: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val clipboard = LocalClipboardManager.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(52.dp)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回目录", modifier = Modifier.size(20.dp))
-        }
-        Text(
-            text = file.relativePath.substringAfterLast('/'),
-            modifier = Modifier.weight(1f),
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        IconButton(onClick = { clipboard.setText(AnnotatedString(file.relativePath)) }) {
-            Icon(Icons.Rounded.ContentCopy, contentDescription = "复制路径", modifier = Modifier.size(18.dp))
-        }
-        TextButton(onClick = onDismiss) { Text("完成", fontWeight = FontWeight.SemiBold) }
+internal fun FileExtBadge(path: String) {
+    val sb = sbColors()
+    val ext = path.substringAfterLast('/', path).substringAfterLast('.', "").uppercase(Locale.ROOT)
+    val badgeText = when {
+        ext.isBlank() -> "FILE"
+        ext.length > 4 -> ext.take(4)
+        else -> ext
     }
-    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+    val tint = when (ext) {
+        "PDF" -> sb.bad
+        "HTML", "HTM" -> sb.good
+        "PNG", "JPG", "JPEG", "WEBP", "GIF" -> sb.accentInk
+        "MD", "KT", "RS", "TS", "JS", "PY", "JSON" -> sb.sigRun
+        else -> sb.textMuted
+    }
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 320.dp, max = 560.dp),
+            .size(34.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(sb.inset)
+            .border(1.dp, sb.line, RoundedCornerShape(6.dp)),
+        contentAlignment = Alignment.Center,
     ) {
-        if (file.isBinary) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("二进制文件，暂不支持文本预览（${formatFileSize(file.totalBytes)}）", fontSize = 14.sp, color = chatSecondary())
-            }
-        } else {
-            SelectionContainer {
-                Text(
-                    text = file.content,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .horizontalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    fontSize = 13.sp,
-                    lineHeight = 20.sp,
-                    fontFamily = FontFamily.Monospace,
-                    softWrap = false,
-                    color = chatInk(),
-                )
-            }
-        }
+        Text(
+            text = badgeText,
+            fontSize = 9.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = tint,
+            maxLines = 1,
+        )
     }
 }
 
 @Composable
 private fun ChangeDiffPreviewBody(
     change: RemoteChangeSummary,
+    canReadFiles: Boolean,
+    onOpenOriginal: () -> Unit,
     onBack: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val sb = sbColors()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(50.dp)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        IconButton(onClick = onBack) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回列表", modifier = Modifier.size(20.dp))
+        IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回列表", modifier = Modifier.size(19.dp), tint = sb.text)
         }
         Column(Modifier.weight(1f)) {
             Text(
                 text = change.relativePath.substringAfterLast('/'),
-                fontSize = 15.sp,
+                fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold,
+                color = sb.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             FileChangeCounts(change.additions, change.deletions)
         }
-        TextButton(onClick = onDismiss) { Text("完成", fontWeight = FontWeight.SemiBold) }
+        if (canReadFiles) {
+            TextButton(onClick = onOpenOriginal) {
+                Text("查看原件", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = sb.accentInk)
+            }
+        }
+        TextButton(onClick = onDismiss) {
+            Text("完成", fontSize = 12.5.sp, color = sb.textMuted)
+        }
     }
-    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+    HorizontalDivider(thickness = 1.dp, color = sb.line)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 320.dp, max = 560.dp),
+            .heightIn(min = 300.dp, max = 520.dp),
     ) {
         if (!change.diffPreview.isNullOrBlank()) {
             RawDiffViewer(change.diffPreview)
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("该变更未附带行级 Diff 预览", fontSize = 14.sp, color = chatSecondary())
+                Text("该变更未附带行级 Diff 预览", fontSize = 13.5.sp, color = sb.textMuted)
             }
         }
     }
-}
-
-private fun formatFileSize(bytes: Long): String = when {
-    bytes < 1024L -> "${bytes}B"
-    bytes < 1024L * 1024L -> "${bytes / 1024L}KB"
-    else -> String.format("%.1fMB", bytes / (1024.0 * 1024.0))
 }

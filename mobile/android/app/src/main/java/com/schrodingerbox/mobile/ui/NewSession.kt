@@ -32,7 +32,6 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,17 +43,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.schrodingerbox.mobile.data.RemoteCapabilities
 import com.schrodingerbox.mobile.data.RemoteSharedWorkspaceInfo
-import com.schrodingerbox.mobile.ui.theme.SbStyle
-import com.schrodingerbox.mobile.ui.theme.chatInk
-import com.schrodingerbox.mobile.ui.theme.composerSheetCanvas
+import com.schrodingerbox.mobile.ui.theme.sbColors
 
 private val sbThinkingLevels = listOf(
     "" to "默认",
@@ -67,11 +63,6 @@ private val sbThinkingLevels = listOf(
     "ultra" to "Ultra",
 )
 
-/**
- * 1:1 parity with dudu NewSession.kt adapted as a clean sheet for SchrodingerBox:
- * Minimal "探索未至之境" hero + workspace/harness/model/thinking pill selectors
- * + 28dp floating island composer to launch a new thread directly.
- */
 @Composable
 internal fun NewSessionSheet(
     workspaces: List<RemoteSharedWorkspaceInfo>,
@@ -82,6 +73,7 @@ internal fun NewSessionSheet(
     onDismiss: () -> Unit,
     onCreate: (workspaceId: String, harness: String, modelId: String?, thinkingLevel: String?, prompt: String) -> Unit,
 ) {
+    val sb = sbColors()
     val availableHarnesses = remember(capabilities) {
         capabilities?.harnesses?.takeIf { it.isNotEmpty() } ?: listOf("Codex", "Pi", "Agy")
     }
@@ -126,51 +118,55 @@ internal fun NewSessionSheet(
     var activePicker by remember { mutableStateOf<String?>(null) }
 
     val selectedWsName = workspaces.firstOrNull { it.sharedWorkspaceId == selectedWorkspaceId }?.name ?: "选择工作区"
-    val canCreate = selectedWorkspaceId.isNotBlank() && prompt.isNotBlank() && !isCreating
+    // P1-R1-16: Strictly require both create_thread AND send_message permissions
+    val hasCreateAndSendPerm = capabilities?.canCreateAndSend == true
+    val canCreate = hasCreateAndSendPerm && selectedWorkspaceId.isNotBlank() && prompt.isNotBlank() && !isCreating
 
     SbSheet(
         dismiss = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = sb.floating,
         canDismiss = !isCreating,
     ) {
-        SheetHeader(title = "新建会话", dismiss = onDismiss, enabled = !isCreating)
+        SheetHeader(
+            title = "新建主会话",
+            subtitle = "创建顶层交互会话，后续派生子会话将自动收拢至会话内面板",
+            dismiss = onDismiss,
+            enabled = !isCreating,
+        )
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (isCreating) {
-                LinearProgressIndicator(Modifier.fillMaxWidth(), color = SbStyle.BrandBlue)
-            }
-
-            // Hero minimal tagline (matching dudu NewSession)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 22.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "探索未至之境",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = chatInk(),
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = sb.brand,
+                    trackColor = sb.inset,
                 )
             }
+
+            // P2-R1-14: Restrained direct header prompt instead of decorative slogan
+            Text(
+                text = if (hasCreateAndSendPerm) {
+                    "选择工作区与执行引擎，输入首条指令即可启动新主会话"
+                } else {
+                    "当前主机未同时授予新建会话与发送消息权限，无法发起新会话"
+                },
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = if (hasCreateAndSendPerm) sb.textMuted else sb.bad,
+                modifier = Modifier.padding(vertical = 2.dp),
+            )
 
             errorMessage?.let { err ->
-                Text(
-                    text = err,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                Text(text = err, fontSize = 12.5.sp, color = sb.bad)
             }
 
-            // Row 1: Workspace + Harness pills (1:1 dudu NewSession layout)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -184,8 +180,8 @@ internal fun NewSessionSheet(
                         Icon(
                             Icons.Rounded.FolderOpen,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                            tint = sb.textMuted,
                         )
                     },
                     onClick = { activePicker = "workspace" },
@@ -194,12 +190,11 @@ internal fun NewSessionSheet(
                     label = harnessDisplayName(selectedHarness),
                     modifier = Modifier.weight(1f),
                     enabled = !isCreating,
-                    leading = { AgentLogo(selectedHarness, 17) },
+                    leading = { AgentLogo(selectedHarness, 16) },
                     onClick = { activePicker = "harness" },
                 )
             }
 
-            // Row 2: Model + Thinking pills
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -213,8 +208,8 @@ internal fun NewSessionSheet(
                         Icon(
                             Icons.Rounded.Memory,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                            tint = sb.textMuted,
                         )
                     },
                     onClick = { activePicker = "model" },
@@ -228,27 +223,25 @@ internal fun NewSessionSheet(
                         Icon(
                             Icons.Rounded.Psychology,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                            tint = sb.textMuted,
                         )
                     },
                     onClick = { activePicker = "thinking" },
                 )
             }
 
-            // 28dp floating island prompt input (1:1 dudu NewSession composer)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                color = sb.panel,
+                border = BorderStroke(1.dp, sb.lineStrong),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
-                        .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        .heightIn(min = 48.dp)
+                        .padding(start = 14.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -258,20 +251,17 @@ internal fun NewSessionSheet(
                         enabled = !isCreating,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(vertical = 10.dp),
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            lineHeight = 22.sp,
-                        ),
+                            .padding(vertical = 8.dp),
+                        textStyle = TextStyle(fontSize = 14.5.sp, lineHeight = 21.sp, color = sb.text),
                         maxLines = 5,
-                        cursorBrush = SolidColor(SbStyle.BrandBlue),
+                        cursorBrush = SolidColor(sb.brand),
                         decorationBox = { inner ->
                             Box {
                                 if (prompt.isEmpty()) {
                                     Text(
-                                        text = "描述你的任务，开始新会话…",
-                                        fontSize = 15.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = "描述你的任务，发起新主会话…",
+                                        fontSize = 14.5.sp,
+                                        color = sb.textGhost,
                                     )
                                 }
                                 inner()
@@ -280,12 +270,9 @@ internal fun NewSessionSheet(
                     )
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (canCreate) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            )
+                            .background(if (canCreate) sb.brand else sb.raised)
                             .clickable(enabled = canCreate) {
                                 onCreate(
                                     selectedWorkspaceId,
@@ -298,27 +285,25 @@ internal fun NewSessionSheet(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (isCreating) {
-                            DeliveryLoadingMark(18, MaterialTheme.colorScheme.onPrimary)
+                            DeliveryLoadingMark(16, sb.brandFg)
                         } else {
                             Icon(
                                 Icons.Rounded.ArrowUpward,
                                 contentDescription = "发送",
-                                modifier = Modifier.size(20.dp),
-                                tint = if (canCreate) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (canCreate) sb.brandFg else sb.textFaint,
                             )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
         }
     }
 
-    // Sub-picker sheet
     activePicker?.let { kind ->
-        SbSheet(dismiss = { activePicker = null }, containerColor = composerSheetCanvas()) {
+        SbSheet(dismiss = { activePicker = null }, containerColor = sb.floating) {
             SheetHeader(
                 title = when (kind) {
                     "workspace" -> "选择工作区"
@@ -332,7 +317,7 @@ internal fun NewSessionSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
                 InsetCard {
                     when (kind) {
@@ -340,58 +325,58 @@ internal fun NewSessionSheet(
                             OptionLine(
                                 title = ws.name,
                                 trailing = if (ws.sharedWorkspaceId == selectedWorkspaceId) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     selectedWorkspaceId = ws.sharedWorkspaceId
                                     activePicker = null
                                 },
                             )
-                            if (idx < workspaces.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                            if (idx < workspaces.lastIndex) HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         }
                         "harness" -> availableHarnesses.forEachIndexed { idx, h ->
                             OptionLine(
                                 title = harnessDisplayName(h),
-                                leading = { AgentLogo(h, 21) },
+                                leading = { AgentLogo(h, 19) },
                                 trailing = if (h.equals(selectedHarness, ignoreCase = true)) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     selectedHarness = h
                                     activePicker = null
                                 },
                             )
-                            if (idx < availableHarnesses.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                            if (idx < availableHarnesses.lastIndex) HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         }
                         "model" -> modelsForHarness.forEachIndexed { idx, m ->
                             OptionLine(
                                 title = m,
                                 trailing = if (m == selectedModel) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     selectedModel = m
                                     activePicker = null
                                 },
                             )
-                            if (idx < modelsForHarness.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                            if (idx < modelsForHarness.lastIndex) HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         }
                         "thinking" -> sbThinkingLevels.forEachIndexed { idx, (value, label) ->
                             OptionLine(
                                 title = label,
                                 trailing = if (value == selectedThinking) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     selectedThinking = value
                                     activePicker = null
                                 },
                             )
-                            if (idx < sbThinkingLevels.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                            if (idx < sbThinkingLevels.lastIndex) HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                         }
                     }
                 }
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -405,18 +390,19 @@ private fun SelectorPill(
     leading: @Composable () -> Unit,
     onClick: () -> Unit,
 ) {
+    val sb = sbColors()
     Surface(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.background,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = RoundedCornerShape(8.dp),
+        color = sb.panel,
+        border = BorderStroke(1.dp, sb.line),
         modifier = modifier,
     ) {
         Row(
             modifier = Modifier
-                .height(38.dp)
-                .padding(horizontal = 12.dp),
+                .height(36.dp)
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -424,16 +410,16 @@ private fun SelectorPill(
             Text(
                 text = label,
                 modifier = Modifier.weight(1f),
-                fontSize = 13.sp,
+                fontSize = 12.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = sb.text,
             )
             Icon(
                 Icons.Rounded.KeyboardArrowDown,
                 contentDescription = null,
                 modifier = Modifier.size(15.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = sb.textFaint,
             )
         }
     }

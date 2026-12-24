@@ -78,7 +78,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.schrodingerbox.mobile.SbViewModel
 import com.schrodingerbox.mobile.data.InvitePreview
-import com.schrodingerbox.mobile.ui.theme.SbStyle
+import com.schrodingerbox.mobile.ui.theme.sbColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -91,12 +91,19 @@ fun PairingScreen(viewModel: SbViewModel) {
     val state by viewModel.pairingState.collectAsState()
     val hosts by viewModel.hosts.collectAsState()
     val clipboard = LocalClipboardManager.current
+    val sb = sbColors()
     var scanMode by remember { mutableStateOf(true) }
 
     Scaffold(
+        containerColor = sb.bg,
         topBar = {
             TopAppBar(
-                title = { Text("配对桌面端主机") },
+                title = { Text("配对桌面端主机", color = sb.text) },
+                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                    containerColor = sb.panel,
+                    titleContentColor = sb.text,
+                    navigationIconContentColor = sb.text,
+                ),
                 navigationIcon = {
                     if (hosts.isNotEmpty()) {
                         IconButton(onClick = { viewModel.navigateHome() }) {
@@ -212,12 +219,16 @@ fun PairingScreen(viewModel: SbViewModel) {
             }
 
             state.preview?.let { preview ->
+                // P1-R1-19: Confirm button strictly bound to matching previewedCode & codeInput
+                val previewMatchesInput = state.previewedCode != null &&
+                    state.previewedCode == state.codeInput.trim()
                 InvitePreviewCard(
                     preview = preview,
                     isEnrolling = state.isEnrolling,
+                    confirmEnabled = previewMatchesInput && !preview.expired && !state.isEnrolling,
                     onConfirm = { viewModel.confirmEnrollInvite() },
                     onRescan = {
-                        viewModel.updatePairingCode("")
+                        viewModel.resetPairingForRescan()
                         scanMode = true
                     },
                 )
@@ -389,17 +400,20 @@ private fun QrScannerCard(onCodeScanned: (String) -> Unit) {
 private fun InvitePreviewCard(
     preview: InvitePreview,
     isEnrolling: Boolean,
+    confirmEnabled: Boolean,
     onConfirm: () -> Unit,
     onRescan: () -> Unit,
 ) {
+    val sb = sbColors()
     val expiresLabel = remember(preview.expiresAtMs) {
         if (preview.expiresAtMs <= 0L) "未知"
         else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(preview.expiresAtMs))
     }
 
     Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = sb.panel),
+        border = androidx.compose.foundation.BorderStroke(1.dp, sb.line),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -413,32 +427,33 @@ private fun InvitePreviewCard(
                 Icon(
                     Icons.Rounded.Security,
                     contentDescription = null,
-                    tint = SbStyle.BrandBlue,
+                    tint = sb.brand,
                     modifier = Modifier.size(22.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = preview.issuerDisplayName,
                         style = MaterialTheme.typography.titleMedium,
+                        color = sb.text,
                     )
                     Text(
                         text = preview.issuerHostId,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = sb.textMuted,
                     )
                 }
                 if (preview.expired) {
                     Text(
                         text = "已过期",
-                        color = MaterialTheme.colorScheme.error,
+                        color = sb.bad,
                         style = MaterialTheme.typography.labelMedium,
                     )
                 } else {
                     Icon(
                         Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = SbStyle.StatusOnline,
+                        tint = sb.good,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -493,7 +508,7 @@ private fun InvitePreviewCard(
                 }
                 Button(
                     onClick = onConfirm,
-                    enabled = !preview.expired && !isEnrolling,
+                    enabled = confirmEnabled,
                     modifier = Modifier.weight(1.4f),
                 ) {
                     if (isEnrolling) {

@@ -25,7 +25,6 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,8 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.schrodingerbox.mobile.ui.theme.SbStyle
-import com.schrodingerbox.mobile.ui.theme.composerSheetCanvas
+import com.schrodingerbox.mobile.ui.theme.sbColors
 
 private val controlThinkingChoices = listOf(
     "off" to "关闭",
@@ -55,46 +53,45 @@ private val controlThinkingChoices = listOf(
     "ultra" to "Ultra",
 )
 
-/**
- * 1:1 parity with dudu ConversationControls.kt ComposerMenu:
- * #F4F4F4 sheet canvas + 27dp rounded InsetCards + sub-pages for Model & Thinking selection,
- * plus File/Diff entry and Stop Running action.
- */
 @Composable
 internal fun ConversationControlsSheet(
     currentModel: String?,
     currentThinking: String?,
     availableModels: List<String>,
     isRunning: Boolean,
+    canChangeConfig: Boolean = true,
+    canStop: Boolean = true,
     canReadFiles: Boolean,
+    canReadDiff: Boolean = canReadFiles,
     onUpdateConfig: (modelId: String?, thinkingLevel: String?) -> Unit,
     onStop: () -> Unit,
     onOpenChanges: () -> Unit,
     onOpenFiles: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val sb = sbColors()
     var page by remember { mutableStateOf("root") }
     val thinkingDisplay = controlThinkingChoices
         .firstOrNull { it.first.equals(currentThinking, ignoreCase = true) }
         ?.second ?: currentThinking?.takeIf { it.isNotBlank() } ?: "默认"
 
-    SbSheet(dismiss = onDismiss, containerColor = composerSheetCanvas()) {
+    SbSheet(dismiss = onDismiss, containerColor = sb.floating) {
         BackHandler(page != "root") { page = "root" }
         when (page) {
             "models" -> {
-                ControlSheetHeader(title = "模型", back = { page = "root" })
+                ControlSheetHeader(title = "选择模型", back = { page = "root" })
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    InsetCard(radius = 22) {
+                    InsetCard {
                         availableModels.forEachIndexed { idx, modelId ->
                             OptionLine(
                                 title = modelId,
                                 trailing = if (modelId == currentModel) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     onUpdateConfig(modelId, currentThinking)
@@ -102,11 +99,11 @@ internal fun ConversationControlsSheet(
                                 },
                             )
                             if (idx < availableModels.lastIndex) {
-                                HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                                HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                             }
                         }
                     }
-                    Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.height(16.dp))
                 }
             }
 
@@ -116,14 +113,14 @@ internal fun ConversationControlsSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    InsetCard(radius = 22) {
+                    InsetCard {
                         controlThinkingChoices.forEachIndexed { idx, (id, label) ->
                             OptionLine(
                                 title = label,
                                 trailing = if (id.equals(currentThinking, ignoreCase = true)) {
-                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = SbStyle.BrandBlue) }
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = sb.brand) }
                                 } else null,
                                 action = {
                                     onUpdateConfig(currentModel, id)
@@ -131,65 +128,53 @@ internal fun ConversationControlsSheet(
                                 },
                             )
                             if (idx < controlThinkingChoices.lastIndex) {
-                                HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp)
+                                HorizontalDivider(Modifier.padding(start = 14.dp), thickness = 1.dp, color = sb.lineSubtle)
                             }
                         }
                     }
-                    Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.height(16.dp))
                 }
             }
 
             else -> {
-                ControlSheetHeader(title = "会话控制", back = null)
+                SheetHeader(title = "会话控制", dismiss = onDismiss)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 20.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = "模型与推理",
-                        modifier = Modifier.padding(start = 20.dp, top = 4.dp, bottom = 8.dp),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    InsetCard(radius = 27) {
+                    SectionLabel("模型与推理", top = 2)
+                    InsetCard {
                         ComposerCommandRow(
                             title = "模型",
                             icon = Icons.Rounded.Memory,
                             value = currentModel ?: "默认",
-                            enabled = availableModels.isNotEmpty(),
+                            enabled = canChangeConfig && availableModels.isNotEmpty(),
                             action = { page = "models" },
                         )
-                        HorizontalDivider(Modifier.padding(start = 51.dp, end = 17.dp), thickness = 0.5.dp)
+                        HorizontalDivider(Modifier.padding(start = 48.dp), thickness = 1.dp, color = sb.lineSubtle)
                         ComposerCommandRow(
                             title = "思考档位",
                             icon = Icons.Rounded.Psychology,
                             value = thinkingDisplay,
+                            enabled = canChangeConfig,
                             action = { page = "thinking" },
                         )
                     }
 
-                    Text(
-                        text = "工作区与控制",
-                        modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 8.dp),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    InsetCard(radius = 27) {
+                    SectionLabel("工作区与控制", top = 16)
+                    InsetCard {
                         ComposerCommandRow(
                             title = "查看本次变更 Diff",
                             icon = Icons.Rounded.Difference,
-                            enabled = canReadFiles,
+                            enabled = canReadDiff,
                             action = {
                                 onDismiss()
                                 onOpenChanges()
                             },
                         )
-                        HorizontalDivider(Modifier.padding(start = 51.dp, end = 17.dp), thickness = 0.5.dp)
+                        HorizontalDivider(Modifier.padding(start = 48.dp), thickness = 1.dp, color = sb.lineSubtle)
                         ComposerCommandRow(
                             title = "浏览工作区文件",
                             icon = Icons.Rounded.FolderOpen,
@@ -199,12 +184,12 @@ internal fun ConversationControlsSheet(
                                 onOpenFiles()
                             },
                         )
-                        if (isRunning) {
-                            HorizontalDivider(Modifier.padding(start = 51.dp, end = 17.dp), thickness = 0.5.dp)
+                        if (isRunning && canStop) {
+                            HorizontalDivider(Modifier.padding(start = 48.dp), thickness = 1.dp, color = sb.lineSubtle)
                             ComposerCommandRow(
                                 title = "停止当前运行",
                                 icon = Icons.Rounded.StopCircle,
-                                tint = MaterialTheme.colorScheme.error,
+                                tint = sb.bad,
                                 chevron = false,
                                 action = {
                                     onDismiss()
@@ -213,6 +198,7 @@ internal fun ConversationControlsSheet(
                             )
                         }
                     }
+                    Spacer(Modifier.height(16.dp))
                 }
             }
         }
@@ -221,37 +207,42 @@ internal fun ConversationControlsSheet(
 
 @Composable
 private fun ControlSheetHeader(title: String, back: (() -> Unit)?) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(54.dp)
-            .padding(start = if (back == null) 32.dp else 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (back != null) {
-            TextButton(onClick = back) {
-                Icon(
-                    Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "返回",
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(6.dp))
+    val sb = sbColors()
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (back != null) {
+                TextButton(onClick = back) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回",
+                        modifier = Modifier.size(18.dp),
+                        tint = sb.textMuted,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = title,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sb.text,
+                    )
+                }
+            } else {
                 Text(
                     text = title,
-                    fontSize = 17.sp,
+                    modifier = Modifier.padding(start = 8.dp),
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = sb.text,
                 )
             }
-        } else {
-            Text(
-                text = title,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
+        HorizontalDivider(thickness = 1.dp, color = sb.line)
     }
 }
 
@@ -265,30 +256,31 @@ private fun ComposerCommandRow(
     enabled: Boolean = true,
     action: () -> Unit,
 ) {
+    val sb = sbColors()
     val resolvedTint = when {
         tint != Color.Unspecified -> tint
-        enabled -> MaterialTheme.colorScheme.onSurface
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+        enabled -> sb.text
+        else -> sb.textGhost
     }
     Surface(
         onClick = action,
         enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
+        color = sb.panel,
     ) {
         Row(
             modifier = Modifier
-                .height(60.dp)
-                .padding(start = 16.dp, end = 16.dp),
+                .height(54.dp)
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = resolvedTint)
+            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = resolvedTint)
             Text(
                 text = title,
                 modifier = Modifier
-                    .padding(start = 13.dp)
+                    .padding(start = 12.dp)
                     .weight(1f),
-                fontSize = 16.sp,
+                fontSize = 14.5.sp,
                 color = resolvedTint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -297,10 +289,10 @@ private fun ComposerCommandRow(
                 Text(
                     text = it,
                     modifier = Modifier.widthIn(max = 140.dp),
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = sb.textMuted,
                 )
             }
             if (chevron) {
@@ -309,7 +301,7 @@ private fun ComposerCommandRow(
                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = sb.textFaint,
                 )
             }
         }
