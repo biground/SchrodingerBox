@@ -1,13 +1,9 @@
 //! Responsive three-column optical shell layout & header budget engine
-//! (`A/layout/view.rs:65-210`, `WO-200 §6.4`).
+//! (`A/layout/view.rs:65-210`, `WO-200 §6.4`, `F7`).
 //!
-//! Strictly aligns breakpoints with the GPUI baseline:
-//! - `DRAWER_WIDTH = 440.0`, `TREE_WIDTH = 248.0`, `RAIL_WIDTH = 56.0`,
-//!   `MIN_CANVAS = 784.0`, `DOCK_MIN_WIDTH = 1280.0`, `COLD_START_AUTO_OPEN_RIGHT_MIN_WIDTH = 1560.0`
-//! - Right panel switches to overlay drawer when `vw < 1280.0` (`width = min(440, vw - 48)`).
-//! - Right-panel splitter sits strictly inside the right panel's left edge (`right_panel_width - 8`)
-//!   so it never overlaps the transcript scrollbar or Prompt Anchor Rail (`P2`).
-//! - Drawer scrim uses a sibling backdrop so clicks inside the drawer never bubble to close it (`P2`).
+//! Strictly aligns breakpoints with the GPUI baseline and isolates every major slot into its
+//! own stable host so unrelated `sidebar_rev`, `workspace_rev`, memory telemetry, or resize
+//! updates NEVER remount or dispose the `transcript` or `composer` reactive owners (`F7`).
 
 use std::rc::Rc;
 
@@ -17,13 +13,15 @@ use workbench_core::layout::{
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot,
     effective_main_content_width, effective_sidebar_width, main_content_resizable,
 };
+use workbench_core::theme::ThemeMode;
 
-use crate::contracts::{FeatureCtx, UiIntent};
+use crate::contracts::{FeatureCtx, PromptRailHostContext, UiIntent};
 use crate::features;
 use crate::theme::{
-    current_theme, set_main_content_width_preference, set_sidebar_width_preference,
+    GlassRole, current_theme, glass, set_main_content_width_preference,
+    set_sidebar_width_preference,
 };
-use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT};
+use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT, mica_enabled};
 
 use super::overlays::render_global_overlays;
 use super::splitter::{
@@ -59,6 +57,12 @@ pub fn shell_sidebar_max_width(vw: f32, docked_right_width: f32) -> f32 {
 /// Computes exact three-column responsive shell geometry matching `A/layout/view.rs:90-135`.
 pub fn compute_shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> ShellMetrics {
     let mut frame = layout.metrics(vw, vh);
+    // F7 / P1-1: keep wide viewports closed when `right_panel_user_open == None` (no CLI/user
+    // override and cold-start auto-open has not triggered), rather than letting `LayoutState`
+    // default-open at >= 1200 DIP.
+    if !frame.is_drawer_mode && layout.right_panel_user_open.is_none() {
+        frame.right_panel_visible = false;
+    }
     frame.controls_slot = WindowControlsSlot::SystemTitlebar;
     frame.outer_gap = 0.0;
     frame.right_panel_is_drawer = frame.right_panel_visible && vw < DOCK_MIN_WIDTH;
@@ -109,7 +113,8 @@ pub const fn should_auto_open_right_on_cold_start(
         && has_pending_interactions
 }
 
-/// Pure topbar layout & density budget projection (`A/layout/view.rs:153-210`).
+/// Pure topbar layout & density budget projection (`A/layout/view.rs:153-210`, recalibrated for
+/// `>= 15px` UI typography per `F7`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeaderPlan {
     pub compact: bool,
@@ -121,7 +126,7 @@ pub struct HeaderPlan {
     pub context_height: f32,
 }
 
-/// Computes progressive topbar budget degradation for viewport width `vw`.
+/// Computes progressive topbar budget degradation for viewport width `vw` with `>= 15px` text widths.
 pub fn compute_header_plan(
     vw: f32,
     chrome: WindowChromeMode,
@@ -134,9 +139,10 @@ pub fn compute_header_plan(
         WindowChromeMode::Native => 16.0,
     };
     let available = (vw - chrome_right - 12.0).max(200.0);
-    let base_fixed = 190.0_f32;
+    // Recalibrated for >= 15px controls (sidebar toggle + settings + paddings).
+    let base_fixed = 216.0_f32;
     let mut plan = HeaderPlan {
-        compact: vw < 900.0,
+        compact: vw < 920.0,
         show_workspace_label: true,
         show_search_label: true,
         show_memory: true,
@@ -146,9 +152,9 @@ pub fn compute_header_plan(
     };
 
     let estimate = |p: &HeaderPlan| -> f32 {
-        let ws_w = if p.show_workspace_label { 140.0 } else { 32.0 };
-        let mem_w = if p.show_memory { 88.0 } else { 0.0 };
-        let search_w = if p.show_search_label { 156.0 } else { 36.0 };
+        let ws_w = if p.show_workspace_label { 164.0 } else { 32.0 };
+        let mem_w = if p.show_memory { 104.0 } else { 0.0 };
+        let search_w = if p.show_search_label { 184.0 } else { 68.0 };
         let pending_visible = pending_count > 0 || !p.hide_zero_signals;
         let changes_visible =
             !p.collapse_non_pending_signals && (changes_count > 0 || !p.hide_zero_signals);
@@ -156,7 +162,7 @@ pub fn compute_header_plan(
         let sig_w = if sig_count == 0 {
             0.0
         } else {
-            sig_count as f32 * if p.compact { 70.0 } else { 82.0 } + 10.0
+            sig_count as f32 * if p.compact { 84.0 } else { 96.0 } + 12.0
         };
         base_fixed + ws_w + mem_w + search_w + sig_w
     };
@@ -179,299 +185,445 @@ pub fn compute_header_plan(
     plan
 }
 
-/// Renders the primary three-column optical workbench shell inside the `workbench` window.
+fn current_shell_metrics(store: &crate::store::UiStore) -> ShellMetrics {
+    let vw = store.signals.viewport_width.get();
+    let vh = store.signals.viewport_height.get();
+    let _ = store.signals.sidebar_collapsed.get();
+    let _ = store.signals.sidebar_width.get();
+    let _ = store.signals.right_panel_open.get();
+    let _ = store.signals.right_panel_width.get();
+    let _ = store.signals.main_content_width.get();
+    let layout = store.layout.borrow();
+    compute_shell_metrics(&layout, vw, vh)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightPanelPresentation {
+    Hidden,
+    Docked,
+    Drawer,
+}
+
+/// Renders the primary three-column optical workbench shell inside the `workbench` window (`F7`).
+///
+/// Architecture invariant:
+/// - `sidebar_slot`, `transcript_slot`, and `composer_slot` are mounted **once** inside stable
+///   hosts whose widths and colors are bound reactively via local style closures.
+/// - `topbar_host`, `rail_host`, `right_panel_host`, `splitters_host`, and `overlays_host` run
+///   in their own isolated reactive scopes so `sidebar_rev`, `workspace_rev`, memory telemetry,
+///   or viewport/splitter resizing NEVER remount or dispose `composer`/`transcript` owners.
 pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
     let store = Rc::clone(&cx.store);
 
-    dynamic(move || {
-        let _ = store.signals.theme_mode.get();
-        let vw = store.signals.viewport_width.get();
-        let vh = store.signals.viewport_height.get();
-        let _ = store.signals.sidebar_collapsed.get();
-        let _ = store.signals.sidebar_width.get();
-        let _ = store.signals.right_panel_open.get();
-        let _ = store.signals.right_panel_width.get();
-        let _ = store.signals.main_content_width.get();
-        let theme = current_theme();
+    // 1. Mount core stable feature trees ONCE (never inside a coarse layout `dynamic`).
+    let sidebar_slot = features::sidebar::mount(cx.clone());
+    let transcript_slot = features::transcript::mount(cx.clone());
+    let composer_slot = features::composer::mount(cx.clone());
 
-        let metrics = {
-            let layout = store.layout.borrow();
-            compute_shell_metrics(&layout, vw, vh)
-        };
+    // 2. Independent topbar host.
+    let topbar_host = {
+        let store_tb = Rc::clone(&store);
+        let cx_tb = cx.clone();
+        dynamic(move || {
+            let _ = store_tb.signals.theme_mode.get();
+            let vw = store_tb.signals.viewport_width.get();
+            let theme = current_theme();
+            render_topbar(cx_tb.clone(), &theme, vw)
+        })
+    };
 
-        let topbar = render_topbar(cx.clone(), &theme, vw);
-        let sidebar_slot = features::sidebar::mount(cx.clone());
-        let transcript_slot = features::transcript::mount(cx.clone());
-        let composer_slot = features::composer::mount(cx.clone());
-        let rail_slot = features::message_extras::mount_rail(cx.clone());
+    // 3. Independent Prompt Anchor Rail host (never remounts `transcript_slot`).
+    let rail_host = {
+        let store_rail = Rc::clone(&store);
+        let cx_rail = cx.clone();
+        dynamic(move || {
+            let _ = store_rail.signals.prompt_rail_rev.get();
+            let metrics = current_shell_metrics(&store_rail);
+            let vw = store_rail.signals.viewport_width.get();
+            let cx_jump = cx_rail.clone();
+            let host = PromptRailHostContext {
+                viewport_width: vw,
+                main_width: metrics.main_width,
+                scroll_to_anchor: Rc::new(move |thread_id, seq| {
+                    cx_jump.dispatch(UiIntent::SelectThread {
+                        host_id: None,
+                        shared_workspace_id: None,
+                        thread_id,
+                        target_seq: seq,
+                    });
+                }),
+            };
+            features::message_extras::mount_rail(cx_rail.clone(), &host)
+                .unwrap_or_else(|| view().w(px(0.)).h(px(0.)).into_element())
+        })
+    };
 
-        let (docked_right_panel, drawer_right_panel): (Option<AnyElement>, Option<AnyElement>) =
-            if metrics.right_panel_visible {
-                let panel = features::workspace::mount(cx.clone());
-                if metrics.right_panel_is_drawer {
-                    let close_cx = cx.clone();
-                    // Sibling scrim backdrop + sibling foreground drawer so pressing inside the
-                    // drawer body never bubbles onto the scrim to dismiss it (`P2`).
-                    let drawer = view()
-                        .test_id("shell-right-drawer-layer")
+    // 4. Memoized right-panel presentation mode so resizing width does NOT remount `workspace::mount`.
+    let right_presentation = {
+        let store_rp = Rc::clone(&store);
+        computed(move || {
+            let metrics = current_shell_metrics(&store_rp);
+            if !metrics.right_panel_visible {
+                RightPanelPresentation::Hidden
+            } else if metrics.right_panel_is_drawer {
+                RightPanelPresentation::Drawer
+            } else {
+                RightPanelPresentation::Docked
+            }
+        })
+    };
+
+    let docked_right_host = {
+        let store_dk = Rc::clone(&store);
+        let cx_dk = cx.clone();
+        dynamic(move || {
+            if right_presentation.get() != RightPanelPresentation::Docked {
+                return view().w(px(0.)).h(px(0.)).into_element();
+            }
+            let panel = features::workspace::mount(cx_dk.clone());
+            let store_w = Rc::clone(&store_dk);
+            let store_bg = Rc::clone(&store_dk);
+            let store_bc = Rc::clone(&store_dk);
+            view()
+                .test_id("shell-right-docked")
+                .w(move || px(current_shell_metrics(&store_w).right_panel_width))
+                .h_full()
+                .flex_shrink_0()
+                .bg(move || {
+                    let _ = store_bg.signals.theme_mode.get();
+                    current_theme().panel
+                })
+                .border_l_1()
+                .border_color(move || {
+                    let _ = store_bc.signals.theme_mode.get();
+                    current_theme().line
+                })
+                .flex()
+                .flex_col()
+                .child(panel)
+                .into_element()
+        })
+    };
+
+    let drawer_right_host = {
+        let store_dr = Rc::clone(&store);
+        let cx_dr = cx.clone();
+        dynamic(move || {
+            if right_presentation.get() != RightPanelPresentation::Drawer {
+                return view()
+                    .test_id("shell-right-drawer-empty")
+                    .w(px(0.))
+                    .h(px(0.))
+                    .into_element();
+            }
+            let panel = features::workspace::mount(cx_dr.clone());
+            let close_cx = cx_dr.clone();
+            let theme = current_theme();
+            // §5 micro-tuning: drawer consumes frozen `GlassRole::Drawer` material token.
+            let drawer_glass = glass(
+                GlassRole::Drawer,
+                theme.mode == ThemeMode::Dark,
+                !mica_enabled(),
+            );
+            let store_w = Rc::clone(&store_dr);
+            let store_bg = Rc::clone(&store_dr);
+            let store_bc = Rc::clone(&store_dr);
+            let store_scrim = Rc::clone(&store_dr);
+
+            // Sibling scrim backdrop + sibling foreground drawer so pressing inside the
+            // drawer body never bubbles onto the scrim to dismiss it (`P2`).
+            view()
+                .test_id("shell-right-drawer-layer")
+                .absolute()
+                .top(px(TOPBAR_HEIGHT))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .child(
+                    view()
+                        .test_id("shell-right-drawer-backdrop")
                         .absolute()
-                        .top(px(TOPBAR_HEIGHT))
+                        .top(px(0.))
                         .bottom(px(0.))
                         .left(px(0.))
                         .right(px(0.))
-                        .child(
-                            view()
-                                .test_id("shell-right-drawer-backdrop")
-                                .absolute()
-                                .top(px(0.))
-                                .bottom(px(0.))
-                                .left(px(0.))
-                                .right(px(0.))
-                                .bg(theme.scrim)
-                                .on_press(move || close_cx.dispatch(UiIntent::CloseRightPanel)),
-                        )
-                        .child(
-                            view()
-                                .test_id("shell-right-drawer")
-                                .absolute()
-                                .top(px(0.))
-                                .bottom(px(0.))
-                                .right(px(0.))
-                                .w(px(metrics.right_panel_width))
-                                .bg(theme.panel)
-                                .border_l_1()
-                                .border_color(theme.line)
-                                .shadow(theme.sh_drawer.clone())
-                                .flex()
-                                .flex_col()
-                                .child(panel),
-                        )
-                        .into_element();
-                    (None, Some(drawer))
-                } else {
-                    let docked = view()
-                        .test_id("shell-right-docked")
-                        .w(px(metrics.right_panel_width))
-                        .h_full()
-                        .flex_shrink_0()
-                        .bg(theme.panel)
+                        .bg(move || {
+                            let _ = store_scrim.signals.theme_mode.get();
+                            current_theme().scrim
+                        })
+                        .on_press(move || close_cx.dispatch(UiIntent::CloseRightPanel)),
+                )
+                .child(
+                    view()
+                        .test_id("shell-right-drawer")
+                        .absolute()
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .right(px(0.))
+                        .w(move || px(current_shell_metrics(&store_w).right_panel_width))
+                        .bg(move || {
+                            let mode = store_bg.signals.theme_mode.get();
+                            glass(GlassRole::Drawer, mode == ThemeMode::Dark, !mica_enabled()).tint
+                        })
                         .border_l_1()
-                        .border_color(theme.line)
+                        .border_color(move || {
+                            let mode = store_bc.signals.theme_mode.get();
+                            glass(GlassRole::Drawer, mode == ThemeMode::Dark, !mica_enabled()).edge
+                        })
+                        .shadow(drawer_glass.shadow)
                         .flex()
                         .flex_col()
-                        .child(panel)
-                        .into_element();
-                    (Some(docked), None)
-                }
-            } else {
-                (None, None)
-            };
+                        .child(panel),
+                )
+                .into_element()
+        })
+    };
 
-        let sidebar_splitter = metrics.sidebar_resizable.then(|| {
-            let store_k = Rc::clone(&store);
-            let store_d = Rc::clone(&store);
-            let store_r = Rc::clone(&store);
-            let docked = if metrics.right_panel_is_drawer {
-                0.0
-            } else {
-                metrics.right_panel_width
-            };
-            let cur_w = metrics.sidebar_width;
-            // Offset strictly into sidebar's outer right edge (never intruding on main canvas).
-            render_vertical_splitter(
-                "sidebar-resizer",
-                &theme,
-                Some((metrics.sidebar_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
-                None,
-                move |key| {
-                    let next = {
-                        let mut layout = store_k.layout.borrow_mut();
-                        step_sidebar_width(&mut layout, vw, docked, cur_w, key)
-                    };
-                    let _ = set_sidebar_width_preference(next);
-                    let _ = store_k.sync_preferences_from_authoritative();
-                    store_k
-                        .signals
-                        .sidebar_width
-                        .set(next.unwrap_or(TREE_WIDTH));
-                },
-                move |dx| {
-                    let next = {
-                        let mut layout = store_d.layout.borrow_mut();
-                        drag_sidebar_width_delta(&mut layout, vw, docked, cur_w, dx)
-                    };
-                    let _ = set_sidebar_width_preference(next);
-                    let _ = store_d.sync_preferences_from_authoritative();
-                    store_d
-                        .signals
-                        .sidebar_width
-                        .set(next.unwrap_or(TREE_WIDTH));
-                },
-                move || {
-                    store_r.layout.borrow_mut().sidebar_desired_width = None;
-                    let _ = set_sidebar_width_preference(None);
-                    let _ = store_r.sync_preferences_from_authoritative();
-                    store_r.signals.sidebar_width.set(TREE_WIDTH);
-                },
-            )
-        });
+    // 5. Independent splitters host.
+    let splitters_host = {
+        let store_sp = Rc::clone(&store);
+        dynamic(move || {
+            let _ = store_sp.signals.theme_mode.get();
+            let vw = store_sp.signals.viewport_width.get();
+            let metrics = current_shell_metrics(&store_sp);
+            let theme = current_theme();
 
-        let right_splitter = metrics.right_panel_resizable.then(|| {
-            let store_k = Rc::clone(&store);
-            let store_d = Rc::clone(&store);
-            let store_r = Rc::clone(&store);
-            let start_w = metrics.right_panel_width;
-            // Outward-offset strictly into the right panel's left edge (`right_panel_width - 8`)
-            // so it never overlaps the transcript scrollbar or Prompt Anchor Rail (`P2`).
-            render_vertical_splitter(
-                "right-panel-resizer",
-                &theme,
-                None,
-                Some((metrics.right_panel_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
-                move |key| {
-                    let next = {
-                        let mut layout = store_k.layout.borrow_mut();
-                        step_right_panel_width(&mut layout, vw, key)
-                    };
-                    store_k.signals.right_panel_width.set(next);
-                },
-                move |dx| {
-                    let next = {
-                        let mut layout = store_d.layout.borrow_mut();
-                        drag_right_panel_width(&mut layout, vw, start_w, dx)
-                    };
-                    store_d.signals.right_panel_width.set(next);
-                },
-                move || {
-                    let next = {
-                        let mut layout = store_r.layout.borrow_mut();
-                        step_right_panel_width(&mut layout, vw, super::splitter::SplitterKey::Home)
-                    };
-                    store_r.signals.right_panel_width.set(next);
-                },
-            )
-        });
+            let sidebar_splitter = metrics.sidebar_resizable.then(|| {
+                let store_k = Rc::clone(&store_sp);
+                let store_d = Rc::clone(&store_sp);
+                let store_r = Rc::clone(&store_sp);
+                let docked = if metrics.right_panel_is_drawer {
+                    0.0
+                } else {
+                    metrics.right_panel_width
+                };
+                let cur_w = metrics.sidebar_width;
+                render_vertical_splitter(
+                    "sidebar-resizer",
+                    &theme,
+                    Some((metrics.sidebar_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
+                    None,
+                    move |key| {
+                        let next = {
+                            let mut layout = store_k.layout.borrow_mut();
+                            step_sidebar_width(&mut layout, vw, docked, cur_w, key)
+                        };
+                        let _ = set_sidebar_width_preference(next);
+                        let _ = store_k.sync_preferences_from_authoritative();
+                        store_k
+                            .signals
+                            .sidebar_width
+                            .set(next.unwrap_or(TREE_WIDTH));
+                    },
+                    move |dx| {
+                        let next = {
+                            let mut layout = store_d.layout.borrow_mut();
+                            drag_sidebar_width_delta(&mut layout, vw, docked, cur_w, dx)
+                        };
+                        let _ = set_sidebar_width_preference(next);
+                        let _ = store_d.sync_preferences_from_authoritative();
+                        store_d
+                            .signals
+                            .sidebar_width
+                            .set(next.unwrap_or(TREE_WIDTH));
+                    },
+                    move || {
+                        store_r.layout.borrow_mut().sidebar_desired_width = None;
+                        let _ = set_sidebar_width_preference(None);
+                        let _ = store_r.sync_preferences_from_authoritative();
+                        store_r.signals.sidebar_width.set(TREE_WIDTH);
+                    },
+                )
+            });
 
-        let main_content_splitter = metrics.main_content_resizable.then(|| {
-            let store_k = Rc::clone(&store);
-            let store_d = Rc::clone(&store);
-            let store_r = Rc::clone(&store);
-            let main_w = metrics.main_width;
-            let content_w = metrics.main_content_width;
-            let gutter_x = metrics.sidebar_width + ((main_w - content_w) / 2.0).max(0.0)
-                - MAIN_CONTENT_SPLITTER_OUTER_OFFSET_DIP;
-            render_vertical_splitter(
-                "main-content-resizer",
-                &theme,
-                Some(gutter_x.max(metrics.sidebar_width + 2.0)),
-                None,
-                move |key| {
-                    let next = {
-                        let mut layout = store_k.layout.borrow_mut();
-                        step_main_content_width(&mut layout, main_w, content_w, key)
-                    };
-                    let _ = set_main_content_width_preference(next);
-                    let _ = store_k.sync_preferences_from_authoritative();
-                    if let Some(w) = next {
-                        store_k.signals.main_content_width.set(w);
-                    }
-                },
-                move |dx| {
-                    let max_avail = (main_w - 64.0).max(MAIN_CONTENT_MIN_WIDTH);
-                    let next = (content_w - dx * 2.0)
-                        .clamp(MAIN_CONTENT_MIN_WIDTH, max_avail)
-                        .round();
-                    store_d.layout.borrow_mut().main_content_desired_width = Some(next);
-                    let _ = set_main_content_width_preference(Some(next));
-                    let _ = store_d.sync_preferences_from_authoritative();
-                    store_d.signals.main_content_width.set(next);
-                },
-                move || {
-                    store_r.layout.borrow_mut().main_content_desired_width = None;
-                    let _ = set_main_content_width_preference(None);
-                    let _ = store_r.sync_preferences_from_authoritative();
-                    store_r
-                        .signals
-                        .main_content_width
-                        .set(MAIN_CONTENT_DEFAULT_WIDTH);
-                },
-            )
-        });
-
-        let overlays = render_global_overlays(cx.clone());
-
-        view()
-            .test_id("workbench-shell-root")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.backdrop_tints.shell)
-            .child(topbar)
-            .child(
-                view()
-                    .test_id("workbench-shell-body")
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(
-                        view()
-                            .test_id("shell-sidebar-slot")
-                            .w(px(metrics.sidebar_width))
-                            .h_full()
-                            .flex_shrink_0()
-                            .bg(theme.backdrop_tints.sidebar)
-                            .border_r_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(sidebar_slot),
-                    )
-                    .child(
-                        view()
-                            .test_id("shell-main-column")
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .bg(theme.bg)
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(
-                                view()
-                                    .test_id("shell-transcript-host")
-                                    .relative()
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .flex()
-                                    .flex_row()
-                                    .overflow_hidden()
-                                    .child(transcript_slot)
-                                    .when_some(rail_slot, |host, rail| host.child(rail)),
+            let right_splitter = metrics.right_panel_resizable.then(|| {
+                let store_k = Rc::clone(&store_sp);
+                let store_d = Rc::clone(&store_sp);
+                let store_r = Rc::clone(&store_sp);
+                let start_w = metrics.right_panel_width;
+                render_vertical_splitter(
+                    "right-panel-resizer",
+                    &theme,
+                    None,
+                    Some((metrics.right_panel_width - SPLITTER_HIT_WIDTH_DIP).max(0.0)),
+                    move |key| {
+                        let next = {
+                            let mut layout = store_k.layout.borrow_mut();
+                            step_right_panel_width(&mut layout, vw, key)
+                        };
+                        store_k.signals.right_panel_width.set(next);
+                    },
+                    move |dx| {
+                        let next = {
+                            let mut layout = store_d.layout.borrow_mut();
+                            drag_right_panel_width(&mut layout, vw, start_w, dx)
+                        };
+                        store_d.signals.right_panel_width.set(next);
+                    },
+                    move || {
+                        let next = {
+                            let mut layout = store_r.layout.borrow_mut();
+                            step_right_panel_width(
+                                &mut layout,
+                                vw,
+                                super::splitter::SplitterKey::Home,
                             )
-                            .child(
-                                view()
-                                    .test_id("shell-composer-host")
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .child(composer_slot),
-                            ),
-                    )
-                    .when_some(docked_right_panel, |body, panel| body.child(panel)),
-            )
-            .when_some(drawer_right_panel, |root, drawer| root.child(drawer))
-            .when_some(sidebar_splitter, |root, sp| root.child(sp))
-            .when_some(right_splitter, |root, sp| root.child(sp))
-            .when_some(main_content_splitter, |root, sp| root.child(sp))
-            .child(overlays)
-            .into_element()
-    })
-    .into_element()
+                        };
+                        store_r.signals.right_panel_width.set(next);
+                    },
+                )
+            });
+
+            let main_content_splitter = metrics.main_content_resizable.then(|| {
+                let store_k = Rc::clone(&store_sp);
+                let store_d = Rc::clone(&store_sp);
+                let store_r = Rc::clone(&store_sp);
+                let main_w = metrics.main_width;
+                let content_w = metrics.main_content_width;
+                let gutter_x = metrics.sidebar_width + ((main_w - content_w) / 2.0).max(0.0)
+                    - MAIN_CONTENT_SPLITTER_OUTER_OFFSET_DIP;
+                render_vertical_splitter(
+                    "main-content-resizer",
+                    &theme,
+                    Some(gutter_x.max(metrics.sidebar_width + 2.0)),
+                    None,
+                    move |key| {
+                        let next = {
+                            let mut layout = store_k.layout.borrow_mut();
+                            step_main_content_width(&mut layout, main_w, content_w, key)
+                        };
+                        let _ = set_main_content_width_preference(next);
+                        let _ = store_k.sync_preferences_from_authoritative();
+                        if let Some(w) = next {
+                            store_k.signals.main_content_width.set(w);
+                        }
+                    },
+                    move |dx| {
+                        let max_avail = (main_w - 64.0).max(MAIN_CONTENT_MIN_WIDTH);
+                        let next = (content_w - dx * 2.0)
+                            .clamp(MAIN_CONTENT_MIN_WIDTH, max_avail)
+                            .round();
+                        store_d.layout.borrow_mut().main_content_desired_width = Some(next);
+                        let _ = set_main_content_width_preference(Some(next));
+                        let _ = store_d.sync_preferences_from_authoritative();
+                        store_d.signals.main_content_width.set(next);
+                    },
+                    move || {
+                        store_r.layout.borrow_mut().main_content_desired_width = None;
+                        let _ = set_main_content_width_preference(None);
+                        let _ = store_r.sync_preferences_from_authoritative();
+                        store_r
+                            .signals
+                            .main_content_width
+                            .set(MAIN_CONTENT_DEFAULT_WIDTH);
+                    },
+                )
+            });
+
+            view()
+                .test_id("shell-splitters-host")
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .pointer_events(PointerEvents::BoxNone)
+                .when_some(sidebar_splitter, |host, sp| host.child(sp))
+                .when_some(right_splitter, |host, sp| host.child(sp))
+                .when_some(main_content_splitter, |host, sp| host.child(sp))
+                .into_element()
+        })
+    };
+
+    // 6. Full-window overlays host (command palette, lightbox, Toast).
+    let overlays = render_global_overlays(cx);
+
+    let store_root_bg = Rc::clone(&store);
+    let store_sb_w = Rc::clone(&store);
+    let store_sb_bg = Rc::clone(&store);
+    let store_sb_bc = Rc::clone(&store);
+    let store_main_bg = Rc::clone(&store);
+
+    view()
+        .test_id("workbench-shell-root")
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(move || {
+            let _ = store_root_bg.signals.theme_mode.get();
+            current_theme().backdrop_tints.shell
+        })
+        .child(topbar_host)
+        .child(
+            view()
+                .test_id("workbench-shell-body")
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .test_id("shell-sidebar-slot")
+                        .w(move || px(current_shell_metrics(&store_sb_w).sidebar_width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(move || {
+                            let _ = store_sb_bg.signals.theme_mode.get();
+                            current_theme().backdrop_tints.sidebar
+                        })
+                        .border_r_1()
+                        .border_color(move || {
+                            let _ = store_sb_bc.signals.theme_mode.get();
+                            current_theme().line
+                        })
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(sidebar_slot),
+                )
+                .child(
+                    view()
+                        .test_id("shell-main-column")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .bg(move || {
+                            let _ = store_main_bg.signals.theme_mode.get();
+                            current_theme().bg
+                        })
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .test_id("shell-transcript-host")
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .flex()
+                                .flex_row()
+                                .overflow_hidden()
+                                .child(transcript_slot)
+                                .child(rail_host),
+                        )
+                        .child(
+                            view()
+                                .test_id("shell-composer-host")
+                                .w_full()
+                                .flex_shrink_0()
+                                .child(composer_slot),
+                        ),
+                )
+                .child(docked_right_host),
+        )
+        .child(drawer_right_host)
+        .child(splitters_host)
+        .child(overlays)
+        .into_element()
 }
 
 #[cfg(test)]
@@ -482,9 +634,23 @@ mod tests {
     fn responsive_shell_metrics_and_header_plan_cover_all_breakpoints() {
         let mut layout = LayoutState::new(WindowChromeMode::Custom);
         layout.sidebar_user_open = true;
-        layout.right_panel_user_open = Some(true);
+        layout.ensure_right_panel_visible(680.0);
+
+        // 640-759 DIP: narrow drawer mode MUST make right panel reachable (`F7`).
+        let m680 = compute_shell_metrics(&layout, 680.0, 600.0);
+        assert!(
+            m680.right_panel_visible,
+            "right panel drawer must be reachable in 640-759 DIP"
+        );
+        assert!(m680.right_panel_is_drawer);
+        assert_eq!(m680.right_panel_width, DRAWER_WIDTH.min(680.0 - 48.0));
+
+        layout.close_right_panel(680.0);
+        let m680_closed = compute_shell_metrics(&layout, 680.0, 600.0);
+        assert!(!m680_closed.right_panel_visible);
 
         // 850 DIP: compact header, right panel becomes overlay drawer, sidebar collapses or fits.
+        layout.ensure_right_panel_visible(850.0);
         let m850 = compute_shell_metrics(&layout, 850.0, 720.0);
         assert!(m850.right_panel_is_drawer);
         assert_eq!(m850.right_panel_width, DRAWER_WIDTH.min(850.0 - 48.0));

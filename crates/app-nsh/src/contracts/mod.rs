@@ -1,4 +1,4 @@
-//! Frozen cross-domain contracts for Stage 2 parallel development (`WO-205`).
+//! Frozen cross-domain contracts for Stage 2 parallel development (`WO-205`, `F2`, `F4`, `F5`, `F6`, `F8`).
 //!
 //! All 11 Stage 2 feature crates/modules (`206`..=`216`) depend only on the stable
 //! types, intents, drag payloads, viewport hooks, and slot ports defined here.
@@ -13,18 +13,27 @@ pub use drag::{
     thread_drag_value,
 };
 pub use intent::{
-    ApprovalDecision, OverlayDismissTarget, QuestionSubmission, RevealAnnotationRequest,
-    RollbackEditPayload, SendDraftPayload, ToastActionIntent, UiIntent, UnfocusedSelectionAction,
+    ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, OverlayDismissTarget,
+    PageConsumer, QUEUED_SUBMIT_ORIGIN_PREFIX, QuestionSubmission, RevealAnnotationRequest,
+    RollbackEditPayload, SearchConsumer, SendDraftPayload, ToastActionIntent, UiIntent,
+    UiPreferencePatch, UnfocusedSelectionAction,
 };
 pub use ports::{
-    AuxSlotPort, CardRenderPort, CoreEventObserver, CustomIntentHandler, EventObserverRegistry,
-    FeatureCtx, FeaturePorts, FilesSubTab, IntentHandlerRegistry, MessageExtrasPort,
-    PaletteCommandRegistry, PaletteCommandSpec, RailSlotPort, ReviewSubTab, RightPanelRoute,
-    SessionSubTab, SettingsExtraPagesPort, SettingsExtraSection, WindowScope,
+    AuxSlotPort, CardRenderPort, CardTargetContext, CoreEventObserver, CustomIntentHandler,
+    DefaultPreflightReviewPort, EventObserverRegistry, FeatureCtx, FeaturePorts, FilesSubTab,
+    FocusRegionConsumer, FocusRegionConsumerRegistry, IntentHandlerRegistry, LightboxOpenRequest,
+    LightboxTargetKind, MessageExtrasPort, MessageHostContext, PaletteCommandRegistry,
+    PaletteCommandSpec, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
+    PromptRailHostContext, RailSlotPort, ReviewSubTab, RightPanelRoute, SessionSubTab,
+    SettingsCloseInterceptor, SettingsCloseInterceptorRegistry, SettingsExtraPagesPort,
+    SettingsExtraSection, WindowScope, wrap_table_scroll_with_viewport_hook,
 };
 pub use viewport::{
-    GhostPresentHook, GhostPresentKey, RenderLatencySample, TableViewportHook,
-    apply_table_viewport_hook, ghost_presented, mark_render_latency_presented,
-    record_render_latency, set_ghost_present_hook, set_table_viewport_hook,
-    take_render_latency_samples,
+    GhostPresentHook, GhostPresentKey, GhostPresentReceipt, GhostPresentReceiptHook,
+    GhostPresentTracker, LatencyFlushKind, RenderLatencySample, RenderLatencySink,
+    RenderLatencySummary, TableViewportHook, apply_table_viewport_hook, ghost_presented,
+    ghost_presented_receipt, mark_render_latency_presented,
+    mark_render_latency_presented_for_window, record_render_latency, render_latency_summary,
+    reset_render_latency_telemetry, set_ghost_present_hook, set_ghost_present_receipt_hook,
+    set_render_latency_sink, set_table_viewport_hook, take_render_latency_samples,
 };

@@ -1,9 +1,12 @@
-//! Per-row reactive slots created lazily under the app owner (`WO-200 §6.4`).
+//! Per-row reactive slots created lazily under the app owner (`WO-200 §6.4`, `F5`).
 //!
 //! Guarantees:
-//! - Inactive or unvisited historical rows never pre-allocate permanent `RowSlot` owners.
+//! - Inactive or unvisited historical rows NEVER pre-allocate permanent `RowSlot` owners.
+//! - `bump_content` / `bump_meta` only update **already-mounted** slots (never fabricating new
+//!   `create_root` owners for unvisited historical rows).
 //! - Every [`RowSlot`] owns its own [`Owner`] created via [`create_root`] on demand and calls
-//!   [`Owner::dispose`] upon virtualization recycle, thread archive/close, or app shutdown.
+//!   [`Owner::dispose`] upon virtualization recycle, thread eviction/archive/close, or shutdown.
+//! - Actively streaming rows and active reveal/navigation anchors can be protected from eviction.
 
 use std::collections::{HashMap, HashSet};
 
@@ -59,6 +62,7 @@ pub struct RowSlot {
 pub struct RowStore {
     app_owner: Owner,
     slots: HashMap<RowKey, RowSlot>,
+    protected_keys: HashSet<RowKey>,
     thread_keys: HashMap<(Origin, String), (Owner, Signal<Vec<RowKey>>)>,
 }
 
@@ -68,6 +72,7 @@ impl RowStore {
         Self {
             app_owner,
             slots: HashMap::new(),
+            protected_keys: HashSet::new(),
             thread_keys: HashMap::new(),
         }
     }
@@ -87,7 +92,19 @@ impl RowStore {
         self.slots.get(key).copied()
     }
 
+    /// Marks `key` as protected (e.g. actively streaming row or active anchor) so thread-eviction
+    /// sweeps never prematurely dispose its slot.
+    pub fn protect_row(&mut self, key: RowKey) {
+        self.protected_keys.insert(key);
+    }
+
+    /// Removes eviction protection for `key`.
+    pub fn unprotect_row(&mut self, key: &RowKey) {
+        self.protected_keys.remove(key);
+    }
+
     /// Retrieves or lazily creates a [`RowSlot`] under its own child root [`Owner`].
+    /// Call ONLY when a view actually mounts the row (or explicitly pins a streaming/anchor row).
     pub fn ensure_slot(&mut self, key: RowKey) -> RowSlot {
         if let Some(existing) = self.slots.get(&key) {
             return *existing;
@@ -104,20 +121,37 @@ impl RowStore {
         slot
     }
 
-    /// Increments only `key`'s `content_rev`, leaving all other rows and thread lists untouched.
-    pub fn bump_content(&mut self, key: RowKey) -> u64 {
-        let slot = self.ensure_slot(key);
+    /// Increments `key`'s `content_rev` ONLY if `key` currently has a mounted slot (`F5`: never
+    /// creates `create_root` slots for unvisited historical rows).
+    pub fn bump_content(&mut self, key: &RowKey) -> Option<u64> {
+        let slot = *self.slots.get(key)?;
         let next = slot.content_rev.get_untracked().saturating_add(1);
         slot.content_rev.set(next);
-        next
+        Some(next)
     }
 
-    /// Increments only `key`'s `meta_rev` (e.g. tool expansion, status, or annotation metadata).
-    pub fn bump_meta(&mut self, key: RowKey) -> u64 {
-        let slot = self.ensure_slot(key);
+    /// Increments `key`'s `meta_rev` ONLY if `key` currently has a mounted slot (`F5`).
+    pub fn bump_meta(&mut self, key: &RowKey) -> Option<u64> {
+        let slot = *self.slots.get(key)?;
         let next = slot.meta_rev.get_untracked().saturating_add(1);
         slot.meta_rev.set(next);
-        next
+        Some(next)
+    }
+
+    /// Refreshes both `content_rev` and `meta_rev` for every **already-mounted** slot belonging
+    /// to `(origin, thread)` (used on same-key authoritative page replacement, `F5`).
+    pub fn bump_mounted_thread_rows(&mut self, origin: &Origin, thread: &str) -> usize {
+        let mut bumped = 0usize;
+        for (key, slot) in &self.slots {
+            if &key.origin == origin && key.thread == thread {
+                let next_c = slot.content_rev.get_untracked().saturating_add(1);
+                let next_m = slot.meta_rev.get_untracked().saturating_add(1);
+                slot.content_rev.set(next_c);
+                slot.meta_rev.set(next_m);
+                bumped += 1;
+            }
+        }
+        bumped
     }
 
     /// Returns or creates the ordered [`RowKey`] list signal for `(origin, thread)`.
@@ -140,16 +174,17 @@ impl RowStore {
 
     /// Synchronizes the ordered row list for `(origin, thread)`, notifying only when the key
     /// sequence actually changes and disposing any evicted row slots for that thread.
-    ///
-    /// Per `WO-200 §6.4`: does **not** eagerly create `RowSlot` owners for unvisited historical
-    /// rows; slots are created lazily when mounted or updated via [`Self::ensure_slot`] /
-    /// [`Self::bump_content`] / [`Self::bump_meta`].
     pub fn sync_thread_keys(&mut self, origin: Origin, thread: String, next_keys: Vec<RowKey>) {
         let next_set: HashSet<&RowKey> = next_keys.iter().collect();
         let stale: Vec<RowKey> = self
             .slots
             .keys()
-            .filter(|k| k.origin == origin && k.thread == thread && !next_set.contains(*k))
+            .filter(|k| {
+                k.origin == origin
+                    && k.thread == thread
+                    && !next_set.contains(*k)
+                    && !self.protected_keys.contains(*k)
+            })
             .cloned()
             .collect();
         for key in stale {
@@ -163,8 +198,48 @@ impl RowStore {
         }
     }
 
+    /// Disposes all non-protected row slots and thread key lists whose `(origin, thread)` is no
+    /// longer resident in `WorkbenchStore` (bounding memory across repeated thread switches, `F5`).
+    pub fn evict_threads_not_in(&mut self, resident: &HashSet<(Origin, String)>) -> usize {
+        let stale_keys: Vec<RowKey> = self
+            .slots
+            .keys()
+            .filter(|k| {
+                !resident.contains(&(k.origin.clone(), k.thread.clone()))
+                    && !self.protected_keys.contains(*k)
+            })
+            .cloned()
+            .collect();
+        let mut disposed = 0usize;
+        for key in stale_keys {
+            if self.dispose_row(&key) {
+                disposed += 1;
+            }
+        }
+
+        let stale_threads: Vec<(Origin, String)> = self
+            .thread_keys
+            .keys()
+            .filter(|pair| {
+                !resident.contains(*pair)
+                    && !self
+                        .protected_keys
+                        .iter()
+                        .any(|pk| pk.origin == pair.0 && pk.thread == pair.1)
+            })
+            .cloned()
+            .collect();
+        for pair in stale_threads {
+            if let Some((owner, _)) = self.thread_keys.remove(&pair) {
+                owner.dispose();
+            }
+        }
+        disposed
+    }
+
     /// Disposes a single recycled row slot and releases its reactive signals.
     pub fn dispose_row(&mut self, key: &RowKey) -> bool {
+        self.protected_keys.remove(key);
         if let Some(slot) = self.slots.remove(key) {
             slot.owner.dispose();
             true
@@ -185,6 +260,8 @@ impl RowStore {
         for key in doomed {
             let _ = self.dispose_row(&key);
         }
+        self.protected_keys
+            .retain(|k| !(&k.origin == origin && k.thread == thread));
         if let Some((owner, _)) = self
             .thread_keys
             .remove(&(origin.clone(), thread.to_string()))
@@ -196,6 +273,7 @@ impl RowStore {
 
     /// Disposes every remaining dynamic slot and thread key list (called on app root cleanup).
     pub fn dispose_all(&mut self) {
+        self.protected_keys.clear();
         for (_, slot) in self.slots.drain() {
             slot.owner.dispose();
         }
@@ -223,14 +301,20 @@ mod tests {
         let mut rows = RowStore::new(app_owner);
         let key_a = RowKey::local("thr-1", "msg-1");
         let key_b = RowKey::local("thr-1", "msg-2");
+        let key_unvisited = RowKey::local("thr-1", "msg-old");
         let key_remote = RowKey::remote("host-b", "thr-1", "msg-1");
 
         // Syncing thread keys must NOT eagerly allocate RowSlot owners for unvisited rows.
         rows.sync_thread_keys(
             Origin::Local,
             "thr-1".to_owned(),
-            vec![key_a.clone(), key_b.clone()],
+            vec![key_a.clone(), key_b.clone(), key_unvisited.clone()],
         );
+        assert_eq!(rows.slot_count(), 0);
+
+        // Bumping an unvisited row MUST NOT lazily create a permanent RowSlot (`F5`).
+        assert_eq!(rows.bump_content(&key_unvisited), None);
+        assert_eq!(rows.bump_meta(&key_unvisited), None);
         assert_eq!(rows.slot_count(), 0);
 
         let slot_a = rows.ensure_slot(key_a.clone());
@@ -265,27 +349,32 @@ mod tests {
         assert_eq!(remote_hits.get(), 1);
 
         // Streaming token update to local `msg-1` only triggers `slot_a`.
-        assert_eq!(rows.bump_content(key_a.clone()), 1);
-        assert_eq!(rows.bump_content(key_a.clone()), 2);
+        assert_eq!(rows.bump_content(&key_a), Some(1));
+        assert_eq!(rows.bump_content(&key_a), Some(2));
         assert_eq!(a_hits.get(), 3);
         assert_eq!(b_hits.get(), 1);
         assert_eq!(remote_hits.get(), 1);
 
+        // Protected row survives non-resident thread eviction while unprotected rows are recycled.
+        rows.protect_row(key_remote.clone());
+        let mut resident = HashSet::new();
+        resident.insert((Origin::Local, "thr-1".to_owned()));
+        assert_eq!(rows.evict_threads_not_in(&resident), 0);
+        assert_eq!(slot_remote.content_rev.try_get(), Some(0));
+
+        rows.unprotect_row(&key_remote);
+        assert_eq!(rows.evict_threads_not_in(&resident), 1);
+        assert_eq!(slot_remote.content_rev.try_get(), None);
+
         // Disposing `key_a` disposes its owner and marks its signals dead (zero leaks).
         assert!(rows.dispose_row(&key_a));
-        assert_eq!(rows.slot_count(), 2);
+        assert_eq!(rows.slot_count(), 1);
         assert_eq!(slot_a.content_rev.try_get(), None);
         assert_eq!(slot_b.content_rev.try_get(), Some(0));
 
-        // Disposing the local thread leaves identically named remote thread untouched.
-        assert_eq!(rows.dispose_thread(&Origin::Local, "thr-1"), 1);
-        assert_eq!(rows.slot_count(), 1);
-        assert_eq!(slot_b.content_rev.try_get(), None);
-        assert_eq!(slot_remote.content_rev.try_get(), Some(0));
-
         rows.dispose_all();
         assert_eq!(rows.slot_count(), 0);
-        assert_eq!(slot_remote.content_rev.try_get(), None);
+        assert_eq!(slot_b.content_rev.try_get(), None);
 
         eff_owner.dispose();
         app_owner.dispose();

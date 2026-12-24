@@ -1,13 +1,14 @@
 //! Optical 44 DIP topbar with native window controls (46 DIP), progressive header budget,
 //! update availability pill, pipeline badge, memory summary, OS launchers, `Ctrl+K`, and Settings
-//! (`WO-200 §6.4`, `DEEPSEEK-50FILE-AUDIT.md §2`).
+//! (`WO-200 §6.4`, `F7`: zero `< 15px` font sizes, real window active/maximized state, readable
+//! session tab titles with stable ID keys).
 
 use nsh_core::prelude::*;
 use workbench_core::layout::WindowChromeMode;
 
 use crate::config::shortcut_label;
 use crate::contracts::{FeatureCtx, ReviewSubTab, RightPanelRoute, UiIntent};
-use crate::store::select_topbar_summary;
+use crate::store::{UiStore, select_topbar_summary};
 use crate::theme::{NshTheme, SessionNavMode, with_neutral_focus};
 use crate::window::{SettingsSection, TOPBAR_HEIGHT, drag_spacer, render_window_controls};
 
@@ -20,6 +21,60 @@ pub fn format_update_pill_label(tag_name: Option<&str>) -> Option<String> {
         return None;
     }
     Some(format!("更新 v{}", tag.trim_start_matches('v')))
+}
+
+/// Resolves a human-readable title for a stable session `tab_key` (`local:<id>` /
+/// `remote:<host>:<id>`), preserving the original `tab_key` as the immutable identity key.
+pub fn resolve_session_tab_title(store: &UiStore, tab_key: &str) -> String {
+    let model = store.model.borrow();
+    if let Some(local_id) = tab_key.strip_prefix("local:") {
+        if let Some(t) = model.threads.iter().find(|t| t.id == local_id).or_else(|| {
+            model
+                .viewing_archived_thread
+                .as_ref()
+                .filter(|t| t.id == local_id)
+        }) {
+            let trimmed = t.title.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        return format!("会话 {}", short_tab_fallback(local_id));
+    }
+    if let Some(rest) = tab_key.strip_prefix("remote:")
+        && let Some((host_id, thread_id)) = rest.split_once(':')
+    {
+        if let Some(active) = model.active_remote_thread.as_ref()
+            && active.host_id == host_id
+            && active.summary.thread_id == thread_id
+        {
+            let trimmed = active.summary.title.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Some(host_state) = model.remote_host_states.get(host_id)
+            && let Some(summary) = host_state.threads.iter().find(|t| t.thread_id == thread_id)
+        {
+            let trimmed = summary.title.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        return format!("远端 {}", short_tab_fallback(thread_id));
+    }
+    if tab_key == super::session_tabs::DRAFT_TAB_KEY {
+        return "新会话".to_owned();
+    }
+    tab_key.to_owned()
+}
+
+fn short_tab_fallback(id: &str) -> &str {
+    if id.len() <= 8 {
+        id
+    } else {
+        id.get(..8).unwrap_or(id)
+    }
 }
 
 /// Renders the 44 DIP optical topbar bar (plus optional 37 DIP session tab strip in `Tabs` mode).
@@ -37,6 +92,8 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
     let pipeline = cx.store.signals.pipeline_label.get();
     let memory_label = cx.store.signals.memory_summary_label.get();
     let update_pill = cx.store.signals.update_pill_label.get();
+    let window_active = cx.store.signals.workbench_window_active.get();
+    let window_maximized = cx.store.signals.workbench_window_maximized.get();
 
     let cx_sidebar = cx.clone();
     let cx_folder = cx.clone();
@@ -56,10 +113,13 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
     let accent_soft = theme.accent_soft;
     let accent_ink = theme.accent_ink;
     let brand = theme.brand;
+    let ui_font = px(theme.typo.ui_sm_size.max(15.));
 
     let show_pending = summary.pending_interactions > 0 || !plan.hide_zero_signals;
     let show_changes = !plan.collapse_non_pending_signals
         && (summary.changes_count > 0 || !plan.hide_zero_signals);
+    // Keep at least a compact right-panel trigger reachable even on narrow 640-759 DIP viewports (`F7`).
+    let show_right_trigger = show_pending || show_changes || vw < 760.0;
     let show_title = prefs.session_nav_mode != SessionNavMode::Tabs;
 
     let top_row = view()
@@ -80,7 +140,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
             px(10.)
         })
         .gap(px(6.))
-        // Sidebar toggle button
+        // Sidebar toggle button (reachable across all widths including narrow < 760 DIP)
         .child(with_neutral_focus(
             view()
                 .test_id("topbar-sidebar-toggle")
@@ -93,7 +153,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_press(move || cx_sidebar.dispatch(UiIntent::ToggleSidebar))
-                .child(text("☰").text_size(px(15.)).text_color(muted)),
+                .child(text("☰").text_size(ui_font).text_color(muted)),
             theme,
         ))
         // Workspace pill + quick OS folder/terminal launchers
@@ -117,7 +177,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                     })
                     .child(
                         text(SharedString::from(summary.workspace_name.clone()))
-                            .text_size(px(theme.typo.ui_sm_size.max(15.)))
+                            .text_size(ui_font)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_color),
                     ),
@@ -125,7 +185,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
             .child(
                 view()
                     .test_id("topbar-open-terminal")
-                    .h(px(26.))
+                    .h(px(28.))
                     .px(px(6.))
                     .rounded(r_chip)
                     .flex()
@@ -137,7 +197,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                             open_terminal: true,
                         })
                     })
-                    .child(text(">_").text_size(px(12.)).text_color(muted)),
+                    .child(text(">_").text_size(ui_font).text_color(muted)),
             )
         })
         // Session title (hidden in Tabs mode per WO-026)
@@ -148,25 +208,25 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                 .unwrap_or_else(|| "新会话".to_owned());
             row.child(
                 text(SharedString::from(title))
-                    .text_size(px(theme.typo.ui_sm_size.max(15.)))
+                    .text_size(ui_font)
                     .text_color(muted),
             )
         })
         // Native drag spacer for custom chrome
         .child(drag_spacer(chrome))
-        // Diagnostic pipeline micro-badge
+        // Diagnostic pipeline micro-badge (compliant >= 15px UI font size, `F7`)
         .when(!plan.compact, |row| {
             row.child(
                 view()
                     .test_id("topbar-pipeline-badge")
-                    .h(px(22.))
-                    .px(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
                     .rounded(r_chip)
                     .border_1()
                     .border_color(line)
                     .flex()
                     .items_center()
-                    .child(text(pipeline).text_size(px(11.)).text_color(faint)),
+                    .child(text(pipeline).text_size(ui_font).text_color(faint)),
             )
         })
         // Optional update availability pill (`A/layout/view.rs:2195`)
@@ -174,8 +234,8 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
             row.child(
                 view()
                     .test_id("topbar-update-pill")
-                    .h(px(26.))
-                    .max_w(px(152.))
+                    .h(px(28.))
+                    .max_w(px(168.))
                     .px(px(8.))
                     .rounded(r_chip)
                     .bg(accent_soft)
@@ -190,7 +250,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                     })
                     .child(
                         text(SharedString::from(label))
-                            .text_size(px(12.))
+                            .text_size(ui_font)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(accent_ink),
                     ),
@@ -202,7 +262,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                 r.child(
                     view()
                         .test_id("topbar-memory-pill")
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(8.))
                         .rounded(r_chip)
                         .border_1()
@@ -211,22 +271,29 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                         .items_center()
                         .child(
                             text(SharedString::from(mem))
-                                .text_size(px(12.))
+                                .text_size(ui_font)
                                 .text_color(muted),
                         ),
                 )
             })
         })
-        // Review / Pending signal trigger
-        .when(show_pending || show_changes, |row| {
-            let label = format!(
-                "审阅 {}/{}",
-                summary.pending_interactions, summary.changes_count
-            );
+        // Review / Right-panel drawer trigger
+        .when(show_right_trigger, |row| {
+            let label = if plan.compact
+                && summary.pending_interactions == 0
+                && summary.changes_count == 0
+            {
+                "面板".to_owned()
+            } else {
+                format!(
+                    "审阅 {}/{}",
+                    summary.pending_interactions, summary.changes_count
+                )
+            };
             row.child(
                 view()
                     .test_id("topbar-review-signal")
-                    .h(px(26.))
+                    .h(px(28.))
                     .px(px(8.))
                     .rounded(r_control)
                     .border_1()
@@ -242,7 +309,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                     })
                     .child(
                         text(SharedString::from(label))
-                            .text_size(px(12.))
+                            .text_size(ui_font)
                             .text_color(muted),
                     ),
             )
@@ -271,7 +338,7 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                     } else {
                         shortcut_label("Ctrl+K")
                     }))
-                    .text_size(px(12.))
+                    .text_size(ui_font)
                     .text_color(muted),
                 ),
             theme,
@@ -290,12 +357,17 @@ pub fn render_topbar(cx: FeatureCtx, theme: &NshTheme, vw: f32) -> AnyElement {
                 .on_press(move || {
                     cx_settings.dispatch(UiIntent::OpenSettings(SettingsSection::Appearance))
                 })
-                .child(text("设置").text_size(px(13.)).text_color(muted)),
+                .child(text("设置").text_size(ui_font).text_color(muted)),
             theme,
         ))
-        // Native-hit-tested window controls for custom chrome (46 DIP each)
+        // Native-hit-tested window controls reflecting real window active & maximized state
         .when(chrome == WindowChromeMode::Custom, |row| {
-            row.child(render_window_controls(theme, true, true, false))
+            row.child(render_window_controls(
+                theme,
+                true,
+                window_active,
+                window_maximized,
+            ))
         });
 
     if prefs.session_nav_mode != SessionNavMode::Tabs {
@@ -325,6 +397,7 @@ fn render_session_tabs_strip(cx: FeatureCtx, theme: &NshTheme) -> AnyElement {
     let text_color = theme.text;
     let muted = theme.text_muted;
     let r_control = theme.r_control;
+    let ui_font = px(theme.typo.ui_sm_size.max(15.));
 
     let mut strip = view()
         .test_id("shell-session-tabs-strip")
@@ -341,10 +414,11 @@ fn render_session_tabs_strip(cx: FeatureCtx, theme: &NshTheme) -> AnyElement {
 
     for key in tabs {
         let is_active = active.as_deref() == Some(key.as_str());
+        let display_title = resolve_session_tab_title(&cx.store, &key);
         let cx_sw = cx.clone();
         let cx_cl = cx.clone();
         let key_sw = key.clone();
-        let key_cl = key.clone();
+        let key_cl = key;
         strip = strip.child(
             view()
                 .h(px(28.))
@@ -372,8 +446,8 @@ fn render_session_tabs_strip(cx: FeatureCtx, theme: &NshTheme) -> AnyElement {
                     })
                 })
                 .child(
-                    text(SharedString::from(key))
-                        .text_size(px(13.))
+                    text(SharedString::from(display_title))
+                        .text_size(ui_font)
                         .text_color(if is_active { text_color } else { muted }),
                 )
                 .child(
@@ -385,7 +459,7 @@ fn render_session_tabs_strip(cx: FeatureCtx, theme: &NshTheme) -> AnyElement {
                                 tab_key: key_cl.clone(),
                             })
                         })
-                        .child(text("×").text_size(px(12.)).text_color(muted)),
+                        .child(text("×").text_size(ui_font).text_color(muted)),
                 ),
         );
     }

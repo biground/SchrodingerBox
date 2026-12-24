@@ -1,16 +1,16 @@
 //! Event sequence tracking, gap detection, and domain-isolated single-flight `Lagged`
-//! recovery protocol (`WO-200 §6.3`, `P1-4`).
+//! recovery protocol (`WO-200 §6.3`, `P1-4`, `F4`).
 //!
 //! Invariants:
 //! - Duplicate, zero, or regressive sequence numbers are counted and rejected.
 //! - Forward sequence jumps without an explicit `SubscriberFrame::Lagged` increment `gap`
 //!   and NEVER blindly call `ack_resync()`.
-//! - During recovery, deltas targeting domains awaiting their authoritative snapshot are
-//!   isolated (not stacked onto stale baselines) until the matching snapshot arrives.
-//! - After `ack_resync()`, the first post-resync frame establishes the new baseline without
-//!   falsely inflating `gap`.
-//! - Every recovery stage verifies the active `generation`, and user thread switches during
-//!   `AwaitingActiveThreadReload` never wedge the coordinator.
+//! - Every recovery command carries `(generation, target)` and is re-validated both before
+//!   queueing and immediately before dispatch so a newer `Lagged` generation invalidates all
+//!   stale recovery commands (`F4`).
+//! - User thread switches mid-recovery immediately refresh the expected recovery target, and
+//!   ONLY a snapshot matching the current target may lift active-thread isolation (`F4`).
+//! - Snapshot errors, disconnections, or timeouts exit isolation cleanly with a visible error.
 
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
 use workbench_core::model::{DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE};
@@ -113,6 +113,23 @@ impl SequenceTracker {
     }
 }
 
+/// Identifies the logical recovery step owned by a [`RecoveryCommand`] (`F4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryTarget {
+    InitialSnapshot,
+    PinnedHydration,
+    LocalThread(String),
+    RemoteThread { host_id: String, thread_id: String },
+}
+
+/// Generation-tagged recovery command validated before queueing and before dispatch (`F4`).
+#[derive(Debug, Clone)]
+pub struct RecoveryCommand {
+    pub generation: u64,
+    pub target: RecoveryTarget,
+    pub command: UiCommand,
+}
+
 /// Active single-flight recovery stage following a `SubscriberFrame::Lagged` or forward gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryStage {
@@ -132,12 +149,13 @@ pub enum RecoveryStage {
     },
 }
 
-/// Deterministic domain-isolated single-flight recovery coordinator (`WO-200 §6.3`, `P1-4`).
+/// Deterministic domain-isolated single-flight recovery coordinator (`WO-200 §6.3`, `P1-4`, `F4`).
 #[derive(Debug, Clone)]
 pub struct RecoveryCoordinator {
     pub generation: u64,
     pub stage: RecoveryStage,
     pub last_missed_from_seq: Option<u64>,
+    pub last_error: Option<String>,
     /// True while global workspace/thread snapshot is stale and incremental mutations for
     /// transcript/sidebar domains must be isolated until `InitialStateLoaded` arrives.
     initial_domain_isolated: bool,
@@ -154,6 +172,7 @@ impl Default for RecoveryCoordinator {
             generation: 0,
             stage: RecoveryStage::Idle,
             last_missed_from_seq: None,
+            last_error: None,
             initial_domain_isolated: false,
             isolated_local_thread: None,
             isolated_remote_thread: None,
@@ -172,12 +191,76 @@ impl RecoveryCoordinator {
         self.generation
     }
 
+    /// Validates that `cmd` still matches the active recovery `generation` and `stage` (`F4`).
+    pub fn is_command_valid(&self, cmd: &RecoveryCommand) -> bool {
+        if cmd.generation != self.generation {
+            return false;
+        }
+        match (&self.stage, &cmd.target) {
+            (
+                RecoveryStage::AwaitingInitialState { generation, .. },
+                RecoveryTarget::InitialSnapshot,
+            ) => *generation == cmd.generation,
+            (
+                RecoveryStage::AwaitingPinnedHydration { generation, .. },
+                RecoveryTarget::PinnedHydration,
+            ) => *generation == cmd.generation,
+            (
+                RecoveryStage::AwaitingActiveThreadReload {
+                    generation,
+                    target_local_thread,
+                    ..
+                },
+                RecoveryTarget::LocalThread(tid),
+            ) => {
+                *generation == cmd.generation
+                    && target_local_thread.as_deref() == Some(tid.as_str())
+            }
+            (
+                RecoveryStage::AwaitingActiveThreadReload {
+                    generation,
+                    target_remote,
+                    ..
+                },
+                RecoveryTarget::RemoteThread { host_id, thread_id },
+            ) => {
+                *generation == cmd.generation
+                    && target_remote
+                        .as_ref()
+                        .is_some_and(|(h, t, _)| h == host_id && t == thread_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Immediately updates the recovery reload target when the user switches sessions mid-recovery (`F4`).
+    pub fn update_user_target(
+        &mut self,
+        local_thread: Option<String>,
+        remote_thread: Option<(String, String, Option<String>)>,
+    ) {
+        if !self.is_recovering() {
+            return;
+        }
+        self.pending_local_thread = local_thread.clone();
+        self.pending_remote_thread = remote_thread.clone();
+        self.isolated_local_thread = local_thread.clone();
+        self.isolated_remote_thread = remote_thread
+            .as_ref()
+            .map(|(h, t, _)| (h.clone(), t.clone()));
+        if let RecoveryStage::AwaitingActiveThreadReload {
+            target_local_thread,
+            target_remote,
+            ..
+        } = &mut self.stage
+        {
+            *target_local_thread = local_thread;
+            *target_remote = remote_thread;
+        }
+    }
+
     /// Returns `true` when `event` is an incremental delta/update targeting a domain that has
     /// not yet received its authoritative post-lag snapshot (`P1-4`).
-    ///
-    /// Authoritative snapshots (`InitialStateLoaded`, `PinnedThreadsHydrated`, `ThreadSelected`,
-    /// `RemoteThreadOpened`, `RemoteThreadResynced`, `ShutdownComplete`, `Error`) are never
-    /// isolated.
     pub fn should_isolate_event(&self, event: &CoreEvent) -> bool {
         if !self.is_recovering() {
             return false;
@@ -240,17 +323,18 @@ impl RecoveryCoordinator {
 
     /// Starts a new recovery generation after a genuine `SubscriberFrame::Lagged` (or gap).
     ///
-    /// Returns the first command (`LoadInitialState`) to send strictly **after** `ack_resync()`.
+    /// Returns the generation-tagged `LoadInitialState` command to send strictly **after** `ack_resync()`.
     pub fn begin_resync(
         &mut self,
         missed_from_seq: Option<u64>,
         active_local_thread: Option<String>,
         active_remote_thread: Option<(String, String, Option<String>)>,
         metrics: &mut PumpMetrics,
-    ) -> UiCommand {
+    ) -> RecoveryCommand {
         self.generation = self.generation.saturating_add(1);
         metrics.resync_generation = self.generation;
         self.last_missed_from_seq = missed_from_seq;
+        self.last_error = None;
         self.initial_domain_isolated = true;
         self.isolated_local_thread = active_local_thread.clone();
         self.isolated_remote_thread = active_remote_thread
@@ -262,8 +346,12 @@ impl RecoveryCoordinator {
             generation: self.generation,
             missed_from_seq,
         };
-        UiCommand::LoadInitialState {
-            thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+        RecoveryCommand {
+            generation: self.generation,
+            target: RecoveryTarget::InitialSnapshot,
+            command: UiCommand::LoadInitialState {
+                thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+            },
         }
     }
 
@@ -273,7 +361,7 @@ impl RecoveryCoordinator {
         &mut self,
         expected_generation: u64,
         prefs: &UiPreferences,
-    ) -> Option<UiCommand> {
+    ) -> Option<RecoveryCommand> {
         let RecoveryStage::AwaitingInitialState {
             generation,
             missed_from_seq,
@@ -291,8 +379,12 @@ impl RecoveryCoordinator {
                 generation,
                 missed_from_seq,
             };
-            return Some(UiCommand::HydratePinnedThreads {
-                thread_ids: hydrate_ids,
+            return Some(RecoveryCommand {
+                generation,
+                target: RecoveryTarget::PinnedHydration,
+                command: UiCommand::HydratePinnedThreads {
+                    thread_ids: hydrate_ids,
+                },
             });
         }
         self.advance_to_active_thread_reload(generation)
@@ -300,7 +392,10 @@ impl RecoveryCoordinator {
 
     /// Advances single-flight recovery once `CoreEvent::PinnedThreadsHydrated` arrives for the
     /// active `generation`.
-    pub fn on_pinned_threads_hydrated(&mut self, expected_generation: u64) -> Option<UiCommand> {
+    pub fn on_pinned_threads_hydrated(
+        &mut self,
+        expected_generation: u64,
+    ) -> Option<RecoveryCommand> {
         let RecoveryStage::AwaitingPinnedHydration { generation, .. } = self.stage else {
             return None;
         };
@@ -310,19 +405,26 @@ impl RecoveryCoordinator {
         self.advance_to_active_thread_reload(generation)
     }
 
-    fn advance_to_active_thread_reload(&mut self, generation: u64) -> Option<UiCommand> {
+    fn advance_to_active_thread_reload(&mut self, generation: u64) -> Option<RecoveryCommand> {
         if let Some((host_id, thread_id, shared_ws)) = self.pending_remote_thread.clone() {
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
                 generation,
                 target_local_thread: None,
                 target_remote: Some((host_id.clone(), thread_id.clone(), shared_ws.clone())),
             };
-            return Some(UiCommand::OpenRemoteThread {
-                host_id,
-                thread_id,
-                shared_workspace_id: shared_ws,
-                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                stream_queue_capacity: None,
+            return Some(RecoveryCommand {
+                generation,
+                target: RecoveryTarget::RemoteThread {
+                    host_id: host_id.clone(),
+                    thread_id: thread_id.clone(),
+                },
+                command: UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: shared_ws,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    stream_queue_capacity: None,
+                },
             });
         }
         if let Some(thread_id) = self.pending_local_thread.clone() {
@@ -331,45 +433,77 @@ impl RecoveryCoordinator {
                 target_local_thread: Some(thread_id.clone()),
                 target_remote: None,
             };
-            return Some(UiCommand::SelectThread {
-                thread_id,
-                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            return Some(RecoveryCommand {
+                generation,
+                target: RecoveryTarget::LocalThread(thread_id.clone()),
+                command: UiCommand::SelectThread {
+                    thread_id,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
             });
         }
         self.finish_recovery();
         None
     }
 
-    /// Marks active-thread tail reload complete when `ThreadSelected` or `RemoteThreadOpened`
-    /// arrives. Also unblocks recovery cleanly if the user switched to a different thread during
-    /// `AwaitingActiveThreadReload` so the state machine can never wedge (`P2`).
+    /// Marks active-thread tail reload complete strictly when `ThreadSelected` / `RemoteThreadOpened`
+    /// matches the **current** expected target (`F4`: an outdated snapshot for an old target can
+    /// never prematurely lift isolation after the user switched targets).
     pub fn on_active_thread_reloaded(
         &mut self,
         expected_generation: u64,
         local_id: Option<&str>,
         remote: Option<(&str, &str)>,
-    ) {
+    ) -> bool {
         let RecoveryStage::AwaitingActiveThreadReload {
             generation,
             target_local_thread,
             target_remote,
         } = &self.stage
         else {
-            return;
+            return false;
         };
         if *generation != expected_generation || *generation != self.generation {
-            return;
+            return false;
         }
-        let exact_match = target_local_thread
-            .as_deref()
-            .is_some_and(|expected| local_id == Some(expected))
-            || target_remote
-                .as_ref()
-                .is_some_and(|(h, t, _)| remote == Some((h.as_str(), t.as_str())));
-        // Any authoritative thread switch (matching target or newer user target) lifts isolation.
-        if exact_match || local_id.is_some() || remote.is_some() {
+        let exact_match = match (target_local_thread.as_deref(), target_remote.as_ref()) {
+            (Some(expected_local), None) => local_id == Some(expected_local),
+            (None, Some((h, t, _))) => remote == Some((h.as_str(), t.as_str())),
+            (None, None) => true,
+            (Some(expected_local), Some((h, t, _))) => {
+                local_id == Some(expected_local) || remote == Some((h.as_str(), t.as_str()))
+            }
+        };
+        if exact_match {
             self.finish_recovery();
+            true
+        } else {
+            false
         }
+    }
+
+    /// Exits isolation on snapshot/hydration/reload failure or disconnect with a visible error (`F4`).
+    pub fn on_recovery_failure(&mut self, operation: &str, message: &str) -> Option<String> {
+        if !self.is_recovering() {
+            return None;
+        }
+        let is_recovery_op = matches!(
+            operation,
+            "LoadInitialState"
+                | "HydratePinnedThreads"
+                | "SelectThread"
+                | "SelectThreadAtSeq"
+                | "OpenRemoteThread"
+                | "RecoveryTimeout"
+                | "CoreDisconnected"
+        );
+        if !is_recovery_op {
+            return None;
+        }
+        let err = format!("同步恢复失败（{operation}）：{message}");
+        self.last_error = Some(err.clone());
+        self.finish_recovery();
+        Some(err)
     }
 
     fn finish_recovery(&mut self) {

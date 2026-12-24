@@ -5,6 +5,7 @@
 //! `LoadInitialState`, `HydratePinnedThreads`) are dispatched.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use workbench_core::command::{
     CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, SequencedEvent, UiCommand,
@@ -13,6 +14,9 @@ use workbench_core::control::EventSubscription;
 use workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
 
 use crate::theme::UiPreferences;
+
+/// One-shot watchdog timeout awaiting `CoreEvent::InitialStateLoaded` at startup (`F4`).
+pub const INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Single-use ownership handoff carrying the live [`CoreHandle`] and its sole UI
 /// [`EventSubscription`] created immediately after `CoreRuntime::spawn_file`.

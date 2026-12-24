@@ -81,6 +81,8 @@ fn main() -> std::process::ExitCode {
             app_id: APP_ID.to_owned(),
             size: initial_size,
             appearance,
+            #[cfg(target_os = "windows")]
+            tray_double_click: true,
             ..Default::default()
         },
     ));

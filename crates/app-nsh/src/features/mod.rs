@@ -16,17 +16,23 @@ pub mod sidebar;
 pub mod transcript;
 pub mod workspace;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::contracts::{
-    EventObserverRegistry, FeatureCtx, FeaturePorts, IntentHandlerRegistry, PaletteCommandRegistry,
+    EventObserverRegistry, FeatureCtx, FeaturePorts, FocusRegionConsumerRegistry,
+    IntentHandlerRegistry, PaletteCommandRegistry, PreflightReviewPort,
+    SettingsCloseInterceptorRegistry,
 };
 
 /// Builds the frozen [`FeaturePorts`] wiring all cross-domain slot implementations and sharing
-/// `UiStore`'s live `event_observers` and `intent_handlers` registries.
+/// `UiStore`'s live registries.
 pub fn build_feature_ports(
     event_observers: Rc<EventObserverRegistry>,
     intent_handlers: Rc<IntentHandlerRegistry>,
+    preflight_review: Rc<dyn PreflightReviewPort>,
+    settings_close_interceptors: Rc<SettingsCloseInterceptorRegistry>,
+    focus_consumers: Rc<FocusRegionConsumerRegistry>,
 ) -> FeaturePorts {
     FeaturePorts {
         cards: cards::card_render_port(),
@@ -34,9 +40,12 @@ pub fn build_feature_ports(
         rail: message_extras::rail_slot_port(),
         aux: auxiliary::aux_slot_port(),
         settings_extra: settings_extra::settings_extra_pages_port(),
+        preflight_review: RefCell::new(preflight_review),
         palette_commands: Rc::new(PaletteCommandRegistry::new()),
         event_observers,
         intent_handlers,
+        settings_close_interceptors,
+        focus_consumers,
     }
 }
 

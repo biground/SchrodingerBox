@@ -8,7 +8,9 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 use workbench_core::model::TranscriptItem;
 
-use crate::contracts::{FeatureCtx, MessageExtrasPort, RailSlotPort};
+use crate::contracts::{
+    FeatureCtx, MessageExtrasPort, MessageHostContext, PromptRailHostContext, RailSlotPort,
+};
 
 /// One-time root installation hook for WO-210.
 pub fn install(_cx: &FeatureCtx) {}
@@ -19,7 +21,7 @@ impl MessageExtrasPort for PlaceholderMessageExtrasPort {
     fn render_message_extras(
         &self,
         _cx: &FeatureCtx,
-        _thread_id: &str,
+        _host: &MessageHostContext,
         _item: &TranscriptItem,
     ) -> Option<AnyElement> {
         None
@@ -33,7 +35,11 @@ impl MessageExtrasPort for PlaceholderMessageExtrasPort {
 struct PlaceholderRailSlotPort;
 
 impl RailSlotPort for PlaceholderRailSlotPort {
-    fn render_prompt_rail(&self, _cx: &FeatureCtx) -> Option<AnyElement> {
+    fn render_prompt_rail(
+        &self,
+        _cx: &FeatureCtx,
+        _host: &PromptRailHostContext,
+    ) -> Option<AnyElement> {
         None
     }
 }
@@ -49,8 +55,8 @@ pub fn rail_slot_port() -> Rc<dyn RailSlotPort> {
 }
 
 /// Mounts the Prompt Anchor Rail slot into `shell/layout.rs` via [`RailSlotPort`].
-pub fn mount_rail(cx: FeatureCtx) -> Option<AnyElement> {
-    cx.ports.rail.render_prompt_rail(&cx)
+pub fn mount_rail(cx: FeatureCtx, host: &PromptRailHostContext) -> Option<AnyElement> {
+    cx.ports.rail.render_prompt_rail(&cx, host)
 }
 
 /// Mounts the global image/table lightbox overlay into `shell/overlays.rs` via [`MessageExtrasPort`].

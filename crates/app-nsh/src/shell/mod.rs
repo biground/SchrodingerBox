@@ -1,6 +1,7 @@
 //! NSH Window Model v2 root orchestrator (`workbench` + independent `settings` windows,
-//! single `Rc<UiStore>`, sole tray owner, full capture shortcuts & 18-layer Esc routing,
-//! graceful non-blocking quit sequence; `WO-200 §6.4`, `P1-1`, `P1-5`, `P1-8`).
+//! single `Rc<UiStore>`, sole App-root reactive tray owner, conditional bare-key selection
+//! bindings, unified Esc routing, gated 5s memory telemetry, and graceful async quit;
+//! `WO-200 §6.4`, `F1`, `F3`, `F6`, `F7`).
 
 pub mod esc_stack;
 pub mod layout;
@@ -12,15 +13,22 @@ pub mod topbar;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
-use nsh_core::desktop::WindowKind;
-use nsh_core::element::desktop::{WindowRef, current_window, on_app_quit, window as app_window};
+use nsh_core::desktop::{WindowKind, WindowMode};
+use nsh_core::element::desktop::{
+    WindowRef, current_window, on_app_quit, on_quit_request, set_tray, window as app_window,
+};
 use nsh_core::keymap::Modifiers;
 use nsh_core::prelude::*;
+use workbench_core::command::UiCommand;
 use workbench_core::model::WorkbenchStore;
 use workbench_core::process::LifecycleMode;
 
-use crate::bridge::{begin_graceful_quit, handle_intent, install_core_pump, spawn_tray_pump};
+use crate::bridge::{
+    begin_graceful_quit, dispatch_core_command, flush_all_dirty_drafts, handle_intent,
+    install_core_pump, spawn_tray_pump,
+};
 use crate::config::APP_WINDOW_TITLE;
 use crate::contracts::{
     FeatureCtx, OverlayDismissTarget, UiIntent, UnfocusedSelectionAction, WindowScope,
@@ -59,7 +67,10 @@ pub use splitter::{
     SplitterKey, render_vertical_splitter, step_main_content_width, step_right_panel_width,
     step_sidebar_width,
 };
-pub use topbar::{format_update_pill_label, render_topbar};
+pub use topbar::{format_update_pill_label, render_topbar, resolve_session_tab_title};
+
+/// Topbar memory telemetry polling interval when the main window is active & visible (`F6`).
+pub const TOPBAR_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maps a resolved [`UnfocusedSelectionKey`] to its cross-domain [`UiIntent`] (`P1-R2-2`).
 pub const fn intent_for_unfocused_selection_key(key: UnfocusedSelectionKey) -> UiIntent {
@@ -92,11 +103,32 @@ pub fn resolve_unfocused_selection_intent(
     .map(intent_for_unfocused_selection_key)
 }
 
-/// Maps every executable layer of the 18-layer [`MainWindowEscAction`] priority stack to its
-/// authoritative [`UiIntent`] (`P1-8`: zero silent `_ => {}` swallowing).
+/// Returns `true` when bare `q`/`a`/`b` selection shortcuts should be bound on the workbench
+/// window (`§5` micro-tuning: release bare keys when no selection exists or under any guard so
+/// non-input areas never swallow stray letters).
+pub fn should_bind_unfocused_bare_selection_keys(overlays: &OverlayFlags) -> bool {
+    let text_input_focused =
+        overlays.composer_focused || overlays.editing_user_message || overlays.diff_editor_open;
+    overlays.has_clearable_selection
+        && !overlays.is_composing
+        && !text_input_focused
+        && !has_blocking_modal_overlay(overlays.to_blocking_modal_state())
+}
+
+/// Maps every executable layer of the unified [`MainWindowEscAction`] priority stack to its
+/// authoritative [`UiIntent`] (`P1-8`, `F7`: zero silent `_ => {}` swallowing).
 pub fn intent_for_esc_action(action: MainWindowEscAction) -> Option<UiIntent> {
     match action {
         MainWindowEscAction::PassThroughIme | MainWindowEscAction::None => None,
+        MainWindowEscAction::CloseLightbox => {
+            Some(UiIntent::DismissOverlay(OverlayDismissTarget::Lightbox))
+        }
+        MainWindowEscAction::CloseScratchpadConflict => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::ScratchpadConflict,
+        )),
+        MainWindowEscAction::CloseImportSessionsModal => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::ImportSessionsModal,
+        )),
         MainWindowEscAction::CloseCommandPalette => Some(UiIntent::DismissOverlay(
             OverlayDismissTarget::CommandPalette,
         )),
@@ -147,6 +179,17 @@ pub fn intent_for_esc_action(action: MainWindowEscAction) -> Option<UiIntent> {
     }
 }
 
+/// Evaluates whether the main-window 5s topbar memory sampler is permitted to run right now (`F6`).
+pub fn should_poll_topbar_memory(ui: &UiStore) -> bool {
+    !*ui.automation_disable_polling.borrow()
+        && !*ui.shutdown_closing.borrow()
+        && ui.core.is_some()
+        && ui.signals.workbench_open.get_untracked()
+        && !ui.signals.main_window_hidden.get_untracked()
+        && ui.signals.workbench_window_active.get_untracked()
+        && !ui.signals.monitor_live_enabled.get_untracked()
+}
+
 /// Renders the root NSH desktop shell declaring both visible top-level windows
 /// (`workbench` and non-modal `settings`) sharing one [`UiStore`] and one [`CoreIngress`].
 pub fn render_app_root() -> AnyElement {
@@ -161,9 +204,9 @@ pub fn render_app_root() -> AnyElement {
 
     // Claim the single pre-subscribed CoreIngress once on the engine thread.
     let ingress = take_initial_core_ingress();
+    // F6: real DB persistence path MUST use `WorkbenchStore::empty_for_persistence()` (zero demo data).
     let initial_model = if ingress.is_some() {
-        let mut store = WorkbenchStore::empty_state();
-        store.persistence_backed = true;
+        let mut store = WorkbenchStore::empty_for_persistence();
         store.set_background_host_mode(background_host_mode);
         store
     } else {
@@ -171,12 +214,13 @@ pub fn render_app_root() -> AnyElement {
     };
 
     let core_handle = ingress.as_ref().map(|ing| ing.handle.clone());
-    let ui = Rc::new(UiStore::new(
+    let ui = Rc::new(UiStore::new_with_options(
         initial_model,
         core_handle,
         prefs,
         theme_mode,
         snapshot.chrome_mode,
+        snapshot.initial_tab,
         snapshot.width,
         snapshot.height,
         snapshot.sidebar_collapsed,
@@ -185,6 +229,7 @@ pub fn render_app_root() -> AnyElement {
             .or_else(|| snapshot.scenario.default_right_panel_override()),
         background_host_mode,
         snapshot.lifecycle_mode_explicit,
+        snapshot.automation_disable_polling,
     ));
 
     // Provide `Rc<UiStore>` once at the application root so both visible windows share it.
@@ -195,7 +240,7 @@ pub fn render_app_root() -> AnyElement {
         install_core_pump(live_ingress, Rc::clone(&ui));
     }
 
-    // Build shared Stage 2 feature ports sharing `UiStore`'s observer & intent registries.
+    // Build shared Stage 2 feature ports sharing `UiStore`'s live registries.
     let emit: Rc<dyn Fn(UiIntent)> = {
         let ui_emit = Rc::clone(&ui);
         Rc::new(move |intent: UiIntent| handle_intent(&ui_emit, intent))
@@ -203,6 +248,9 @@ pub fn render_app_root() -> AnyElement {
     let ports = Rc::new(features::build_feature_ports(
         Rc::clone(&ui.event_observers),
         Rc::clone(&ui.intent_handlers),
+        Rc::clone(&*ui.preflight_review.borrow()),
+        Rc::clone(&ui.settings_close_interceptors),
+        Rc::clone(&ui.focus_consumers),
     ));
     let root_ctx = FeatureCtx {
         store: Rc::clone(&ui),
@@ -212,15 +260,11 @@ pub fn render_app_root() -> AnyElement {
     };
     features::install_all(&root_ctx);
 
-    // Per WO-200 §6.4: keep root alive in BackgroundHost mode via `QuitMode::Explicit`.
-    sync_quit_mode_for_lifecycle(lifecycle_mode);
-
-    // Track live `WindowRef` for the visible `workbench` window; also bind `.open(workbench_open)`
-    // so closing in BackgroundHost mode cleanly unmounts and tray restore remounts & focuses (`P1-1`).
+    // Track live `WindowRef` for the visible `workbench` window; also register restore hook on
+    // `UiStore` so toggling off `BackgroundHost` while hidden (`1002`) restores & focuses it (`F1`).
     let workbench_win_ref: Rc<RefCell<Option<WindowRef>>> = Rc::new(RefCell::new(None));
     let (tray_tx, tray_rx) = flume::bounded::<TrayCommand>(TRAY_COMMAND_CHANNEL_CAPACITY);
     *ui.tray_tx.borrow_mut() = Some(tray_tx.clone());
-    sync_nsh_tray(lifecycle_mode, false, tray_tx.clone());
 
     let restore_workbench: Rc<dyn Fn()> = {
         let win_slot = Rc::clone(&workbench_win_ref);
@@ -232,28 +276,99 @@ pub fn render_app_root() -> AnyElement {
             }
         })
     };
-    spawn_tray_pump(tray_rx, tray_tx.clone(), Rc::clone(&ui), restore_workbench);
+    *ui.restore_workbench_hook.borrow_mut() = Some(Rc::clone(&restore_workbench));
 
-    // Register non-blocking graceful shutdown cleanup on app quit (`P1-5`).
-    let ui_quit = Rc::clone(&ui);
-    on_app_quit(move || {
-        ui_quit.dispose_dynamic_rows();
-        begin_graceful_quit(&ui_quit, false);
-        async {}
-    });
+    // F1: SOLE authoritative tray & quit-mode synchronizer owned strictly by the App root owner.
+    // Subscribes reactively to `(background_host_mode, main_window_hidden, shutdown_closing)` so
+    // window close callbacks / dispatch / reducer / tray pump NEVER register competing tray closures
+    // under a doomed window branch owner!
+    {
+        let bg_sig = ui.signals.background_host_mode;
+        let hidden_sig = ui.signals.main_window_hidden;
+        let closing_sig = ui.signals.shutdown_closing;
+        let tx_root = tray_tx;
+        effect(move || {
+            let bg = bg_sig.get();
+            let hidden = hidden_sig.get();
+            let closing = closing_sig.get();
+            if closing {
+                if nsh_core::element::try_os().is_some() {
+                    set_tray(None);
+                }
+                return;
+            }
+            let mode = if bg {
+                LifecycleMode::BackgroundHost
+            } else {
+                LifecycleMode::DesktopCoupled
+            };
+            sync_quit_mode_for_lifecycle(mode);
+            sync_nsh_tray(mode, hidden, tx_root.clone());
+        });
+    }
 
-    // Ensure dynamic row owners are disposed if the root owner unmounts.
-    let ui_cleanup = Rc::clone(&ui);
-    cleanup(move || {
-        ui_cleanup.dispose_dynamic_rows();
-    });
+    spawn_tray_pump(tray_rx, Rc::clone(&ui), restore_workbench);
+
+    // F6: gated 5s main-window topbar memory telemetry sampler (silent when hidden, unfocused,
+    // automated, or owned by Settings Monitor live mode).
+    if ui.core.is_some() && !*ui.automation_disable_polling.borrow() {
+        let ui_mem = Rc::downgrade(&ui);
+        spawn(async move {
+            loop {
+                timer(TOPBAR_MEMORY_POLL_INTERVAL).await;
+                let Some(store) = ui_mem.upgrade() else {
+                    break;
+                };
+                if *store.shutdown_closing.borrow() {
+                    break;
+                }
+                if should_poll_topbar_memory(&store) {
+                    let _ = dispatch_core_command(&store, UiCommand::SampleMemoryTelemetry);
+                }
+            }
+        });
+    }
+
+    // F3: intercept menu / Cmd+Q / Ctrl+Q quit requests so normal exit runs the unified async
+    // `DraftSaved` + off-engine `shutdown_core()` sequence before calling `desktop::quit()`.
+    {
+        let ui_req = Rc::downgrade(&ui);
+        on_quit_request(move || {
+            if let Some(store) = ui_req.upgrade() {
+                handle_intent(&store, UiIntent::ExplicitQuit);
+            }
+        });
+    }
+
+    // Fallback cleanup when the OS forces termination without `on_quit_request`.
+    {
+        let ui_quit = Rc::downgrade(&ui);
+        on_app_quit(move || {
+            if let Some(store) = ui_quit.upgrade() {
+                begin_graceful_quit(&store, false);
+                store.dispose_dynamic_rows();
+                store.clear_runtime_hooks();
+            }
+            async {}
+        });
+    }
+
+    // Ensure dynamic row owners and runtime hooks are disposed if the root owner unmounts.
+    {
+        let ui_cleanup = Rc::downgrade(&ui);
+        cleanup(move || {
+            if let Some(store) = ui_cleanup.upgrade() {
+                store.dispose_dynamic_rows();
+                store.clear_runtime_hooks();
+            }
+        });
+    }
 
     // Primary `workbench` window bound to reactive `workbench_open` (`P1-1`).
     let workbench_open = ui.signals.workbench_open;
     let workbench_ctx = root_ctx.clone();
     let workbench_win_slot = Rc::clone(&workbench_win_ref);
     let ui_wb_content = Rc::clone(&ui);
-    let tray_tx_wb = tray_tx.clone();
     let workbench_window = app_window()
         .id("workbench")
         .attributes(build_main_window_attributes(snapshot.chrome_mode, backdrop))
@@ -263,22 +378,25 @@ pub fn render_app_root() -> AnyElement {
         .on_open_change({
             let ui_close = Rc::clone(&ui);
             let win_slot = Rc::clone(&workbench_win_ref);
-            let tray_tx_close = tray_tx_wb;
             move |change| {
                 if !change.open {
                     *win_slot.borrow_mut() = None;
                     let bg = ui_close.signals.background_host_mode.get_untracked();
                     let explicit_exit = *ui_close.explicit_exit_requested.borrow();
                     if bg && !explicit_exit {
+                        // F3: flush dirty drafts on hide-to-tray while keeping pump & Core alive.
+                        let _ = flush_all_dirty_drafts(&ui_close);
+                        // F1: update signals ONLY — App root's tray effect updates tray under root owner.
                         batch(|| {
                             ui_close.signals.workbench_open.set(false);
+                            ui_close.signals.workbench_window_active.set(false);
                             ui_close.signals.main_window_hidden.set(true);
                             ui_close.signals.settings_open.set(false);
                         });
-                        sync_nsh_tray(LifecycleMode::BackgroundHost, true, tray_tx_close.clone());
                     } else {
                         batch(|| {
                             ui_close.signals.workbench_open.set(false);
+                            ui_close.signals.workbench_window_active.set(false);
                             ui_close.signals.settings_open.set(false);
                         });
                         begin_graceful_quit(&ui_close, true);
@@ -304,6 +422,22 @@ pub fn render_app_root() -> AnyElement {
                 }
             });
 
+            // Sync real window active & maximized state into topbar / telemetry signals (`F6`/`§5`).
+            let ui_state = Rc::clone(&ui_wb_content);
+            let win_state_ref = win;
+            effect(move || {
+                if let Some(st) = win_state_ref.state() {
+                    let focused = st.focused;
+                    let maximized = st.mode == WindowMode::Maximized;
+                    if ui_state.signals.workbench_window_active.get_untracked() != focused {
+                        ui_state.signals.workbench_window_active.set(focused);
+                    }
+                    if ui_state.signals.workbench_window_maximized.get_untracked() != maximized {
+                        ui_state.signals.workbench_window_maximized.set(maximized);
+                    }
+                }
+            });
+
             install_workbench_window_shortcuts(workbench_ctx.clone());
             render_workbench_shell(workbench_ctx.clone())
         });
@@ -315,6 +449,7 @@ pub fn render_app_root() -> AnyElement {
         build_settings_window_attributes(settings_section.get_untracked().label(), None);
 
     let ui_settings_close = Rc::clone(&ui);
+    let ui_settings_mount = Rc::clone(&ui);
     let settings_window = app_window()
         .id("settings")
         .kind(WindowKind::Normal)
@@ -326,6 +461,7 @@ pub fn render_app_root() -> AnyElement {
         .on_open_change(move |change| {
             if !change.open {
                 ui_settings_close.signals.settings_open.set(false);
+                *ui_settings_close.settings_window_ref.borrow_mut() = None;
                 ui_settings_close
                     .settings_coordinator
                     .borrow_mut()
@@ -333,6 +469,28 @@ pub fn render_app_root() -> AnyElement {
             }
         })
         .content(move || {
+            // F6: save real `WindowRef` and confirm open strictly upon actual mount!
+            let win = current_window();
+            *ui_settings_mount.settings_window_ref.borrow_mut() = Some(win.clone());
+            let main_alive = ui_settings_mount.signals.workbench_open.get_untracked();
+            if let Some(section) = ui_settings_mount
+                .settings_coordinator
+                .borrow_mut()
+                .finish_open(true, main_alive)
+            {
+                ui_settings_mount.signals.settings_section.set(section);
+            }
+            win.focus();
+
+            // Clean up `WindowRef` & coordinator state even on programmatic unmount (`F6`).
+            let ui_unmount = Rc::downgrade(&ui_settings_mount);
+            cleanup(move || {
+                if let Some(store) = ui_unmount.upgrade() {
+                    *store.settings_window_ref.borrow_mut() = None;
+                    store.settings_coordinator.borrow_mut().on_closed();
+                }
+            });
+
             install_settings_window_shortcuts(settings_ctx.clone());
             features::settings_shell::mount(settings_ctx.clone())
         });
@@ -352,18 +510,35 @@ fn install_settings_window_shortcuts(cx: FeatureCtx) {
         ..Default::default()
     };
 
+    // F6: allow `214` to intercept Esc (IME -> sub-popover -> unsaved -> Toast -> close window).
     let cx_esc = cx.clone();
     on_key_with("escape", opts, move |_| {
-        if !cx_esc.store.overlays.borrow().is_composing {
-            cx_esc.dispatch(UiIntent::CloseSettings);
+        if cx_esc.store.overlays.borrow().is_composing {
+            return;
         }
+        if cx_esc
+            .store
+            .settings_close_interceptors
+            .intercept(&cx_esc.store, true)
+        {
+            return;
+        }
+        cx_esc.dispatch(UiIntent::CloseSettings);
     });
 
     let cx_close = cx;
     on_key_with("mod+w", opts, move |_| {
-        if !cx_close.store.overlays.borrow().is_composing {
-            cx_close.dispatch(UiIntent::CloseSettings);
+        if cx_close.store.overlays.borrow().is_composing {
+            return;
         }
+        if cx_close
+            .store
+            .settings_close_interceptors
+            .intercept(&cx_close.store, false)
+        {
+            return;
+        }
+        cx_close.dispatch(UiIntent::CloseSettings);
     });
 }
 
@@ -570,24 +745,47 @@ fn install_workbench_window_shortcuts(cx: FeatureCtx) {
         });
     }
 
-    // Unfocused transcript selection quick actions: Ctrl/Cmd+C, Q, A, B (`P1-R2-2`)
-    let no_mods = Modifiers::default();
-    for (stroke, key, mods) in [
-        ("mod+c", "c", ctrl_mods),
-        ("q", "q", no_mods),
-        ("a", "a", no_mods),
-        ("b", "b", no_mods),
-    ] {
+    // Ctrl/Cmd+C unfocused transcript selection copy (remains bound safely via `Auto` input guard).
+    {
         let cx_c = cx.clone();
-        on_key_with(stroke, opts, move |_| {
+        on_key_with("mod+c", opts, move |_| {
             let overlays = cx_c.store.overlays.borrow().clone();
-            if let Some(intent) = resolve_unfocused_selection_intent(key, &mods, &overlays) {
+            if let Some(intent) = resolve_unfocused_selection_intent("c", &ctrl_mods, &overlays) {
                 cx_c.dispatch(intent);
             }
         });
     }
 
-    // Escape -> Full 18-layer MainWindowEscAction routing (`P1-8`, zero silent drops)
+    // §5 micro-tuning: conditionally bind bare `q`/`a`/`b` ONLY when a clearable selection is
+    // active and no modal/IME/text-input guard blocks it; when the condition flips false, the
+    // reactive `effect` cleans up previous `on_key_with` registrations so keys pass through freely.
+    {
+        let cx_sel = cx.clone();
+        let no_mods = Modifiers::default();
+        effect(move || {
+            let _ = cx_sel.store.signals.overlay_rev.get();
+            let active = {
+                let overlays = cx_sel.store.overlays.borrow();
+                should_bind_unfocused_bare_selection_keys(&overlays)
+            };
+            if !active {
+                return;
+            }
+            for (stroke, key) in [("q", "q"), ("a", "a"), ("b", "b")] {
+                let cx_c = cx_sel.clone();
+                on_key_with(stroke, opts, move |_| {
+                    let overlays = cx_c.store.overlays.borrow().clone();
+                    if let Some(intent) =
+                        resolve_unfocused_selection_intent(key, &no_mods, &overlays)
+                    {
+                        cx_c.dispatch(intent);
+                    }
+                });
+            }
+        });
+    }
+
+    // Escape -> Unified Esc priority routing (`P1-8`, `F7`: zero silent drops)
     {
         let cx_esc = cx;
         on_key_with("escape", opts, move |_| {
@@ -612,13 +810,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn esc_action_maps_all_18_layers_with_zero_silent_drops() {
-        // IME passthrough and no-op intentionally emit no UiIntent.
+    fn esc_action_maps_all_executable_layers_with_zero_silent_drops() {
         assert!(intent_for_esc_action(MainWindowEscAction::PassThroughIme).is_none());
         assert!(intent_for_esc_action(MainWindowEscAction::None).is_none());
 
-        // All 17 executable layers MUST map to explicit UiIntent variants (`P1-8`).
         let executable = [
+            MainWindowEscAction::CloseLightbox,
+            MainWindowEscAction::CloseScratchpadConflict,
+            MainWindowEscAction::CloseImportSessionsModal,
             MainWindowEscAction::CloseCommandPalette,
             MainWindowEscAction::DismissMentionMenu,
             MainWindowEscAction::DismissSlashMenu,
@@ -643,6 +842,22 @@ mod tests {
                 "Esc action {action:?} must not be silently dropped"
             );
         }
+    }
+
+    #[test]
+    fn bare_selection_keys_only_bind_when_selection_active_and_unblocked() {
+        let mut flags = OverlayFlags::default();
+        assert!(!should_bind_unfocused_bare_selection_keys(&flags));
+
+        flags.has_clearable_selection = true;
+        assert!(should_bind_unfocused_bare_selection_keys(&flags));
+
+        flags.lightbox_open = true;
+        assert!(!should_bind_unfocused_bare_selection_keys(&flags));
+        flags.lightbox_open = false;
+
+        flags.composer_focused = true;
+        assert!(!should_bind_unfocused_bare_selection_keys(&flags));
     }
 
     #[test]
@@ -682,8 +897,6 @@ mod tests {
             ))
         );
 
-        // Blocked when composer or inline editor is focused, when no selection exists,
-        // during IME composition, or under any blocking modal overlay.
         let mut composer_focused = active_selection.clone();
         composer_focused.composer_focused = true;
         assert_eq!(

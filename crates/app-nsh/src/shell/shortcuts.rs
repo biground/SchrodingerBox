@@ -8,7 +8,7 @@ use crate::theme::SessionNavMode;
 
 use super::esc_stack::{BlockingModalState, has_blocking_modal_overlay};
 
-/// 12-flag guard controlling global main-window shortcuts (`R-073 N1`, extended in `005` / F1).
+/// 14-flag guard controlling global main-window shortcuts (`R-073 N1`, extended in `005` / F7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShellShortcutGuard {
     pub is_composing: bool,
@@ -23,6 +23,8 @@ pub struct ShellShortcutGuard {
     pub import_sessions_open: bool,
     pub editing_user_message: bool,
     pub diff_editor_open: bool,
+    pub scratchpad_conflict_open: bool,
+    pub lightbox_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +85,9 @@ pub fn decide_global_shell_shortcut(
         || guard.runtime_monitor_open
         || guard.import_sessions_open
         || guard.editing_user_message
-        || guard.diff_editor_open;
+        || guard.diff_editor_open
+        || guard.scratchpad_conflict_open
+        || guard.lightbox_open;
 
     if modal_or_overlay_blocked {
         return GlobalShortcutDecision::Blocked;
@@ -370,6 +374,14 @@ mod tests {
             },
             ShellShortcutGuard {
                 diff_editor_open: true,
+                ..Default::default()
+            },
+            ShellShortcutGuard {
+                scratchpad_conflict_open: true,
+                ..Default::default()
+            },
+            ShellShortcutGuard {
+                lightbox_open: true,
                 ..Default::default()
             },
         ];

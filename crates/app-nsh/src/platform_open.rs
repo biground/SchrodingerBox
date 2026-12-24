@@ -688,6 +688,197 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// Calendar components in the host's local timezone (`F8` shared helper for `208`/`214`/`215`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+/// Returns the current host local date and time `(year, month, day, hour, minute, second)`
+/// with zero extra crate dependencies (`F8`).
+pub fn local_now_ymd_hms() -> LocalDateTime {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+
+        let mut st = SystemTime::default();
+        // SAFETY: `st` is a valid mutable stack-allocated `SYSTEMTIME`.
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        LocalDateTime {
+            year: i32::from(st.year),
+            month: u32::from(st.month),
+            day: u32::from(st.day),
+            hour: u32::from(st.hour),
+            minute: u32::from(st.minute),
+            second: u32::from(st.second),
+        }
+    }
+    #[cfg(unix)]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        unix_secs_to_local_ymd_hms(secs).unwrap_or(LocalDateTime {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        LocalDateTime {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        }
+    }
+}
+
+/// Converts Unix epoch seconds (`secs` since `1970-01-01T00:00:00Z`) into host local calendar
+/// components (`year, month, day, hour, minute, second`) using zero extra crate dependencies (`F8`).
+pub fn unix_secs_to_local_ymd_hms(secs: i64) -> Option<LocalDateTime> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low_date_time: u32,
+            high_date_time: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FileTimeToSystemTime(
+                lp_file_time: *const FileTime,
+                lp_system_time: *mut SystemTime,
+            ) -> i32;
+            fn SystemTimeToTzSpecificLocalTime(
+                lp_time_zone_information: *const std::ffi::c_void,
+                lp_universal_time: *const SystemTime,
+                lp_local_time: *mut SystemTime,
+            ) -> i32;
+        }
+
+        // Windows FILETIME counts 100ns ticks since 1601-01-01T00:00:00Z.
+        const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+        let ticks = u64::try_from(secs.checked_add(EPOCH_DIFF_SECS)?)
+            .ok()?
+            .checked_mul(10_000_000)?;
+        let ft = FileTime {
+            low_date_time: ticks as u32,
+            high_date_time: (ticks >> 32) as u32,
+        };
+        let mut utc_st = SystemTime::default();
+        let mut local_st = SystemTime::default();
+        // SAFETY: distinct valid pointers; null timezone selects the active system local timezone.
+        unsafe {
+            if FileTimeToSystemTime(&ft, &mut utc_st) == 0 {
+                return None;
+            }
+            if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) == 0 {
+                return None;
+            }
+        }
+        Some(LocalDateTime {
+            year: i32::from(local_st.year),
+            month: u32::from(local_st.month),
+            day: u32::from(local_st.day),
+            hour: u32::from(local_st.hour),
+            minute: u32::from(local_st.minute),
+            second: u32::from(local_st.second),
+        })
+    }
+    #[cfg(unix)]
+    {
+        // Standard POSIX `struct tm` prefix (9 `c_int` fields) followed by generous padding for
+        // BSD/glibc extensions (`tm_gmtoff`, `tm_zone`).
+        #[repr(C)]
+        struct RawTm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            _ext_padding: [usize; 4],
+        }
+
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut RawTm) -> *mut RawTm;
+        }
+
+        let t = secs;
+        let mut out = std::mem::MaybeUninit::<RawTm>::zeroed();
+        // SAFETY: `localtime_r` writes into our private buffer and returns null on failure.
+        let tm = unsafe {
+            let ptr = localtime_r(&t, out.as_mut_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            out.assume_init()
+        };
+        Some(LocalDateTime {
+            year: tm.tm_year + 1900,
+            month: u32::try_from(tm.tm_mon + 1).ok()?,
+            day: u32::try_from(tm.tm_mday).ok()?,
+            hour: u32::try_from(tm.tm_hour).ok()?,
+            minute: u32::try_from(tm.tm_min).ok()?,
+            second: u32::try_from(tm.tm_sec).ok()?,
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = secs;
+        None
+    }
+}
+
 /// Builds command arguments for capturing a `320×200` static PNG snapshot via headless Chromium/Edge
 /// (shared with WO-211 Library HTML snapshots).
 pub fn build_headless_screenshot_args(
@@ -823,5 +1014,25 @@ mod tests {
         assert!(encoded.starts_with("file:///"));
         assert!(encoded.contains("%20"));
         assert!(encoded.contains("%23"));
+    }
+
+    #[test]
+    fn local_time_helpers_return_valid_calendar_ranges() {
+        let now = local_now_ymd_hms();
+        assert!((1970..=2200).contains(&now.year));
+        assert!((1..=12).contains(&now.month));
+        assert!((1..=31).contains(&now.day));
+        assert!(now.hour < 24);
+        assert!(now.minute < 60);
+        assert!(now.second <= 60);
+
+        let converted = unix_secs_to_local_ymd_hms(1_700_000_000)
+            .expect("valid unix epoch timestamp must convert to local datetime");
+        assert!((2023..=2024).contains(&converted.year));
+        assert!((1..=12).contains(&converted.month));
+        assert!((1..=31).contains(&converted.day));
+        assert!(converted.hour < 24);
+        assert!(converted.minute < 60);
+        assert!(converted.second <= 60);
     }
 }

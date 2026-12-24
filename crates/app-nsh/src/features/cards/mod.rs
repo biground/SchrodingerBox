@@ -8,7 +8,7 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 use workbench_core::model::{InteractionCard, TranscriptItem};
 
-use crate::contracts::{CardRenderPort, FeatureCtx};
+use crate::contracts::{CardRenderPort, CardTargetContext, FeatureCtx};
 use crate::theme::current_theme;
 
 /// One-time root installation hook for WO-209.
@@ -17,7 +17,12 @@ pub fn install(_cx: &FeatureCtx) {}
 struct PlaceholderCardPort;
 
 impl CardRenderPort for PlaceholderCardPort {
-    fn render_interaction_card(&self, _cx: &FeatureCtx, card: &InteractionCard) -> AnyElement {
+    fn render_interaction_card(
+        &self,
+        _cx: &FeatureCtx,
+        _target: &CardTargetContext,
+        card: &InteractionCard,
+    ) -> AnyElement {
         let theme = current_theme();
         view()
             .test_id("slot-card-209")
@@ -37,6 +42,7 @@ impl CardRenderPort for PlaceholderCardPort {
     fn render_transcript_card(
         &self,
         _cx: &FeatureCtx,
+        _target: &CardTargetContext,
         _item: &TranscriptItem,
     ) -> Option<AnyElement> {
         None
