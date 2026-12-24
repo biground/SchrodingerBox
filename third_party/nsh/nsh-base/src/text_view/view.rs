@@ -2407,7 +2407,8 @@ impl Cx {
         // The Cells the text is wide, once laid out: the columns fit them
         // (their cells wrapping), or the table scrolls.
         let room = signal(0usize);
-        let widths = computed(move || fit_columns(&natural, room.get()));
+        let natural_for_widths = Rc::clone(&natural);
+        let widths = computed(move || fit_columns(&natural_for_widths, room.get()));
         let ruled = |ends: [char; 3]| {
             self.chrome(text(move || {
                 widths.with(|widths| SharedString::from(table_rule(widths, ends)))
