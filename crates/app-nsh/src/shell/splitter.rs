@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn splitter_keyboard_stepping_and_home_reset_respect_bounds() {
-        let mut layout = LayoutState::default();
+        let mut layout = LayoutState::new(workbench_core::layout::WindowChromeMode::Custom);
         assert_eq!(layout.right_panel_desired_width, RIGHT_PANEL_DEFAULT_WIDTH);
 
         // Left expands right panel by +16 DIP; Right shrinks by -16 DIP; Home resets to default.

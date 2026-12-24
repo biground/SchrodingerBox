@@ -20,7 +20,7 @@ use workbench_core::layout::{
 use crate::contracts::{FeatureCtx, UiIntent};
 use crate::features;
 use crate::theme::{
-    NshTheme, current_theme, set_main_content_width_preference, set_sidebar_width_preference,
+    current_theme, set_main_content_width_preference, set_sidebar_width_preference,
 };
 use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT};
 
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn responsive_shell_metrics_and_header_plan_cover_all_breakpoints() {
-        let mut layout = LayoutState::default();
+        let mut layout = LayoutState::new(WindowChromeMode::Custom);
         layout.sidebar_user_open = true;
         layout.right_panel_user_open = Some(true);
 

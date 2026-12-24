@@ -48,7 +48,7 @@ impl RowKey {
 }
 
 /// Dynamically owned reactive revision counters for a single mounted transcript row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowSlot {
     pub owner: Owner,
     pub content_rev: Signal<u64>,

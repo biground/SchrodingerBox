@@ -632,12 +632,27 @@ pub fn reduce(
             state,
             turn_metrics,
         } => {
-            let is_active =
-                ui.model.borrow().active_thread_id.as_deref() == Some(thread_id.as_str());
-            let terminal_outcome = match &state {
-                workbench_core::model::ThreadRunState::Completed => Some(TurnOutcome::Done),
-                workbench_core::model::ThreadRunState::Failed { .. } => Some(TurnOutcome::Failed),
-                _ => None,
+            let (is_active, prev_running, was_user_stop) = {
+                let model = ui.model.borrow();
+                let active = model.active_thread_id.as_deref() == Some(thread_id.as_str());
+                let prev_run = model
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| t.state.is_running());
+                let stopped = model.stopped_thread_ids.contains(&thread_id);
+                (active, prev_run, stopped)
+            };
+            let terminal_outcome = if prev_running {
+                match &state {
+                    workbench_core::model::ThreadRunState::Completed => Some(TurnOutcome::Done),
+                    workbench_core::model::ThreadRunState::Idle if !was_user_stop => {
+                        Some(TurnOutcome::Failed)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
             ui.model
                 .borrow_mut()

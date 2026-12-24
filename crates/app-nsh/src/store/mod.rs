@@ -178,7 +178,7 @@ impl UiStore {
         lifecycle_mode_explicit: bool,
     ) -> Self {
         let app_owner = Owner::current();
-        let mut layout = LayoutState::default();
+        let mut layout = LayoutState::new(chrome_mode);
         layout.sidebar_user_open = !sidebar_collapsed;
         if let Some(w) = preferences.sidebar_width {
             layout.sidebar_desired_width = Some(w as f32);
