@@ -159,3 +159,5 @@ nsh-testing = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f62
 [target.'cfg(windows)'.dev-dependencies]
 # A GPU view's renderer (`src/gpu_view.rs`'s tests).
 nsh-gpu = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335" }
+
+[workspace]

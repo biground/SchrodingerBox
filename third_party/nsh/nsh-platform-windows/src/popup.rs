@@ -494,6 +494,14 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
     }
 }
 
+/// Whether [`follow`] should move or resize a popup window: always on DPI
+/// change or when the current rectangle no longer covers `needed`; shrink-only
+/// reframing when `oversized` is deferred while `fading_out` so an exiting
+/// overlay does not jump its HWND mid-fade.
+fn should_reframe(rescaled: bool, contains: bool, oversized: bool, fading_out: bool) -> bool {
+    rescaled || !contains || (oversized && !fading_out)
+}
+
 /// Moves and sizes `popup` to cover what its overlay draws now, when its
 /// rectangle no longer does (or is much larger than it); it is drawn whole
 /// again then.
@@ -502,7 +510,13 @@ fn follow(surface: &Surface, popup: &Popup) {
     let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
     let current = popup.rect.get();
     let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
+    let fading_out = crate::transition::animating_out(&popup.view);
+    if !should_reframe(
+        rescaled,
+        contains(&current, &needed),
+        much_larger(&current, &needed),
+        fading_out,
+    ) {
         return;
     }
     let rect = roomy(needed, scale);
@@ -1436,5 +1450,26 @@ mod tests {
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test host window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn should_reframe_defers_shrink_only_while_fading_out() {
+        // Stable geometry and DPI: no reframe regardless of fade state.
+        assert!(!should_reframe(false, true, false, false));
+        assert!(!should_reframe(false, true, false, true));
+
+        // Oversized only: shrinks normally, deferred while fading out.
+        assert!(should_reframe(false, true, true, false));
+        assert!(!should_reframe(false, true, true, true));
+
+        // Content growth or host movement (`!contains`): never blocked by fade-out.
+        assert!(should_reframe(false, false, false, false));
+        assert!(should_reframe(false, false, false, true));
+        assert!(should_reframe(false, false, true, true));
+
+        // DPI change (`rescaled`): never blocked by fade-out.
+        assert!(should_reframe(true, true, false, false));
+        assert!(should_reframe(true, true, false, true));
+        assert!(should_reframe(true, true, true, true));
     }
 }

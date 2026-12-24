@@ -21,7 +21,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -396,8 +396,12 @@ fn composed(hwnd: HWND) -> bool {
 pub(crate) const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG =
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
+/// Monotonic swap-chain identifier for restore-sequence trace diagnostics.
+static NEXT_CHAIN_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A window's swap chain and the bitmap of its back buffer.
 pub(crate) struct SwapChain {
+    id: u64,
     swap: IDXGISwapChain1,
     target: Option<ID2D1Bitmap1>,
     /// Size in pixels.
@@ -608,6 +612,11 @@ impl SwapChain {
             let size = (size.0.max(1), size.1.max(1));
             let swap = crate::compose::composition_swap_chain(gfx, size, SWAP_CHAIN_FLAGS)?;
             composition.set_base(&swap)?;
+            log::trace!(
+                "swap_chain binding_commit hwnd={:?} size={:?}",
+                hwnd,
+                size
+            );
             return SwapChain::made(swap, hwnd, size, true);
         }
         // SAFETY: plain factory creation.
@@ -651,16 +660,31 @@ impl SwapChain {
         // flag `Present` no longer waits for the queue to drain, so a chain
         // not gated would queue frames up to the device's limit.
         let latency = Latency::new(&swap, hwnd)?;
+        let id = NEXT_CHAIN_ID.fetch_add(1, Ordering::Relaxed);
+        let size = (size.0.max(1), size.1.max(1));
+        log::trace!(
+            "swap_chain create chain_id={} hwnd={:?} size={:?} premultiplied={}",
+            id,
+            hwnd,
+            size,
+            premultiplied
+        );
         Ok(SwapChain {
+            id,
             swap,
             target: None,
-            size: (size.0.max(1), size.1.max(1)),
+            size,
             generation: generation(),
             last: None,
             shown: false,
             premultiplied,
             latency,
         })
+    }
+
+    /// Monotonic swap-chain identifier for diagnostic traces.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether this swap chain uses premultiplied alpha for composition.
@@ -813,13 +837,34 @@ impl SwapChain {
             // SAFETY: a COM call on a live swap chain.
             _ => unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() },
         };
+        let first_frame = !self.shown;
         if result.is_ok() {
             // The token went with the presented frame.
             self.latency.wake.holding.store(false, Ordering::Release);
         }
         self.shown = result.is_ok();
         self.last = if result.is_ok() { changed } else { None };
+        log::trace!(
+            "swap_chain present chain_id={} size={:?} partial={} first_frame={} ok={}",
+            self.id,
+            self.size,
+            self.last.is_some(),
+            first_frame,
+            result.is_ok()
+        );
         result
+    }
+}
+
+impl Drop for SwapChain {
+    fn drop(&mut self) {
+        log::trace!(
+            "swap_chain release chain_id={} hwnd={:?} size={:?} shown={}",
+            self.id,
+            HWND(self.latency.wake.hwnd as *mut _),
+            self.size,
+            self.shown
+        );
     }
 }
 

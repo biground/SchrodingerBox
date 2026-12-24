@@ -541,6 +541,9 @@ pub(crate) struct Surface {
     /// The root view the input being handled is in: a window of the app's
     /// own's ([`crate::app_window::enter`]), or [`Surface::root`].
     pub(crate) input_root: RefCell<Option<NshView>>,
+    /// Whether tray primary activation requires double click (`WM_LBUTTONDBLCLK`)
+    /// or keyboard activation (`NIN_KEYSELECT`) instead of single click (`NIN_SELECT`).
+    pub(crate) tray_double_click: Cell<bool>,
 }
 
 impl Surface {
@@ -636,6 +639,7 @@ impl Surface {
             notification_badge: Cell::new(0),
             icon: RefCell::default(),
             input_root: RefCell::default(),
+            tray_double_click: Cell::new(false),
             chrome: Default::default(),
             main_unshown: Cell::new(true),
             standalone: Cell::new(false),
@@ -1531,6 +1535,11 @@ impl Surface {
             self.pending_release.set(true);
             return;
         };
+        log::trace!(
+            "surface release_surface hwnd={:?} had_swap={}",
+            self.hwnd(),
+            swap.is_some()
+        );
         swap.take();
         drop(swap);
         if let Some(base) = self.base.borrow().as_ref() {

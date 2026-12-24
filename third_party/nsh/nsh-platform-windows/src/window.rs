@@ -1746,6 +1746,7 @@ fn handle(
         WM_NSH_MENU => crate::chrome::show_popup(
             surface,
             crate::app_window::focused_hwnd(surface).unwrap_or(hwnd),
+            wparam.0,
         ),
         crate::tray::WM_NSH_TRAY => {
             crate::tray::message(surface, hwnd, wparam, lparam);

@@ -953,12 +953,13 @@ fn bare_when_zoomed(attrs: &Attrs) -> bool {
 /// Whether [`set_material`] runs: at open always, so a window with no
 /// backdrop gets `DWMSBT_NONE` rather than the system's `AUTO`, which
 /// tints a native title bar with the wallpaper (#7085); later only when
-/// the backdrop, shadow or frame changed.
+/// the backdrop, shadow, frame, or maximized bare-material policy changed.
 fn material_changed(before: Option<&Attrs>, after: &Attrs) -> bool {
     before.is_none_or(|b| {
         system_backdrop(b.backdrop) != system_backdrop(after.backdrop)
             || b.shadow != after.shadow
             || b.frameless() != after.frameless()
+            || bare_when_zoomed(b) != bare_when_zoomed(after)
     })
 }
 
@@ -1509,6 +1510,57 @@ mod tests {
         assert!(!bare_when_zoomed(&attrs), "the system's, over a backdrop");
         attrs.frame = WindowFrameStyle::None;
         assert!(bare_when_zoomed(&attrs), "frameless");
+    }
+
+    #[test]
+    fn material_updates_when_title_bar_toggles_bare_when_zoomed() {
+        let has_system_backdrop = system_backdrop(Backdrop::Window) != Backdrop::None;
+
+        // Same available Mica/Acrylic backdrop: toggling Hidden <-> Default
+        // must trigger `set_material` so zoomed DWM NC policy refreshes.
+        let mut system_bar = Attrs::of_kind(WindowKind::Normal);
+        system_bar.backdrop = Backdrop::Window;
+        let mut hidden_bar = system_bar;
+        hidden_bar.title_bar.style = TitleBarStyle::Hidden;
+        assert_eq!(
+            material_changed(Some(&system_bar), &hidden_bar),
+            has_system_backdrop
+        );
+        assert_eq!(
+            material_changed(Some(&hidden_bar), &system_bar),
+            has_system_backdrop
+        );
+
+        // No backdrop: toggling title bar style does not alter bare-when-zoomed.
+        let plain_system = Attrs::of_kind(WindowKind::Normal);
+        let mut plain_hidden = plain_system;
+        plain_hidden.title_bar.style = TitleBarStyle::Hidden;
+        assert!(!material_changed(Some(&plain_system), &plain_hidden));
+        assert!(!material_changed(Some(&plain_hidden), &plain_system));
+
+        // Pure transparent window is always frameless and bare when zoomed.
+        let mut transparent = Attrs::of_kind(WindowKind::Normal);
+        transparent.transparent = true;
+        assert!(transparent.frameless());
+        assert!(bare_when_zoomed(&transparent));
+        assert!(material_changed(None, &transparent));
+        let mut transparent_hidden = transparent;
+        transparent_hidden.title_bar.style = TitleBarStyle::Hidden;
+        assert!(!material_changed(Some(&transparent), &transparent_hidden));
+
+        // Non-transparent frameless window with shadow: frame or shadow
+        // transitions trigger material updates.
+        let mut shadowed_frameless = Attrs::of_kind(WindowKind::Normal);
+        shadowed_frameless.frame = WindowFrameStyle::None;
+        shadowed_frameless.shadow = true;
+        assert!(bare_when_zoomed(&shadowed_frameless));
+        assert!(material_changed(Some(&plain_system), &shadowed_frameless));
+        let mut unshadowed_frameless = shadowed_frameless;
+        unshadowed_frameless.shadow = false;
+        assert!(material_changed(
+            Some(&shadowed_frameless),
+            &unshadowed_frameless
+        ));
     }
 
     #[test]
