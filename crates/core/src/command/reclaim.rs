@@ -2,6 +2,72 @@
 
 use super::*;
 
+pub(super) struct SessionIdleTimer {
+    last_activity: Instant,
+    delegated: bool,
+    unknown_retry: Option<(Instant, Duration)>,
+}
+
+impl SessionIdleTimer {
+    pub(super) fn new(last_activity: Instant, delegated: bool) -> Self {
+        Self {
+            last_activity,
+            delegated,
+            unknown_retry: None,
+        }
+    }
+
+    pub(super) fn touch(&mut self) {
+        self.last_activity = Instant::now();
+        self.unknown_retry = None;
+    }
+
+    fn due(&self, now: Instant, timeout: Duration) -> bool {
+        let idle = if self.delegated {
+            timeout.min(Duration::from_secs(60))
+        } else {
+            timeout
+        };
+        now.saturating_duration_since(self.last_activity) >= idle
+            && self
+                .unknown_retry
+                .is_none_or(|(deadline, _)| now >= deadline)
+    }
+
+    fn record_check(&mut self, now: Instant, status: AgyNativeStatus) {
+        self.unknown_retry = (status == AgyNativeStatus::Unknown).then(|| {
+            let delay = self
+                .unknown_retry
+                .map_or(Duration::from_secs(1), |(_, delay)| {
+                    (delay * 2).min(Duration::from_secs(30))
+                });
+            (now + delay, delay)
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wo147_child_reclaim_respects_config_and_unknown_backoff() {
+    let start = Instant::now();
+    let default = Duration::from_secs(300);
+    let mut timer = SessionIdleTimer::new(start, false);
+    assert!(!timer.due(start + Duration::from_secs(60), default));
+    timer.delegated = true;
+    assert!(!timer.due(start + Duration::from_secs(59), default));
+    assert!(timer.due(start + Duration::from_secs(1), Duration::from_millis(50)));
+    let now = start + Duration::from_secs(60);
+    assert!(timer.due(now, default));
+    timer.record_check(now, AgyNativeStatus::Unknown);
+    assert!(!timer.due(now + Duration::from_millis(999), default));
+    let next = now + Duration::from_secs(1);
+    assert!(timer.due(next, default));
+    timer.record_check(next, AgyNativeStatus::Unknown);
+    assert!(!timer.due(next + Duration::from_secs(1), default));
+    timer.record_check(next, AgyNativeStatus::Idle);
+    assert!(timer.due(next, default));
+}
+
 impl CoreWorker {
     pub(super) fn emit_reclaim_report(
         &self,
@@ -496,8 +562,8 @@ impl CoreWorker {
         }
         let queued = self
             .pi_lifecycles
-            .entry(tid.clone())
-            .or_default()
+            .remove(&tid)
+            .unwrap_or_default()
             .finish_reclaim();
         self.sample_and_emit_memory();
 
@@ -625,13 +691,14 @@ impl CoreWorker {
         if self.pi_clients.is_empty() {
             return;
         }
+        let poll_now = Instant::now();
         let mut candidates: Vec<String> = self
             .pi_clients
             .keys()
             .filter(|tid| {
                 self.pi_last_activity_at
                     .get(*tid)
-                    .is_some_and(|last| last.elapsed() >= timeout)
+                    .is_some_and(|timer| timer.due(poll_now, timeout))
             })
             .cloned()
             .collect();
@@ -753,6 +820,22 @@ impl CoreWorker {
         (snapshot, native_status)
     }
 
+    fn defer_agy_reclaim_for_events(&self, local_tid: &str, auto_triggered: bool) -> bool {
+        if !self.has_queued_agy_events(local_tid) {
+            return false;
+        }
+        if !auto_triggered {
+            self.emit_agy_reclaim_report(
+                Some(local_tid),
+                ReclaimPhase::Blocked,
+                Vec::new(),
+                "agy 会话仍有待处理事件，请稍后重试回收".to_owned(),
+                false,
+            );
+        }
+        true
+    }
+
     pub(super) fn try_reclaim_agy_thread(
         &mut self,
         local_tid: &str,
@@ -783,11 +866,58 @@ impl CoreWorker {
             return Ok(false);
         }
 
-        let (snapshot, native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+        // Leave the FIFO to the driver. The next attempt must take a fresh
+        // snapshot after it has applied the queued events.
+        if self.defer_agy_reclaim_for_events(local_tid, auto_triggered) {
+            return Ok(false);
+        }
+        let (mut snapshot, mut native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+        if native_status == AgyNativeStatus::Idle
+            && self.has_agy_target_watch(local_tid)
+            && matches!(
+                evaluate_shared_process_reclaim(std::slice::from_ref(&snapshot)),
+                ReclaimDecision::Allowed
+            )
+        {
+            // Idle may be observed between watch polls. Sync the last reply and
+            // settle local/remote watchers before detaching this session.
+            self.poll_agy_observers(vec![local_tid.to_owned()], true, now);
+            if !self.agy_clients.contains_key(local_tid) {
+                return Ok(false);
+            }
+            // Settlement can dispatch new work or change the native gate.
+            (snapshot, native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+            if self.has_agy_target_watch(local_tid) {
+                if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
+                    timer.record_check(Instant::now(), native_status);
+                }
+                return Ok(false);
+            }
+            if auto_triggered
+                && self.agy_idle_reclaim_timeout.is_some_and(|timeout| {
+                    self.agy_last_activity_at
+                        .get(local_tid)
+                        .is_some_and(|timer| !timer.due(Instant::now(), timeout))
+                })
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
+            timer.record_check(Instant::now(), native_status);
+        }
         self.emit_agy_background_status(local_tid, Some(native_status));
 
         match evaluate_shared_process_reclaim(&[snapshot]) {
             ReclaimDecision::Blocked(blockers) => {
+                if auto_triggered {
+                    let kinds: Vec<_> = blockers.iter().map(|b| b.kind).collect();
+                    if self.agy_auto_reclaim_blocked_kinds.get(local_tid) == Some(&kinds) {
+                        return Err(blockers);
+                    }
+                    self.agy_auto_reclaim_blocked_kinds
+                        .insert(local_tid.to_string(), kinds);
+                }
                 let summary = format_reclaim_blockers_summary(&blockers);
                 let _ = self.db.append_journal_event(
                     Some(local_tid),
@@ -801,12 +931,6 @@ impl CoreWorker {
                     .to_string(),
                     now,
                 );
-                if auto_triggered {
-                    let kinds: Vec<ReclaimBlockerKind> =
-                        blockers.iter().map(|b| b.kind).collect();
-                    self.agy_auto_reclaim_blocked_kinds
-                        .insert(local_tid.to_string(), kinds);
-                }
                 self.emit_agy_reclaim_report(
                     Some(local_tid),
                     ReclaimPhase::Blocked,
@@ -821,7 +945,15 @@ impl CoreWorker {
                 Err(blockers)
             }
             ReclaimDecision::Allowed => {
-                let lifecycle = self.agy_lifecycles.entry(local_tid.to_string()).or_default();
+                // The native status read and forced watch poll can both race
+                // with the reader. Never discard an already queued terminal.
+                if self.defer_agy_reclaim_for_events(local_tid, auto_triggered) {
+                    return Ok(false);
+                }
+                let lifecycle = self
+                    .agy_lifecycles
+                    .entry(local_tid.to_string())
+                    .or_default();
                 lifecycle.mark_active();
                 if lifecycle.begin_reclaim() != ReclaimTransition::BeginReclaim {
                     return Ok(false);
@@ -844,7 +976,9 @@ impl CoreWorker {
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);
                 self.agy_background_trackers.remove(local_tid);
-                self.agy_inflight_tools_by_wire_id.remove(local_tid);
+                // A foreground turn may have ended under Unknown. This is our
+                // last chance to settle its running cards after confirmed Idle.
+                self.settle_idle_agy_tools(local_tid, now);
                 self.agy_wake_observers.remove(local_tid);
                 self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
 
@@ -934,9 +1068,13 @@ impl CoreWorker {
         }
         let queued = self
             .agy_lifecycles
-            .entry(tid.clone())
-            .or_default()
+            .remove(&tid)
+            .unwrap_or_default()
             .finish_reclaim();
+        self.agy_last_emitted_bg_status.remove(&tid);
+        if !self.agy_usage_in_flight.contains(&tid) {
+            self.agy_usage_generations.remove(&tid);
+        }
         self.sample_and_emit_memory();
 
         let _ = self.db.append_journal_event(
@@ -1063,37 +1201,21 @@ impl CoreWorker {
         if self.agy_clients.is_empty() {
             return;
         }
+        let poll_now = Instant::now();
         let mut candidates: Vec<String> = self
             .agy_clients
             .keys()
             .filter(|tid| {
                 self.agy_last_activity_at
                     .get(*tid)
-                    .is_some_and(|last| last.elapsed() >= timeout)
+                    .is_some_and(|timer| timer.due(poll_now, timeout))
             })
             .cloned()
             .collect();
         candidates.sort();
 
         for tid in candidates {
-            let (snapshot, native_status) = self.collect_agy_reclaim_snapshot(&tid, now);
-            self.emit_agy_background_status(&tid, Some(native_status));
-            match evaluate_shared_process_reclaim(&[snapshot]) {
-                ReclaimDecision::Allowed => {
-                    let _ = self.try_reclaim_agy_thread(&tid, true, now);
-                }
-                ReclaimDecision::Blocked(blockers) => {
-                    let kinds: Vec<ReclaimBlockerKind> =
-                        blockers.iter().map(|b| b.kind).collect();
-                    let already_notified = self
-                        .agy_auto_reclaim_blocked_kinds
-                        .get(&tid)
-                        .is_some_and(|prev| prev == &kinds);
-                    if !already_notified {
-                        let _ = self.try_reclaim_agy_thread(&tid, true, now);
-                    }
-                }
-            }
+            let _ = self.try_reclaim_agy_thread(&tid, true, now);
         }
     }
 
@@ -1172,6 +1294,7 @@ impl CoreWorker {
                 self.codex_hosted_threads.clear();
                 self.compacting_threads.clear();
                 self.interrupting_turns.clear();
+                self.pending_codex_interrupts.clear();
                 self.active_background_tasks.clear();
                 self.cancelled_codex_turns.clear();
                 self.codex_cancelled_unconfirmed_launches.clear();

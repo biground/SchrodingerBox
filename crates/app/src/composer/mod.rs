@@ -3348,12 +3348,22 @@ pub fn render_composer_card(
         // so GPUI capture-phase dispatch runs the trigger's `capture_any_mouse_down` BEFORE the
         // popover's `on_mouse_down_out`, preventing close-then-reopen races and keeping top z-order.
         .when_some(active_usage_popover, |wrap, kind| {
+            // Leave room for the quota windows and session strip on tall viewports.
+            let max_height = if kind == UsagePopoverKind::Quota {
+                clamp_composer_popover_list_max_height(
+                    560.0,
+                    popover_viewport.viewport_height,
+                    props.placement,
+                )
+            } else {
+                model_list_max_h
+            };
             wrap.child(usage_bar::render_usage_metrics_popover(
                 theme,
                 &usage_metrics_state,
                 kind,
                 host_width,
-                model_list_max_h,
+                max_height,
                 window,
                 cx,
             ))

@@ -1459,6 +1459,9 @@ pub struct AgyWakePollOutcome {
 /// Native fingerprint & autonomous wake observer for one agy thread (`M3-03`).
 #[derive(Debug)]
 pub struct AgyWakeObserver {
+    // A matched end_turn was received, but queued ACP work must drain
+    // before the final Idle check. Do not transfer evidence to a new turn.
+    pub(crate) pending_completion: bool,
     observing: bool,
     deadline: Option<Instant>,
     saw_native_running: bool,
@@ -1482,6 +1485,7 @@ impl Default for AgyWakeObserver {
 impl AgyWakeObserver {
     pub fn new() -> Self {
         Self {
+            pending_completion: false,
             observing: false,
             deadline: None,
             saw_native_running: false,
@@ -1549,6 +1553,10 @@ impl AgyWakeObserver {
         }
     }
 
+    pub(crate) fn mark_idle_poll(&mut self, now: Instant) {
+        self.last_poll_at = Some(now);
+    }
+
     pub fn should_poll(&self, interval: Duration, now: Instant) -> bool {
         self.last_poll_at
             .is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
@@ -1585,6 +1593,7 @@ impl AgyWakeObserver {
 
     /// Clears pending wake expectations when a new foreground user prompt takes over.
     pub fn cancel_expected_wake(&mut self) {
+        self.pending_completion = false;
         self.fully_idle_since = None;
         self.expect_wake_after_step = None;
         self.observing = false;

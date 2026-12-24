@@ -17,6 +17,7 @@ pub mod transcript;
 pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,14 @@ use crate::peer::{
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
 use crate::theme::ToolCategory;
+
+/// Live card budget only. Item completion replaces it with the SQLite-backed card.
+pub(crate) const STREAM_TOOL_PREVIEW_BYTES: usize = 256 * 1024;
+
+fn append_tool_preview(preview: &mut String, delta: &str) {
+    let room = STREAM_TOOL_PREVIEW_BYTES.saturating_sub(preview.len());
+    preview.push_str(truncate_utf8_bytes(delta, room).0);
+}
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
 pub const DEFAULT_TRANSCRIPT_PAGE_SIZE: usize = 40;
@@ -673,44 +682,52 @@ where
 {
     let mut anchors: Vec<ThreadPromptAnchor> = Vec::new();
     for (item_seq, item) in items {
-        match item {
-            TranscriptItem::UserMessage {
-                id,
-                content,
-                timestamp,
-                images,
-                ..
-            } => {
-                if is_watch_wake_prompt_text(content) {
-                    continue;
-                }
-                let mut prompt_preview =
-                    clean_markdown_preview(content, DEFAULT_PROMPT_PREVIEW_MAX_CHARS);
-                if prompt_preview.is_empty() && !images.is_empty() {
-                    prompt_preview = format!("[图片消息 ×{}]", images.len());
-                }
-                let turn_index = anchors.len() + 1;
-                anchors.push(ThreadPromptAnchor {
-                    item_seq,
-                    item_id: id.clone(),
-                    turn_index,
-                    prompt_preview,
-                    reply_preview: None,
-                    timestamp: timestamp.clone(),
-                });
-            }
-            TranscriptItem::AssistantMessage { content, .. } => {
-                if let Some(last) = anchors.last_mut() {
-                    let preview = clean_markdown_preview(content, DEFAULT_REPLY_PREVIEW_MAX_CHARS);
-                    if !preview.is_empty() {
-                        last.reply_preview = Some(preview);
-                    }
-                }
-            }
-            _ => {}
-        }
+        append_prompt_anchor_item(&mut anchors, item_seq, item);
     }
     anchors
+}
+
+pub(crate) fn append_prompt_anchor_item(
+    anchors: &mut Vec<ThreadPromptAnchor>,
+    item_seq: i64,
+    item: &TranscriptItem,
+) {
+    match item {
+        TranscriptItem::UserMessage {
+            id,
+            content,
+            timestamp,
+            images,
+            ..
+        } => {
+            if is_watch_wake_prompt_text(content) {
+                return;
+            }
+            let mut prompt_preview =
+                clean_markdown_preview(content, DEFAULT_PROMPT_PREVIEW_MAX_CHARS);
+            if prompt_preview.is_empty() && !images.is_empty() {
+                prompt_preview = format!("[图片消息 ×{}]", images.len());
+            }
+            let turn_index = anchors.len() + 1;
+            anchors.push(ThreadPromptAnchor {
+                item_seq,
+                item_id: id.clone(),
+                turn_index,
+                prompt_preview,
+                reply_preview: None,
+                timestamp: timestamp.clone(),
+            });
+        }
+        TranscriptItem::AssistantMessage { content, .. } => {
+            if let Some(last) = anchors.last_mut() {
+                let preview = clean_markdown_preview(content, DEFAULT_REPLY_PREVIEW_MAX_CHARS);
+                if !preview.is_empty() {
+                    last.reply_preview = Some(preview);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One page of lightweight thread summaries & optional body match highlights returned by SQLite
@@ -2434,9 +2451,9 @@ pub struct WorkbenchStore {
     /// Preferred initial Codex permission mode for a brand-new Codex thread draft (`WO-088`, `C-01`).
     pub codex_new_thread_permission_pref: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
-    pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
+    pub agy_workspace_commands: BTreeMap<String, Arc<Vec<AgySlashCommand>>>,
     /// Live `agy` native slash commands emitted per active `agy` thread (`V3-10`).
-    pub agy_thread_commands: BTreeMap<String, Vec<AgySlashCommand>>,
+    pub agy_thread_commands: BTreeMap<String, Arc<Vec<AgySlashCommand>>>,
     /// User-authored local `/` prompt templates with strict 3-field optional headers (`V3-10`).
     pub slash_templates: Vec<SlashPromptTemplate>,
     /// Per-harness default model & thinking level synced from SQLite `app_preferences` (`WO-012`).
@@ -4614,6 +4631,8 @@ impl WorkbenchStore {
             stats.evicted_diff_files += diffs;
         }
 
+        self.prompt_anchors
+            .retain(|id, _| keep_thread_id == Some(id.as_str()));
         let before_slices = self.payload_slices.len();
         self.payload_slices
             .retain(|_, slice| keep_thread_id == Some(slice.thread_id.as_str()));
@@ -4672,7 +4691,11 @@ impl WorkbenchStore {
         self.shared_workspaces = snapshot.shared_workspaces;
         self.peer_relay_url = snapshot.peer_relay_url;
         self.mcp_bridge = snapshot.mcp_bridge;
-        self.agy_workspace_commands = snapshot.agy_workspace_commands;
+        self.agy_workspace_commands = snapshot
+            .agy_workspace_commands
+            .into_iter()
+            .map(|(id, commands)| (id, Arc::new(commands)))
+            .collect();
         self.slash_templates = snapshot.slash_templates;
         self.harness_defaults = snapshot.harness_defaults;
         self.reawakened_delegation_thread_ids.clear();
@@ -4745,9 +4768,15 @@ impl WorkbenchStore {
         commands: Vec<AgySlashCommand>,
     ) {
         let normalized = normalize_agy_slash_commands(commands);
+        let normalized = self
+            .agy_workspace_commands
+            .get(&workspace_id)
+            .filter(|cached| cached.as_slice() == normalized.as_slice())
+            .cloned()
+            .unwrap_or_else(|| Arc::new(normalized));
         if !workspace_id.trim().is_empty() {
             self.agy_workspace_commands
-                .insert(workspace_id, normalized.clone());
+                .insert(workspace_id, Arc::clone(&normalized));
         }
         if let Some(tid) = thread_id
             && !tid.trim().is_empty()
@@ -7494,6 +7523,39 @@ impl WorkbenchStore {
         }
     }
 
+    fn retire_thread_caches(&mut self, id: &str) {
+        self.hydrated_pinned_thread_ids.remove(id);
+        self.session_tab_thread_ids.remove(id);
+        self.reawakened_delegation_thread_ids.remove(id);
+        self.search_results_by_thread.remove(id);
+        self.disconnect_banners.remove(id);
+        self.agy_background_statuses.remove(id);
+        self.agy_plans.remove(id);
+        self.agy_plan_prompt_seqs.remove(id);
+        self.stopped_thread_ids.remove(id);
+        self.agy_session_modes.remove(id);
+        self.agy_thread_commands.remove(id);
+        self.prompt_anchors.remove(id);
+        self.thread_usage.remove(id);
+        self.long_session_enabled_threads.remove(id);
+        self.long_session_phases.remove(id);
+        self.payload_blob_metas
+            .retain(|_, meta| meta.thread_id != id);
+        self.payload_slices.retain(|_, slice| slice.thread_id != id);
+    }
+
+    /// Archive is reversible. Drop durable draft/version and origin data only
+    /// after the database confirms permanent removal.
+    pub fn retire_deleted_thread(&mut self, id: &str) {
+        self.retire_thread_caches(id);
+        self.drafts.remove(&Some(id.to_owned()));
+        self.native_session_files.remove(id);
+        self.thread_worktrees.remove(id);
+        self.thread_forks.remove(id);
+        self.pinned_imported_thread_ids.remove(id);
+        self.pinned_sidebar_thread_ids.remove(id);
+    }
+
     /// Applies an authoritative cascade archive result from `CoreRuntime`:
     /// removes all `archived_ids` from the active sidebar list, refreshes `archived_threads`,
     /// and if the currently selected thread was archived, smoothly switches to another unarchived
@@ -7524,15 +7586,7 @@ impl WorkbenchStore {
             self.search_total_matches = self.search_total_matches.saturating_sub(removed);
         }
         for id in archived_ids {
-            self.hydrated_pinned_thread_ids.remove(id);
-            self.session_tab_thread_ids.remove(id);
-            self.reawakened_delegation_thread_ids.remove(id);
-            self.search_results_by_thread.remove(id);
-            self.disconnect_banners.remove(id);
-            self.agy_background_statuses.remove(id);
-            self.agy_plans.remove(id);
-            self.agy_plan_prompt_seqs.remove(id);
-            self.stopped_thread_ids.remove(id);
+            self.retire_thread_caches(id);
         }
         if self
             .viewing_archived_thread
@@ -8354,8 +8408,9 @@ impl WorkbenchStore {
             .rposition(|item| item.id() == item_id)?;
         if let TranscriptItem::ToolCall(rec) = &mut thread.transcript[index] {
             match &mut rec.payload {
-                ToolPayload::Command { output, .. } => output.push_str(delta),
-                ToolPayload::Text { detail } => detail.push_str(delta),
+                ToolPayload::Command { output, .. } | ToolPayload::Text { detail: output } => {
+                    append_tool_preview(output, delta);
+                }
                 _ => return None,
             }
             thread.updated_label = "刚刚".into();
@@ -8694,12 +8749,7 @@ impl WorkbenchStore {
         if entry.version > expected_version {
             return false;
         }
-        entry.text.clear();
-        entry.references.clear();
-        entry.annotations.clear();
-        entry.images.clear();
-        entry.files.clear();
-        entry.version = expected_version;
+        *entry = DraftPayload::empty_for(thread_id, expected_version);
         true
     }
 
@@ -9475,6 +9525,19 @@ fn derive_thread_title(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wo147_live_tool_preview_is_byte_bounded_and_utf8_safe() {
+        let mut preview = "x".repeat(STREAM_TOOL_PREVIEW_BYTES - 1);
+        append_tool_preview(&mut preview, "y中");
+        append_tool_preview(&mut preview, "more");
+        assert_eq!(preview.len(), STREAM_TOOL_PREVIEW_BYTES);
+        assert!(preview.ends_with('y'));
+        let mut split = String::new();
+        append_tool_preview(&mut split, &"中".repeat(STREAM_TOOL_PREVIEW_BYTES));
+        assert!(split.len() <= STREAM_TOOL_PREVIEW_BYTES);
+        assert!(split.ends_with('中'));
+    }
 
     #[test]
     fn wo_145_compact_action_summary_bounds_multiline_commands() {
@@ -10996,6 +11059,50 @@ mod tests {
             updated.transcript[3].copyable_message_text(),
             Some("Turn 2 first chunk")
         );
+    }
+
+    #[test]
+    fn wo147_identical_live_agy_catalogs_share_storage_until_one_changes() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let commands = vec![AgySlashCommand::new("plan", "steps", None)];
+        for tid in ["a", "b"] {
+            store.apply_agy_commands_updated("ws".into(), Some(tid.into()), commands.clone());
+        }
+        assert!(Arc::ptr_eq(
+            &store.agy_thread_commands["a"],
+            &store.agy_thread_commands["b"]
+        ));
+        store.apply_agy_commands_updated("ws".into(), Some("b".into()), Vec::new());
+        assert!(store.agy_thread_commands["b"].is_empty());
+        assert_eq!(*store.agy_thread_commands["a"], commands);
+    }
+
+    #[test]
+    fn wo147_archive_retires_caches_and_purge_drops_only_deleted_drafts() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let id = store.threads[0].id.clone();
+        let other = store.threads[1].id.clone();
+        for tid in [&id, &other] {
+            store.prompt_anchors.insert(tid.clone(), Vec::new());
+            store.thread_usage.insert(tid.clone(), Default::default());
+            store.agy_session_modes.insert(tid.clone(), "auto".into());
+            store
+                .agy_thread_commands
+                .insert(tid.clone(), Arc::new(Vec::new()));
+            store.set_draft(Some(tid), "unsent".into());
+        }
+        let version = store.draft_version_for(Some(&id));
+        store.archive_thread_local(&id, 1_766_400_000_000);
+        assert!(!store.prompt_anchors.contains_key(&id));
+        assert!(!store.thread_usage.contains_key(&id));
+        assert!(!store.agy_session_modes.contains_key(&id));
+        assert!(!store.agy_thread_commands.contains_key(&id));
+        assert!(store.agy_thread_commands.contains_key(&other));
+        assert_eq!(store.draft_version_for(Some(&id)), version);
+        assert_eq!(store.draft_for(Some(&id)), "unsent");
+        store.retire_deleted_thread(&id);
+        assert!(!store.drafts.contains_key(&Some(id)));
+        assert_eq!(store.draft_for(Some(&other)), "unsent");
     }
 
     #[test]

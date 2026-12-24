@@ -668,6 +668,7 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
+        let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
             if !self.active_pi_turns.contains_key(thread_id)
@@ -677,8 +678,8 @@ impl CoreWorker {
                     let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog) else {
                         return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
                     };
-                    client
-                        .set_model(&provider, &id)
+                    config_events
+                        .set_model(client, &provider, &id)
                         .map_err(|err| err.to_string())?;
                     applied_live_pi = true;
                 }
@@ -690,8 +691,8 @@ impl CoreWorker {
                         level,
                     )
                     .map_err(|err| err.to_string())?;
-                    client
-                        .set_thinking_level(wire_level)
+                    config_events
+                        .set_thinking_level(client, wire_level)
                         .map_err(|err| err.to_string())?;
                     applied_live_pi = true;
                 }
@@ -713,6 +714,7 @@ impl CoreWorker {
             }
             Ok(())
         })();
+        config_events.replay(self, thread_id);
         match live_result {
             Ok(()) => self
                 .db
@@ -768,6 +770,39 @@ impl CoreWorker {
                 });
                 false
             }
+        }
+    }
+
+    fn retire_thread_caches(&mut self, id: &str, deleted: bool) {
+        self.set_prediction_tail(id, false);
+        self.agy_last_emitted_bg_status.remove(id);
+        self.agy_aborted_prompt_ids.remove(id);
+        self.pi_aborted_turn_tokens.remove(id);
+        if !self.agy_usage_in_flight.contains(id) {
+            self.agy_usage_generations.remove(id);
+        }
+        self.pending_codex_interrupts
+            .retain(|pending| pending.thread_id != id);
+        // Unarchive can race late Codex frames. Keep the previous turn ID,
+        // cancellation guards and billing baseline until permanent deletion.
+        if deleted {
+            // The driver flushes coalesced drafts after each command. Discard
+            // a pending save before it can recreate a purged draft.
+            if let Ok(mut drafts) = self.shared.coalesced_drafts.lock() {
+                drafts.remove(id);
+            }
+            self.dismiss_watchdog_alert(id);
+            self.active_delegations_by_child.remove(id);
+            self.in_flight_watch_wakes.remove(id);
+            self.last_completed_turn_ids.remove(id);
+            self.cancelled_codex_turns.remove(id);
+            self.codex_cancelled_unconfirmed_launches.remove(id);
+            self.codex_last_billed_totals.remove(id);
+            self.agy_usage_generations.remove(id);
+            self.agy_usage_in_flight.remove(id);
+            self.agy_usage_queued.remove(id);
+            self.remote_watch_subscribers.remove(id);
+            self.native_to_local_thread.retain(|_, tid| tid != id);
         }
     }
 
@@ -1021,9 +1056,13 @@ impl CoreWorker {
                 }
                 if let Some(ref turn) = active_turn
                     && !turn.turn_id.trim().is_empty()
-                    && let Some(ref client) = self.codex_client
-                    && client
-                        .turn_interrupt(&turn.native_thread_id, &turn.turn_id)
+                    && self
+                        .interrupt_codex_turn(
+                            &thread_id,
+                            &turn.native_thread_id,
+                            &turn.turn_id,
+                            false,
+                        )
                         .is_ok()
                 {
                     self.interrupting_turns
@@ -1040,7 +1079,7 @@ impl CoreWorker {
                                 .or_default()
                                 .push_back((stopped_pi.turn_token, stopped_pi.agent_started));
                         }
-                        let _ = client.abort();
+                        let _ = client.enqueue_abort();
                     }
                     self.touch_pi_activity(&thread_id);
                 }
@@ -2681,6 +2720,7 @@ impl CoreWorker {
                                     self.best_effort_pi_archive_thread(&meta.id, now)
                                 }
                             };
+                            self.retire_thread_caches(&meta.id, false);
                             if synced {
                                 native_archive_synced_count += 1;
                             }
@@ -2733,11 +2773,15 @@ impl CoreWorker {
                 .map_err(|e| e.to_string()),
             UiCommand::PurgeAllArchivedThreads => self
                 .db
-                .purge_all_archived_threads()
-                .and_then(|deleted_count| {
+                .purge_archived_thread_ids()
+                .and_then(|deleted| {
+                    for tid in &deleted {
+                        self.retire_thread_caches(tid, true);
+                    }
                     let archived_threads = self.db.list_archived_threads(now)?;
                     Ok(Some(CoreEvent::ArchivedThreadsPurged {
-                        deleted_count,
+                        deleted_count: deleted.len(),
+                        deleted_thread_ids: deleted,
                         archived_threads,
                     }))
                 })

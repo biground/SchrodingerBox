@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use flume::{Receiver, Sender, TrySendError};
+use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -769,14 +769,14 @@ impl PiContextUsage {
 }
 
 /// Snapshot returned by Pi `get_session_stats` (`P-03`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PiSessionStats {
     pub context_usage: Option<PiContextUsage>,
     pub raw: Value,
 }
 
 /// Snapshot returned by Pi `get_state`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PiSessionState {
     pub session_id: String,
     pub session_file: Option<String>,
@@ -821,7 +821,7 @@ impl PiSessionState {
 }
 
 /// Outcome of a bounded `get_state` idle verification scheduled after `AgentEnd` (`P-02`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PiIdleCheckOutcome {
     /// Pi confirmed `!is_streaming && !is_compacting && pending_message_count == 0`.
     Idle(PiSessionState),
@@ -899,7 +899,7 @@ pub struct PiSteerResult {
 }
 
 /// Compaction terminal outcome reported by Pi `compaction_end` / `compaction.completed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PiCompactionOutcome {
     Completed,
     Aborted,
@@ -907,7 +907,7 @@ pub enum PiCompactionOutcome {
 }
 
 /// Four blocking `extension_ui_request` dialog methods supported by Pi RPC (`M2-02`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PiExtensionUiMethod {
     Select { options: Vec<String> },
     Confirm { message: String },
@@ -916,7 +916,7 @@ pub enum PiExtensionUiMethod {
 }
 
 /// Blocking Pi `extension_ui_request` awaiting a single `extension_ui_response` write-back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiExtensionUiRequest {
     pub id: String,
     pub title: String,
@@ -1205,7 +1205,7 @@ impl PiExtensionUiResponse {
 }
 
 /// Typed inbound NDJSON events emitted by [`PiClient`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PiEvent {
     AgentStart,
     AgentEnd {
@@ -1271,8 +1271,8 @@ pub enum PiEvent {
     TurnEnd {
         usage_tokens: Option<u64>,
     },
-    /// Internal signal emitted after `set_model` succeeds so the command worker can read back
-    /// `get_session_stats` and refresh the active context window (`P-03`).
+    /// Model-change notification from an adapter. Synchronous set_model returns
+    /// its result directly to avoid blocking the queue's own consumer.
     ModelChanged {
         provider: String,
         model_id: String,
@@ -1316,6 +1316,74 @@ pub enum PiEvent {
         reason: String,
         recent_stderr: Vec<String>,
     },
+}
+
+// A configuration RPC holds a worker borrow until the session / turn
+// is registered. Keep a bounded serialized FIFO and replay one frame at
+// a time. The anonymous file belongs to this configuration attempt only.
+pub(crate) struct PiDeferredEvents {
+    spool: tempfile::SpooledTempFile,
+    written: u64,
+    // Same lossless degradation as command output on an unwritable temp
+    // volume. Never block the reader or discard the frame that failed.
+    emergency_tail: Vec<PiEvent>,
+}
+
+impl Default for PiDeferredEvents {
+    fn default() -> Self {
+        Self {
+            spool: tempfile::spooled_tempfile(256 * 1024),
+            written: 0,
+            emergency_tail: Vec::new(),
+        }
+    }
+}
+
+impl PiDeferredEvents {
+    fn push(&mut self, event: PiEvent) {
+        if self.emergency_tail.is_empty() && self.append(&event).is_ok() {
+            return;
+        }
+        self.emergency_tail.push(event);
+    }
+
+    fn append(&mut self, event: &PiEvent) -> std::io::Result<()> {
+        let mut frame = serde_json::to_vec(event)?;
+        frame.push(b'\n');
+        self.spool.write_all(&frame)?;
+        self.written += frame.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn replay(mut self, mut deliver: impl FnMut(PiEvent)) -> std::io::Result<()> {
+        use std::io::Seek;
+        // Ignore a partially written last record. Its original event starts
+        // the emergency tail, which must also be delivered on read failure.
+        let mut remaining = self.written;
+        let prefix: std::io::Result<()> = if remaining == 0 {
+            Ok(())
+        } else {
+            (|| {
+                self.spool.rewind()?;
+                let mut reader = BufReader::new((&mut self.spool).take(remaining));
+                let mut frame = Vec::new();
+                while remaining > 0 {
+                    frame.clear();
+                    let n = reader.read_until(b'\n', &mut frame)?;
+                    if n == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    remaining -= n as u64;
+                    deliver(serde_json::from_slice(&frame)?);
+                }
+                Ok(())
+            })()
+        };
+        for event in self.emergency_tail {
+            deliver(event);
+        }
+        prefix
+    }
 }
 
 /// Projects a Pi tool execution invocation into the unified workbench [`ToolCallRecord`].
@@ -1493,6 +1561,7 @@ impl PiRpcCore {
         command: &str,
         mut payload: serde_json::Map<String, Value>,
         timeout: Duration,
+        worker_events: Option<(&Receiver<PiEvent>, &mut PiDeferredEvents)>,
     ) -> Result<Value, HarnessError> {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("wb-pi-{seq}");
@@ -1517,7 +1586,42 @@ impl PiRpcCore {
             return Err(err);
         }
 
-        match resp_rx.recv_timeout(timeout) {
+        let response = if let Some((events, deferred)) = worker_events {
+            // Only the event consumer may pump the queue. Background RPCs
+            // must never steal frames from the worker. Keep one deadline even
+            // if a busy reader continuously produces events before the reply.
+            let deadline = Instant::now() + timeout;
+            let result = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(flume::RecvTimeoutError::Timeout);
+                }
+                let next = flume::Selector::new()
+                    .recv(&resp_rx, Some)
+                    .recv(events, |result| match result {
+                        Ok(event) => {
+                            deferred.push(event);
+                            None
+                        }
+                        Err(err) => Some(Err(err)),
+                    })
+                    .wait_timeout(remaining);
+                match next {
+                    Ok(Some(res)) => break res.map_err(|_| flume::RecvTimeoutError::Disconnected),
+                    Ok(None) => continue,
+                    Err(_) => break Err(flume::RecvTimeoutError::Timeout),
+                }
+            };
+            // Snapshot the rest of the FIFO, including frames that were
+            // already queued when the selector chose the RPC response.
+            for event in events.drain() {
+                deferred.push(event);
+            }
+            result
+        } else {
+            resp_rx.recv_timeout(timeout)
+        };
+        match response {
             Ok(res) => res,
             Err(err) => {
                 if let Ok(mut map) = self.pending_rpc.lock() {
@@ -1531,7 +1635,7 @@ impl PiRpcCore {
     }
 
     fn get_state_with_timeout(&self, timeout: Duration) -> Result<PiSessionState, HarnessError> {
-        let data = self.request("get_state", serde_json::Map::new(), timeout)?;
+        let data = self.request("get_state", serde_json::Map::new(), timeout, None)?;
         Ok(parse_pi_session_state(data))
     }
 
@@ -1539,7 +1643,7 @@ impl PiRpcCore {
         &self,
         timeout: Duration,
     ) -> Result<PiSessionStats, HarnessError> {
-        let data = self.request("get_session_stats", serde_json::Map::new(), timeout)?;
+        let data = self.request("get_session_stats", serde_json::Map::new(), timeout, None)?;
         let context_usage = data
             .get("contextUsage")
             .or_else(|| data.get("context_usage"))
@@ -1556,8 +1660,9 @@ impl PiRpcCore {
 pub struct PiClient {
     process: Option<ManagedProcessTree>,
     rpc: PiRpcCore,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     event_rx: Receiver<PiEvent>,
+    stop_reader: Option<Sender<()>>,
     pending_extension_ui: PendingExtensionUiMap,
     turn_revision: Arc<AtomicU64>,
     settling_state: Arc<Mutex<Option<PiSettlingTurn>>>,
@@ -1609,6 +1714,7 @@ impl PiClient {
     {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<PiEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let (event_tx, stop_reader) = super::ReaderEvents::new(event_tx);
         let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_extension_ui: PendingExtensionUiMap =
             Arc::new(Mutex::new(PendingExtensionUiState::default()));
@@ -1689,6 +1795,7 @@ impl PiClient {
             rpc,
             event_tx,
             event_rx,
+            stop_reader: Some(stop_reader),
             pending_extension_ui,
             turn_revision: Arc::new(AtomicU64::new(1)),
             settling_state: Arc::new(Mutex::new(None)),
@@ -1976,7 +2083,7 @@ impl PiClient {
         payload: serde_json::Map<String, Value>,
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
-        self.rpc.request(command, payload, timeout)
+        self.rpc.request(command, payload, timeout, None)
     }
 
     /// Queries the live session state (`get_state`).
@@ -2185,34 +2292,60 @@ impl PiClient {
         Ok(())
     }
 
+    // StopTurn ignores the response. Keep the abort ordered before the next
+    // prompt, without waiting on a reader that might be blocked publishing.
+    pub(crate) fn enqueue_abort(&self) -> Result<(), HarnessError> {
+        self.bump_revision();
+        let seq = self.rpc.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_raw_line(json!({"id": format!("wb-pi-{seq}"), "type": "abort"}).to_string())
+    }
+
     /// Switches the active model (`set_model`).
     pub fn set_model(
         &self,
         provider: &str,
         model_id: &str,
     ) -> Result<Option<PiNativeModel>, HarnessError> {
+        self.set_model_with_events(provider, model_id, None)
+    }
+
+    pub(crate) fn set_model_with_events(
+        &self,
+        provider: &str,
+        model_id: &str,
+        deferred: Option<&mut PiDeferredEvents>,
+    ) -> Result<Option<PiNativeModel>, HarnessError> {
         let mut payload = serde_json::Map::new();
         payload.insert("provider".to_string(), Value::String(provider.to_string()));
         payload.insert("modelId".to_string(), Value::String(model_id.to_string()));
-        let data = self.request("set_model", payload, DEFAULT_RPC_TIMEOUT)?;
-        let parsed =
-            parse_pi_native_model(&data).or_else(|| data.get("model").and_then(parse_pi_native_model));
-        push_event(
-            &self.event_tx,
-            PiEvent::ModelChanged {
-                provider: provider.to_string(),
-                model_id: model_id.to_string(),
-                model: parsed.clone(),
-            },
-        );
-        Ok(parsed)
+        let data = self.rpc.request(
+            "set_model",
+            payload,
+            DEFAULT_RPC_TIMEOUT,
+            deferred.map(|events| (&self.event_rx, events)),
+        )?;
+        Ok(parse_pi_native_model(&data)
+            .or_else(|| data.get("model").and_then(parse_pi_native_model)))
     }
 
     /// Switches the active thinking level (`set_thinking_level`).
     pub fn set_thinking_level(&self, level: &str) -> Result<(), HarnessError> {
+        self.set_thinking_level_with_events(level, None)
+    }
+
+    pub(crate) fn set_thinking_level_with_events(
+        &self,
+        level: &str,
+        deferred: Option<&mut PiDeferredEvents>,
+    ) -> Result<(), HarnessError> {
         let mut payload = serde_json::Map::new();
         payload.insert("level".to_string(), Value::String(level.to_string()));
-        let _ = self.request("set_thinking_level", payload, DEFAULT_RPC_TIMEOUT)?;
+        self.rpc.request(
+            "set_thinking_level",
+            payload,
+            DEFAULT_RPC_TIMEOUT,
+            deferred.map(|events| (&self.event_rx, events)),
+        )?;
         Ok(())
     }
 
@@ -2286,6 +2419,7 @@ impl PiClient {
     /// process tree with zero survivors, and joins all stdio threads without writer deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        drop(self.stop_reader.take());
         self.bump_revision();
         let _ = self.cancel_all_pending_extension_ui();
 
@@ -2657,7 +2791,7 @@ pub fn salvage_oversized_pi_frame(prefix: &str) -> OversizedFrameSalvage {
 fn send_dialog_cancelled_and_warn(
     rpc: &PiRpcCore,
     pending_extension_ui: &PendingExtensionUiMap,
-    event_tx: &Sender<PiEvent>,
+    event_tx: &super::ReaderEvents<PiEvent>,
     raw_id: Value,
     dialog_id_str: String,
     reason: String,
@@ -2698,7 +2832,7 @@ fn run_reader_loop<R: Read>(
     reader: R,
     rpc: PiRpcCore,
     pending_extension_ui: PendingExtensionUiMap,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
 ) {
     run_reader_loop_with_max_frame_bytes(
@@ -2715,7 +2849,7 @@ fn run_reader_loop_with_max_frame_bytes<R: Read>(
     reader: R,
     rpc: PiRpcCore,
     pending_extension_ui: PendingExtensionUiMap,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     max_frame_bytes: usize,
 ) {
@@ -2874,7 +3008,7 @@ fn handle_inbound_frame(
     raw_frame_bytes: usize,
     rpc: &PiRpcCore,
     pending_extension_ui: &PendingExtensionUiMap,
-    event_tx: &Sender<PiEvent>,
+    event_tx: &super::ReaderEvents<PiEvent>,
     state: &mut ReaderProjectionState,
 ) {
     let Some(frame_type) = str_field(&value, "type") else {
@@ -3237,14 +3371,15 @@ fn handle_inbound_frame(
     }
 }
 
-fn push_event(event_tx: &Sender<PiEvent>, event: PiEvent) {
-    match event_tx.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(ev)) => {
-            let _ = event_tx.send(ev);
-        }
-        Err(TrySendError::Disconnected(_)) => {}
+impl super::ReaderEvent for PiEvent {
+    // Pi has always delivered deltas losslessly, including oversized-frame diagnostics.
+    fn can_drop_on_timeout(&self) -> bool {
+        false
     }
+}
+
+fn push_event(event_tx: &super::ReaderEvents<PiEvent>, event: PiEvent) {
+    event_tx.send(event);
 }
 
 fn value_id_to_string(val: &Value) -> Option<String> {
@@ -4332,6 +4467,74 @@ rl.on('close', () => {
 mod tests {
     use super::*;
     use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    #[test]
+    fn wo147_pi_config_events_spill_and_replay_losslessly() {
+        let mut pending = PiDeferredEvents::default();
+        pending.push(PiEvent::AgentStart);
+        assert!(!pending.spool.is_rolled());
+        let message = "多行输出\n".repeat(40_000);
+        for i in 0..8 {
+            pending.push(PiEvent::ExtensionUiNotify {
+                message: format!("{i}:{message}"),
+                level: None,
+            });
+        }
+        assert!(pending.spool.is_rolled());
+        pending.push(PiEvent::ToolExecutionStart {
+            tool_call_id: "wire".into(),
+            tool_name: "command".into(),
+            args: json!({"args":["中", 42], "ok":true}),
+        });
+        pending.push(PiEvent::TransportClosed {
+            reason: "EOF".into(),
+            recent_stderr: vec![],
+        });
+        let mut seen = 0;
+        pending
+            .replay(|event| {
+                match seen {
+                    0 => assert_eq!(event, PiEvent::AgentStart),
+                    1..=8 => assert!(
+                        matches!(event, PiEvent::ExtensionUiNotify { message: text, .. }
+                    if text == format!("{}:{message}", seen - 1))
+                    ),
+                    9 => assert!(matches!(event, PiEvent::ToolExecutionStart { args, .. }
+                    if args == json!({"args":["中", 42], "ok":true}))),
+                    10 => assert!(matches!(event, PiEvent::TransportClosed { .. })),
+                    _ => panic!("duplicate event"),
+                }
+                seen += 1;
+            })
+            .unwrap();
+        assert_eq!(seen, 11);
+    }
+
+    #[test]
+    fn wo147_pi_config_spool_write_error_keeps_prefix_failed_frame_and_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pending = PiDeferredEvents {
+            spool: tempfile::spooled_tempfile_in(32, dir.path().join("missing")),
+            ..Default::default()
+        };
+        let expected = vec![
+            PiEvent::AgentStart,
+            PiEvent::Error {
+                message: "error".repeat(100),
+            },
+            PiEvent::TransportClosed {
+                reason: "EOF".into(),
+                recent_stderr: Vec::new(),
+            },
+        ];
+        for event in expected.iter().cloned() {
+            pending.push(event);
+        }
+        assert_eq!(pending.emergency_tail.len(), 2);
+        let mut actual = Vec::new();
+        pending.replay(|event| actual.push(event)).unwrap();
+        assert_eq!(actual, expected);
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

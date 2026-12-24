@@ -1908,6 +1908,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         codex_hosted_threads: HashSet::new(),
         compacting_threads: HashSet::new(),
         interrupting_turns: HashMap::new(),
+        pending_codex_interrupts: Vec::new(),
         active_background_tasks: HashMap::new(),
         reclaim_done_rx: None,
         reclaim_worker: None,

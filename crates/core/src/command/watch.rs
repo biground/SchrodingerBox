@@ -52,6 +52,9 @@ impl CoreWorker {
                 if let Some(obs) = self.agy_wake_observers.get_mut(target_thread_id) {
                     obs.set_last_native_status(native_status);
                 }
+                // Include frames arriving during the native read, both for
+                // newly registered watches and existing local/remote ones.
+                let observing = observing || self.has_queued_agy_events(target_thread_id);
                 (detached, subagents, observing, native_status)
             } else {
                 (0, 0, false, AgyNativeStatus::Idle)
@@ -281,6 +284,67 @@ impl CoreWorker {
             return;
         }
 
+        self.deliver_checked_target_watches(
+            target_thread_id,
+            outcome,
+            reason,
+            now,
+            has_local_watch,
+            has_remote_watch,
+        );
+    }
+
+    // EOF is the last frame. Use the same native snapshot to authorize
+    // tool, delegation and Watch settlement before removing the client.
+    // Returns `true` when deferred normal completion was confirmed and settled.
+    pub(super) fn finish_deferred_agy_completion(&mut self, tid: &str, now: i64) -> bool {
+        if !self
+            .agy_wake_observers
+            .get_mut(tid)
+            .is_some_and(|obs| std::mem::take(&mut obs.pending_completion))
+            || self.active_agy_turns.contains_key(tid)
+            || self
+                .agy_clients
+                .get(tid)
+                .is_none_or(|client| client.pending_server_request_count() != 0)
+        {
+            return false;
+        }
+        let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now) else {
+            return false;
+        };
+        if meta.harness != HarnessKind::Agy
+            || meta.state != ThreadRunState::Completed
+            || !can_settle_watch_for_target(&self.build_target_settlement_context(tid, &meta))
+        {
+            return false;
+        }
+        self.settle_idle_agy_tools(tid, now);
+        self.record_delegation_terminal_for_child(tid, DelegationPhase::Succeeded, None, now);
+        let has_local_watch = has_armed_watch_for_target(&self.db, tid);
+        let has_remote_watch = self.has_remote_watch_for_target(tid);
+        if has_local_watch || has_remote_watch {
+            self.deliver_checked_target_watches(
+                tid,
+                WatchTerminalOutcome::Succeeded,
+                None,
+                now,
+                has_local_watch,
+                has_remote_watch,
+            );
+        }
+        true
+    }
+
+    fn deliver_checked_target_watches(
+        &mut self,
+        target_thread_id: &str,
+        outcome: WatchTerminalOutcome,
+        reason: Option<&str>,
+        now: i64,
+        has_local_watch: bool,
+        has_remote_watch: bool,
+    ) {
         let result_cursor_seq = self
             .db
             .read_thread_result(target_thread_id, 64)
@@ -798,10 +862,7 @@ impl CoreWorker {
                     .pi_clients
                     .get(&id)
                     .is_some_and(|client| !client.event_receiver().is_empty())
-                || self
-                    .agy_clients
-                    .get(&id)
-                    .is_some_and(|client| !client.event_receiver().is_empty())
+                || self.has_queued_agy_events(&id)
             {
                 continue;
             }
@@ -981,6 +1042,18 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn watchdog_interrupt_failed(&mut self, id: &str, turn_id: &str, error: &str) {
+        if self
+            .watchdog
+            .interrupts
+            .get(id)
+            .is_some_and(|(expected, _, _)| expected == turn_id)
+        {
+            self.watchdog.interrupts.remove(id);
+            self.watchdog_stop_failed(id, error);
+        }
+    }
+
     fn watchdog_stop_failed(&mut self, id: &str, error: &str) {
         self.cancel_observation(id);
         if self.has_active_foreground_turn(id) {
@@ -1005,28 +1078,17 @@ impl CoreWorker {
             HarnessKind::Codex => {
                 // Codex hosts unrelated turns in the same process. Only the matching
                 // interrupted event can confirm that this particular turn stopped.
-                let client = self.codex_client.as_ref().ok_or("Codex 未连接")?;
                 let turn = self
                     .active_turns
                     .get(id)
                     .filter(|t| !t.turn_id.is_empty())
                     .ok_or("Codex 回合尚未受理")?;
-                client
-                    .request(
-                        "turn/interrupt",
-                        serde_json::json!({
-                            "threadId": turn.native_thread_id, "turnId": turn.turn_id,
-                        }),
-                        timeout,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let native_id = turn.native_thread_id.clone();
+                let turn_id = turn.turn_id.clone();
+                self.interrupt_codex_turn(id, &native_id, &turn_id, true)?;
                 self.watchdog.interrupts.insert(
                     id.clone(),
-                    (
-                        turn.turn_id.clone(),
-                        terminal,
-                        Instant::now() + Duration::from_secs(10),
-                    ),
+                    (turn_id, terminal, Instant::now() + Duration::from_secs(10)),
                 );
                 return Ok(());
             }

@@ -2222,6 +2222,7 @@ mod tests {
 
         let purged_ev = CoreEvent::ArchivedThreadsPurged {
             deleted_count: 2,
+            deleted_thread_ids: vec!["one".into(), "two".into()],
             archived_threads: Vec::new(),
         };
         assert!(should_forward_core_event(&purged_ev));
