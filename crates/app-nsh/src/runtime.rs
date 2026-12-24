@@ -1,18 +1,22 @@
 //! `CoreRuntime` startup wrapper and thread-safe bootstrap handoff into the NSH root component.
 //!
-//! Reserves a clean ownership handoff boundary so WO-205 can bind a fine-grained NSH Signal Store
-//! directly to the running `Arc<CoreHandle>` without modifying `main.rs` startup flow.
+//! Guarantees `WO-200 §6.2` startup ordering: `CoreHandle::subscribe_events` is registered on
+//! the spawned `CoreHandle` immediately upon creation (via [`CoreIngress::subscribe`]) before
+//! any initial commands are sent, and handed off once into `shell::render_app_root()`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig};
+use workbench_core::layout::WindowChromeMode;
 use workbench_core::process::{
     LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
 };
 use workbench_core::replay::{ReplayScenario, generate_stress_sqlite_db};
 
+use crate::bridge::CoreIngress;
 use crate::config::{AutomationConfig, LaunchConfig, local_host_label};
+use crate::theme::UiPreferences;
 
 /// Live bootstrap context installed before `platform::run_app` enters the native event loop.
 pub struct BootstrapContext {
@@ -29,6 +33,9 @@ pub struct BootstrapSnapshot {
     pub host_label: String,
     pub width: f32,
     pub height: f32,
+    pub chrome_mode: WindowChromeMode,
+    pub sidebar_collapsed: bool,
+    pub right_panel_override: Option<bool>,
     pub db_path: Option<PathBuf>,
     pub scenario: ReplayScenario,
     pub lifecycle_mode_explicit: bool,
@@ -45,6 +52,9 @@ impl BootstrapSnapshot {
             host_label: local_host_label(),
             width: launch.width,
             height: launch.height,
+            chrome_mode: launch.chrome_mode,
+            sidebar_collapsed: launch.sidebar_collapsed,
+            right_panel_override: launch.right_panel_override,
             db_path: None,
             scenario: automation.scenario,
             lifecycle_mode_explicit: launch.lifecycle_mode_explicit,
@@ -76,6 +86,7 @@ impl BootstrapSnapshot {
 
 static BOOTSTRAP: Mutex<Option<BootstrapContext>> = Mutex::new(None);
 static INITIAL_CORE_HANDOFF: Mutex<Option<Arc<CoreHandle>>> = Mutex::new(None);
+static INITIAL_INGRESS_HANDOFF: Mutex<Option<CoreIngress>> = Mutex::new(None);
 
 /// Arms parent-process exit watchdog in default `DesktopCoupled` lifecycle mode.
 pub fn arm_parent_exit_watchdog(launch: &LaunchConfig) {
@@ -118,36 +129,81 @@ pub fn maybe_run_stress_generator(automation: &AutomationConfig) -> bool {
     false
 }
 
-/// Spawns the background `CoreRuntime` worker thread when running in SQLite persistence mode.
+/// Spawns the background `CoreRuntime` worker thread when running in SQLite persistence mode
+/// using default [`UiPreferences`].
 pub fn spawn_core_runtime(
     automation: &AutomationConfig,
 ) -> (Option<PathBuf>, Option<Arc<CoreHandle>>) {
+    spawn_core_runtime_with_prefs(automation, &UiPreferences::default())
+}
+
+/// Spawns the background `CoreRuntime` worker thread with persisted [`UiPreferences`] applied
+/// (syncing `watchdog_config()` and custom harness binary overrides; resolves `R-201` P2-6).
+pub fn spawn_core_runtime_with_prefs(
+    automation: &AutomationConfig,
+    prefs: &UiPreferences,
+) -> (Option<PathBuf>, Option<Arc<CoreHandle>>) {
     let resolved_db_path = automation.resolved_db_path();
     let core_handle = resolved_db_path.clone().map(|db_path| {
+        let codex_override = automation
+            .codex_path
+            .clone()
+            .or_else(|| prefs.codex_path.as_ref().map(PathBuf::from));
+        let pi_override = automation
+            .pi_path
+            .clone()
+            .or_else(|| prefs.pi_path.as_ref().map(PathBuf::from));
+        let agy_override = automation
+            .agy_path
+            .clone()
+            .or_else(|| prefs.agy_path.as_ref().map(PathBuf::from));
+
         let mut runtime_cfg = CoreRuntimeConfig::default()
-            .with_codex_auto(automation.codex_path.clone())
-            .with_pi_auto(automation.pi_path.clone())
-            .with_agy_auto(automation.agy_path.clone());
-        // NSH Signal Store (WO-205) owns its own lag-aware subscription via `subscribe_events`.
+            .with_codex_auto(codex_override)
+            .with_pi_auto(pi_override)
+            .with_agy_auto(agy_override)
+            .with_watchdog_config(prefs.watchdog_config());
+        // NSH Signal Store (WO-205) owns its sole lag-aware subscription via `subscribe_events`.
         runtime_cfg.primary_subscription = false;
         Arc::new(CoreRuntime::spawn_file(db_path, runtime_cfg))
     });
     (resolved_db_path, core_handle)
 }
 
-/// Installs the process-wide bootstrap context and primes the single-use core handoff slot.
+/// Installs the process-wide bootstrap context and immediately establishes the single explicit
+/// [`CoreIngress`] event subscription before any startup commands are dispatched (`WO-200 §6.2`).
 pub fn install_bootstrap(ctx: BootstrapContext) {
     let handoff = ctx.core.clone();
+    let ingress = ctx
+        .core
+        .as_ref()
+        .map(|h| CoreIngress::subscribe(Arc::clone(h)));
     *INITIAL_CORE_HANDOFF
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = handoff;
+    *INITIAL_INGRESS_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = ingress;
     *BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
 }
 
-/// Claims the initial `Arc<CoreHandle>` once on the NSH engine thread (reserved for WO-205
-/// Signal Store initialization). Subsequent calls return `None`.
+/// Claims the initial `Arc<CoreHandle>` once on the NSH engine thread.
+/// Subsequent calls return `None`.
 pub fn take_initial_core() -> Option<Arc<CoreHandle>> {
     INITIAL_CORE_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Claims the single pre-subscribed [`CoreIngress`] (`handle` + `EventSubscription`) once on
+/// the NSH engine thread for `bridge::install_core_pump`. Subsequent calls return `None`.
+pub fn take_initial_core_ingress() -> Option<CoreIngress> {
+    let _ = INITIAL_CORE_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    INITIAL_INGRESS_HANDOFF
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
@@ -184,6 +240,9 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
         host_label: ctx.host_label.clone(),
         width: ctx.launch.width,
         height: ctx.launch.height,
+        chrome_mode: ctx.launch.chrome_mode,
+        sidebar_collapsed: ctx.launch.sidebar_collapsed,
+        right_panel_override: ctx.launch.right_panel_override,
         db_path: ctx.db_path.clone(),
         scenario: ctx.automation.scenario,
         lifecycle_mode_explicit: ctx.launch.lifecycle_mode_explicit,
@@ -194,10 +253,16 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
 
 /// Synchronously shuts down the installed `CoreRuntime` (if any) and clears bootstrap state.
 ///
-/// Idempotent: only the first call claims the installed [`CoreHandle`] and executes
-/// [`CoreHandle::shutdown_sync`]; subsequent calls return `false` without blocking.
+/// Idempotent (`R-201` P2-1): returns `true` **only** when this call claims an installed active
+/// [`CoreHandle`] and executes [`CoreHandle::shutdown_sync`]; returns `false` when no
+/// [`CoreHandle`] was installed (e.g. offline M0 replay mode) or when `shutdown_core()` has
+/// already been called.
 pub fn shutdown_core() -> bool {
     let _ = INITIAL_CORE_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let _ = INITIAL_INGRESS_HANDOFF
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
@@ -262,8 +327,11 @@ mod tests {
 
         let snap = bootstrap_snapshot().expect("bootstrap snapshot should be installed");
         assert!(snap.core_connected);
-        assert!(take_initial_core().is_some());
+        let ingress = take_initial_core_ingress();
+        assert!(ingress.is_some());
+        assert!(take_initial_core_ingress().is_none());
         assert!(take_initial_core().is_none());
+        drop(ingress);
 
         assert!(
             shutdown_core(),

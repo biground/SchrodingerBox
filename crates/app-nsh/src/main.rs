@@ -17,11 +17,11 @@ fn main() -> std::process::ExitCode {
     use workbench_app_nsh::config::{APP_ID, APP_WINDOW_TITLE, AutomationConfig, LaunchConfig};
     use workbench_app_nsh::runtime::{
         arm_parent_exit_watchdog, build_bootstrap_context, install_bootstrap,
-        maybe_run_stress_generator, shutdown_core, spawn_core_runtime,
+        maybe_run_stress_generator, shutdown_core, spawn_core_runtime_with_prefs,
     };
     use workbench_app_nsh::theme::{
-        apply_theme_mode, apply_theme_mode_ephemeral, init_theme_preference,
-        load_persisted_theme_mode, theme_preference_path_for_db,
+        apply_theme_mode, apply_theme_mode_ephemeral, current_ui_preferences,
+        init_theme_preference, load_persisted_theme_mode, theme_preference_path_for_db,
     };
     use workbench_app_nsh::window::{set_active_backdrop, set_initial_lifecycle_mode};
     use workbench_core::theme::ThemeMode;
@@ -30,7 +30,8 @@ fn main() -> std::process::ExitCode {
     let automation = AutomationConfig::from_args();
 
     // Load persisted theme & UI preferences before spawning CoreRuntime so saved custom harness
-    // paths apply cleanly; an explicit `--theme` CLI flag uses ephemeral override without clobbering disk.
+    // paths and watchdog preferences apply cleanly; an explicit `--theme` CLI flag uses ephemeral
+    // override without clobbering disk.
     let planned_db_path = automation.resolved_db_path();
     let theme_pref_path = planned_db_path.as_deref().map(theme_preference_path_for_db);
     let effective_theme = if launch.theme_explicit {
@@ -57,7 +58,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
-    let (resolved_db_path, core_handle) = spawn_core_runtime(&automation);
+    let persisted_prefs = current_ui_preferences();
+    let (resolved_db_path, core_handle) =
+        spawn_core_runtime_with_prefs(&automation, &persisted_prefs);
     let initial_size = (launch.width.round() as i32, launch.height.round() as i32);
     let appearance = match effective_theme {
         ThemeMode::Dark => platform::Appearance::Dark,

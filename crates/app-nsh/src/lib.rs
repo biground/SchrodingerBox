@@ -1,134 +1,36 @@
 //! Pure-Rust NSH desktop shell (`workbench-app-nsh`) for SchrodingerBox.
 //!
-//! Provides the modular foundation for Stage 1 & Stage 2 parallel development:
+//! Provides the frozen Stage 1 & Stage 2 parallel architecture (`WO-200 §6`):
 //! - [`config`]: CLI flags (`AutomationConfig` / `LaunchConfig`), SQLite paths, host metadata.
-//! - [`runtime`]: `CoreRuntime` bootstrap, parent-exit watchdog, and thread-safe handle handoff.
+//! - [`runtime`]: `CoreRuntime` bootstrap, pre-subscribed `CoreIngress`, and parent-exit watchdog.
 //! - [`theme`]: v7.2 material tokens (`NshTheme`), `GlassRole`/`GlassStyle`, persisted
 //!   `UiPreferences`, `ToastController`, `FocusRingRegistry`, and finite precision `motion`.
 //! - [`platform_open`]: Unified shell-injection-safe OS folder/terminal/file/browser launchers.
 //! - [`window`]: Backdrop materials, CSD chrome/resize helpers, dual-window rules, and NSH tray.
-//! - [`App`]: Root NSH desktop component rendering the native window shell.
+//! - [`contracts`]: Frozen cross-domain intents, drag payloads, viewport hooks, and 11-slot ports.
+//! - [`store`]: Fine-grained per-domain `DomainSignals`, dynamic `RowSlot` lifecycle, and selectors.
+//! - [`bridge`]: Single-consumer 60 tok/s 16 ms coalescer, `Lagged` recovery, and tray pump.
+//! - [`shell`]: Three-column optical layout, 44 DIP topbar, 18-layer Esc stack, and dual-window root.
+//! - [`features`]: 11 isolated Stage 2 parallel feature slots (`206`..=`216`).
+//! - [`App`]: Root NSH desktop component rendering the native dual-window shell.
 
+pub mod bridge;
 pub mod config;
+pub mod contracts;
+pub mod features;
 pub mod platform_open;
 pub mod runtime;
+pub mod shell;
+pub mod store;
 pub mod theme;
 pub mod window;
 
-use nsh_core::{
-    element::desktop::{on_app_quit, window as app_window},
-    prelude::*,
-};
-use workbench_core::layout::WindowChromeMode;
-
-use crate::config::{APP_DISPLAY_NAME, APP_SLOGAN, APP_WINDOW_TITLE};
-use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot, shutdown_core};
+use nsh_core::prelude::*;
 
 /// Root NSH desktop component for SchrodingerBox (`sb-nsh`).
 #[component]
 pub fn App() -> impl IntoElement {
-    // Register graceful CoreRuntime teardown on app quit before platform backends
-    // (notably Windows `nsh-platform-windows::run_app`) call `std::process::exit`.
-    on_app_quit(|| {
-        let _ = shutdown_core();
-        async {}
-    });
-
-    theme::sync_nsh_runtime_theme();
-
-    let snapshot = bootstrap_snapshot().unwrap_or_else(BootstrapSnapshot::fallback);
-    let width = snapshot.width;
-    let height = snapshot.height;
-    let backdrop = window::active_backdrop();
-    let lifecycle_mode = window::initial_lifecycle_mode();
-
-    // Per WO-200 §6.4: keep the NSH root alive in BackgroundHost mode via `QuitMode::Explicit`
-    // so closing all visible windows still allows restoring from the system tray.
-    window::sync_quit_mode_for_lifecycle(lifecycle_mode);
-
-    // Wire NSH native system tray registration according to active lifecycle mode.
-    let (tray_tx, _tray_rx) =
-        flume::bounded::<window::TrayCommand>(window::TRAY_COMMAND_CHANNEL_CAPACITY);
-    window::tray::sync_nsh_tray(lifecycle_mode, false, tray_tx);
-
-    let content = move || {
-        let status_line: SharedString = snapshot.connection_label().into();
-        let host_line: SharedString = format!("主机: {}", snapshot.host_label).into();
-        let mode_line: SharedString = snapshot.mode_label().into();
-        let pipeline_line: SharedString =
-            format!("渲染管线: {}", window::render_pipeline_label()).into();
-        let pipe_line: SharedString = snapshot
-            .control_pipe_name
-            .as_deref()
-            .map(|pipe| format!("控制管道: {pipe}"))
-            .unwrap_or_else(|| "控制管道: 未启用".to_owned())
-            .into();
-
-        view()
-            .flex_1()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .bg(move || theme::current_theme().backdrop_tints.shell)
-            .child(
-                view()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .border_1()
-                    .border_color(move || theme::current_theme().line)
-                    .rounded(move || theme::current_theme().r_shell)
-                    .bg(move || theme::current_theme().panel)
-                    .child(
-                        text(APP_DISPLAY_NAME)
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme::current_theme().text),
-                    )
-                    .child(
-                        text(APP_SLOGAN)
-                            .text_sm()
-                            .text_color(move || theme::current_theme().text_muted),
-                    )
-                    .child(
-                        text(status_line)
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme::current_theme().brand),
-                    )
-                    .child(
-                        text(host_line)
-                            .text_sm()
-                            .text_color(move || theme::current_theme().text),
-                    )
-                    .child(
-                        text(mode_line)
-                            .text_sm()
-                            .text_color(move || theme::current_theme().text_muted),
-                    )
-                    .child(
-                        text(pipeline_line)
-                            .text_sm()
-                            .text_color(move || theme::current_theme().text_muted),
-                    )
-                    .child(
-                        text(pipe_line)
-                            .text_sm()
-                            .text_color(move || theme::current_theme().text_faint),
-                    ),
-            )
-    };
-
-    app_window()
-        .id("main")
-        .attributes(window::build_main_window_attributes(
-            WindowChromeMode::Native,
-            backdrop,
-        ))
-        .title(APP_WINDOW_TITLE)
-        .default_size(size(px(width), px(height)))
-        .content(content)
+    shell::render_app_root()
 }
 
 #[cfg(test)]
