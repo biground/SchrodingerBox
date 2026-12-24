@@ -195,6 +195,7 @@ pub(crate) fn block_target_at(parsed: &Parsed, at: u32) -> Option<BlockTarget> {
 /// The place of the block of `parsed` that UTF-16 offset `at` of its plain
 /// text falls in (a blank line between blocks, the one after it), the
 /// last block past the end, none in an empty document.
+#[cfg(test)]
 pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
     let mut cursor = 0u32;
     for (i, block) in parsed.blocks.iter().enumerate() {

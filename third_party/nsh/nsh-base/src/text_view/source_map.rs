@@ -329,11 +329,6 @@ impl BlockMapBuilder {
         }
     }
 
-    /// Current block-local plain-text UTF-16 cursor.
-    pub(crate) fn plain_cursor(&self) -> u32 {
-        self.plain_cursor
-    }
-
     /// Pushes a [`MapKind::Literal`] piece for verbatim text `text` at absolute `N_lf` range `src`.
     pub(crate) fn push_literal(&mut self, src: Range<usize>, text: &str) {
         if text.is_empty() {

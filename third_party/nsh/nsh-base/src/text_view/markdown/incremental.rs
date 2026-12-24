@@ -555,7 +555,7 @@ impl Incremental {
             .advance(parser, conversion, &self.text, whole, read, step, need_map);
         if let Some((parsed, maps)) =
             self.prefix
-                .read(parser, conversion, &self.text, whole, need_map)
+                .read_with_map(parser, conversion, &self.text, whole, need_map)
         {
             self.edit = self.prefix.edit.take();
             return (parsed, maps);
@@ -1456,7 +1456,19 @@ impl Prefix {
     /// `text` read from the boundary on, which moves as far as the text
     /// allows. `None` when the whole text is to be parsed. `whole` is the
     /// text as parsed, for plugins (`settle`).
+    #[cfg(test)]
     fn read(
+        &mut self,
+        parser: &Parser,
+        conversion: ConversionId,
+        text: &str,
+        whole: Option<&str>,
+    ) -> Option<Parsed> {
+        self.read_with_map(parser, conversion, text, whole, false)
+            .map(|(parsed, _)| parsed)
+    }
+
+    fn read_with_map(
         &mut self,
         parser: &Parser,
         conversion: ConversionId,
