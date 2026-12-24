@@ -727,6 +727,7 @@ pub struct UiPreferences {
     pub density: UiDensity,
     pub motion: MotionPreference,
     pub humorous_process_copy: bool,
+    pub prompt_prediction_enabled: bool,
     pub auto_check_updates: bool,
     pub watchdog_timeout_secs: Option<u64>,
     pub watchdog_judge_harness: Option<String>,
@@ -779,6 +780,7 @@ impl Default for UiPreferences {
             density: UiDensity::Standard,
             motion: MotionPreference::System,
             humorous_process_copy: true,
+            prompt_prediction_enabled: false,
             auto_check_updates: true,
             watchdog_timeout_secs: Some(300),
             watchdog_judge_harness: None,
@@ -1377,6 +1379,7 @@ impl UiPreferences {
                 "density={}\n",
                 "reduce_motion={}\n",
                 "humorous_process_copy={}\n",
+                "prompt_prediction_enabled={}\n",
                 "auto_check_updates={}\n",
                 "watchdog_timeout_secs={}\n",
                 "watchdog_judge_harness={}\n",
@@ -1407,6 +1410,7 @@ impl UiPreferences {
             self.density.key(),
             self.motion.key(),
             self.humorous_process_copy,
+            self.prompt_prediction_enabled,
             self.auto_check_updates,
             self.watchdog_timeout_secs
                 .map_or_else(|| "off".to_string(), |secs| secs.to_string()),
@@ -1580,6 +1584,11 @@ impl UiPreferences {
                 "humorous_process_copy" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.humorous_process_copy = enabled;
+                    }
+                }
+                "prompt_prediction_enabled" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.prompt_prediction_enabled = enabled;
                     }
                 }
                 "auto_check_updates" => {
@@ -2846,6 +2855,15 @@ pub fn set_ui_density(density: UiDensity, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.density = density);
 }
 
+pub fn prompt_prediction_enabled(cx: &App) -> bool {
+    cx.try_global::<UiPreferencesState>()
+        .is_some_and(|state| state.prefs.prompt_prediction_enabled)
+}
+
+pub fn set_prompt_prediction_enabled(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.prompt_prediction_enabled = enabled);
+}
+
 pub fn set_humorous_process_copy(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.humorous_process_copy = enabled);
 }
@@ -4057,6 +4075,26 @@ mod tests {
     }
 
     #[test]
+    fn wo_146b_prompt_prediction_defaults_off_and_roundtrips() {
+        assert!(!UiPreferences::default().prompt_prediction_enabled);
+        for conf in ["density=compact\n", "prompt_prediction_enabled=invalid\n"] {
+            assert!(!UiPreferences::from_conf_str(conf).prompt_prediction_enabled);
+        }
+        for enabled in [true, false] {
+            let prefs = UiPreferences {
+                prompt_prediction_enabled: enabled,
+                ..Default::default()
+            };
+            let conf = prefs.to_conf_string();
+            assert!(conf.contains(&format!("prompt_prediction_enabled={enabled}\n")));
+            assert_eq!(
+                UiPreferences::from_conf_str(&conf).prompt_prediction_enabled,
+                enabled
+            );
+        }
+    }
+
+    #[test]
     fn wo_074_humorous_process_copy_defaults_on_and_roundtrips() {
         let mut prefs = UiPreferences::default();
         assert!(prefs.humorous_process_copy);
@@ -4148,6 +4186,7 @@ mod tests {
             density: UiDensity::Compact,
             motion: MotionPreference::Reduce,
             humorous_process_copy: false,
+            prompt_prediction_enabled: true,
             auto_check_updates: false,
             default_harness: HarnessKind::Agy,
             codex_path: Some(r"D:\Tools\codex.exe".to_string()),

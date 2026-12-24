@@ -145,6 +145,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.predictions.observe_lifecycle(&event);
         match event {
             CoreEvent::InitialStateLoaded(snapshot) => {
                 if !snapshot.harness_defaults.is_empty()
@@ -253,6 +254,7 @@ impl WorkbenchShell {
                 projects,
                 shared_workspaces,
             } => {
+                self.predictions.remove(&format!("empty::{project_id}"));
                 self.store
                     .apply_workspace_removed(&project_id, projects, shared_workspaces);
                 crate::theme::set_hidden_workspace_preference(project_id, false, cx);
@@ -633,6 +635,7 @@ impl WorkbenchShell {
                 if let Some(ref temp_id) = optimistic_temp_id {
                     self.turn_start_sweep.rekey(temp_id, &target_thread_id);
                     self.queued_messages.rekey_thread(temp_id, &target_thread_id);
+                    self.predictions.rekey(temp_id, &target_thread_id);
                 } else if origin.is_user() {
                     self.turn_start_sweep.trigger(
                         &target_thread_id,
@@ -819,6 +822,9 @@ impl WorkbenchShell {
                 }
                 self.store
                     .apply_turn_changes_updated(&thread_id, changes, false);
+                if is_active {
+                    self.refresh_local_predictions();
+                }
                 // Never steal an open right-panel tab when new changes arrive; only update the
                 // initial collapsed default if the panel is hidden and unpinned.
                 if is_active
@@ -1134,7 +1140,41 @@ impl WorkbenchShell {
                 }
                 true
             }
-            CoreEvent::NextPromptsReady { .. } | CoreEvent::PredictionTailPending { .. } => false,
+            CoreEvent::NextPromptsReady {
+                thread_id,
+                user_item_id,
+                user_item_seq,
+                candidates,
+            } => {
+                if !crate::theme::prompt_prediction_enabled(cx)
+                    || !self.store.threads.iter().any(|t| t.id == thread_id)
+                {
+                    return false;
+                }
+                self.predictions
+                    .ready(&thread_id, &user_item_id, user_item_seq, candidates);
+                self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            }
+            CoreEvent::PredictionTailPending { thread_id, pending } => {
+                use crate::composer::prediction::TAIL_DELAY;
+                self.predictions
+                    .set_tail(&thread_id, pending, std::time::Instant::now());
+                if pending {
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(TAIL_DELAY).await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this
+                                .predictions
+                                .show_tail(&thread_id, std::time::Instant::now())
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                !pending
+            }
             CoreEvent::StreamTextDelta {
                 thread_id,
                 item_id,
@@ -1267,6 +1307,7 @@ impl WorkbenchShell {
                 self.remote_sync.mark_finished(&host_id);
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.queued_messages.clear_remote_host(&host_id);
+                self.predictions.clear_remote_host(&host_id);
                 let prefix = format!("remote:{host_id}:");
                 crate::theme::clear_unread_prefix_preference(&prefix, cx);
                 let removed_tabs =
@@ -1981,6 +2022,7 @@ impl WorkbenchShell {
                     .store
                     .apply_remote_thread_changes_loaded(&host_id, &thread_id, changes);
                 if applied {
+                    self.refresh_local_predictions();
                     self.right_files.panel.changes_revision =
                         self.right_files.panel.changes_revision.saturating_add(1);
                 }
