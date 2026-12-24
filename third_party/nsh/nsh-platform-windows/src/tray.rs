@@ -142,7 +142,7 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     let mut old_owner: Option<Weak<Surface>> = None;
     let moved = ITEM.with(|item| item.borrow().as_ref().is_some_and(|i| i.hwnd != hwnd));
     if moved {
-        old_owner = ITEM.with(|item| item.borrow_mut().take().map(|i| i.surface));
+        old_owner = ITEM.with(|item| item.borrow_mut().take().map(|i| i.surface.clone()));
     }
     let new_source = Some(tray.icon.clone());
     let icon_changed = ITEM.with(|item| {
@@ -468,7 +468,7 @@ pub(crate) fn refresh(hwnd: HWND) {
 pub(crate) fn destroyed(hwnd: HWND) {
     let old = ITEM.with(|item| {
         let mine = item.borrow().as_ref().is_some_and(|i| i.hwnd == hwnd);
-        mine.then(|| item.borrow_mut().take().map(|i| i.surface))
+        mine.then(|| item.borrow_mut().take().map(|i| i.surface.clone()))
             .flatten()
     });
     if let Some(old) = old.and_then(|weak| weak.upgrade()) {

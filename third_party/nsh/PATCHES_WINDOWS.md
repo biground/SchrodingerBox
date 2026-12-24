@@ -97,3 +97,14 @@
   - 提炼私有纯函数 `should_reframe(rescaled, contains, oversized, fading_out) = rescaled || !contains || (oversized && !fading_out)`，在 `follow` 中结合确定性退出生命周期信号 `crate::transition::animating_out(&popup.view)` 调用：仅在退出淡出期延迟“仅因过大而缩框”，不阻断内容增长、宿主移动或 DPI 变化。
 - **新增单元测试**：
   - `popup::tests::should_reframe_defers_shrink_only_while_fading_out`
+
+---
+
+## 独立单测夹具本地化（`tests/fonts/`、`src/text.rs`、`src/text_input.rs`）
+
+- **背景**：上游单测中存在 3 处指向 vendor 目录外部相对路径的 `include_bytes!` 字体夹具，导致独立执行 `cargo test --manifest-path third_party/nsh/nsh-platform-windows/Cargo.toml` 时找不到文件。
+- **改动位置**：
+  - 新增夹具：`third_party/nsh/nsh-platform-windows/tests/fonts/AdwaitaSans-Var-Subset.ttf`、`third_party/nsh/nsh-platform-windows/tests/fonts/Pacifico-Regular.ttf`（自上游快照 `.workorders/nsh-upstream-ref` 原样复制）。
+  - `third_party/nsh/nsh-platform-windows/src/text.rs`：将 `../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf` 与 `../../../examples/gallery/fonts/Pacifico-Regular.ttf` 更新为 `../tests/fonts/AdwaitaSans-Var-Subset.ttf`、`../tests/fonts/Pacifico-Regular.ttf`。
+  - `third_party/nsh/nsh-platform-windows/src/text_input.rs`：将 `../../../examples/gallery/fonts/Pacifico-Regular.ttf` 更新为 `../tests/fonts/Pacifico-Regular.ttf`。
+

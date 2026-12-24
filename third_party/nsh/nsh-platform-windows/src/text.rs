@@ -8606,7 +8606,7 @@ mod tests {
     /// Adwaita Sans (OFL), subset to H with the `wght` and `opsz` axes, and
     /// without a `STAT` table.
     const BARE_VARIABLE: &[u8] =
-        include_bytes!("../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf");
+        include_bytes!("../tests/fonts/AdwaitaSans-Var-Subset.ttf");
 
     #[test]
     fn font_variations_apply() {
@@ -10405,7 +10405,7 @@ mod tests {
     #[test]
     fn registered_fonts_lay_out() {
         let engine = engine();
-        let data = include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf");
+        let data = include_bytes!("../tests/fonts/Pacifico-Regular.ttf");
         let style = ResolvedTextStyle {
             font_family: Some(nsh_core::FontFamily::new("Pacifico")),
             font_size: px(20.0),
