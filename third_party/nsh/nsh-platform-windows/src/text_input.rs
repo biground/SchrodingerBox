@@ -2452,13 +2452,16 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
         return;
     }
     let text = pasted(text, input.multiline());
+    let replaced = text.replace('\n', "\r");
+    let fitted = input.fit(&replaced);
     let (start, end) = input.selection();
-    if text.is_empty() && start == end {
+    if fitted.is_empty() && start == end {
         return;
     }
-    // A step of its own in the undo history, apart from typing around it.
+    // A step of its own in the undo history, apart from typing before and after it.
     input.send(EM_STOPGROUPTYPING, 0, 0);
-    replace_selection(&input, &text.replace('\n', "\r"));
+    replace_selection(&input, fitted);
+    input.send(EM_STOPGROUPTYPING, 0, 0);
     if let Some(surface) = surface_of(view) {
         process(&surface, view, &input);
     }
@@ -11372,6 +11375,288 @@ mod tests {
             assert!(key(&surface, &key_event(0x59, ctrl)));
             assert_eq!(input.text(), "x你好", "multiline={multiline}");
 
+            destroyed(&surface);
+        }
+    }
+
+    /// Runs in its own process because concurrent `cargo test` editors in
+    /// `msftedit.dll` can drop `EM_REPLACESEL` undo records.
+    #[test]
+    fn insert_text_command_atomic_undo_and_edge_cases() {
+        if run_in_own_process(
+            "NSH_INSERT_TEXT_COMMAND_UNDO_ALONE",
+            "text_input::tests::insert_text_command_atomic_undo_and_edge_cases",
+        ) {
+            return;
+        }
+        use nsh_core::{Command, MountItem, ROOT_ID, ViewKind};
+
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let change_events = |events: Vec<(NodeId, EventKind, EventPayload)>| {
+            events
+                .into_iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ChangeText)
+                .collect::<Vec<_>>()
+        };
+
+        for multiline in [true, false] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let apply = |items: &[MountItem]| {
+                let mut m = surface.mounter.borrow_mut();
+                for item in items {
+                    m.apply(&surface, item);
+                }
+                m.end_batch(&surface);
+            };
+            let id: NodeId = if multiline { 41 } else { 42 };
+            apply(&[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::InputContent {
+                    id,
+                    content: Bounds::new(Point::default(), Size::new(Points(240.0), Points(80.0))),
+                },
+                MountItem::InputValue {
+                    id,
+                    text: "".into(),
+                    count: 0,
+                },
+            ]);
+            let view = surface.mounter.borrow().views.get(id).unwrap();
+            let input = input_of(&view).expect("input");
+            focus(&view);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+
+            // 1. Type "A" -> Command::InsertText("中😀\n文") -> Type "B",
+            //    then 3x Ctrl+Z and 3x Ctrl+Y verify isolated undo boundaries.
+            let candidate_out = if multiline { "中😀\n文" } else { "中😀 文" };
+            let after_insert = format!("A{candidate_out}");
+            let after_b = format!("{after_insert}B");
+
+            char_input(&surface, "A");
+            assert_eq!(input.text(), "A", "multiline={multiline}");
+            assert_eq!(input.selection(), (1, 1), "multiline={multiline}");
+            assert_eq!(input.count.get(), 1, "multiline={multiline}");
+            surface.take_events();
+
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("中😀\n文".into()),
+            }]);
+            assert_eq!(input.text(), after_insert, "multiline={multiline}");
+            assert_eq!(input.selection(), (6, 6), "multiline={multiline}");
+            assert_eq!(input.count.get(), 2, "multiline={multiline}");
+            let inserted_changes = change_events(surface.take_events());
+            assert_eq!(
+                inserted_changes,
+                vec![(
+                    id,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: after_insert.clone(),
+                        count: 2,
+                    },
+                )],
+                "valid insert_text must emit exactly one ChangeText (multiline={multiline})"
+            );
+
+            char_input(&surface, "B");
+            assert_eq!(input.text(), after_b, "multiline={multiline}");
+            assert_eq!(input.selection(), (7, 7), "multiline={multiline}");
+            assert_eq!(input.count.get(), 3, "multiline={multiline}");
+            surface.take_events();
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), after_insert, "undo #1 (multiline={multiline})");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "A", "undo #2 (multiline={multiline})");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "", "undo #3 (multiline={multiline})");
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "A", "redo #1 (multiline={multiline})");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), after_insert, "redo #2 (multiline={multiline})");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), after_b, "redo #3 (multiline={multiline})");
+
+            // 2. Standalone adoption followed by a single Ctrl+Z returns directly to "A".
+            apply(&[MountItem::InputValue {
+                id,
+                text: "".into(),
+                count: input.count.get(),
+            }]);
+            input.with_editor(Editor::take_notes);
+            char_input(&surface, "A");
+            assert_eq!(input.text(), "A", "multiline={multiline}");
+            surface.take_events();
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("中😀\n文".into()),
+            }]);
+            assert_eq!(input.text(), after_insert, "multiline={multiline}");
+            assert_eq!(input.selection(), (6, 6), "multiline={multiline}");
+            assert_eq!(change_events(surface.take_events()).len(), 1);
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "A", "single undo after insert (multiline={multiline})");
+
+            // 3. Mid-text selection replacement preserves both sides and UTF-16 caret.
+            apply(&[MountItem::InputValue {
+                id,
+                text: "hello world".into(),
+                count: input.count.get(),
+            }]);
+            input.with_editor(Editor::take_notes);
+            apply(&[MountItem::Command {
+                id,
+                command: Command::SetSelection { start: 5, end: 6 },
+            }]);
+            assert_eq!(input.selection(), (5, 6), "multiline={multiline}");
+            surface.take_events();
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("😀中".into()),
+            }]);
+            assert_eq!(input.text(), "hello😀中world", "multiline={multiline}");
+            assert_eq!(input.selection(), (8, 8), "multiline={multiline}");
+            assert_eq!(change_events(surface.take_events()).len(), 1);
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "hello world", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "hello😀中world", "multiline={multiline}");
+
+            // 4. Surrogate pair + max_length clipping, then zero-room rejection preserves undo.
+            apply(&[
+                MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        max_length: Some(3),
+                        ..Default::default()
+                    }),
+                },
+                MountItem::InputValue {
+                    id,
+                    text: "a".into(),
+                    count: input.count.get(),
+                },
+                MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start: 1, end: 1 },
+                },
+            ]);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+            let count_before_fit = input.count.get();
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("😀中b".into()),
+            }]);
+            assert_eq!(input.text(), "a😀中", "multiline={multiline}");
+            assert_eq!(input.selection(), (4, 4), "multiline={multiline}");
+            assert_eq!(input.count.get(), count_before_fit + 1);
+            assert_eq!(change_events(surface.take_events()).len(), 1);
+
+            // Zero room left: must be a no-op with 0 ChangeText and intact undo history.
+            let count_at_full = input.count.get();
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("z".into()),
+            }]);
+            assert_eq!(input.text(), "a😀中", "multiline={multiline}");
+            assert_eq!(input.selection(), (4, 4), "multiline={multiline}");
+            assert_eq!(input.count.get(), count_at_full);
+            assert!(change_events(surface.take_events()).is_empty());
+
+            // 5. Read-only rejects insert_text without emitting ChangeText or polluting history.
+            apply(&[MountItem::Input {
+                id,
+                config: Box::new(InputConfig {
+                    multiline,
+                    editable: false,
+                    max_length: Some(3),
+                    ..Default::default()
+                }),
+            }]);
+            surface.take_events();
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("x".into()),
+            }]);
+            assert_eq!(input.text(), "a😀中", "multiline={multiline}");
+            assert_eq!(input.count.get(), count_at_full);
+            assert!(change_events(surface.take_events()).is_empty());
+
+            // Re-enable editing and confirm prior undo still works cleanly.
+            apply(&[MountItem::Input {
+                id,
+                config: Box::new(InputConfig {
+                    multiline,
+                    editable: true,
+                    max_length: None,
+                    ..Default::default()
+                }),
+            }]);
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(
+                input.text(),
+                "a",
+                "undo intact after zero-room & readonly (multiline={multiline})"
+            );
+
+            // 6. Active IME composition rejects insert_text without emitting ChangeText or polluting history.
+            let count_before_ime = input.count.get();
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            apply(&[MountItem::Command {
+                id,
+                command: Command::InsertText("blocked".into()),
+            }]);
+            assert_eq!(input.text(), "a", "multiline={multiline}");
+            assert_eq!(input.count.get(), count_before_ime);
+            assert!(change_events(surface.take_events()).is_empty());
+            input.with_editor(Editor::end_composition);
+            input.with_editor(Editor::take_notes);
+
+            // Redo back to "a😀中" proves IME rejection did not corrupt redo stack.
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(
+                input.text(),
+                "a😀中",
+                "redo intact after IME rejection (multiline={multiline})"
+            );
+
+            blur_all(&surface);
             destroyed(&surface);
         }
     }

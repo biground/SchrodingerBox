@@ -259,6 +259,11 @@ pub struct AppOptions {
     /// `nsh test --target windows --headless` sets it (the development
     /// host's `--headless`). False by default.
     pub headless: bool,
+    /// Requires a double click (`WM_LBUTTONDBLCLK`) or keyboard activation
+    /// (`NIN_KEYSELECT`) for tray icon primary activation instead of a single
+    /// click (`NIN_SELECT`), while preserving right-click `WM_CONTEXTMENU` and
+    /// `TaskbarCreated` recovery. False by default.
+    pub tray_double_click: bool,
 }
 
 impl Default for AppOptions {
@@ -287,6 +292,7 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             background: false,
             headless: false,
+            tray_double_click: false,
         }
     }
 }
@@ -344,6 +350,7 @@ impl AppView {
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.tray_double_click.set(options.tray_double_click);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,

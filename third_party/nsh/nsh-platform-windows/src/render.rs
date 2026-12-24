@@ -2371,6 +2371,12 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
         chain.ready()
     };
     if !ready {
+        log::trace!(
+            "render frame deferred hwnd={:?} chain_id={} resized={}",
+            hwnd,
+            chain.id(),
+            resized
+        );
         return FrameResult::Deferred;
     }
     let scale_changed = (surface.target_scale.get() - scale).abs() > f32::EPSILON;
@@ -2456,24 +2462,31 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = &composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                drop(swap);
-                if is_device_lost(&err) {
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
+            if let Some(c) = &composition {
+                log::trace!(
+                    "render frame layer_present hwnd={:?} chain_id={} layers={}",
+                    hwnd,
+                    chain.id(),
+                    drawn.layers.len()
+                );
+                if let Err(err) = c.present(drawn.layers.len()) {
+                    log::warn!("present failed: {err}");
+                    drop(swap);
+                    if is_device_lost(&err) {
+                        device_lost(surface, Some(hwnd));
+                        return FrameResult::Retry;
+                    }
+                    surface.invalidate_damage();
+                    return if is_transient_recoverable(&err) {
+                        FrameResult::Retry
+                    } else {
+                        FrameResult::Failed
+                    };
                 }
-                surface.invalidate_damage();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
             }
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let chain_id = chain.id();
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -2491,6 +2504,13 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 }
                 return FrameResult::Failed;
             }
+            log::trace!(
+                "render frame base_present hwnd={:?} chain_id={} size={:?} partial={}",
+                hwnd,
+                chain_id,
+                size,
+                was_partial
+            );
             if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
@@ -2502,6 +2522,11 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
             surface.items_placed(drawn.items, redraw.as_deref());
             surface.composed_placed(composition.as_deref(), drawn.composed, &drawn.layers);
             if let Some(base) = surface.base.borrow().as_deref() {
+                log::trace!(
+                    "render frame backdrop_placement hwnd={:?} count={}",
+                    hwnd,
+                    drawn.backdrops.len()
+                );
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);
@@ -2873,6 +2898,12 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         chain.ready()
     };
     if !ready {
+        log::trace!(
+            "render frame deferred hwnd={:?} chain_id={} resized={}",
+            hwnd,
+            chain.id(),
+            resized
+        );
         return FrameResult::Deferred;
     }
     let backdrops = base.is_some_and(Composition::has_backdrops);
@@ -2991,25 +3022,32 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     };
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                if is_device_lost(&err) {
-                    *swap = None;
-                    drop(swap);
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
+            if let Some(c) = composition {
+                log::trace!(
+                    "render window_frame layer_present hwnd={:?} chain_id={} layers={}",
+                    hwnd,
+                    chain.id(),
+                    drawn.layers.len()
+                );
+                if let Err(err) = c.present(drawn.layers.len()) {
+                    log::warn!("present failed: {err}");
+                    if is_device_lost(&err) {
+                        *swap = None;
+                        drop(swap);
+                        device_lost(surface, Some(hwnd));
+                        return FrameResult::Retry;
+                    }
+                    damage.whole();
+                    return if is_transient_recoverable(&err) {
+                        FrameResult::Retry
+                    } else {
+                        FrameResult::Failed
+                    };
                 }
-                damage.whole();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
             }
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let chain_id = chain.id();
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -3026,6 +3064,13 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 }
                 return FrameResult::Failed;
             }
+            log::trace!(
+                "render window_frame base_present hwnd={:?} chain_id={} size={:?} partial={}",
+                hwnd,
+                chain_id,
+                size,
+                was_partial
+            );
             if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
@@ -3043,6 +3088,11 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 &drawn.layers,
             );
             if let Some(base) = base {
+                log::trace!(
+                    "render window_frame backdrop_placement hwnd={:?} count={}",
+                    hwnd,
+                    drawn.backdrops.len()
+                );
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);

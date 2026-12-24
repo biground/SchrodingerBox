@@ -178,6 +178,29 @@ pub(crate) struct Popup {
     /// The tray icon's menu: [`tray_changed`] keeps it current while it
     /// waits to show or is open.
     tray: bool,
+    /// Owner surface key recorded when queued, verified before taking.
+    owner: u64,
+    /// Target window for posting `WM_NSH_MENU` (retained for icon re-queueing).
+    post_hwnd: HWND,
+    /// Icon sources awaited for this queued popup.
+    icon_sources: Vec<ImageSource>,
+}
+
+/// Structural token of a menu as [`append`] constructs it. Any change to
+/// separators, submenu titles/enabled state, displayed icons, or item/submenu
+/// layout changes the shape so an open tray menu closes cleanly.
+#[derive(Debug, Clone, PartialEq)]
+enum MenuShapeToken {
+    Separator,
+    Action {
+        icon: Option<ImageSource>,
+    },
+    SubmenuStart {
+        label: String,
+        enabled: bool,
+        icon: Option<ImageSource>,
+    },
+    SubmenuEnd,
 }
 
 /// The tray icon's menu while it is open: the app replaces the tray's
@@ -185,10 +208,30 @@ pub(crate) struct Popup {
 /// it must carry the app's current id, not one the app has let go (#5106).
 struct TrayMenu {
     menu: HMENU,
+    /// Generation of the queued popup that opened this tracked menu.
+    epoch: usize,
     /// Its items' shape ([`menu_shape`]).
-    shape: Vec<u8>,
-    /// Its commands, as [`append`] numbered them.
+    shape: Vec<MenuShapeToken>,
+    /// Its commands, as [`append`] numbered them. Cleared if invalidated.
     entries: Vec<Entry>,
+    /// False once invalidated by shape change, update failure, or removal.
+    valid: bool,
+}
+
+thread_local! {
+    /// UI-thread-unique generation for queued popups (`0` is reserved as invalid).
+    static NEXT_POPUP_EPOCH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn next_popup_epoch() -> usize {
+    NEXT_POPUP_EPOCH.with(|next| {
+        let mut epoch = next.get().wrapping_add(1);
+        if epoch == 0 {
+            epoch = 1;
+        }
+        next.set(epoch);
+        epoch
+    })
 }
 
 /// What an item of a menu of the platform's own does.
@@ -211,6 +254,9 @@ pub(crate) struct Chrome {
     bars: RefCell<Vec<Bar>>,
     /// The context menu to show once the batch is applied.
     popup: RefCell<Option<Popup>>,
+    /// Generation of the queued popup (`0`: none), matched against
+    /// `WM_NSH_MENU`'s `WPARAM` so stale readiness/timeout messages are ignored.
+    popup_epoch: Cell<usize>,
     /// The last context-menu request, consumed by the app's next popup.
     pub(crate) context_area: RefCell<Option<NshView>>,
     /// The loads of its icons, which it opens once it has or after
@@ -254,6 +300,9 @@ impl Chrome {
             awaited: true,
             edit_menu: false,
             tray: false,
+            owner: 0,
+            post_hwnd: HWND::default(),
+            icon_sources: Vec::new(),
         }
     }
 }
@@ -587,23 +636,42 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     }
 }
 
-/// Asks the message loop to show the context menu waiting; it takes the
-/// menu, so a second ask does nothing.
-fn post_popup(hwnd: HWND) {
+fn collect_menu_icons(items: &[MenuItem]) -> Vec<ImageSource> {
+    let mut sources = Vec::new();
+    MenuItem::each_icon(items, &mut |icon| sources.push(icon.clone()));
+    sources
+}
+
+/// Asks the message loop to show the context menu waiting for `epoch`;
+/// stale messages with a mismatched epoch are ignored by [`show_popup`].
+fn post_popup(hwnd: HWND, epoch: usize) {
     // SAFETY: posting to a window of this thread.
-    let _ = unsafe { PostMessageW(Some(hwnd), crate::window::WM_NSH_MENU, WPARAM(0), LPARAM(0)) };
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            crate::window::WM_NSH_MENU,
+            WPARAM(epoch),
+            LPARAM(0),
+        )
+    };
 }
 
 /// Shows `menu` from the message loop: `TrackPopupMenuEx` runs one of its
 /// own, which must not run while a batch is applied or an event handled.
 /// With icons not in memory, once they have loaded ([`ICON_WAIT`] at most):
 /// loaded, they are in memory when [`show_popup`] asks for them.
-pub(crate) fn popup(surface: &Surface, hwnd: HWND, menu: Popup) {
-    let mut sources = Vec::new();
-    MenuItem::each_icon(&menu.items, &mut |icon| sources.push(icon.clone()));
+pub(crate) fn popup(surface: &Surface, hwnd: HWND, mut menu: Popup) {
+    // Cancel any prior pending icon loads before re-queueing.
+    surface.chrome.popup_icons.borrow_mut().clear();
+    let sources = collect_menu_icons(&menu.items);
+    let epoch = next_popup_epoch();
+    menu.owner = surface.key();
+    menu.post_hwnd = hwnd;
+    menu.icon_sources = sources.clone();
+    surface.chrome.popup_epoch.set(epoch);
     *surface.chrome.popup.borrow_mut() = Some(menu);
     if sources.is_empty() {
-        post_popup(hwnd);
+        post_popup(hwnd, epoch);
         return;
     }
     let (_, scale) = icon_size(hwnd);
@@ -615,13 +683,13 @@ pub(crate) fn popup(surface: &Surface, hwnd: HWND, menu: Popup) {
             crate::image::load_menu_icon(surface, source, scale, move |_| {
                 waiting.set(waiting.get() - 1);
                 if waiting.get() == 0 {
-                    post_popup(hwnd);
+                    post_popup(hwnd, epoch);
                 }
             })
         })
         .collect();
     *surface.chrome.popup_icons.borrow_mut() = loads;
-    crate::image::after(ICON_WAIT, move || post_popup(hwnd));
+    crate::image::after(ICON_WAIT, move || post_popup(hwnd, epoch));
 }
 
 /// The owner that showed the app's context menu went
@@ -632,6 +700,7 @@ pub(crate) fn close_app_popup(surface: &Surface) {
     let c = &surface.chrome;
     let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.awaited);
     if waiting {
+        c.popup_epoch.set(0);
         let popup = c.popup.borrow_mut().take();
         let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
         drop(popup);
@@ -693,6 +762,7 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
     let c = &surface.chrome;
     let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.edit_menu);
     if waiting {
+        c.popup_epoch.set(0);
         let popup = c.popup.borrow_mut().take();
         let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
         drop(popup);
@@ -766,6 +836,9 @@ fn popup_local(
             awaited: false,
             edit_menu,
             tray: false,
+            owner: 0,
+            post_hwnd: HWND::default(),
+            icon_sources: Vec::new(),
         },
     );
 }
@@ -793,68 +866,126 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
             awaited: false,
             edit_menu: false,
             tray: true,
+            owner: 0,
+            post_hwnd: HWND::default(),
+            icon_sources: Vec::new(),
         },
     );
 }
 
-/// The app set the tray's menu to `items` (#5106). A tray menu waiting to
-/// show shows them. An open one with the same shape (the same items and
-/// submenus, in the same order) takes their ids, labels and states in
-/// place, so what is chosen is what the app has now; one whose shape
-/// changed closes, as it can no longer show what the app offers.
-pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
-    let c = &surface.chrome;
-    if let Some(popup) = c.popup.borrow_mut().as_mut().filter(|p| p.tray) {
-        popup.items = items.clone();
+/// Updates `entries` atomically from `actions` only if every Win32 get+set
+/// call succeeds; on any mismatch or failure clears `entries` so a racing
+/// selection cannot dispatch a stale or mismatched action.
+fn update_tray_entries<'a>(
+    entries: &mut Vec<Entry>,
+    actions: &[&'a MenuAction],
+    mut apply_item: impl FnMut(u32, &'a MenuAction) -> bool,
+) -> bool {
+    if entries.len() != actions.len() {
+        entries.clear();
+        return false;
     }
-    let mut open = c.tray_menu.borrow_mut();
-    let Some(open) = open.as_mut() else { return };
-    if menu_shape(items) != open.shape {
-        // SAFETY: ends the menu this thread tracks, the tray's.
-        let _ = unsafe { EndMenu() };
-        return;
-    }
-    let labels = c.labels.borrow();
-    let mut actions = Vec::new();
-    menu_actions(items, &mut actions);
-    for (i, action) in actions.into_iter().enumerate() {
-        let Some(entry) = open.entries.get_mut(i) else {
-            break;
-        };
-        *entry = Entry {
+    let mut updated = Vec::with_capacity(entries.len());
+    for (i, action) in actions.iter().enumerate() {
+        let cmd_id = i as u32 + 1;
+        if !apply_item(cmd_id, action) {
+            entries.clear();
+            return false;
+        }
+        updated.push(Entry {
             id: action.id,
             role: action.role,
-        };
-        let mut text = item_text(action, &labels);
-        // SAFETY: a menu this thread tracks; its command `i + 1` is one
-        // [`append`] numbered, wherever its submenu is. The text lives
-        // through the call, which copies it.
-        unsafe {
-            let mut info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_STATE,
-                ..Default::default()
-            };
-            if GetMenuItemInfoW(open.menu, i as u32 + 1, false, &mut info).is_err() {
-                continue;
+        });
+    }
+    *entries = updated;
+    true
+}
+
+/// The app set the tray's menu to `items` (#5106). A tray menu waiting to
+/// show updates in place when its icon sources are unchanged (preventing
+/// rapid refreshes from starving its open), or re-queues icon loading at the
+/// same screen anchor when icon sources changed. An open one with the same
+/// shape updates atomically in place; any shape change or Win32 failure
+/// invalidates dispatchable entries and closes the menu.
+pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
+    let c = &surface.chrome;
+    let requeue = {
+        let mut pending = c.popup.borrow_mut();
+        if let Some(p) = pending.as_mut().filter(|p| p.tray) {
+            let new_sources = collect_menu_icons(items);
+            if p.icon_sources == new_sources {
+                p.items = items.clone();
+                None
+            } else {
+                let mut p = pending.take().expect("pending tray popup");
+                p.items = items.clone();
+                Some(p)
             }
-            // The highlight and the default item stay as they are.
-            let mut state = info.fState.0 & !(MFS_CHECKED.0 | MFS_DISABLED.0);
-            if !action.enabled {
-                state |= MFS_DISABLED.0;
-            }
-            if action.checked == Some(true) {
-                state |= MFS_CHECKED.0;
-            }
-            let info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_STATE | MIIM_STRING,
-                fState: MENU_ITEM_STATE(state),
-                dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
-                ..Default::default()
-            };
-            let _ = SetMenuItemInfoW(open.menu, i as u32 + 1, false, &info);
+        } else {
+            None
         }
+    };
+    if let Some(pending) = requeue {
+        let post_hwnd = pending.post_hwnd;
+        popup(surface, post_hwnd, pending);
+    }
+
+    let should_end = {
+        let mut open = c.tray_menu.borrow_mut();
+        let Some(open) = open.as_mut() else { return };
+        if !open.valid || menu_shape(items) != open.shape {
+            open.entries.clear();
+            open.valid = false;
+            true
+        } else {
+            let labels = c.labels.borrow();
+            let mut actions = Vec::new();
+            menu_actions(items, &mut actions);
+            let menu = open.menu;
+            let ok = update_tray_entries(&mut open.entries, &actions, |cmd_id, action| {
+                let mut text = item_text(action, &labels);
+                // SAFETY: a menu this thread tracks; its command `cmd_id` is one
+                // [`append`] numbered, wherever its submenu is. The text lives
+                // through the call, which copies it.
+                unsafe {
+                    let mut info = MENUITEMINFOW {
+                        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                        fMask: MIIM_STATE,
+                        ..Default::default()
+                    };
+                    if GetMenuItemInfoW(menu, cmd_id, false, &mut info).is_err() {
+                        return false;
+                    }
+                    // The highlight and the default item stay as they are.
+                    let mut state = info.fState.0 & !(MFS_CHECKED.0 | MFS_DISABLED.0);
+                    if !action.enabled {
+                        state |= MFS_DISABLED.0;
+                    }
+                    if action.checked == Some(true) {
+                        state |= MFS_CHECKED.0;
+                    }
+                    let info = MENUITEMINFOW {
+                        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                        fMask: MIIM_STATE | MIIM_STRING,
+                        fState: MENU_ITEM_STATE(state),
+                        dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+                        ..Default::default()
+                    };
+                    SetMenuItemInfoW(menu, cmd_id, false, &info).is_ok()
+                }
+            });
+            if !ok {
+                open.valid = false;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if should_end {
+        // SAFETY: `tray_menu` borrow is released; ends the menu this thread tracks.
+        let _ = unsafe { EndMenu() };
+        return;
     }
     #[cfg(feature = "dev")]
     if let Some(tracked) = c.tracked_popup.borrow_mut().as_mut() {
@@ -877,11 +1008,22 @@ pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
 pub(crate) fn tray_removed(surface: &Surface) {
     let c = &surface.chrome;
     if c.popup.borrow().as_ref().is_some_and(|p| p.tray) {
+        c.popup_epoch.set(0);
         c.popup.take();
         drop(c.popup_icons.take());
     }
-    if c.tray_menu.borrow().is_some() {
-        // SAFETY: ends the menu this thread tracks, the tray's.
+    let should_end = {
+        let mut open = c.tray_menu.borrow_mut();
+        if let Some(open) = open.as_mut() {
+            open.entries.clear();
+            open.valid = false;
+            true
+        } else {
+            false
+        }
+    };
+    if should_end {
+        // SAFETY: `tray_menu` borrow is released; ends the menu this thread tracks.
         let _ = unsafe { EndMenu() };
     }
 }
@@ -914,22 +1056,43 @@ fn menu_actions<'a>(items: &'a [MenuItem], out: &mut Vec<&'a MenuAction>) {
     }
 }
 
-/// The shape of `items` as [`append`] makes them: an item, a submenu's
-/// start and its end, in order (separators aside: commands go by id).
-fn menu_shape(items: &[MenuItem]) -> Vec<u8> {
-    fn walk(items: &[MenuItem], out: &mut Vec<u8>) {
+/// The shape of `items` as [`append`] makes them: emitted separators, actions
+/// (with their icon sources), and submenus (with title, enabled state, and icon
+/// source), in order.
+fn menu_shape(items: &[MenuItem]) -> Vec<MenuShapeToken> {
+    fn walk(items: &[MenuItem], out: &mut Vec<MenuShapeToken>) {
+        let mut last_separator = true;
         for item in items {
             match item {
-                MenuItem::Separator => {}
-                MenuItem::Action(action) => {
-                    if !unsupported(action.role) {
-                        out.push(0);
+                MenuItem::Separator => {
+                    if !last_separator {
+                        out.push(MenuShapeToken::Separator);
+                        last_separator = true;
                     }
                 }
-                MenuItem::Submenu { items, .. } => {
-                    out.push(1);
+                MenuItem::Action(action) => {
+                    if !unsupported(action.role) {
+                        out.push(MenuShapeToken::Action {
+                            icon: action.icon.clone(),
+                        });
+                        last_separator = false;
+                    }
+                }
+                MenuItem::Submenu {
+                    label,
+                    enabled,
+                    items,
+                    icon,
+                    ..
+                } => {
+                    out.push(MenuShapeToken::SubmenuStart {
+                        label: label.clone(),
+                        enabled: *enabled,
+                        icon: icon.clone(),
+                    });
                     walk(items, out);
-                    out.push(2);
+                    out.push(MenuShapeToken::SubmenuEnd);
+                    last_separator = false;
                 }
             }
         }
@@ -3051,8 +3214,27 @@ fn popup_screen_point(surface: &Surface, hwnd: HWND, at: PopupAnchor) -> POINT {
     }
 }
 
-/// `WM_NSH_MENU`: shows the context menu asked for.
-pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
+/// Takes the queued popup only when `epoch` matches the current non-zero
+/// generation and the queued popup belongs to `surface`.
+fn take_ready_popup(surface: &Surface, epoch: usize) -> Option<Popup> {
+    if epoch == 0 || surface.chrome.popup_epoch.get() != epoch {
+        return None;
+    }
+    let matches_owner = surface
+        .chrome
+        .popup
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.owner == surface.key());
+    if !matches_owner {
+        return None;
+    }
+    surface.chrome.popup_epoch.set(0);
+    surface.chrome.popup.borrow_mut().take()
+}
+
+/// `WM_NSH_MENU`: shows the context menu asked for if `epoch` is still current.
+pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND, epoch: usize) {
     let Some(Popup {
         items,
         at,
@@ -3062,7 +3244,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         awaited,
         edit_menu,
         tray,
-    }) = surface.chrome.popup.borrow_mut().take()
+        ..
+    }) = take_ready_popup(surface, epoch)
     else {
         return;
     };
@@ -3104,8 +3287,10 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         if tracks_tray {
             *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
                 menu,
+                epoch,
                 shape: menu_shape(&items),
                 entries: std::mem::take(&mut entries),
+                valid: true,
             });
         }
         let chosen = TrackPopupMenuEx(
@@ -3123,7 +3308,11 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         surface.chrome.tracking_app_popup.set(false);
         surface.chrome.tracking_edit_menu.set(false);
         if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
-            entries = open.entries;
+            entries = if open.valid && open.epoch == epoch {
+                open.entries
+            } else {
+                Vec::new()
+            };
         }
         drop(loads);
         let _ = DestroyMenu(menu);
@@ -3699,10 +3888,32 @@ mod tests {
         let ids: Vec<u32> = actions.iter().map(|a| a.id).collect();
         assert_eq!(ids, [21, 22], "numbered as `append` numbers them");
 
-        // A separator more or less moves no command.
+        // Adding/removing an emitted separator changes the menu structure.
         let mut fewer = tick(3);
         fewer.remove(1);
-        assert_eq!(menu_shape(&old), menu_shape(&fewer));
+        assert_ne!(menu_shape(&old), menu_shape(&fewer));
+
+        // Leading or duplicate separators are collapsed by `append`, matching shape.
+        let mut dup_sep = tick(3);
+        dup_sep.insert(0, MenuItem::Separator);
+        dup_sep.insert(2, MenuItem::Separator);
+        assert_eq!(menu_shape(&old), menu_shape(&dup_sep));
+
+        // Changing a displayed action icon changes shape so the menu reopens cleanly.
+        let icon_src = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let mut with_icon = tick(3);
+        if let MenuItem::Action(a) = &mut with_icon[0] {
+            a.icon = Some(icon_src("asset://icon-a.png"));
+        }
+        assert_ne!(menu_shape(&old), menu_shape(&with_icon));
+        let mut with_other_icon = with_icon.clone();
+        if let MenuItem::Action(a) = &mut with_other_icon[0] {
+            a.icon = Some(icon_src("asset://icon-b.png"));
+        }
+        assert_ne!(menu_shape(&with_icon), menu_shape(&with_other_icon));
 
         let mut more = tick(3);
         more.push(tray_action(99, "Quit", None));
@@ -3720,6 +3931,46 @@ mod tests {
             },
         ];
         assert_ne!(menu_shape(&old), menu_shape(&nested));
+
+        // Submenu title, enabled state, or icon change must also change shape.
+        let renamed_sub = vec![
+            tray_action(1, "Tick", None),
+            MenuItem::Submenu {
+                label: "Advanced".into(),
+                enabled: true,
+                items: vec![tray_action(2, "Settings", None)],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+        ];
+        assert_ne!(menu_shape(&nested), menu_shape(&renamed_sub));
+
+        let disabled_sub = vec![
+            tray_action(1, "Tick", None),
+            MenuItem::Submenu {
+                label: "More".into(),
+                enabled: false,
+                items: vec![tray_action(2, "Settings", None)],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+        ];
+        assert_ne!(menu_shape(&nested), menu_shape(&disabled_sub));
+
+        let icon_sub = vec![
+            tray_action(1, "Tick", None),
+            MenuItem::Submenu {
+                label: "More".into(),
+                enabled: true,
+                items: vec![tray_action(2, "Settings", None)],
+                icon: Some(icon_src("asset://sub.png")),
+                symbol: None,
+                inline: false,
+            },
+        ];
+        assert_ne!(menu_shape(&nested), menu_shape(&icon_sub));
     }
 
     #[test]
@@ -4741,5 +4992,150 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(app.hwnd());
         }
+    }
+
+    #[test]
+    fn stale_popup_epoch_does_not_open_next_queued_menu() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+
+        // Queue popup A and capture its epoch.
+        let items_a: Arc<[MenuItem]> = vec![tray_action(1, "Menu A", None)].into();
+        popup_tray(&surface, items_a, POINT { x: 10, y: 20 });
+        let epoch_a = surface.chrome.popup_epoch.get();
+        assert_ne!(epoch_a, 0);
+
+        // Epoch 0 is always rejected.
+        assert!(take_ready_popup(&surface, 0).is_none());
+
+        // Popup A becomes ready and is taken by its matching epoch.
+        let taken_a = take_ready_popup(&surface, epoch_a).expect("popup A taken");
+        assert!(matches!(&taken_a.items[0], MenuItem::Action(a) if a.label == "Menu A"));
+        assert_eq!(surface.chrome.popup_epoch.get(), 0);
+
+        // Queue popup B (with a fresh non-zero epoch).
+        let items_b: Arc<[MenuItem]> = vec![tray_action(2, "Menu B", None)].into();
+        popup_tray(&surface, items_b, POINT { x: 30, y: 40 });
+        let epoch_b = surface.chrome.popup_epoch.get();
+        assert_ne!(epoch_b, 0);
+        assert_ne!(epoch_b, epoch_a);
+
+        // Late timeout message for A (`epoch_a`) must NOT prematurely take B.
+        assert!(take_ready_popup(&surface, epoch_a).is_none());
+        assert!(surface.chrome.popup.borrow().is_some());
+
+        // Matching epoch B takes B cleanly.
+        let taken_b = take_ready_popup(&surface, epoch_b).expect("popup B taken");
+        assert!(matches!(&taken_b.items[0], MenuItem::Action(a) if a.label == "Menu B"));
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn tray_changed_keeps_epoch_when_icons_unchanged_and_requeues_when_icons_change() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let anchor = POINT { x: -120, y: 480 };
+
+        let first: Arc<[MenuItem]> = vec![tray_action(10, "Initial", None)].into();
+        popup_tray(&surface, first, anchor);
+        let initial_epoch = surface.chrome.popup_epoch.get();
+        assert_ne!(initial_epoch, 0);
+
+        // Updating labels/ids with identical icons keeps epoch & anchor intact.
+        let refreshed: Arc<[MenuItem]> = vec![tray_action(11, "Refreshed", None)].into();
+        tray_changed(&surface, &refreshed);
+        assert_eq!(surface.chrome.popup_epoch.get(), initial_epoch);
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("queued");
+            assert_eq!(queued.at, PopupAnchor::Screen(anchor));
+            assert!(matches!(&queued.items[0], MenuItem::Action(a) if a.id == 11));
+        }
+
+        // Changing icon sources re-queues with a new epoch while preserving anchor.
+        let mut with_icon = tray_action(12, "WithIcon", None);
+        if let MenuItem::Action(a) = &mut with_icon {
+            a.icon = Some(ImageSource {
+                uri: "asset://tray-item.png".into(),
+                ..Default::default()
+            });
+        }
+        let icon_items: Arc<[MenuItem]> = vec![with_icon].into();
+        tray_changed(&surface, &icon_items);
+        let requeued_epoch = surface.chrome.popup_epoch.get();
+        assert_ne!(requeued_epoch, 0);
+        assert_ne!(requeued_epoch, initial_epoch);
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("requeued");
+            assert_eq!(queued.at, PopupAnchor::Screen(anchor));
+            assert!(matches!(&queued.items[0], MenuItem::Action(a) if a.id == 12));
+        }
+
+        tray_removed(&surface);
+        assert_eq!(surface.chrome.popup_epoch.get(), 0);
+        assert!(surface.chrome.popup.borrow().is_none());
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn update_tray_entries_is_atomic_and_clears_on_failure() {
+        let items: Vec<MenuItem> = vec![
+            tray_action(101, "One", None),
+            tray_action(102, "Two", None),
+        ];
+        let mut actions = Vec::new();
+        menu_actions(&items, &mut actions);
+
+        // Success updates all entries atomically.
+        let mut entries = vec![
+            Entry { id: 1, role: None },
+            Entry { id: 2, role: None },
+        ];
+        assert!(update_tray_entries(&mut entries, &actions, |_, _| true));
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [101, 102]);
+
+        // Failure on the second item clears all entries so no stale/mixed id dispatches.
+        let mut entries = vec![
+            Entry { id: 1, role: None },
+            Entry { id: 2, role: None },
+        ];
+        assert!(!update_tray_entries(&mut entries, &actions, |cmd_id, _| {
+            cmd_id == 1
+        }));
+        assert!(entries.is_empty());
+
+        // Length mismatch clears all entries.
+        let mut entries = vec![Entry { id: 1, role: None }];
+        assert!(!update_tray_entries(&mut entries, &actions, |_, _| true));
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn tray_removed_invalidates_open_tray_menu_entries() {
+        let surface = Surface::new(Default::default());
+        let items: Arc<[MenuItem]> = vec![tray_action(1, "Open", None)].into();
+        *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
+            menu: HMENU::default(),
+            epoch: 7,
+            shape: menu_shape(&items),
+            entries: vec![Entry { id: 1, role: None }],
+            valid: true,
+        });
+
+        tray_removed(&surface);
+        let open = surface.chrome.tray_menu.borrow();
+        let open = open.as_ref().expect("slot still held until TrackPopupMenuEx exits");
+        assert!(!open.valid);
+        assert!(open.entries.is_empty());
     }
 }

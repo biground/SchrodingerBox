@@ -896,6 +896,11 @@ fn release_surface(window: &AppWindow) {
         window.pending_release.set(true);
         return;
     };
+    log::trace!(
+        "app_window release_surface hwnd={:?} had_swap={}",
+        window.hwnd,
+        swap.is_some()
+    );
     swap.take();
     drop(swap);
     if let Some(c) = window.composition.as_ref() {
@@ -921,6 +926,7 @@ pub(crate) fn device_lost(surface: &Surface, origin_hwnd: Option<HWND>) {
         .map(|w| w.clone())
         .unwrap_or_default();
     for window in windows {
+        window.prepared_size.set(None);
         if let Ok(mut swap) = window.swap.try_borrow_mut() {
             *swap = None;
         }
@@ -1096,7 +1102,7 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
     let swap = window.swap.borrow();
     if swap
         .as_ref()
-        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
+        .is_some_and(|chain| !chain.stale() && chain.size == pixels && chain.shows_a_frame())
     {
         window.prepared_size.set(Some(pixels));
     }
@@ -1148,7 +1154,7 @@ fn prepare_growth(
     let swap = window.swap.borrow();
     if swap
         .as_ref()
-        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
+        .is_some_and(|chain| !chain.stale() && chain.size == pixels && chain.shows_a_frame())
     {
         window.prepared_size.set(Some(pixels));
     }
@@ -1171,6 +1177,19 @@ fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
         window.retry_count.set(0);
         window.invalid.set(false);
     }
+}
+
+/// Whether `window`'s cached `prepared_size` fast path may skip repainting in
+/// `WM_SIZE`: requires matching scale/DPI and a live, non-stale swap chain that
+/// has already presented a frame at `pixels`.
+fn prepared_frame_valid(window: &AppWindow, pixels: (u32, u32), scale: f32) -> bool {
+    window.scale.get() == scale
+        && (window.target_scale.get() - scale).abs() <= f32::EPSILON
+        && window.swap.try_borrow().ok().is_some_and(|swap| {
+            swap.as_ref().is_some_and(|chain| {
+                !chain.stale() && chain.shows_a_frame() && chain.size == pixels
+            })
+        })
 }
 
 /// Draws `window` (`WM_PAINT`, and at once when resized).
@@ -1529,10 +1548,20 @@ pub(crate) fn handle(
                 let minimized = wparam.0 == SIZE_MINIMIZED as usize;
                 let paintable = !minimized && crate::window::is_paintable(hwnd);
                 let pixels = client_pixels(hwnd);
+                let prepared = window.prepared_size.take();
                 if paintable
-                    && window.prepared_size.take() == Some(pixels)
-                    && window.scale.get() == crate::window::dpi(hwnd) as f32 / 96.0
+                    && prepared == Some(pixels)
+                    && prepared_frame_valid(
+                        window,
+                        pixels,
+                        crate::window::dpi(hwnd) as f32 / 96.0,
+                    )
                 {
+                    log::trace!(
+                        "app_window WM_SIZE skipped repaint via prepared_size hwnd={:?} pixels={:?}",
+                        hwnd,
+                        pixels
+                    );
                     surface.visibility_changed();
                     return Some(Some(LRESULT(0)));
                 }
@@ -1610,7 +1639,7 @@ pub(crate) fn handle(
         WM_GETOBJECT => Some(crate::access::get_object(surface, id, hwnd, wparam, lparam)),
         // A context menu this window asked for (`Menu.popup` in it).
         crate::window::WM_NSH_MENU => {
-            crate::chrome::show_popup(surface, hwnd);
+            crate::chrome::show_popup(surface, hwnd, wparam.0);
             Some(Some(LRESULT(0)))
         }
         // Its menu bar (the application menu's): drawn dark with the app,
@@ -4652,5 +4681,113 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn prepared_frame_fast_path_requires_live_presented_swap_matching_size_and_dpi() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, TranslateMessage,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: pumps this thread's test messages.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let id: NodeId = 42;
+        let view = NshView::new(id, ViewKind::Modal);
+        let attributes = WindowAttributes::default();
+        let hwnd = crate::window::create_app_window(
+            surface,
+            id,
+            WindowKind::Normal,
+            &attributes,
+            None,
+            false,
+        )
+        .unwrap();
+        let scale = crate::window::dpi(hwnd) as f32 / 96.0;
+        let window = Rc::new(AppWindow {
+            id,
+            hwnd,
+            view,
+            owner: None,
+            modal: false,
+            composition: None,
+            web: RefCell::default(),
+            placed: RefCell::default(),
+            composed: RefCell::default(),
+            swap: RefCell::new(None),
+            target_scale: Cell::new(0.0),
+            pixels: Cell::new((320, 240)),
+            scale: Cell::new(scale),
+            prepared_size: Cell::new(Some((320, 240))),
+            invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
+            damage: crate::surface::Damage::new_full(id),
+            positioned: Cell::new(true),
+            reported: Cell::new(None),
+            show_state: Cell::new(ShowState::Opened),
+            closed: Cell::new(false),
+            hidden: Cell::new(false),
+            state: Cell::new(None),
+        });
+        surface.windows.borrow_mut().push(window.clone());
+
+        // Without a live presented swap chain, the prepared fast path must not skip paint.
+        assert!(!prepared_frame_valid(&window, (320, 240), scale));
+
+        // SAFETY: show and size the test window without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                140,
+                140,
+                320,
+                240,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        paint(surface, &window);
+        let actual_pixels = window.pixels.get();
+        let actual_scale = window.scale.get();
+        assert!(prepared_frame_valid(&window, actual_pixels, actual_scale));
+        assert!(!prepared_frame_valid(
+            &window,
+            (actual_pixels.0 + 1, actual_pixels.1),
+            actual_scale
+        ));
+        assert!(!prepared_frame_valid(
+            &window,
+            actual_pixels,
+            actual_scale + 0.25
+        ));
+
+        // Device loss must clear `prepared_size` and invalidate the fast path.
+        window.prepared_size.set(Some(actual_pixels));
+        device_lost(surface, Some(hwnd));
+        assert_eq!(window.prepared_size.get(), None);
+        assert!(!prepared_frame_valid(&window, actual_pixels, actual_scale));
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

@@ -50,7 +50,7 @@ use windows::{
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GA_ROOT, GetAncestor, GetWindowTextW, HICON,
                 ICON_SMALL, ICONINFO, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW,
-                SM_CXSMICON, SendMessageW, WM_CONTEXTMENU, WM_GETICON,
+                SM_CXSMICON, SendMessageW, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK,
             },
         },
     },
@@ -121,8 +121,15 @@ thread_local! {
 /// Shows, changes or removes (`None`) the app's icon.
 pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     let Some(tray) = tray else {
-        ITEM.with(|item| item.borrow_mut().take());
-        crate::chrome::tray_removed(surface);
+        let old = ITEM.with(|item| item.borrow_mut().take().and_then(|i| i.surface.upgrade()));
+        if let Some(old) = old {
+            crate::chrome::tray_removed(&old);
+            if !Rc::ptr_eq(&old, surface) {
+                crate::chrome::tray_removed(surface);
+            }
+        } else {
+            crate::chrome::tray_removed(surface);
+        }
         return;
     };
     // SAFETY: a plain call; a destroyed window gives a null one.
@@ -130,10 +137,12 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     if hwnd.is_invalid() {
         return;
     }
-    // One icon per app: the last window's wins.
+    // One icon per app: the last window's wins. Capture any previous owner
+    // before mutating `ITEM` and notify it only after dropping the borrow.
+    let mut old_owner: Option<Weak<Surface>> = None;
     let moved = ITEM.with(|item| item.borrow().as_ref().is_some_and(|i| i.hwnd != hwnd));
     if moved {
-        ITEM.with(|item| item.borrow_mut().take());
+        old_owner = ITEM.with(|item| item.borrow_mut().take().map(|i| i.surface));
     }
     let new_source = Some(tray.icon.clone());
     let icon_changed = ITEM.with(|item| {
@@ -150,15 +159,28 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
             added: Cell::new(false),
         });
         if !item.surface.ptr_eq(&Rc::downgrade(surface)) {
+            if old_owner.is_none() {
+                old_owner = Some(std::mem::replace(&mut item.surface, Rc::downgrade(surface)));
+            } else {
+                item.surface = Rc::downgrade(surface);
+            }
             item.opening = Default::default();
-            item.surface = Rc::downgrade(surface);
         }
         item.tray = tray.clone();
         item.source != new_source
     });
-    // A menu of the icon's that is waiting to show or open shows the new
-    // items, and its choices carry their ids.
-    crate::chrome::tray_changed(surface, &tray.menu);
+    if let Some(old) = old_owner.and_then(|weak| weak.upgrade())
+        && !Rc::ptr_eq(&old, surface)
+    {
+        crate::chrome::tray_removed(&old);
+    }
+    if tray.menu.is_empty() {
+        crate::chrome::tray_removed(surface);
+    } else {
+        // A menu of the icon's that is waiting to show or open shows the new
+        // items, and its choices carry their ids.
+        crate::chrome::tray_changed(surface, &tray.menu);
+    }
     if icon_changed {
         load_icon(surface, hwnd, tray.icon.clone());
     }
@@ -300,6 +322,17 @@ fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
     unsafe { Shell_NotifyIconW(message, data) }.as_bool()
 }
 
+/// Whether notification-area message `event` triggers primary activation.
+/// When `double_click_only` is enabled, single-click `NIN_SELECT` is ignored
+/// and only `WM_LBUTTONDBLCLK` or keyboard `NIN_KEYSELECT` activates.
+fn is_primary_activation(event: u32, double_click_only: bool) -> bool {
+    if double_click_only {
+        event == WM_LBUTTONDBLCLK || event == NIN_KEYSELECT
+    } else {
+        event == NIN_SELECT || event == NIN_KEYSELECT
+    }
+}
+
 /// `WM_NSH_TRAY`: the user acted on the icon.
 pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let event = (lparam.0 as u32) & 0xFFFF;
@@ -321,7 +354,7 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         x: i32::from(wparam.0 as u16 as i16),
         y: i32::from((wparam.0 >> 16) as u16 as i16),
     };
-    let primary = event == NIN_SELECT || event == NIN_KEYSELECT;
+    let primary = is_primary_activation(event, surface.tray_double_click.get());
     if primary && click != 0 {
         let mut payload = vec![("id", PayloadValue::Number(f64::from(click)))];
         if let Some(bounds) = icon_bounds(hwnd) {
@@ -433,9 +466,13 @@ pub(crate) fn refresh(hwnd: HWND) {
 
 /// `hwnd` is being destroyed: its icon goes.
 pub(crate) fn destroyed(hwnd: HWND) {
-    let mine = ITEM.with(|item| item.borrow().as_ref().is_some_and(|i| i.hwnd == hwnd));
-    if mine {
-        ITEM.with(|item| item.borrow_mut().take());
+    let old = ITEM.with(|item| {
+        let mine = item.borrow().as_ref().is_some_and(|i| i.hwnd == hwnd);
+        mine.then(|| item.borrow_mut().take().map(|i| i.surface))
+            .flatten()
+    });
+    if let Some(old) = old.and_then(|weak| weak.upgrade()) {
+        crate::chrome::tray_removed(&old);
     }
 }
 
@@ -656,5 +693,174 @@ mod tests {
         let (added, calls) = run(false, |_| false);
         assert!(!added);
         assert_eq!(calls, [NIM_ADD, NIM_MODIFY]);
+    }
+
+    #[test]
+    fn primary_activation_respects_double_click_option() {
+        assert!(is_primary_activation(NIN_SELECT, false));
+        assert!(is_primary_activation(NIN_KEYSELECT, false));
+        assert!(!is_primary_activation(WM_LBUTTONDBLCLK, false));
+        assert!(!is_primary_activation(WM_CONTEXTMENU, false));
+
+        assert!(!is_primary_activation(NIN_SELECT, true));
+        assert!(is_primary_activation(WM_LBUTTONDBLCLK, true));
+        assert!(is_primary_activation(NIN_KEYSELECT, true));
+        assert!(!is_primary_activation(WM_CONTEXTMENU, true));
+    }
+
+    #[test]
+    fn tray_double_click_ignores_single_click_and_activates_on_double_click_or_key() {
+        use nsh_core::desktop::{MenuAction, MenuItem};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::AppView::new(
+            None,
+            crate::AppOptions {
+                tray_double_click: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+        surface.record_events();
+        let mut tray = Tray::default();
+        tray.click = 77;
+        tray.menu = vec![MenuItem::Action(MenuAction {
+            id: 1001,
+            label: "Open".into(),
+            subtitle: None,
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })]
+        .into();
+        set(&surface, Some(&tray));
+
+        // Single click (`NIN_SELECT`) must be ignored completely.
+        message(&surface, app.hwnd(), WPARAM(0), LPARAM(NIN_SELECT as isize));
+        assert!(surface.take_events().is_empty());
+        assert!(!crate::chrome::tray_menu_active(&surface));
+
+        // Double click (`WM_LBUTTONDBLCLK`) triggers primary click once.
+        message(
+            &surface,
+            app.hwnd(),
+            WPARAM(0),
+            LPARAM(WM_LBUTTONDBLCLK as isize),
+        );
+        let dbl = surface.take_events();
+        assert_eq!(dbl.len(), 1);
+        assert_eq!(dbl[0].1, EventKind::Menu);
+        assert!(!crate::chrome::tray_menu_active(&surface));
+
+        // Keyboard activation (`NIN_KEYSELECT`) triggers primary click once.
+        message(
+            &surface,
+            app.hwnd(),
+            WPARAM(0),
+            LPARAM(NIN_KEYSELECT as isize),
+        );
+        let key = surface.take_events();
+        assert_eq!(key.len(), 1);
+        assert_eq!(key[0].1, EventKind::Menu);
+        assert!(!crate::chrome::tray_menu_active(&surface));
+
+        // Right click (`WM_CONTEXTMENU`) opens the menu without firing click.
+        message(
+            &surface,
+            app.hwnd(),
+            WPARAM(0),
+            LPARAM(WM_CONTEXTMENU as isize),
+        );
+        assert!(surface.take_events().is_empty());
+        assert!(crate::chrome::tray_menu_active(&surface));
+
+        set(&surface, None);
+        assert!(!crate::chrome::tray_menu_active(&surface));
+        app.stop();
+        // SAFETY: destroying the test window owned by this thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn switching_tray_owner_clears_previous_owner_pending_menu() {
+        use nsh_core::desktop::{MenuAction, MenuItem};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app_a = crate::AppView::new(
+            None,
+            crate::AppOptions {
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let app_b = crate::AppView::new(
+            None,
+            crate::AppOptions {
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface_a = app_a.surface().clone();
+        let surface_b = app_b.surface().clone();
+
+        let mut tray = Tray::default();
+        tray.menu = vec![MenuItem::Action(MenuAction {
+            id: 1,
+            label: "Open".into(),
+            subtitle: None,
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })]
+        .into();
+
+        set(&surface_a, Some(&tray));
+        message(
+            &surface_a,
+            app_a.hwnd(),
+            WPARAM(0),
+            LPARAM(WM_CONTEXTMENU as isize),
+        );
+        assert!(crate::chrome::tray_menu_active(&surface_a));
+
+        // Moving tray ownership to `surface_b` must clean up `surface_a`'s pending menu.
+        set(&surface_b, Some(&tray));
+        assert!(!crate::chrome::tray_menu_active(&surface_a));
+
+        // Opening on `surface_b` then setting an empty menu clears `surface_b`'s pending menu.
+        message(
+            &surface_b,
+            app_b.hwnd(),
+            WPARAM(0),
+            LPARAM(WM_CONTEXTMENU as isize),
+        );
+        assert!(crate::chrome::tray_menu_active(&surface_b));
+        set(&surface_b, Some(&Tray::default()));
+        assert!(!crate::chrome::tray_menu_active(&surface_b));
+
+        set(&surface_b, None);
+        app_a.stop();
+        app_b.stop();
+        // SAFETY: destroying the test windows owned by this thread.
+        unsafe {
+            let _ = DestroyWindow(app_b.hwnd());
+            let _ = DestroyWindow(app_a.hwnd());
+        }
     }
 }
