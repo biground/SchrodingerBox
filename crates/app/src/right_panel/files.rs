@@ -1446,6 +1446,7 @@ impl FileAction {
         }
         let root = shell.eligible_local_files_root();
         let thread = shell.store().active_display_thread().map(|t| t.id.clone());
+        let preview_fallback = preview_fallback.map(|path| (path, shell.file_preview_target(cx)));
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
@@ -1466,7 +1467,9 @@ impl FileAction {
                         }
                     }
                     Err(err) => {
-                        if let Some(relative) = preview_fallback {
+                        if let Some((relative, target)) = preview_fallback
+                            && shell.file_preview_target(cx) == target
+                        {
                             shell.open_workspace_file_preview(relative, cx);
                         } else {
                             shell.show_toast(ToastTone::Error, err, cx);
@@ -3151,16 +3154,61 @@ impl RemoteFileBrowserState {
 pub(crate) struct TreeRevealRequests {
     reveal_generation: u64,
     loading_dir: Option<String>,
+    scroll: Option<RevealScroll>,
+}
+
+#[derive(Default)]
+struct RevealScroll {
+    pending_dirs: BTreeSet<String>,
+    last_row: Option<usize>,
 }
 
 impl TreeRevealRequests {
+    pub(crate) fn generation(&self) -> u64 {
+        self.reveal_generation
+    }
+
+    pub(crate) fn track_refresh_dirs(&mut self, dirs: &[String]) {
+        if let Some(scroll) = &mut self.scroll {
+            scroll.pending_dirs.extend(dirs.iter().cloned());
+        }
+    }
+
+    pub(crate) fn cancel_scroll(&mut self) {
+        self.scroll = None;
+    }
+
+    // Retire each parallel refresh once. Before the target arrives its own callback
+    // will account for all rows already inserted by earlier directories.
+    pub(crate) fn finish_refresh_dir(&mut self, generation: u64, dir: &str) -> bool {
+        self.reveal_generation == generation
+            && self
+                .scroll
+                .as_mut()
+                .is_some_and(|scroll| scroll.pending_dirs.remove(dir) && scroll.last_row.is_some())
+    }
+
+    fn scroll_index(&mut self, row: Option<usize>) -> Option<usize> {
+        let scroll = self.scroll.as_mut()?;
+        let next = row.filter(|_| row != scroll.last_row);
+        scroll.last_row = row;
+        if scroll.pending_dirs.is_empty() || row.is_none() {
+            self.scroll = None;
+        }
+        next
+    }
+
     pub(crate) fn start(&mut self, dir: &str) -> u64 {
+        if dir.is_empty() {
+            self.scroll = Some(RevealScroll::default());
+        }
         self.loading_dir = Some(dir.to_owned());
         self.reveal_generation
     }
 
     fn invalidate(&mut self) -> Option<String> {
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        self.cancel_scroll();
         self.loading_dir.take()
     }
 
@@ -3384,13 +3432,16 @@ impl RightPanelFilesState {
             .map(str::to_string)
     }
 
-    pub(crate) fn scroll_to_selected_file(&self) {
+    pub(crate) fn scroll_to_selected_file(&mut self) {
+        if self.reveal_requests.scroll.is_none() {
+            return;
+        }
         let mut rows = Vec::new();
         collect_visible_local_tree_rows(self, "", 0, &mut rows);
-        if let Some(ix) = rows
+        let index = rows
             .iter()
-            .position(|row| Some(&row.1) == self.selected_path.as_ref())
-        {
+            .position(|row| Some(&row.1) == self.selected_path.as_ref());
+        if let Some(ix) = self.reveal_requests.scroll_index(index) {
             self.tree_scroll.scroll_to_item(ix);
         }
     }
@@ -3564,6 +3615,7 @@ pub fn render_workspace_tree_tab(
     let mut scroll = div()
         .id("workspace-tree-scroll")
         .track_scroll(&props.files.tree_scroll)
+        .on_scroll(cx.listener(|this, _, _, _| this.cancel_file_tree_scroll()))
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
@@ -7017,6 +7069,34 @@ mod tests {
         let refreshed = requests.start("");
         assert!(!requests.finish(old, "dist", None, None));
         assert!(requests.finish(refreshed, "", None, None));
+    }
+
+    #[test]
+    fn wo_143_late_refresh_realigns_the_target_until_the_user_scrolls() {
+        for user_scrolled in [false, true] {
+            let mut requests = TreeRevealRequests::default();
+            let generation = requests.start("");
+            requests.track_refresh_dirs(&["aaa-large".into(), "zzz".into()]);
+            assert!(requests.finish(generation, "", Some("t"), Some("t")));
+            let mut rows = vec!["aaa-large", "dist", "dist/android", "dist/android/app.apk"];
+            let index = |rows: &[&str]| rows.iter().position(|p| *p == "dist/android/app.apk");
+            assert_eq!(requests.scroll_index(index(&rows)), Some(3));
+            assert!(requests.finish_refresh_dir(generation, "zzz"));
+            assert_eq!(requests.scroll_index(index(&rows)), None);
+            assert!(!requests.finish_refresh_dir(generation.wrapping_sub(1), "aaa-large"));
+            if user_scrolled {
+                requests.cancel_scroll();
+            }
+            rows.splice(1..1, std::iter::repeat_n("aaa-large/entry", 300));
+            let adjusted = if requests.finish_refresh_dir(generation, "aaa-large") {
+                requests.scroll_index(index(&rows))
+            } else {
+                None
+            };
+            assert_eq!(adjusted, (!user_scrolled).then_some(303));
+            assert!(requests.scroll.is_none());
+            assert!(!requests.finish_refresh_dir(generation, "aaa-large"));
+        }
     }
 
     #[test]

@@ -356,10 +356,25 @@ impl WorkbenchShell {
         self.right_files.dir_tasks.clear();
         self.right_files.root_error = None;
         self.spawn_right_files_dir_load(root.clone(), String::new(), target, cx);
+        self.right_files
+            .reveal_requests
+            .track_refresh_dirs(&expanded);
         for dir in expanded {
             self.spawn_right_files_dir_load(root.clone(), dir, None, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn cancel_file_tree_scroll(&mut self) {
+        self.right_files.reveal_requests.cancel_scroll();
+    }
+
+    pub(crate) fn file_preview_target(&self, cx: &gpui::App) -> (u64, Option<String>) {
+        // Selecting a Library tile (image or HTML) need not change the tree selection.
+        (
+            self.right_files.reveal_requests.generation(),
+            self.right_files.library.read(cx).selected_asset_key.clone(),
+        )
     }
 
     pub(super) fn on_file_tree_dir_expanded(&mut self, dir_rel: String, cx: &mut Context<Self>) {
@@ -396,6 +411,7 @@ impl WorkbenchShell {
             let thread = self.store.active_display_thread().map(|t| t.id.clone());
             (generation, thread)
         });
+        let refresh_generation = self.right_files.reveal_requests.generation();
         let selected = reveal_path.clone();
         let root_path = PathBuf::from(&expected_root);
         let dir_for_bg = dir_rel.clone();
@@ -434,8 +450,13 @@ impl WorkbenchShell {
                 this.right_files.loading_dirs.remove(&dir_for_cb);
                 this.right_files.dir_tasks.remove(&dir_for_cb);
                 if reveal_path.is_some() && reveal_path != this.right_files.selected_path {
+                    this.cancel_file_tree_scroll();
                     return;
                 }
+                let realign = this
+                    .right_files
+                    .reveal_requests
+                    .finish_refresh_dir(refresh_generation, &dir_for_cb);
                 match result {
                     Ok(listing) => {
                         if dir_for_cb.is_empty() {
@@ -461,21 +482,30 @@ impl WorkbenchShell {
                                         cx,
                                     );
                                 }
-                                None => this.show_toast(
-                                    crate::theme::ToastTone::Info,
-                                    "目录中未找到目标文件，请检查路径或刷新",
-                                    cx,
-                                ),
+                                None => {
+                                    this.cancel_file_tree_scroll();
+                                    this.show_toast(
+                                        crate::theme::ToastTone::Info,
+                                        "目录中未找到目标文件，请检查路径或刷新",
+                                        cx,
+                                    );
+                                }
                             }
                         }
                     }
                     Err(err) => {
+                        if reveal_path.is_some() {
+                            this.cancel_file_tree_scroll();
+                        }
                         if dir_for_cb.is_empty() {
                             this.right_files.root_error = Some(err.to_string());
                         } else if reveal_path.is_some() {
                             this.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
                         }
                     }
+                }
+                if realign {
+                    this.right_files.scroll_to_selected_file();
                 }
                 cx.notify();
             });
@@ -524,6 +554,9 @@ impl WorkbenchShell {
         if self.right_files.workspace_root.as_deref() != Some(root.as_str()) {
             self.right_files
                 .reset_for_workspace_or_remote(Some(root.clone()), cx);
+        }
+        if self.right_files.selected_path.as_ref() != Some(&relative_path) {
+            self.right_files.invalidate_tree_reveal();
         }
         self.right_files.selected_path = Some(relative_path.clone());
         self.right_files.preview_loading_path = Some(relative_path.clone());
@@ -614,6 +647,7 @@ impl WorkbenchShell {
             self.right_files
                 .reset_for_workspace_or_remote(Some(root.clone()), cx);
         }
+        self.right_files.invalidate_tree_reveal();
         self.ensure_right_files_root_loaded(cx);
 
         self.right_files.selected_path = Some(raw_path.clone());
