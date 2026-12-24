@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10"><img alt="Latest Release · v0.1.10" src="https://img.shields.io/badge/Release-v0.1.10-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.10/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.10/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.10/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11"><img alt="Latest Release · v0.1.11" src="https://img.shields.io/badge/Release-v0.1.11-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.11/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.11/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.11/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -55,6 +55,7 @@ SchrodingerBox（`sb`）是多引擎桌面工作台，通过各引擎的官方 C
 - **聊天文件定位** — 点击聊天中的本地路径或 `file:///` 链接，右栏会展开「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外的文件仅提供手动定位或打开操作。
 - **引用、批注与侧栏解释** — 选中正文即可引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
+- **额度面板与消耗预测** — 480 px 图标化额度浮层统一展示 Antigravity 与 Codex 窗口卡片，带 2 px 时间基线刻度、按当前速率计算的耗尽倒计时或重置余量、本地费用反推，以及单行上下文、费用与输出速率遥测。
 - **后台看门狗巡检** — 自动发现长时间停滞的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
 - **远程访问** — 在「设置 → 远程访问」中共享本机、连接远程主机或配置 MCP 网关。配对前可限定工作区、引擎、模型和操作权限，配对后可随时调整或撤销授权。
 - **Android 客户端 v2** — 扫描桌面端二维码或粘贴 `sbpair2:` 配对码，即可查看流式输出、发送消息和处理审批。前台服务维持后台连接，点击完成或审批通知可直达会话。
@@ -63,6 +64,7 @@ SchrodingerBox（`sb`）是多引擎桌面工作台，通过各引擎的官方 C
 - **外部 MCP 网关** — 通过 Streamable HTTP 接入 ChatGPT Dot、Claude Desktop、Cursor、n8n 等客户端。支持 MCP Events 的客户端可订阅消息、任务完成和待审批事件，无需轮询。
 - **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
 - **长会话自动保养** — 本地会话默认关闭保养。点击输入框底部用量条最右侧的「保养」即可为当前会话开启。按默认设置，上下文用量达到 75% 后，工作台会在安全点压缩上下文。累计压缩 3 次后，下一次保养会切换到新的引擎会话，保留原会话 ID、聊天记录和子会话监听。点击 `?` 可查看当前阈值并进入设置。
+- **长运行资源治理** — 桌面端限制视口外 Markdown 实体缓存，并将已完工的工具大载荷卸载至匿名临时文件；空闲子委派会话可自动提前回收，Antigravity 后台任务、双队列出队与跨轮执行计划均结合原生状态校验，避免长时间运行下的内存滞留与假运行积压。
 - **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
 ## 架构
@@ -110,14 +112,14 @@ flowchart LR
 
 ## 安装
 
-| 平台 | [v0.1.10 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10) | 安装方式 |
+| 平台 | [v0.1.11 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-windows-x64-v0.1.10-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-windows-x64-v0.1.10.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb_0.1.10_amd64.deb) | `sudo apt install ./sb_0.1.10_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-linux-x64-v0.1.10.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-macos-arm64-v0.1.10.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-macos-arm64-v0.1.10.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb_0.1.11_amd64.deb) | `sudo apt install ./sb_0.1.11_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-linux-x64-v0.1.11.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
