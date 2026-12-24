@@ -15,7 +15,9 @@ impl CoreWorker {
     pub(super) fn touch_pi_activity(&mut self, local_tid: &str) {
         if self.pi_clients.contains_key(local_tid) {
             self.pi_last_activity_at
-                .insert(local_tid.to_string(), Instant::now());
+                .entry(local_tid.to_string())
+                .or_insert_with(|| reclaim::SessionIdleTimer::new(Instant::now(), false))
+                .touch();
         }
         self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
     }
@@ -435,7 +437,16 @@ impl CoreWorker {
             .entry(local_tid.to_string())
             .or_default()
             .mark_active();
-        self.touch_pi_activity(local_tid);
+        self.pi_last_activity_at.insert(
+            local_tid.to_string(),
+            reclaim::SessionIdleTimer::new(
+                Instant::now(),
+                saved_meta
+                    .as_ref()
+                    .is_some_and(ThreadSummary::is_child_thread),
+            ),
+        );
+        self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
         self.sample_and_emit_memory();
 
         if is_cold_resume

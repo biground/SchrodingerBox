@@ -23,6 +23,45 @@ use crate::control::{
 use crate::model::ThinkingLevel;
 use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
 
+trait ReaderEvent {
+    fn can_drop_on_timeout(&self) -> bool;
+}
+
+// Preserve wire order on one bounded queue. On shutdown the owner drops
+// stop_tx before joining the reader, even if a cloned receiver is still alive.
+#[derive(Clone)]
+struct ReaderEvents<E> {
+    tx: flume::Sender<E>,
+    stop: flume::Receiver<()>,
+}
+
+impl<E: ReaderEvent> ReaderEvents<E> {
+    fn new(tx: flume::Sender<E>) -> (Self, flume::Sender<()>) {
+        let (stop_tx, stop) = flume::bounded(0);
+        (Self { tx, stop }, stop_tx)
+    }
+
+    fn send(&self, event: E) -> bool {
+        let event = match self.tx.try_send(event) {
+            Ok(()) => return true,
+            Err(flume::TrySendError::Disconnected(_)) => return false,
+            Err(flume::TrySendError::Full(event)) => event,
+        };
+        let can_drop = event.can_drop_on_timeout();
+        let ready =
+            flume::Selector::new()
+                .recv(&self.stop, |_| false)
+                .send(&self.tx, event, |result| result.is_ok());
+        if can_drop {
+            ready
+                .wait_timeout(std::time::Duration::from_millis(100))
+                .unwrap_or(false)
+        } else {
+            ready.wait()
+        }
+    }
+}
+
 /// Error returned by a local Harness adapter or its JSON-RPC stdio transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessError {
@@ -1202,6 +1241,136 @@ mod tests {
     use crate::harness::agy::{self, AgyLaunchConfig};
     use crate::harness::codex::{self, CodexLaunchConfig};
     use crate::harness::pi::{self, PiLaunchConfig};
+
+    #[test]
+    fn wo147_full_queue_retries_terminals_until_drained_or_cancelled() {
+        use std::time::Duration;
+        fn pressure<E: ReaderEvent + Send + 'static + std::fmt::Debug>(
+            make: impl Fn() -> E,
+            cancel: bool,
+        ) {
+            let (tx, rx) = flume::bounded(1);
+            tx.send(make()).unwrap();
+            let (events, stop) = ReaderEvents::new(tx);
+            let event = make();
+            let (done, result) = flume::bounded(1);
+            let reader = std::thread::spawn(move || done.send(events.send(event)).unwrap());
+            assert!(result.recv_timeout(Duration::from_millis(160)).is_err());
+            if cancel {
+                drop(stop);
+                assert!(!result.recv_timeout(Duration::from_secs(2)).unwrap());
+                assert_eq!(rx.len(), 1);
+            } else {
+                rx.recv().unwrap();
+                assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+                rx.recv().unwrap();
+            }
+            reader.join().unwrap();
+        }
+        for cancel in [false, true] {
+            pressure(
+                || pi::PiEvent::TransportClosed {
+                    reason: "EOF".into(),
+                    recent_stderr: vec![],
+                },
+                cancel,
+            );
+            pressure(
+                || agy::AgyEvent::PromptCompleted {
+                    request_id: 5,
+                    session_id: "sid".into(),
+                    stop_reason: "end_turn".into(),
+                    usage: None,
+                    message_id: None,
+                    error: None,
+                },
+                cancel,
+            );
+            pressure(
+                || {
+                    codex::CodexEvent::ServerRequestReceived(Box::new(codex::CodexServerRequest {
+                        request_id: Value::from(1),
+                        request_key: "1".into(),
+                        method: "item/permissions/requestApproval".into(),
+                        thread_id: "t".into(),
+                        kind: codex::CodexServerRequestKind::PermissionsApproval {
+                            turn_id: "turn".into(),
+                            item_id: "tool".into(),
+                            cwd: ".".into(),
+                            reason: None,
+                            permissions: Value::Null,
+                        },
+                    }))
+                },
+                cancel,
+            );
+            pressure(
+                || codex::CodexEvent::TurnCompleted {
+                    thread_id: "t".into(),
+                    turn_id: "1".into(),
+                    status: codex::CodexTurnStatus::Completed,
+                    duration_ms: None,
+                    error_message: None,
+                },
+                cancel,
+            );
+        }
+    }
+
+    #[test]
+    fn wo147_shutdown_joins_readers_with_full_queues_and_live_receivers() {
+        use std::io::{Cursor, sink};
+        use std::time::{Duration, Instant};
+        fn burst(line: &str, capacity: usize) -> Cursor<Vec<u8>> {
+            Cursor::new(format!("{line}\n").repeat(capacity + 2).into_bytes())
+        }
+
+        let (done, result) = flume::bounded(1);
+        let shutdown = std::thread::spawn(move || {
+            let mut agy = agy::AgyClient::from_io(
+                burst(
+                    r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[]}}}"#,
+                    agy::DEFAULT_EVENT_QUEUE_CAPACITY,
+                ),
+                sink(),
+            );
+            let mut codex = codex::CodexClient::from_io(
+                burst(
+                    r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"turn","status":"completed"}}}"#,
+                    codex::DEFAULT_EVENT_QUEUE_CAPACITY,
+                ),
+                sink(),
+                None,
+            );
+            let mut pi = pi::PiClient::from_io(
+                burst(
+                    r#"{"type":"agent_start"}"#,
+                    pi::DEFAULT_EVENT_QUEUE_CAPACITY,
+                ),
+                sink(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(agy.event_receiver().is_full()
+                && codex.events().is_full()
+                && pi.event_receiver().is_full())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "fixture did not saturate all readers"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let timeout = Duration::from_secs(1);
+            agy.shutdown(timeout).unwrap();
+            codex.shutdown(timeout).unwrap();
+            pi.shutdown(timeout).unwrap();
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reader join stalled");
+        shutdown.join().unwrap();
+    }
 
     static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 

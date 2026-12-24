@@ -769,6 +769,37 @@ impl CoreWorker {
         }
     }
 
+    fn retire_thread_caches(&mut self, id: &str, deleted: bool) {
+        self.set_prediction_tail(id, false);
+        self.agy_last_emitted_bg_status.remove(id);
+        self.agy_aborted_prompt_ids.remove(id);
+        self.pi_aborted_turn_tokens.remove(id);
+        self.last_completed_turn_ids.remove(id);
+        if !self.agy_usage_in_flight.contains(id) {
+            self.agy_usage_generations.remove(id);
+        }
+        // Unarchive can race late Codex frames. Preserve cancellation guards
+        // and the incremental billing baseline until permanent deletion.
+        if deleted {
+            // The driver flushes coalesced drafts after each command. Discard
+            // a pending save before it can recreate a purged draft.
+            if let Ok(mut drafts) = self.shared.coalesced_drafts.lock() {
+                drafts.remove(id);
+            }
+            self.dismiss_watchdog_alert(id);
+            self.active_delegations_by_child.remove(id);
+            self.in_flight_watch_wakes.remove(id);
+            self.cancelled_codex_turns.remove(id);
+            self.codex_cancelled_unconfirmed_launches.remove(id);
+            self.codex_last_billed_totals.remove(id);
+            self.agy_usage_generations.remove(id);
+            self.agy_usage_in_flight.remove(id);
+            self.agy_usage_queued.remove(id);
+            self.remote_watch_subscribers.remove(id);
+            self.native_to_local_thread.retain(|_, tid| tid != id);
+        }
+    }
+
     pub(super) fn handle_command(&mut self, cmd: UiCommand) {
         let op = cmd.kind_name();
         let now = unix_epoch_ms();
@@ -2675,6 +2706,7 @@ impl CoreWorker {
                                     self.best_effort_pi_archive_thread(&meta.id, now)
                                 }
                             };
+                            self.retire_thread_caches(&meta.id, false);
                             if synced {
                                 native_archive_synced_count += 1;
                             }
@@ -2727,11 +2759,15 @@ impl CoreWorker {
                 .map_err(|e| e.to_string()),
             UiCommand::PurgeAllArchivedThreads => self
                 .db
-                .purge_all_archived_threads()
-                .and_then(|deleted_count| {
+                .purge_archived_thread_ids()
+                .and_then(|deleted| {
+                    for tid in &deleted {
+                        self.retire_thread_caches(tid, true);
+                    }
                     let archived_threads = self.db.list_archived_threads(now)?;
                     Ok(Some(CoreEvent::ArchivedThreadsPurged {
-                        deleted_count,
+                        deleted_count: deleted.len(),
+                        deleted_thread_ids: deleted,
                         archived_threads,
                     }))
                 })

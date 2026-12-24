@@ -22,6 +22,61 @@ struct AgyPossibleReply {
     filter: PredictionFilter,
 }
 
+impl ActiveAgyToolState {
+    // Tool cards are a lossy projection (e.g. ACP diff inputs and background
+    // markers). Keep the exact merge inputs off heap until the last possible
+    // follow-up, sharing one anonymous file across all finished tools in a turn.
+    fn offload(&mut self, turn: Option<&mut ActiveAgyTurn>) -> std::io::Result<()> {
+        use std::io::{BufWriter, Seek, SeekFrom, Write};
+        let update = &mut self.update;
+        if update.args.is_none() && update.raw_output.is_none() && update.content.is_empty() {
+            return Ok(());
+        }
+        let payload = (&update.args, &update.raw_output, &update.content);
+        let (file, start, end) = if let Some(turn) = turn {
+            if turn.completed_tool_file.is_none() {
+                turn.completed_tool_file = Some(Arc::new(tempfile::tempfile()?));
+            }
+            let file = turn.completed_tool_file.as_ref().unwrap();
+            let mut writer = BufWriter::new(file.as_ref());
+            let start = writer.seek(SeekFrom::End(0))?;
+            serde_json::to_writer(&mut writer, &payload)?;
+            writer.flush()?;
+            (Arc::clone(file), start, writer.stream_position()?)
+        } else {
+            // Running cards may outlive their turn. Replace their snapshot
+            // instead of appending every intermediate frame to the turn file.
+            let mut spool = tempfile::spooled_tempfile(crate::model::STREAM_TOOL_PREVIEW_BYTES);
+            serde_json::to_writer(&mut spool, &payload)?;
+            if !spool.is_rolled() {
+                return Ok(());
+            }
+            let len = spool.stream_position()?;
+            (Arc::new(spool.into_file()?), 0, len)
+        };
+        self.saved_payload = Some((file, start, end - start));
+        update.args = None;
+        update.raw_output = None;
+        update.content = Vec::new();
+        Ok(())
+    }
+
+    fn restore_payload(&mut self) -> std::io::Result<()> {
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+        if let Some((file, start, len)) = &self.saved_payload {
+            let mut reader = file.as_ref();
+            reader.seek(SeekFrom::Start(*start))?;
+            (
+                self.update.args,
+                self.update.raw_output,
+                self.update.content,
+            ) = serde_json::from_reader(BufReader::new(reader.take(*len)))?;
+            self.saved_payload = None;
+        }
+        Ok(())
+    }
+}
+
 impl ActiveAgyTurn {
     // ACP may omit the message ID on either the old tail or the new reply.
     // Defer on any open frame and preserve FIFO order until its owner's RPC
@@ -391,13 +446,16 @@ impl CoreWorker {
             });
         if spawn_res.is_err() {
             self.agy_usage_in_flight.remove(&thread_id);
+            self.agy_usage_generations.remove(&thread_id);
         }
     }
 
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
         if self.agy_clients.contains_key(local_tid) {
             self.agy_last_activity_at
-                .insert(local_tid.to_string(), Instant::now());
+                .entry(local_tid.to_string())
+                .or_insert_with(|| reclaim::SessionIdleTimer::new(Instant::now(), false))
+                .touch();
         }
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
     }
@@ -1126,7 +1184,16 @@ impl CoreWorker {
             .entry(local_tid.to_string())
             .or_default()
             .mark_active();
-        self.touch_agy_activity(local_tid);
+        self.agy_last_activity_at.insert(
+            local_tid.to_string(),
+            reclaim::SessionIdleTimer::new(
+                Instant::now(),
+                saved_meta
+                    .as_ref()
+                    .is_some_and(ThreadSummary::is_child_thread),
+            ),
+        );
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
 
         self.agy_background_trackers
             .entry(local_tid.to_string())
@@ -1554,6 +1621,7 @@ impl CoreWorker {
                         active_thought_item_id: None,
                         in_flight_thought: FilteredText::default(),
                         tools_by_wire_id: HashMap::new(),
+                        completed_tool_file: None,
                         confirmed_file_changes: Vec::new(),
                         prompt_is_compact: Self::is_compact_slash_prompt(content),
                         emitted_assistant_text: false,
@@ -1951,7 +2019,11 @@ impl CoreWorker {
             return;
         };
         let fallback_cwd = self.agy_tool_fallback_cwd(local_tid, now);
-        for state in tools.into_values() {
+        for mut state in tools.into_values() {
+            if let Err(err) = state.restore_payload() {
+                eprintln!("Failed to restore agy tool payload: {err}");
+                continue;
+            }
             let (mut record, _) = build_agy_tool_call_record(
                 &state.item_id,
                 &state.update,
@@ -2312,27 +2384,38 @@ impl CoreWorker {
                             .and_then(|t| t.tools_by_wire_id.get(&incoming.tool_call_id))
                             .is_some_and(|st| is_agy_plan_tool_call(&st.update));
                     if is_plan_tool {
-                        let merged_plan_tool =
-                            if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                                if let Some(existing) =
-                                    turn.tools_by_wire_id.get_mut(&incoming.tool_call_id)
-                                {
-                                    existing.update.merge_from(incoming);
-                                    existing.update.clone()
+                        let merged_plan_tool = if let Some(turn) =
+                            self.active_agy_turns.get_mut(&local_tid)
+                        {
+                            let wire_id = incoming.tool_call_id.clone();
+                            let mut state =
+                                if let Some(mut state) = turn.tools_by_wire_id.remove(&wire_id) {
+                                    if let Err(err) = state.restore_payload() {
+                                        eprintln!("Failed to restore agy plan: {err}");
+                                        turn.tools_by_wire_id.insert(wire_id, state);
+                                        return;
+                                    }
+                                    state.update.merge_from(incoming);
+                                    state
                                 } else {
-                                    let wire_id = incoming.tool_call_id.clone();
-                                    let state = ActiveAgyToolState {
+                                    ActiveAgyToolState {
                                         item_id: String::new(),
-                                        update: incoming.clone(),
+                                        update: incoming,
+                                        saved_payload: None,
                                         started_at: Instant::now(),
-                                    };
-                                    turn.tools_by_wire_id.insert(wire_id, state);
-                                    incoming
-                                }
-                            } else {
-                                incoming
-                            };
-                        if let Some(entries) = extract_agy_plan_from_tool_call(&merged_plan_tool) {
+                                    }
+                                };
+                            let entries = extract_agy_plan_from_tool_call(&state.update);
+                            let completed = !state.update.tool_status().is_running();
+                            if let Err(err) = state.offload(completed.then_some(&mut *turn)) {
+                                eprintln!("Failed to spool agy plan: {err}");
+                            }
+                            turn.tools_by_wire_id.insert(wire_id, state);
+                            entries
+                        } else {
+                            extract_agy_plan_from_tool_call(&incoming)
+                        };
+                        if let Some(entries) = merged_plan_tool {
                             self.emit(CoreEvent::AgyPlanUpdated {
                                 thread_id: local_tid,
                                 plan: AgyPlanSnapshot { entries },
@@ -2352,23 +2435,39 @@ impl CoreWorker {
 
                     let wire_id = incoming.tool_call_id.clone();
                     let fallback_cwd = self.agy_tool_fallback_cwd(&local_tid, now);
-                    let previous = self
+                    let running = self
                         .agy_inflight_tools_by_wire_id
                         .get_mut(&local_tid)
-                        .and_then(|tools| tools.remove(&wire_id))
-                        .or_else(|| {
-                            self.active_agy_turns
-                                .get_mut(&local_tid)?
-                                .tools_by_wire_id
-                                .remove(&wire_id)
-                        });
-                    let state = if let Some(mut existing) = previous {
+                        .and_then(|tools| tools.remove(&wire_id));
+                    let was_inflight = running.is_some();
+                    let previous = running.or_else(|| {
+                        self.active_agy_turns
+                            .get_mut(&local_tid)?
+                            .tools_by_wire_id
+                            .remove(&wire_id)
+                    });
+                    let mut state = if let Some(mut existing) = previous {
+                        if let Err(err) = existing.restore_payload() {
+                            eprintln!("Failed to restore agy tool payload: {err}");
+                            if !was_inflight
+                                && let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
+                            {
+                                turn.tools_by_wire_id.insert(wire_id, existing);
+                            } else {
+                                self.agy_inflight_tools_by_wire_id
+                                    .entry(local_tid)
+                                    .or_default()
+                                    .insert(wire_id, existing);
+                            }
+                            return;
+                        }
                         existing.update.merge_from(incoming);
                         existing
                     } else {
                         ActiveAgyToolState {
                             item_id: self.next_notice_id("agy-tool"),
                             update: incoming,
+                            saved_payload: None,
                             started_at: Instant::now(),
                         }
                     };
@@ -2384,10 +2483,19 @@ impl CoreWorker {
 
                     // M3-03: Detect finite detached background tasks, `manage_task(kill)`,
                     // `invoke_subagent`, and `manage_subagents(kill)` on completed tools.
-                    let output_text = extract_tool_output_text(
-                        merged_update.raw_output.as_ref(),
-                        &merged_update.content,
-                    );
+                    // Command/read projections already own this exact text.
+                    let other_output;
+                    let output_text: &str = match &record.payload {
+                        ToolPayload::Command { output, .. } => output.as_str(),
+                        ToolPayload::ReadResult { preview, .. } => preview.as_str(),
+                        _ => {
+                            other_output = extract_tool_output_text(
+                                merged_update.raw_output.as_ref(),
+                                &merged_update.content,
+                            );
+                            &other_output
+                        }
+                    };
                     let native_sid = self.agy_session_ids.get(&local_tid).cloned();
                     let tool_succeeded = merged_update.tool_status().is_succeeded();
                     let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
@@ -2397,7 +2505,7 @@ impl CoreWorker {
                             merged_update.display_name(),
                             merged_update.kind.as_deref(),
                             merged_update.args.as_ref(),
-                            &output_text,
+                            output_text,
                             native_sid.as_deref(),
                         )
                     {
@@ -2417,7 +2525,7 @@ impl CoreWorker {
                             cwd,
                             is_command,
                             log_offset: 0,
-                            accumulated_output: output_text.clone(),
+                            accumulated_output: output_text.to_owned(),
                             started_at: state.started_at,
                         };
                         if self
@@ -2475,7 +2583,7 @@ impl CoreWorker {
                         && crate::harness::agy_background::is_manage_task_list_empty(
                             merged_update.display_name(),
                             merged_update.args.as_ref(),
-                            &output_text,
+                            output_text,
                         )
                     {
                         let cleared = self
@@ -2513,7 +2621,7 @@ impl CoreWorker {
                             merged_update.title.as_deref(),
                             merged_update.args.as_ref(),
                             merged_update.raw_output.as_ref(),
-                            &output_text,
+                            output_text,
                         )
                     {
                         let tracked_sub = TrackedSubagent {
@@ -2582,6 +2690,9 @@ impl CoreWorker {
                             merged_update.running_action_summary(),
                             now,
                         );
+                        if let Err(err) = state.offload(None) {
+                            eprintln!("Failed to spool running agy tool: {err}");
+                        }
                         self.agy_inflight_tools_by_wire_id
                             .entry(local_tid.clone())
                             .or_default()
@@ -2596,6 +2707,9 @@ impl CoreWorker {
                         }
                         // Keep same-turn follow-up output and permission links on the original card.
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            if let Err(err) = state.offload(Some(turn)) {
+                                eprintln!("Failed to spool completed agy tool: {err}");
+                            }
                             turn.tools_by_wire_id.insert(wire_id, state);
                         }
                     }
@@ -3466,15 +3580,16 @@ impl CoreWorker {
                 .agy_wake_observers
                 .get(&local_tid)
                 .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
-            let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
-            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
+            let observer = self
+                .agy_wake_observers
+                .entry(local_tid.clone())
+                .or_default();
+            if !observer.should_poll(self.agy_wake_poll_interval, poll_now) {
                 continue;
             }
-            let due = self
-                .agy_wake_observers
-                .get(&local_tid)
-                .is_none_or(|obs| obs.should_poll(self.agy_wake_poll_interval, poll_now));
-            if !due {
+            let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
+            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
+                observer.mark_idle_poll(poll_now);
                 continue;
             }
 

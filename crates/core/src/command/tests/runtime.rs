@@ -3,6 +3,69 @@ use super::wait_event;
 use crate::model::{InteractionResolution, PayloadBlobKind, PayloadSliceRange, WorkbenchStore};
 
 #[test]
+fn wo147_desktop_subscribes_explicit_consumers_and_legacy_receiver_starts_eagerly() {
+    let mut config = CoreRuntimeConfig {
+        enable_control_pipe: false,
+        event_channel_capacity: 1,
+        ..Default::default()
+    };
+    let legacy = CoreRuntime::spawn_in_memory(config.clone());
+    assert_eq!(legacy.subscriptions.subscriber_count(), 1);
+    let event = SequencedEvent {
+        seq: 1,
+        event: CoreEvent::ShutdownComplete,
+    };
+    legacy.subscriptions.publish(1, &event);
+    assert_eq!(legacy.try_recv_event().unwrap().seq, 1);
+    legacy.shutdown();
+
+    config.primary_subscription = false;
+    let desktop = CoreRuntime::spawn_in_memory(config);
+    assert_eq!(desktop.subscriptions.subscriber_count(), 0);
+    let ui = desktop.subscribe_events(1);
+    let seq = SeqGenerator::new();
+    for _ in 1..=1025 {
+        emit_event(
+            &seq,
+            &desktop.subscriptions,
+            &desktop.sender.shared,
+            CoreEvent::ShutdownComplete,
+        );
+        assert!(matches!(ui.try_recv(), Some(SubscriberFrame::Event(_))));
+    }
+    assert_eq!(desktop.metrics().dropped_events_backpressure, 0);
+    assert_eq!(desktop.subscriptions.subscriber_count(), 1);
+    assert!(desktop.receiver.get().is_none());
+    drop(ui);
+    assert_eq!(desktop.subscriptions.subscriber_count(), 0);
+    desktop.shutdown();
+}
+
+#[test]
+fn wo147_large_tool_stream_spills_and_final_output_is_lossless() {
+    let mut stream = codex_events::ToolOutput::default();
+    let big = "大".repeat(crate::model::STREAM_TOOL_PREVIEW_BYTES);
+    stream.append("prefix");
+    stream.append(&big);
+    stream.append("tail");
+    assert!(stream.spool.is_rolled());
+    assert_eq!(stream.finish().unwrap(), format!("prefix{big}tail"));
+}
+
+#[test]
+fn wo147_unwritable_spool_preserves_utf8_prefix_and_bounds_emergency_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stream = codex_events::ToolOutput::default();
+    stream.spool = tempfile::spooled_tempfile_in(4, dir.path().join("missing"));
+    stream.append("head");
+    stream.append("失败");
+    stream.append(&"大".repeat(crate::model::STREAM_TOOL_PREVIEW_BYTES));
+    let output = stream.finish().unwrap();
+    assert!(output.starts_with("head失败"));
+    assert!(output.len() <= 4 + crate::model::STREAM_TOOL_PREVIEW_BYTES);
+}
+
+#[test]
 fn event_seq_guard_strictly_rejects_zero_duplicate_and_out_of_order_events() {
     let mut guard = EventSeqGuard::new();
     assert_eq!(guard.last_applied_seq(), 0);

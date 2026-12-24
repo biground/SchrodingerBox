@@ -978,6 +978,9 @@ impl WorkbenchDb {
         let deleted = self
             .conn
             .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        self.prompt_cache
+            .get_mut()
+            .retain(|entry| entry.thread_id != thread_id);
         Ok(deleted > 0)
     }
 }

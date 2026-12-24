@@ -4,6 +4,54 @@ use super::*;
 use crate::harness::codex::CodexServerRequestKind;
 use crate::model::InteractionResolution;
 
+// Some servers omit aggregatedOutput. Keep the complete fallback without
+// growing a second unbounded String for the lifetime of the command.
+pub(super) struct ToolOutput {
+    pub(super) spool: tempfile::SpooledTempFile,
+    written: u64,
+    emergency_tail: Option<String>,
+}
+
+impl Default for ToolOutput {
+    fn default() -> Self {
+        Self {
+            spool: tempfile::spooled_tempfile(crate::model::STREAM_TOOL_PREVIEW_BYTES),
+            written: 0,
+            emergency_tail: None,
+        }
+    }
+}
+
+impl ToolOutput {
+    pub(super) fn append(&mut self, delta: &str) {
+        use std::io::Write;
+        if self.emergency_tail.is_none() {
+            match self.spool.write_all(delta.as_bytes()) {
+                Ok(()) => {
+                    self.written += delta.len() as u64;
+                    return;
+                }
+                Err(err) => eprintln!("Failed to spool Codex tool output: {err}"),
+            }
+        }
+        // A failed disk write can split a code point. Keep only complete writes
+        // from the spool, plus a bounded tail if the temp directory is unavailable.
+        let tail = self.emergency_tail.get_or_insert_with(String::new);
+        crate::model::append_tool_preview(tail, delta);
+    }
+
+    pub(super) fn finish(mut self) -> std::io::Result<String> {
+        use std::io::{Read, Seek};
+        self.spool.rewind()?;
+        let mut output = String::new();
+        self.spool.take(self.written).read_to_string(&mut output)?;
+        if let Some(tail) = self.emergency_tail {
+            output.push_str(&tail);
+        }
+        Ok(output)
+    }
+}
+
 fn codex_turn_key(event: &CodexEvent) -> Option<(&str, &str)> {
     match event {
         CodexEvent::TurnStarted {
@@ -608,7 +656,7 @@ impl CoreWorker {
                     turn.in_flight_tool_output
                         .entry(item_id.clone())
                         .or_default()
-                        .push_str(&delta);
+                        .append(&delta);
                 }
                 self.emit(CoreEvent::ToolOutputDelta {
                     thread_id: local_tid,
@@ -733,7 +781,21 @@ impl CoreWorker {
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             })
-                            .or_else(|| turn.in_flight_tool_output.remove(&item_id));
+                            .or_else(|| {
+                                let stream = turn.in_flight_tool_output.remove(&item_id)?;
+                                if matches!(&item, CodexThreadItem::CommandExecution {
+                                    aggregated_output: Some(output), ..
+                                } if !output.is_empty())
+                                {
+                                    return None;
+                                }
+                                stream
+                                    .finish()
+                                    .inspect_err(|err| {
+                                        eprintln!("Failed to read Codex tool output: {err}");
+                                    })
+                                    .ok()
+                            });
                         item.to_transcript_item(true, accumulated.as_deref())
                     }
                 } else {

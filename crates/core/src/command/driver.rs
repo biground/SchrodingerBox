@@ -968,7 +968,10 @@ impl CoreWorker {
                 generation,
                 usage,
             } => {
-                self.agy_usage_in_flight.remove(&thread_id);
+                if !self.agy_usage_in_flight.remove(&thread_id) {
+                    // A purge retired this job while the native reader was finishing.
+                    return;
+                }
                 let latest_gen = self
                     .agy_usage_generations
                     .get(&thread_id)
@@ -1027,6 +1030,8 @@ impl CoreWorker {
                         next_job.observation.previous_usage = Some(committed);
                     }
                     self.dispatch_agy_usage_collect_job(thread_id, next_job);
+                } else {
+                    self.agy_usage_generations.remove(&thread_id);
                 }
             }
             WorkerAsyncResult::BtwExplainDelta {

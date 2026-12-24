@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use flume::{Receiver, Sender, TrySendError};
+use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1556,8 +1556,9 @@ impl PiRpcCore {
 pub struct PiClient {
     process: Option<ManagedProcessTree>,
     rpc: PiRpcCore,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     event_rx: Receiver<PiEvent>,
+    stop_reader: Option<Sender<()>>,
     pending_extension_ui: PendingExtensionUiMap,
     turn_revision: Arc<AtomicU64>,
     settling_state: Arc<Mutex<Option<PiSettlingTurn>>>,
@@ -1609,6 +1610,7 @@ impl PiClient {
     {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<PiEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let (event_tx, stop_reader) = super::ReaderEvents::new(event_tx);
         let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_extension_ui: PendingExtensionUiMap =
             Arc::new(Mutex::new(PendingExtensionUiState::default()));
@@ -1689,6 +1691,7 @@ impl PiClient {
             rpc,
             event_tx,
             event_rx,
+            stop_reader: Some(stop_reader),
             pending_extension_ui,
             turn_revision: Arc::new(AtomicU64::new(1)),
             settling_state: Arc::new(Mutex::new(None)),
@@ -2286,6 +2289,7 @@ impl PiClient {
     /// process tree with zero survivors, and joins all stdio threads without writer deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        drop(self.stop_reader.take());
         self.bump_revision();
         let _ = self.cancel_all_pending_extension_ui();
 
@@ -2657,7 +2661,7 @@ pub fn salvage_oversized_pi_frame(prefix: &str) -> OversizedFrameSalvage {
 fn send_dialog_cancelled_and_warn(
     rpc: &PiRpcCore,
     pending_extension_ui: &PendingExtensionUiMap,
-    event_tx: &Sender<PiEvent>,
+    event_tx: &super::ReaderEvents<PiEvent>,
     raw_id: Value,
     dialog_id_str: String,
     reason: String,
@@ -2698,7 +2702,7 @@ fn run_reader_loop<R: Read>(
     reader: R,
     rpc: PiRpcCore,
     pending_extension_ui: PendingExtensionUiMap,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
 ) {
     run_reader_loop_with_max_frame_bytes(
@@ -2715,7 +2719,7 @@ fn run_reader_loop_with_max_frame_bytes<R: Read>(
     reader: R,
     rpc: PiRpcCore,
     pending_extension_ui: PendingExtensionUiMap,
-    event_tx: Sender<PiEvent>,
+    event_tx: super::ReaderEvents<PiEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     max_frame_bytes: usize,
 ) {
@@ -2874,7 +2878,7 @@ fn handle_inbound_frame(
     raw_frame_bytes: usize,
     rpc: &PiRpcCore,
     pending_extension_ui: &PendingExtensionUiMap,
-    event_tx: &Sender<PiEvent>,
+    event_tx: &super::ReaderEvents<PiEvent>,
     state: &mut ReaderProjectionState,
 ) {
     let Some(frame_type) = str_field(&value, "type") else {
@@ -3237,14 +3241,15 @@ fn handle_inbound_frame(
     }
 }
 
-fn push_event(event_tx: &Sender<PiEvent>, event: PiEvent) {
-    match event_tx.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(ev)) => {
-            let _ = event_tx.send(ev);
-        }
-        Err(TrySendError::Disconnected(_)) => {}
+impl super::ReaderEvent for PiEvent {
+    // Pi has always delivered deltas losslessly, including oversized-frame diagnostics.
+    fn can_drop_on_timeout(&self) -> bool {
+        false
     }
+}
+
+fn push_event(event_tx: &super::ReaderEvents<PiEvent>, event: PiEvent) {
+    event_tx.send(event);
 }
 
 fn value_id_to_string(val: &Value) -> Option<String> {

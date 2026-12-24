@@ -7389,6 +7389,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
             active_thought_item_id: None,
             in_flight_thought: Default::default(),
             tools_by_wire_id: HashMap::new(),
+            completed_tool_file: None,
             confirmed_file_changes: Vec::new(),
             prompt_is_compact: false,
             emitted_assistant_text: false,
@@ -7473,6 +7474,132 @@ fn only_agy_tool(worker: &CoreWorker, tid: &str) -> ToolCallRecord {
     let tool = tools.next().expect("missing tool card");
     assert!(tools.next().is_none(), "duplicate tool card");
     tool
+}
+
+#[test]
+fn wo147_reclaim_and_purge_retire_worker_state_without_replaying_usage() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let id = thread.id;
+    worker.active_agy_turns.remove(&id);
+    worker.agy_lifecycles.entry(id.clone()).or_default();
+    worker.handle_agy_reclaim_completed(
+        AgyReclaimTeardownOutcome {
+            thread_id: id.clone(),
+            ok: true,
+            remaining_pids: vec![],
+            error: None,
+            elapsed_ms: 1,
+            auto_triggered: true,
+        },
+        now,
+    );
+    assert!(!worker.agy_lifecycles.contains_key(&id));
+    assert_eq!(worker.agy_usage_generations.get(&id), Some(&1));
+    worker
+        .codex_last_billed_totals
+        .insert(id.clone(), Default::default());
+    worker
+        .cancelled_codex_turns
+        .entry(id.clone())
+        .or_default()
+        .insert("old".into());
+    worker.handle_command(UiCommand::ArchiveThread {
+        thread_id: id.clone(),
+    });
+    assert!(worker.cancelled_codex_turns.contains_key(&id));
+    worker
+        .shared
+        .stash_draft(DraftPayload::empty_for(Some(&id), 2));
+    worker.shared.stash_draft(DraftPayload::empty_for(None, 1));
+    let events = worker.subscriptions.subscribe(8);
+    worker.handle_command(UiCommand::PurgeAllArchivedThreads);
+    let drafts = worker.shared.take_coalesced_drafts();
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts.contains_key(""));
+    assert!(matches!(
+        events.try_recv(),
+        Some(SubscriberFrame::Event(SequencedEvent {
+            event: CoreEvent::ArchivedThreadsPurged {
+                deleted_count: 1, deleted_thread_ids, ..
+            },
+            ..
+        })) if deleted_thread_ids == [id.clone()]
+    ));
+    assert!(!worker.codex_last_billed_totals.contains_key(&id));
+    assert!(!worker.cancelled_codex_turns.contains_key(&id));
+    assert!(!worker.agy_usage_generations.contains_key(&id));
+    worker.handle_worker_async_result(
+        WorkerAsyncResult::AgyUsageCollected {
+            thread_id: id.clone(),
+            generation: 1,
+            usage: crate::model::SessionUsageSnapshot {
+                input_tokens: Some(99),
+                ..Default::default()
+            },
+        },
+        now + 1,
+    );
+    assert!(!worker.agy_usage_in_flight.contains(&id));
+    assert!(
+        worker
+            .db
+            .get_thread_metadata(&id, now + 2)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn wo147_completed_tool_releases_json_and_merges_late_updates_on_original_card() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Running);
+    let id = only_agy_tool(&worker, &tid).id;
+    let output = "输出".repeat(50_000);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"tc-bg-1",
+            "status":"in_progress", "rawOutput":output
+        })),
+    );
+    let running = &worker.agy_inflight_tools_by_wire_id[&tid]["tc-bg-1"];
+    assert!(running.saved_payload.is_some());
+    assert!(running.update.raw_output.is_none());
+    for patch in [
+        serde_json::json!({"status":"completed",
+            "content":[{"type":"text","text":"extra"}]}),
+        serde_json::json!({"status":"completed"}),
+    ] {
+        let mut frame = patch;
+        frame["sessionUpdate"] = "tool_call_update".into();
+        frame["toolCallId"] = "tc-bg-1".into();
+        worker.handle_agy_event(tid.clone(), agy_tool_event(frame));
+        let tool = &worker.active_agy_turns[&tid].tools_by_wire_id["tc-bg-1"];
+        assert_eq!(tool.item_id, id);
+        assert!(tool.update.args.is_none() && tool.update.raw_output.is_none());
+        assert!(tool.update.content.is_empty());
+        assert!(
+            worker
+                .db
+                .get_payload_blob_meta(&tid, &id)
+                .unwrap()
+                .unwrap()
+                .byte_len
+                >= output.len()
+        );
+    }
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"tc-bg-1", "rawOutput":"late"
+        })),
+    );
+    let card = only_agy_tool(&worker, &tid);
+    assert_eq!(card.id, id);
+    assert_eq!(card.status, ToolStatus::Succeeded);
+    assert!(
+        matches!(card.payload, ToolPayload::Command {command,output,..}
+        if command == "echo hello" && output.contains("late"))
+    );
 }
 
 #[test]

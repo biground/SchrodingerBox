@@ -1424,6 +1424,10 @@ impl AgyWakeObserver {
         self.last_native_status = status;
     }
 
+    pub(crate) fn mark_idle_poll(&mut self, now: Instant) {
+        self.last_poll_at = Some(now);
+    }
+
     pub fn should_poll(&self, interval: Duration, now: Instant) -> bool {
         self.last_poll_at
             .is_none_or(|prev| now.saturating_duration_since(prev) >= interval)

@@ -1439,8 +1439,8 @@ pub struct WorkbenchShell {
     empty_drafts: WorkspaceEmptyDraftCache,
     pending_composer_draft_sync: bool,
     drag_tracker: ThreadDragThresholdTracker,
-    question_inputs: BTreeMap<String, Entity<InputState>>,
-    question_textareas: BTreeMap<String, Entity<TextareaState>>,
+    question_inputs: BTreeMap<String, (Entity<InputState>, Subscription)>,
+    question_textareas: BTreeMap<String, (Entity<TextareaState>, Subscription)>,
     editing_user_message: Option<(String, String)>,
     editing_user_message_submitting: bool,
     user_message_edit_textarea: Entity<TextareaState>,
@@ -1724,7 +1724,7 @@ impl WorkbenchShell {
 
         let mut prediction_enabled = crate::theme::prompt_prediction_enabled(cx);
         let mut last_caret = None;
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.observe_global::<crate::theme::UiPreferencesState>(move |this, cx| {
                 let enabled = crate::theme::prompt_prediction_enabled(cx);
                 if prediction_enabled && !enabled {
@@ -1998,7 +1998,7 @@ impl WorkbenchShell {
                                     }
                                     state
                                 });
-                                subscriptions.push(cx.subscribe_in(
+                                let subscription = cx.subscribe_in(
                                     &textarea_entity,
                                     window,
                                     move |this, state, event: &InputEvent, _, cx| {
@@ -2013,8 +2013,8 @@ impl WorkbenchShell {
                                             cx.notify();
                                         }
                                     },
-                                ));
-                                question_textareas.insert(key, textarea_entity);
+                                );
+                                question_textareas.insert(key, (textarea_entity, subscription));
                             } else {
                                 let input_entity = cx.new(|cx| {
                                     let mut state = InputState::new(window, cx)
@@ -2025,7 +2025,7 @@ impl WorkbenchShell {
                                     }
                                     state
                                 });
-                                subscriptions.push(cx.subscribe_in(
+                                let subscription = cx.subscribe_in(
                                     &input_entity,
                                     window,
                                     move |this, state, event: &InputEvent, _, cx| match event {
@@ -2050,8 +2050,8 @@ impl WorkbenchShell {
                                         }
                                         _ => {}
                                     },
-                                ));
-                                question_inputs.insert(key, input_entity);
+                                );
+                                question_inputs.insert(key, (input_entity, subscription));
                             }
                         }
                     } else if detail.allow_free_text {
@@ -2073,7 +2073,7 @@ impl WorkbenchShell {
                                 }
                                 state
                             });
-                            subscriptions.push(cx.subscribe_in(
+                            let subscription = cx.subscribe_in(
                                 &textarea_entity,
                                 window,
                                 move |this, state, event: &InputEvent, _, cx| {
@@ -2087,8 +2087,9 @@ impl WorkbenchShell {
                                         cx.notify();
                                     }
                                 },
-                            ));
-                            question_textareas.insert(card.id.clone(), textarea_entity);
+                            );
+                            question_textareas
+                                .insert(card.id.clone(), (textarea_entity, subscription));
                         } else {
                             let input_entity = cx.new(|cx| {
                                 let mut state = InputState::new(window, cx)
@@ -2099,7 +2100,7 @@ impl WorkbenchShell {
                                 }
                                 state
                             });
-                            subscriptions.push(cx.subscribe_in(
+                            let subscription = cx.subscribe_in(
                                 &input_entity,
                                 window,
                                 move |this, state, event: &InputEvent, _, cx| match event {
@@ -2123,8 +2124,8 @@ impl WorkbenchShell {
                                     }
                                     _ => {}
                                 },
-                            ));
-                            question_inputs.insert(card.id.clone(), input_entity);
+                            );
+                            question_inputs.insert(card.id.clone(), (input_entity, subscription));
                         }
                     }
                 }
@@ -2757,11 +2758,11 @@ impl WorkbenchShell {
             || self
                 .question_inputs
                 .values()
-                .any(|inp| inp.read(cx).is_composing())
+                .any(|(inp, _)| inp.read(cx).is_composing())
             || self
                 .question_textareas
                 .values()
-                .any(|ta| ta.read(cx).is_composing())
+                .any(|(ta, _)| ta.read(cx).is_composing())
             || self
                 .right_files
                 .panel
@@ -2924,11 +2925,15 @@ impl WorkbenchShell {
     }
 
     pub fn question_input_for(&self, interaction_id: &str) -> Option<Entity<InputState>> {
-        self.question_inputs.get(interaction_id).cloned()
+        self.question_inputs
+            .get(interaction_id)
+            .map(|(entity, _)| entity.clone())
     }
 
     pub fn question_textarea_for(&self, interaction_id: &str) -> Option<Entity<TextareaState>> {
-        self.question_textareas.get(interaction_id).cloned()
+        self.question_textareas
+            .get(interaction_id)
+            .map(|(entity, _)| entity.clone())
     }
 
     pub(super) fn remove_question_inputs_for_card(&mut self, interaction_id: &str) {

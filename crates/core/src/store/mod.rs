@@ -35,20 +35,19 @@ use crate::model::{
     AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
     DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
     InitialStoreSnapshot, InteractionPayload, InteractionResolution, LongSessionPolicyConfig,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind,
-    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
-    PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo, ThreadPromptAnchor,
-    ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
-    TranscriptItem,
-    TranscriptPage, TurnMetrics, UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    build_prompt_anchors_from_items, compact_pinned_message_preview,
-    decode_draft_attachments_with_files_json, default_uncategorized_workspace_dir,
-    detect_unity_project, encode_draft_attachments_with_files_json, format_fork_thread_title,
-    is_draft_attachments_json_empty, is_uncategorized_workspace_id,
-    is_user_or_parent_prompt_item, normalize_agy_slash_commands, normalize_slash_command_name,
-    snap_to_char_boundary, validate_image_attachments_batch,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem,
+    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin,
+    ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary,
+    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME, UnifiedDiffFile, WorkspaceProject,
+    WorktreePolicy, append_prompt_anchor_item, attachments_dir_for_db_path,
+    compact_pinned_message_preview, decode_draft_attachments_with_files_json,
+    default_uncategorized_workspace_dir, detect_unity_project,
+    encode_draft_attachments_with_files_json, format_fork_thread_title,
+    is_draft_attachments_json_empty, is_uncategorized_workspace_id, is_user_or_parent_prompt_item,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -622,12 +621,23 @@ fn validate_shared_workspace_id(raw: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_string())
 }
 
+// Keep only previews, never parsed transcript bodies. A small MRU covers
+// switching back and forth without retaining every session visited.
+struct PromptAnchorCache {
+    thread_id: String,
+    data_version: i64,
+    day: Option<(i32, u32, u32)>,
+    through: i64,
+    anchors: Vec<ThreadPromptAnchor>,
+}
+
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
 pub struct WorkbenchDb {
     conn: Connection,
     journal_mode: String,
     schema_version: i64,
     attachments_dir: PathBuf,
+    prompt_cache: std::cell::RefCell<VecDeque<PromptAnchorCache>>,
 }
 
 /// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
@@ -672,6 +682,7 @@ impl WorkbenchDb {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir,
         })
     }
@@ -693,6 +704,7 @@ impl WorkbenchDb {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir,
         })
     }
@@ -718,6 +730,7 @@ impl WorkbenchDb {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
     }
@@ -2270,6 +2283,9 @@ impl WorkbenchDb {
             ],
         )?;
         tx.commit()?;
+        self.prompt_cache
+            .borrow_mut()
+            .retain(|cached| !subtree_metas.iter().any(|meta| meta.id == cached.thread_id));
         Ok(subtree_metas)
     }
 
@@ -2338,14 +2354,26 @@ impl WorkbenchDb {
     ///
     /// Active threads (`archived_at_ms IS NULL`) are strictly untouched.
     pub fn purge_all_archived_threads(&mut self) -> Result<usize, StoreError> {
+        self.purge_archived_thread_ids().map(|ids| ids.len())
+    }
+
+    pub(crate) fn purge_archived_thread_ids(&mut self) -> Result<Vec<String>, StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM drafts
              WHERE draft_key IN (SELECT id FROM threads WHERE archived_at_ms IS NOT NULL)",
             [],
         )?;
-        let deleted = tx.execute("DELETE FROM threads WHERE archived_at_ms IS NOT NULL", [])?;
+        let deleted = {
+            let mut stmt =
+                tx.prepare("DELETE FROM threads WHERE archived_at_ms IS NOT NULL RETURNING id")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         tx.commit()?;
+        self.prompt_cache
+            .get_mut()
+            .retain(|entry| !deleted.contains(&entry.thread_id));
         Ok(deleted)
     }
 
@@ -3275,6 +3303,7 @@ impl WorkbenchDb {
         )?;
 
         tx.commit()?;
+        self.invalidate_prompt_anchors_from(thread_id, from_item_seq);
         Ok(deleted)
     }
 
@@ -3537,6 +3566,7 @@ impl WorkbenchDb {
         )?;
         sync_transcript_fts_row(&tx, rowid, thread_id, item_seq, item)?;
         tx.commit()?;
+        self.invalidate_prompt_anchors_from(thread_id, item_seq);
         Ok(true)
     }
 
@@ -3633,6 +3663,9 @@ impl WorkbenchDb {
             params![now_ms, thread_id],
         )?;
         tx.commit()?;
+        if existing.is_some() {
+            self.invalidate_prompt_anchors_from(thread_id, item_seq);
+        }
 
         Ok((
             SequencedTranscriptItem {
@@ -3871,6 +3904,21 @@ impl WorkbenchDb {
         Ok(page)
     }
 
+    // Edits and rollback can change the last reply of the preceding prompt,
+    // including when a user message becomes a watch wake (or vice versa).
+    fn invalidate_prompt_anchors_from(&self, thread_id: &str, seq: i64) {
+        let mut cache = self.prompt_cache.borrow_mut();
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|e| e.thread_id == thread_id && e.through >= seq)
+        {
+            let before = entry.anchors.partition_point(|a| a.item_seq < seq);
+            let keep = before.saturating_sub(1);
+            entry.through = entry.anchors.get(keep).map_or(0, |a| a.item_seq - 1);
+            entry.anchors.truncate(keep);
+        }
+    }
+
     /// Lists all real user-prompt navigation anchors for `thread_id` across the entire persisted
     /// transcript (including unloaded history), strictly excluding `thread watch` wake messages
     /// and attaching the last non-empty assistant reply preview per turn (`WO-028`).
@@ -3879,31 +3927,43 @@ impl WorkbenchDb {
         thread_id: &str,
     ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
         let now_ms = current_epoch_ms();
+        let day = calendar_parts_for_epoch_ms(now_ms).map(|(y, m, d, _, _)| (y, m, d));
+        // Other connections (including import/maintenance) bypass local invalidation.
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let mut cache = self.prompt_cache.borrow_mut();
+        let mut entry = cache
+            .iter()
+            .position(|e| e.thread_id == thread_id)
+            .and_then(|index| cache.remove(index))
+            .filter(|e| e.day == day && e.data_version == data_version)
+            .unwrap_or_else(|| PromptAnchorCache {
+                thread_id: thread_id.to_owned(),
+                day,
+                data_version,
+                through: 0,
+                anchors: Vec::new(),
+            });
         let mut stmt = self.conn.prepare(
             "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
-             WHERE thread_id = ?1
+             WHERE thread_id = ?1 AND item_seq > ?2
                AND item_kind IN ('user', 'assistant')
              ORDER BY item_seq ASC",
         )?;
-        let rows = stmt.query_map(params![thread_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-
-        let mut parsed: Vec<(i64, TranscriptItem)> = Vec::new();
-        for row in rows {
-            let (item_seq, json, created_at_ms) = row?;
-            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
-            parsed.push((item_seq, item));
+        let mut rows = stmt.query(params![thread_id, entry.through])?;
+        while let Some(row) = rows.next()? {
+            let seq = row.get(0)?;
+            let json: String = row.get(1)?;
+            let item = parse_transcript_item_with_timestamp(&json, row.get(2)?, now_ms)?;
+            append_prompt_anchor_item(&mut entry.anchors, seq, &item);
+            entry.through = seq;
         }
-
-        Ok(build_prompt_anchors_from_items(
-            parsed.iter().map(|(seq, item)| (*seq, item)),
-        ))
+        let anchors = entry.anchors.clone();
+        cache.push_front(entry);
+        cache.truncate(4);
+        Ok(anchors)
     }
 
     /// Loads up to `limit` newer transcript items strictly following `after_seq` (`item_seq > after_seq`,
@@ -6518,6 +6578,9 @@ impl WorkbenchDb {
         )?;
         tx.commit()?;
 
+        if let Some(first) = updated_items.iter().map(|(seq, _)| *seq).min() {
+            self.invalidate_prompt_anchors_from(thread_id, first);
+        }
         let updated_thread = self
             .get_thread_metadata(thread_id, now_ms)?
             .ok_or_else(|| StoreError::NotFound(thread_id.to_string()))?;
@@ -10929,6 +10992,76 @@ mod tests {
         let refreshed = db.get_thread_metadata(&thread.id, t0 + 100).unwrap().unwrap();
         assert_eq!(refreshed.updated_at_ms, t0 + 100);
         assert!(refreshed.pending_interactions.is_empty());
+    }
+
+    #[test]
+    fn wo147_prompt_anchors_incrementally_refresh_edits_wakes_and_rollback() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let ws = db.open_or_create_project("anchors", 1).unwrap();
+        let tid = db
+            .create_thread(&ws.id, "rail", HarnessKind::Codex, None, None, None, 2)
+            .unwrap()
+            .id;
+        let prompt = TranscriptItem::user("a", "original", "10:00");
+        db.append_transcript_item(&tid, &prompt, 3).unwrap();
+        let first = db.list_thread_user_prompt_anchors(&tid).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(db.prompt_cache.borrow()[0].through, first[0].item_seq);
+        db.append_transcript_item(
+            &tid,
+            &TranscriptItem::user("wake", "[workbench thread watch] done", "10:01"),
+            4,
+        )
+        .unwrap();
+        let seq = db
+            .append_transcript_item(
+                &tid,
+                &TranscriptItem::assistant("b", "reply", "10:02", false),
+                5,
+            )
+            .unwrap();
+        // A malformed old row in this isolated fixture would fail a full rescan.
+        // Restore it before testing invalidation of the edited tail.
+        db.conn
+            .execute(
+                "UPDATE transcript_items SET payload_json = 'invalid' WHERE item_id = 'a'",
+                [],
+            )
+            .unwrap();
+        let second = db.list_thread_user_prompt_anchors(&tid).unwrap();
+        assert_eq!(db.prompt_cache.borrow()[0].through, seq);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].reply_preview.as_deref(), Some("reply"));
+        assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), second);
+        db.conn
+            .execute(
+                "UPDATE transcript_items SET payload_json = ?1 WHERE item_id = 'a'",
+                [serde_json::to_string(&prompt).unwrap()],
+            )
+            .unwrap();
+        db.upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("b", "edited", "10:02", false),
+            6,
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[0]
+                .reply_preview
+                .as_deref(),
+            Some("edited")
+        );
+        db.truncate_thread_transcript_from_seq(&tid, seq, 7)
+            .unwrap();
+        assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), first);
+        db.append_transcript_item(&tid, &TranscriptItem::user("reused", "new", "10:03"), 8)
+            .unwrap();
+        assert_eq!(
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[1].turn_index,
+            2
+        );
+        db.delete_thread(&tid).unwrap();
+        assert!(db.list_thread_user_prompt_anchors(&tid).unwrap().is_empty());
     }
 
     #[test]
