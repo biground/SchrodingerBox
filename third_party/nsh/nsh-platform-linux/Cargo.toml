@@ -1,0 +1,105 @@
+[package]
+name = "nsh-platform-linux"
+description = "Linux backend (GTK 4): native widget mounting, Pango text engine, input, standalone app."
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+homepage = "https://nsh.dev"
+repository = "https://github.com/longbridge/nsh"
+
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "deny"
+private_interfaces = "deny"
+
+[features]
+default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "sound", "webp"]
+# JS apps (bundles, signed packages); without it, the library only runs a
+# Rust app and links no QuickJS.
+js = ["nsh-engine/js-core"]
+# Development support: dev server client, log forwarding, error overlay.
+dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "sound", "webp"]
+# Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-4` to run, nothing to
+# build): opened with `dlopen` the first time a page is made
+# (`native/webkit.rs`), so hosts that show no page never load it. Without
+# the feature a web view shows a placeholder.
+webview = ["dep:libloading"]
+# Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
+# of pages and dialogs), on naga and wgpu. Without it they draw nothing.
+shader = ["nsh-engine/shader"]
+# The large parts of `nsh/base`: see `docs/dev/features.md`. An app that imports
+# one its runtime was built without fails at the import, naming it.
+# `Editor` and `DiffView`, with ropey and imara-diff.
+editor = ["nsh-base/editor"]
+# `RichEditor`, its schema, session and plugin classes.
+rich-editor = ["nsh-base/rich-editor"]
+# The charts: `nsh/base/plot`.
+plot = ["nsh-base/plot"]
+# `Terminal` and its emulator: `vte`.
+term = ["nsh-base/term"]
+# Highlighted code in `TextView` and the `Editor` (syntect). Without it, plain.
+highlight = ["nsh-base/highlight"]
+# `TextView`'s formulas typeset natively (RaTeX and the KaTeX fonts). Without
+# it a formula shows as its TeX, or as the app's `renderMath`.
+math = ["nsh-base/math"]
+# `EmojiPicker`, with Unicode's emoji and their English names (about 440 kB).
+emoji-picker = ["nsh-base/emoji-picker"]
+# The standard JS module `zlib`: deflate, gzip, brotli and zstd.
+zlib = ["js", "nsh-engine/zlib"]
+# The standard JS module `crypto` and the globals of Web Crypto.
+crypto = ["js", "nsh-engine/crypto"]
+
+# The native WebSocket client (tokio-tungstenite, rustls). Without it
+# `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
+websocket = ["nsh-engine/websocket"]
+# App self-updates (`nsh/updater`). Without it a check finds no update.
+updater = ["nsh-core/updater", "nsh-engine/updater"]
+
+# SVG images (resvg). Without it an SVG is recognized and shows nothing,
+# its load failing with a message naming the feature.
+svg = ["nsh-core/svg"]
+# HTTP: `fetch` and remote images (ureq, rustls). Without it `fetch`
+# rejects and an `<Image>` shows only files, assets and inline data.
+net = ["nsh-core/loader", "nsh-engine/net"]
+# Sounds (`Sound`), decoded and mixed with GStreamer (its core and base
+# plug-ins), loaded at run time: nothing of GStreamer is needed to build,
+# and an app starts without it, a sound's load then failing naming the
+# library missing. Without the feature a sound's load fails as not supported, naming the
+# feature. `AudioPlayer` and `Video` play through GTK's media support and
+# need no GStreamer to build.
+sound = ["dep:libloading"]
+# WebP images decoded by the runtime (image-webp: about 270 kB, and 400 kB
+# without `svg`, which links the decoder too, for a WebP inside an SVG).
+# Without it only GDK reads a WebP: where the system has a gdk-pixbuf loader
+# for it (webp-pixbuf-loader) an image shows and an animation shows its
+# first frame; elsewhere the load fails with a message naming the feature.
+webp = ["nsh-core/animation", "image/webp"]
+
+[dependencies]
+log = "0.4"
+
+# Empty off Linux (like the other platform crates off their targets).
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", features = ["animation-gif"] }
+nsh-engine = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false }
+nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false }
+gtk4 = { version = "0.11", features = ["v4_14"] }
+# GStreamer, for sounds, loaded at run time (`src/gst.rs`).
+libloading = { version = "0.8", optional = true }
+# GIF, and WebP with the feature `webp`, which GDK cannot decode without
+# gdk-pixbuf loaders; JPEG (and PNG) shrunk to the size a view shows them at.
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
+pango = { version = "0.22", features = ["v1_44"] }
+pangocairo = "0.22"
+rustc-hash = "2.1"
+serde_json = "1"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+crossbeam-channel = "0.5"
+nsh-dev = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", features = ["client"], optional = true }
+nsh-testing = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335", default-features = false, features = ["agent"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nsh-gpu = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f626539bd27e533b70adfb9a36e132335" }
+
+[workspace]
