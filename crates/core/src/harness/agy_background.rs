@@ -1248,11 +1248,33 @@ pub struct AgyBackgroundTracker {
     baseline_task_messages: HashSet<String>,
     running_subagents: BTreeMap<String, TrackedSubagent>,
     settled_subagent_ids: HashSet<String>,
+    // Recorded when active background work drains to zero (whether via poll or
+    // ACP manage_task/manage_subagents events) so turn completion or idle polling
+    // can require explicit native Idle confirmation before declaring Completed.
+    pending_idle_confirm: bool,
 }
 
 impl AgyBackgroundTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn note_work_change(&mut self, had_work: bool) {
+        if had_work && !self.has_active_work() {
+            self.pending_idle_confirm = true;
+        }
+    }
+
+    pub(crate) fn has_pending_idle_confirm(&self) -> bool {
+        self.pending_idle_confirm
+    }
+
+    pub(crate) fn take_pending_idle_confirm(&mut self) -> bool {
+        std::mem::take(&mut self.pending_idle_confirm)
+    }
+
+    pub(crate) fn clear_pending_idle_confirm(&mut self) {
+        self.pending_idle_confirm = false;
     }
 
     pub(crate) fn can_track_task(&self, task_id: &str, one_shot: bool) -> bool {
@@ -1284,29 +1306,38 @@ impl AgyBackgroundTracker {
             return false;
         }
         self.active_tasks.insert(task.task_id.clone(), task);
+        self.pending_idle_confirm = false;
         true
     }
 
     /// Immediately removes and settles a tracked background task cancelled by `manage_task(kill)`.
     pub fn kill_task(&mut self, task_id: &str) -> Option<TrackedBackgroundTask> {
+        let had_work = self.has_active_work();
         self.settled_task_ids.insert(task_id.to_string());
-        self.active_tasks.remove(task_id)
+        let removed = self.active_tasks.remove(task_id);
+        self.note_work_change(had_work);
+        removed
     }
 
     /// Marks `task_id` settled from native `transcript.jsonl`, returning its tracked metadata if active.
     pub fn settle_task(&mut self, task_id: &str) -> Option<TrackedBackgroundTask> {
+        let had_work = self.has_active_work();
         self.settled_task_ids.insert(task_id.to_string());
-        self.active_tasks.remove(task_id)
+        let removed = self.active_tasks.remove(task_id);
+        self.note_work_change(had_work);
+        removed
     }
 
     /// Removes and settles all active background tasks (e.g. when `manage_task(list)` confirms
     /// no running tasks or when a server restart notice arrives).
     pub fn clear_all_tasks(&mut self) -> Vec<TrackedBackgroundTask> {
+        let had_work = self.has_active_work();
         let removed: Vec<TrackedBackgroundTask> =
             std::mem::take(&mut self.active_tasks).into_values().collect();
         for task in &removed {
             self.settled_task_ids.insert(task.task_id.clone());
         }
+        self.note_work_change(had_work);
         removed
     }
 
@@ -1326,18 +1357,23 @@ impl AgyBackgroundTracker {
         }
         self.running_subagents
             .insert(subagent.subagent_id.clone(), subagent);
+        self.pending_idle_confirm = false;
         true
     }
 
     /// Marks `subagent_id` settled (completed/interrupted), returning its metadata if active.
     pub fn settle_subagent(&mut self, subagent_id: &str) -> Option<TrackedSubagent> {
+        let had_work = self.has_active_work();
         self.settled_subagent_ids.insert(subagent_id.to_string());
-        self.running_subagents.remove(subagent_id)
+        let removed = self.running_subagents.remove(subagent_id);
+        self.note_work_change(had_work);
+        removed
     }
 
     /// Removes subagents targeted by `manage_subagents(Action=kill|kill_all)`.
     pub fn kill_subagents(&mut self, target: &KilledAgySubagents) -> Vec<TrackedSubagent> {
-        match target {
+        let had_work = self.has_active_work();
+        let removed = match target {
             KilledAgySubagents::All => {
                 let removed: Vec<TrackedSubagent> =
                     std::mem::take(&mut self.running_subagents).into_values().collect();
@@ -1355,7 +1391,9 @@ impl AgyBackgroundTracker {
                 }
                 removed
             }
-        }
+        };
+        self.note_work_change(had_work);
+        removed
     }
 
     pub fn active_task_count(&self) -> usize {
@@ -1803,14 +1841,18 @@ impl AgyWakeObserver {
             }
         }
 
-        // A cancellation can drain the tracker on either side of PromptCompleted.
-        // Keep the idle check alive across that boundary, even without a wake reply.
-        if had_work
+        // Keep a work->0 transition waiting for explicit native Idle confirmation
+        // across both poll-driven and event-driven settlements. While a foreground
+        // turn is still active, preserve `pending_idle_confirm` on the tracker so
+        // `PromptCompleted` consumes it uniformly against the turn-end native status.
+        if !has_active_foreground_turn
+            && (had_work || tracker.has_pending_idle_confirm())
             && !tracker.has_active_work()
-            && !self.observing
-            && native_status != AgyNativeStatus::Idle
         {
-            self.observe_activity(Duration::ZERO, now);
+            tracker.clear_pending_idle_confirm();
+            if !self.observing && native_status != AgyNativeStatus::Idle {
+                self.observe_activity(Duration::ZERO, now);
+            }
         }
 
         // Idle can coexist with real commands and timers. Require the stronger native
@@ -1843,6 +1885,9 @@ impl AgyWakeObserver {
                     .iter()
                     .filter_map(|id| tracker.settle_task(id))
                     .collect();
+                if !outcome.reconciled_tasks.is_empty() && !tracker.has_active_work() {
+                    tracker.clear_pending_idle_confirm();
+                }
             }
         } else {
             self.fully_idle_since = Some(now);
@@ -2875,5 +2920,134 @@ mod tests {
             Some(&json!({ "Action": "list" })),
             "No background tasks are currently running."
         ));
+    }
+
+    #[test]
+    fn wo149_tracker_pending_idle_confirm_tracks_all_work_to_zero_transitions() {
+        struct StatusReader(AgyNativeStatus);
+        impl AgyNativeStateReader for StatusReader {
+            fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
+                self.0
+            }
+            fn read_subagent_status(&self, _: &str, _: &str) -> AgyNativeSubagentStatus {
+                AgyNativeSubagentStatus::Unknown
+            }
+            fn read_session_fingerprint(&self, _: &str) -> Option<String> {
+                Some("fp-static".to_string())
+            }
+            fn read_task_log_delta(&self, _: &str, _: &str, _: u64) -> Option<(String, u64)> {
+                None
+            }
+            fn read_transcript_snapshot(&self, _: &str) -> Option<AgyNativeTranscriptSnapshot> {
+                Some(AgyNativeTranscriptSnapshot::default())
+            }
+        }
+
+        let make_task = |n: u64| TrackedBackgroundTask {
+            task_id: format!("sess-1/task-{n}"),
+            task_number: n.to_string(),
+            tool_item_id: format!("tool-{n}"),
+            tool_name: "run_command".into(),
+            summary: format!("task {n}"),
+            command: Some("sleep 10".into()),
+            cwd: None,
+            is_command: true,
+            timer_duration: None,
+            spawned_at: Instant::now(),
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        };
+        let make_sub = |id: &str| TrackedSubagent {
+            subagent_id: id.to_string(),
+            tool_item_id: format!("tool-{id}"),
+            description: "worker".into(),
+            role: None,
+            started_at: Instant::now(),
+        };
+
+        let mut tracker = AgyBackgroundTracker::new();
+        assert!(!tracker.has_pending_idle_confirm());
+
+        // Settling unknown work when already empty must NOT arm pending_idle_confirm.
+        assert!(tracker.kill_task("sess-1/task-999").is_none());
+        assert!(tracker.clear_all_tasks().is_empty());
+        assert!(tracker.kill_subagents(&KilledAgySubagents::All).is_empty());
+        assert!(!tracker.has_pending_idle_confirm());
+
+        // Partial settlement keeps pending_idle_confirm false until all active work drains.
+        assert!(tracker.track_task(make_task(1)));
+        assert!(tracker.track_subagent(make_sub("sub-1")));
+        assert!(tracker.kill_task("sess-1/task-1").is_some());
+        assert!(tracker.has_active_work());
+        assert!(!tracker.has_pending_idle_confirm());
+
+        // Killing the last subagent transitions work 1->0 and sets pending_idle_confirm.
+        assert_eq!(
+            tracker
+                .kill_subagents(&KilledAgySubagents::Specific(vec!["sub-1".into()]))
+                .len(),
+            1
+        );
+        assert!(!tracker.has_active_work());
+        assert!(tracker.has_pending_idle_confirm());
+
+        // Replaying an already-settled task/subagent must NOT clear pending_idle_confirm.
+        assert!(!tracker.track_task(make_task(1)));
+        assert!(!tracker.track_subagent(make_sub("sub-1")));
+        assert!(tracker.has_pending_idle_confirm());
+
+        // Foreground poll preserves pending_idle_confirm without arming observing early.
+        let running_reader = StatusReader(AgyNativeStatus::Running);
+        let idle_reader = StatusReader(AgyNativeStatus::Idle);
+        let mut observer = AgyWakeObserver::new();
+        let now = Instant::now();
+        let fg_out = observer.poll(
+            "sess-1",
+            &running_reader,
+            &mut tracker,
+            true,
+            Duration::from_secs(90),
+            now,
+        );
+        assert!(!fg_out.observing_after);
+        assert!(tracker.has_pending_idle_confirm());
+
+        // Non-foreground poll consumes pending_idle_confirm and arms zero-duration observation while Running.
+        let bg_out = observer.poll(
+            "sess-1",
+            &running_reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(90),
+            now + Duration::from_secs(1),
+        );
+        assert!(bg_out.observing_after);
+        assert!(!tracker.has_pending_idle_confirm());
+
+        // Fresh active work clears pending_idle_confirm; clear_all_tasks sets it again.
+        assert!(tracker.track_task(make_task(2)));
+        assert!(!tracker.has_pending_idle_confirm());
+        assert_eq!(tracker.clear_all_tasks().len(), 1);
+        assert!(tracker.has_pending_idle_confirm());
+
+        // Non-foreground Idle poll clears pending_idle_confirm without arming observing.
+        let mut idle_observer = AgyWakeObserver::new();
+        let idle_out = idle_observer.poll(
+            "sess-1",
+            &idle_reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(90),
+            now + Duration::from_secs(2),
+        );
+        assert!(!idle_out.observing_after);
+        assert!(!tracker.has_pending_idle_confirm());
+
+        // take_pending_idle_confirm consumes the flag once.
+        assert!(tracker.track_task(make_task(3)));
+        assert!(tracker.kill_task("sess-1/task-3").is_some());
+        assert!(tracker.take_pending_idle_confirm());
+        assert!(!tracker.has_pending_idle_confirm());
     }
 }

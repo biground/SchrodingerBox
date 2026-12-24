@@ -8073,6 +8073,311 @@ fn wo149_last_cancel_and_prompt_completion_in_either_order_wait_for_native_idle(
 }
 
 #[test]
+fn wo149_event_driven_clear_before_prompt_completion_waits_for_native_idle() {
+    #[derive(Clone, Copy)]
+    enum ClearKind {
+        KillTask,
+        EmptyTaskList,
+        KillSubagent,
+        KillAllSubagents,
+    }
+
+    let cases = [
+        (ClearKind::KillTask, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::KillTask, "UNKNOWN", false),
+        (ClearKind::KillTask, "CASCADE_RUN_STATUS_RUNNING", true),
+        (ClearKind::EmptyTaskList, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::EmptyTaskList, "UNKNOWN", true),
+        (ClearKind::KillSubagent, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::KillSubagent, "UNKNOWN", false),
+        (ClearKind::KillAllSubagents, "UNKNOWN", true),
+    ];
+
+    for (idx, (clear_kind, initial_status, interleaved_poll)) in cases.into_iter().enumerate() {
+        let (mut worker, child, now) = agy_worker_with_active_turn();
+        let tid = child.id.clone();
+        let sid = "native-agy-final";
+        let _writer = wo149_attach_client(&mut worker, &tid);
+        let parent = worker
+            .db
+            .create_thread(
+                &child.workspace_id,
+                "parent",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let delegation_id = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent.id),
+                request_id: format!("wo-149-ev-{idx}"),
+                payload_hash: crate::delegation::compute_payload_hash("event clear"),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: child.workspace_id.clone(),
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+        mark_dispatching(&mut worker.db, &delegation_id, Some(&tid), now).unwrap();
+        mark_accepted(
+            &mut worker.db,
+            &delegation_id,
+            Some(&tid),
+            &NativeAcceptanceEvidence::Agy {
+                session_id: sid.into(),
+                prompt_rpc_id: 1,
+            },
+            now,
+        )
+        .unwrap();
+        let watch = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                target_thread_id: tid.clone(),
+                notify_thread_id: parent.id,
+                target_host_id: None,
+                delegation_request_id: Some(delegation_id.clone()),
+                timeout_ms: None,
+            },
+            None,
+            now,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        let (home, reader) = wo149_idle_reader(&format!("event-clear-{idx}"));
+        write_native_agy_summary_status(&home, sid, initial_status, "");
+        worker.agy_native_reader = Arc::new(reader);
+        worker.agy_wake_poll_interval = Duration::ZERO;
+        worker.long_session_enabled_threads.insert(tid.clone());
+        worker
+            .thread_mailbox
+            .enqueue(&tid, "parent", "M after event clear", now);
+
+        match clear_kind {
+            ClearKind::KillTask | ClearKind::EmptyTaskList => {
+                wo149_spawn_task(&mut worker, &tid, 1, false);
+                assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 1);
+            }
+            ClearKind::KillSubagent | ClearKind::KillAllSubagents => {
+                worker.handle_agy_event(
+                    tid.clone(),
+                    agy_tool_event(serde_json::json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-sub-1",
+                        "name": "invoke_subagent", "status": "completed",
+                        "rawOutput": {"conversationId": "sub-ev-1"}
+                    })),
+                );
+                assert_eq!(
+                    worker.agy_background_trackers[&tid].running_subagent_count(),
+                    1
+                );
+            }
+        }
+
+        let events = CoreEventReceiver {
+            subscription: worker.subscriptions.subscribe(64),
+        };
+
+        let clear_event = match clear_kind {
+            ClearKind::KillTask => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_task", "status": "completed",
+                "rawInput": {"Action": "kill", "TaskId": format!("{sid}/task-1")}
+            }),
+            ClearKind::EmptyTaskList => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_task", "status": "completed",
+                "rawInput": {"Action": "list"},
+                "rawOutput": "No background tasks are currently running."
+            }),
+            ClearKind::KillSubagent => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_subagents", "status": "completed",
+                "rawInput": {"Action": "kill", "ConversationIds": ["sub-ev-1"]}
+            }),
+            ClearKind::KillAllSubagents => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_subagents", "status": "completed",
+                "rawInput": {"Action": "kill_all"}
+            }),
+        };
+        worker.handle_agy_event(tid.clone(), agy_tool_event(clear_event));
+        assert!(!worker.agy_background_trackers[&tid].has_active_work());
+        assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+
+        if interleaved_poll {
+            worker.tick_agy_background_and_wake_observers(now);
+            assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+        }
+
+        complete_agy_prompt(&mut worker, &tid);
+        assert!(worker.agy_wake_observers[&tid].is_observing());
+        assert!(
+            worker
+                .db
+                .get_thread_metadata(&tid, now)
+                .unwrap()
+                .unwrap()
+                .state
+                .is_running()
+        );
+        assert!(worker.thread_mailbox.has_pending(&tid));
+        assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+        assert_eq!(
+            get_delegation(&worker.db, &delegation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            DelegationPhase::Accepted
+        );
+        assert_eq!(
+            get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+        assert!(!events.drain_ready().into_iter().any(|ev| match ev.event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread.id == tid,
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } => thread_id == tid,
+            _ => false,
+        }));
+
+        let non_idle_polls = if initial_status == "UNKNOWN" {
+            ["UNKNOWN", "UNKNOWN"]
+        } else {
+            ["CASCADE_RUN_STATUS_RUNNING", "UNKNOWN"]
+        };
+        for status in non_idle_polls {
+            write_native_agy_summary_status(&home, sid, status, "");
+            worker.tick_agy_background_and_wake_observers(now);
+            assert!(worker.thread_mailbox.has_pending(&tid));
+            assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+            assert_eq!(
+                get_delegation(&worker.db, &delegation_id)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                DelegationPhase::Accepted
+            );
+            assert_eq!(
+                get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+                WatchState::Armed
+            );
+            assert!(!events.drain_ready().into_iter().any(|ev| match ev.event {
+                CoreEvent::PromptSubmitted { thread, .. } => thread.id == tid,
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } => thread_id == tid,
+                _ => false,
+            }));
+        }
+
+        write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+        worker.tick_agy_background_and_wake_observers(now);
+        worker.tick_agy_background_and_wake_observers(now);
+        let order: Vec<_> = events
+            .drain_ready()
+            .into_iter()
+            .filter_map(|ev| match ev.event {
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == tid => Some("completed"),
+                CoreEvent::PromptSubmitted { thread, .. } if thread.id == tid => Some("submitted"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["completed", "submitted"]);
+        assert!(!worker.thread_mailbox.has_pending(&tid));
+        assert!(!worker.agy_wake_observers[&tid].is_observing());
+        assert_eq!(
+            get_delegation(&worker.db, &delegation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            DelegationPhase::Succeeded
+        );
+        let settled_watch = get_watch(&worker.db, &watch.id).unwrap().unwrap();
+        assert_eq!(settled_watch.state, WatchState::PendingDelivery);
+        assert_eq!(
+            settled_watch.terminal_outcome,
+            Some(WatchTerminalOutcome::Succeeded)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn wo149_stop_after_event_clear_stays_idle_without_reentering_listener() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let (home, reader) = wo149_idle_reader("stop-after-event-clear");
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    worker.agy_native_reader = Arc::new(reader);
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.init_agy_background(&tid, sid, false);
+
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "kill-1",
+            "name": "manage_task", "status": "completed",
+            "rawInput": {"Action": "kill", "TaskId": format!("{sid}/task-1")}
+        })),
+    );
+    assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: tid.clone(),
+    });
+    assert!(!worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+    worker.handle_agy_event(
+        tid.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: 1,
+            session_id: sid.into(),
+            stop_reason: "cancelled".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.agy_wake_observers[&tid].is_observing());
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&tid, now)
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadRunState::Idle
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn wo149_complete_plan_update_keeps_owner_across_turns_and_autonomous_wake() {
     let (mut worker, thread, now) = agy_worker_with_active_turn();
     let tid = &thread.id;

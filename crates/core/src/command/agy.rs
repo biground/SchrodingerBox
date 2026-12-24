@@ -1335,6 +1335,11 @@ impl CoreWorker {
         if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
             observer.cancel_expected_wake();
         }
+        if !self.active_agy_turns.contains_key(&thread.id)
+            && let Some(tracker) = self.agy_background_trackers.get_mut(&thread.id)
+        {
+            tracker.clear_pending_idle_confirm();
+        }
 
         if self.active_agy_turns.contains_key(&thread.id) {
             // Reclaim replay can bypass the pre-submit flush. Detach the old
@@ -3446,6 +3451,24 @@ impl CoreWorker {
                     .get(&local_tid)
                     .map(|sid| self.agy_native_reader.read_conversation_status(sid))
                     .unwrap_or(AgyNativeStatus::Unknown);
+                let cleared_bg_pending_idle = self
+                    .agy_background_trackers
+                    .get_mut(&local_tid)
+                    .is_some_and(AgyBackgroundTracker::take_pending_idle_confirm);
+                if cleared_bg_pending_idle
+                    && !is_cancelled
+                    && !had_error
+                    && native_status != AgyNativeStatus::Idle
+                    && !self
+                        .agy_background_trackers
+                        .get(&local_tid)
+                        .is_some_and(AgyBackgroundTracker::has_active_work)
+                {
+                    self.agy_wake_observers
+                        .entry(local_tid.clone())
+                        .or_default()
+                        .observe_activity(Duration::ZERO, completed_instant);
+                }
                 let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
                 let has_active_bg_work = self
                     .agy_background_trackers
