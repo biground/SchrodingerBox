@@ -1484,7 +1484,7 @@ mod tests {
                 Rc::from([]),
                 None,
                 None,
-                Edges::zero(),
+                Edges::<Points>::zero(),
                 None,
             );
             leaf_ids.push(leaf_id);
@@ -1650,7 +1650,7 @@ mod tests {
             Rc::from([]),
             None,
             None,
-            Edges::zero(),
+            Edges::<Points>::zero(),
             None,
         );
         let b_leaf = session_b.register_leaf(
@@ -1659,7 +1659,7 @@ mod tests {
             Rc::from([]),
             None,
             None,
-            Edges::zero(),
+            Edges::<Points>::zero(),
             None,
         );
 
@@ -1674,7 +1674,7 @@ mod tests {
             Rc::from([]),
             None,
             None,
-            Edges::zero(),
+            Edges::<Points>::zero(),
             None,
         );
         assert_eq!(session_a.mounted_leaf_count(), 2);

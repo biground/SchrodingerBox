@@ -86,3 +86,5 @@ nsh-testing = { git = "https://github.com/longbridge/nsh.git", rev = "ab16019f62
 name = "base"
 path = "tests/base/main.rs"
 required-features = ["editor", "plot", "rich-editor"]
+
+[workspace]

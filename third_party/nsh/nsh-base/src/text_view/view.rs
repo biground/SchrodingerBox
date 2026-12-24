@@ -1470,7 +1470,7 @@ impl Cx {
                         aligned(self.paragraph(content, key, tail), *align),
                         Part::Paragraph,
                     );
-                    self.annotate_inlines(t, content, Edges::zero())
+                    self.annotate_inlines(t, content, Edges::<Points>::zero())
                 }
             },
             Block::Heading {
@@ -1508,7 +1508,7 @@ impl Cx {
                     .role(AccessibilityRole::Header);
                 if self.annotations.is_some() {
                     let t = self.parts(el, &[Part::Heading, part]);
-                    let annotated = self.annotate_inlines(t, content, Edges::zero());
+                    let annotated = self.annotate_inlines(t, content, Edges::<Points>::zero());
                     view().mt(px(mt)).child(annotated).into_element()
                 } else {
                     self.parts(el.mt(px(mt)), &[Part::Heading, part])
@@ -2481,7 +2481,7 @@ impl Cx {
                 let t = t.when(head, |t| t.font_weight(FontWeight::BOLD));
                 let cell_el = self.with_table_scroll(scroll_ref, || {
                     self.with_plain_base(cell_base, || {
-                        self.annotate_inlines(t, content, Edges::zero())
+                        self.annotate_inlines(t, content, Edges::<Points>::zero())
                     })
                 });
                 let cell = view()
@@ -2948,7 +2948,7 @@ impl Cx {
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 };
-                self.annotate_inlines(t, content, Edges::zero())
+                self.annotate_inlines(t, content, Edges::<Points>::zero())
             }
         }
     }
@@ -3051,7 +3051,7 @@ impl Cx {
         let summary_el = if self.annotations.is_some() {
             view()
                 .flex_1()
-                .child(self.annotate_inlines(summary_text, summary, Edges::zero()))
+                .child(self.annotate_inlines(summary_text, summary, Edges::<Points>::zero()))
                 .into_element()
         } else {
             summary_text.flex_1().into_element()
@@ -3110,7 +3110,7 @@ impl Cx {
             .into_element()
         } else if !node.content.is_empty() {
             let t = self.paragraph(&node.content, key, tail);
-            self.annotate_inlines(t, &node.content, Edges::zero())
+            self.annotate_inlines(t, &node.content, Edges::<Points>::zero())
         } else {
             let t = self.caret_after(
                 text(node.text.clone()).when(self.selectable, |t| t.select_text()),
@@ -3122,7 +3122,7 @@ impl Cx {
                 TextViewRange::new(base, base + units(&node.text)),
                 LocalMap::Identity,
                 Rc::from([]),
-                Edges::zero(),
+                Edges::<Points>::zero(),
                 None,
             )
         };
