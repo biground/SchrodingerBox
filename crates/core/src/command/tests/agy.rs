@@ -7385,6 +7385,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
             last_persisted_text_item_id: None,
             prediction: Default::default(),
             unfinished_frames: Vec::new(),
+            deferred_steers: None,
             active_thought_item_id: None,
             in_flight_thought: Default::default(),
             tools_by_wire_id: HashMap::new(),

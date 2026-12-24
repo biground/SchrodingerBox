@@ -621,24 +621,31 @@ fn pi_idle_retries_exhausted_fail_the_turn_without_publication() {
 
 #[test]
 fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
-    exercise_agy_steer(false);
+    exercise_agy_steer(false, Some("new"));
 }
 
 #[test]
 fn agy_anonymous_steer_preserves_new_reply_before_old_tail_or_cancel() {
-    exercise_agy_steer(true);
+    exercise_agy_steer(true, Some("new"));
 }
 
-fn exercise_agy_steer(new_first: bool) {
+#[test]
+fn agy_anonymous_steer_waits_for_owner_and_preserves_anonymous_reply() {
+    exercise_agy_steer(false, None);
+}
+
+fn exercise_agy_steer(new_first: bool, reply_id: Option<&str>) {
     use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
     let dir = std::env::temp_dir().join(format!(
-        "sb1-steer-{new_first}-{}-{}",
+        "sb1-steer-{new_first}-{}-{}-{}",
+        reply_id.unwrap_or("anonymous"),
         std::process::id(),
         unix_epoch_ms()
     ));
     let (cfg, _) = create_fake_agy_launch_config(&dir, &dir, false);
     let mut client = AgyClient::spawn(&cfg).unwrap();
     for (prefix, suffix) in [
+        (HIDDEN.to_owned(), ""),
         ("⟦SB".to_string(), "1:17d4f30ac8ab0123⟧[\"隐藏候选\"]⟦/SB1⟧"),
         ("⟦SB1:17d4f30ac8ab0123⟧[\"隐藏".to_string(), "候选\"]⟦/SB1⟧"),
         (
@@ -654,19 +661,22 @@ fn exercise_agy_steer(new_first: bool) {
             (None, None, true),
             (None, Some("old"), true),
         ] {
-            if cancel_old && !new_first {
+            if (reply_id.is_none() && first.is_some())
+                || (suffix.is_empty() && (first.is_some() || last.is_some() || cancel_old))
+            {
                 continue;
             }
             let (mut worker, thread, user, mut agy, _) = user_turn(HarnessKind::Agy);
             let id = thread.id.clone();
-            let req = worker
+            let mut req = worker
                 .prediction_request(true, &thread, "原始问题", &user)
                 .unwrap();
+            req.nonce = "17d4f30ac8ab0123".into();
             agy.prediction = TurnPrediction::new(Some(req));
             agy.in_flight_prompt_ids = HashSet::from([999]);
             worker.active_agy_turns.insert(id.clone(), agy);
             worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
-            worker.agy_factory = Some(Arc::new(|_| panic!("expected concurrent steer")));
+            worker.agy_factory = Some(Arc::new(|_| panic!("expected existing ACP session")));
             worker.agy_clients.insert(id.clone(), client);
             worker.agy_session_ids.insert(id.clone(), "native".into());
             let events = CoreEventReceiver {
@@ -697,43 +707,63 @@ fn exercise_agy_steer(new_first: bool) {
                 references: vec![],
                 request_next_prompts: true,
             });
-            let mut prompts = worker.active_agy_turns[&id].in_flight_prompt_ids.clone();
-            assert_eq!(prompts.len(), 2);
+            let delayed = first.is_none() && !suffix.is_empty();
+            let turn = &worker.active_agy_turns[&id];
             assert!(!worker.prediction_tails.contains(&id));
-            if new_first {
-                send(&mut worker, "新回答", Some("new"));
-            }
-            if cancel_old {
-                if last.is_some() {
-                    // The anonymous owner acquires an ID but is interrupted mid-close.
-                    send(&mut worker, suffix.strip_suffix("1⟧").unwrap(), last);
+            if delayed {
+                assert_eq!(turn.in_flight_prompt_ids, HashSet::from([999]));
+                let (owner, waiting) = turn.deferred_steers.as_ref().unwrap();
+                assert_eq!(*owner, 999);
+                assert_eq!(waiting.len(), 1);
+                assert!(waiting[0].prediction.is_none());
+                assert!(journal(&worker, &id, "agy.turn.steered").is_empty());
+            } else {
+                // A known message ID or a closed frame still permits concurrent steering.
+                assert_eq!(turn.in_flight_prompt_ids.len(), 2);
+                assert_eq!(journal(&worker, &id, "agy.turn.steered").len(), 1);
+                if new_first {
+                    send(&mut worker, "新回答", reply_id);
                 }
-                prompts.remove(&999);
+            }
+            if !cancel_old {
+                for c in suffix.chars() {
+                    send(&mut worker, &c.to_string(), last);
+                }
+            } else if last.is_some() {
+                // The anonymous owner acquires an ID but is interrupted mid-close.
+                send(&mut worker, suffix.strip_suffix("1⟧").unwrap(), last);
+            }
+            if delayed {
+                // Even a complete closing tag cannot substitute for the owner's RPC result.
+                assert!(journal(&worker, &id, "agy.turn.steered").is_empty());
                 worker.handle_agy_event(
                     id.clone(),
                     AgyEvent::PromptCompleted {
                         request_id: 999,
                         session_id: "native".into(),
-                        stop_reason: "cancelled".into(),
+                        stop_reason: if cancel_old { "cancelled" } else { "end_turn" }.into(),
                         message_id: None,
                         usage: None,
                         error: None,
                     },
                 );
-                assert!(worker.active_agy_turns[&id].unfinished_frames.is_empty());
-            } else {
-                for c in suffix.chars() {
-                    send(&mut worker, &c.to_string(), last);
-                }
+                let turn = &worker.active_agy_turns[&id];
+                assert!(turn.unfinished_frames.is_empty());
+                assert!(turn.deferred_steers.is_none());
+                assert!(journal(&worker, &id, "agy.turn.completed").is_empty());
+                assert_eq!(turn.in_flight_prompt_ids.len(), 1);
+                assert!(!turn.in_flight_prompt_ids.contains(&999));
+                assert_eq!(journal(&worker, &id, "agy.turn.steered").len(), 1);
+            }
+            if delayed || !new_first {
+                send(&mut worker, "新回答", reply_id);
             }
             if new_first {
-                send(&mut worker, "仍在继续", Some("new"));
-            } else {
-                send(&mut worker, "新回答", Some("new"));
+                send(&mut worker, "仍在继续", reply_id);
             }
             assert!(!worker.prediction_tails.contains(&id));
             client = worker.agy_clients.remove(&id).unwrap();
-            for request_id in prompts {
+            for request_id in worker.active_agy_turns[&id].in_flight_prompt_ids.clone() {
                 worker.handle_agy_event(
                     id.clone(),
                     AgyEvent::PromptCompleted {
@@ -746,13 +776,22 @@ fn exercise_agy_steer(new_first: bool) {
                     },
                 );
             }
+            assert!(!worker.active_agy_turns.contains_key(&id));
             assert!(!worker.prediction_tails.contains(&id));
             let mut streamed = String::new();
+            let mut tails = Vec::new();
             for seq in events.drain_ready() {
-                assert!(!matches!(seq.event, CoreEvent::NextPromptsReady { .. }));
-                if let CoreEvent::StreamTextDelta { delta, .. } = seq.event {
-                    streamed.push_str(&delta);
+                match seq.event {
+                    CoreEvent::NextPromptsReady { .. } => panic!("steer published a prediction"),
+                    CoreEvent::StreamTextDelta { delta, .. } => streamed.push_str(&delta),
+                    CoreEvent::PredictionTailPending { pending, .. } => tails.push(pending),
+                    _ => {}
                 }
+            }
+            if prefix == "⟦SB" {
+                assert!(tails.is_empty());
+            } else {
+                assert_eq!(tails, [true, false]);
             }
             let expected = if new_first {
                 "新回答仍在继续"
@@ -771,6 +810,16 @@ fn exercise_agy_steer(new_first: bool) {
                 .collect::<Vec<_>>();
             assert_eq!(replies, ["正文", expected]);
             assert_clean(&format!("{:?}", page.items));
+            assert_eq!(
+                worker
+                    .db
+                    .read_thread_result(&id, 4096)
+                    .unwrap()
+                    .result
+                    .unwrap()
+                    .content,
+                expected
+            );
         }
     }
     let _ = client.shutdown(Duration::from_secs(2));
@@ -1382,9 +1431,21 @@ fn codex_stop_persists_all_visible_deltas_without_publishing() {
 
 #[test]
 fn agy_new_completion_identifies_reply_before_anonymous_owner_cancels() {
+    exercise_agy_anonymous_owner_cancel(Some("old"));
+}
+
+#[test]
+fn agy_anonymous_cancel_mid_json_drops_unconfirmed_candidate_after_new_completion() {
+    exercise_agy_anonymous_owner_cancel(None);
+}
+
+fn exercise_agy_anonymous_owner_cancel(owner_id: Option<&str>) {
     let (mut worker, thread, _, agy, now) = user_turn(HarnessKind::Agy);
     let id = thread.id;
     worker.active_agy_turns.insert(id.clone(), agy);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(128),
+    };
     let text = |s: &str, message_id: Option<&str>| AgyEvent::SessionUpdate {
         session_id: "native".into(),
         update: AgySessionUpdate::AgentText {
@@ -1392,14 +1453,15 @@ fn agy_new_completion_identifies_reply_before_anonymous_owner_cancels() {
             message_id: message_id.map(str::to_owned),
         },
     };
-    let done = |request_id, message_id: &str, stop_reason: &str| AgyEvent::PromptCompleted {
-        request_id,
-        session_id: "native".into(),
-        stop_reason: stop_reason.into(),
-        message_id: Some(message_id.into()),
-        usage: None,
-        error: None,
-    };
+    let done =
+        |request_id, message_id: Option<&str>, stop_reason: &str| AgyEvent::PromptCompleted {
+            request_id,
+            session_id: "native".into(),
+            stop_reason: stop_reason.into(),
+            message_id: message_id.map(str::to_owned),
+            usage: None,
+            error: None,
+        };
     worker.handle_agy_event(
         id.clone(),
         text("正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏", None),
@@ -1411,23 +1473,31 @@ fn agy_new_completion_identifies_reply_before_anonymous_owner_cancels() {
         .unwrap()
         .in_flight_prompt_ids
         .insert(2);
-    let events = CoreEventReceiver {
-        subscription: worker.subscriptions.subscribe(128),
-    };
+    // Exercise an already concurrent pair, independently of dispatch serialization.
     worker.handle_agy_event(id.clone(), text("新回答", Some("new")));
     worker.handle_agy_event(id.clone(), text("候选", Some("old")));
-    worker.handle_agy_event(id.clone(), done(2, "new", "end_turn"));
-    let streamed: Vec<_> = events
-        .drain_ready()
-        .into_iter()
-        .filter_map(|e| match e.event {
-            CoreEvent::StreamTextDelta { delta, .. } => Some(delta),
+    worker.handle_agy_event(id.clone(), done(2, Some("new"), "end_turn"));
+    let mut streamed = String::new();
+    for seq in events.drain_ready() {
+        assert!(!matches!(seq.event, CoreEvent::NextPromptsReady { .. }));
+        if let CoreEvent::StreamTextDelta { delta, .. } = seq.event {
+            streamed.push_str(&delta);
+        }
+    }
+    assert_eq!(streamed, "正文新回答");
+    assert_eq!(worker.active_agy_turns[&id].unfinished_frames.len(), 1);
+    worker.handle_agy_event(id.clone(), done(1, owner_id, "cancelled"));
+    assert!(!worker.prediction_tails.contains(&id));
+    let page = worker.db.load_transcript_tail(&id, 20).unwrap();
+    let replies: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|row| match &row.item {
+            TranscriptItem::AssistantMessage { content, .. } => Some(content.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(streamed, ["新回答"]);
-    assert_eq!(worker.active_agy_turns[&id].unfinished_frames.len(), 1);
-    worker.handle_agy_event(id.clone(), done(1, "old", "cancelled"));
+    assert_eq!(replies, ["正文", "新回答"]);
     assert!(!worker.active_agy_turns.contains_key(&id));
     assert_eq!(
         worker

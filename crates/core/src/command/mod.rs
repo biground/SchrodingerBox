@@ -1257,6 +1257,8 @@ struct ActiveAgyTurn {
     last_persisted_text_item_id: Option<String>,
     prediction: TurnPrediction,
     unfinished_frames: Vec<agy::AgyUnfinishedFrame>,
+    // The owning ACP request, followed by steers waiting for its terminal reply.
+    deferred_steers: Option<(i64, Vec<QueuedAgyPrompt>)>,
     active_thought_item_id: Option<String>,
     in_flight_thought: FilteredText,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,

@@ -23,6 +23,21 @@ struct AgyPossibleReply {
 }
 
 impl ActiveAgyTurn {
+    // ACP text chunks have no request ID. While an anonymous frame is open,
+    // two anonymous streams cannot be separated. Once a steer is queued, keep
+    // FIFO order until the owner's RPC settles, even if CLOSE arrives first.
+    fn anonymous_steer_queue(&mut self) -> Option<&mut Vec<QueuedAgyPrompt>> {
+        if self.deferred_steers.is_none() {
+            let owner = self
+                .unfinished_frames
+                .iter()
+                .rev()
+                .find(|f| f.message_id.is_none())?;
+            self.deferred_steers = Some((owner.request_id, Vec::new()));
+        }
+        self.deferred_steers.as_mut().map(|(_, prompts)| prompts)
+    }
+
     fn route_agy_text(
         &mut self,
         message_id: Option<String>,
@@ -76,6 +91,7 @@ impl ActiveAgyTurn {
             if frame.filter.has_unfinished_frame() {
                 return Vec::new();
             }
+            debug_assert!(!frame.filter.has_partial_close());
             visible
         };
         let mut ready: Vec<_> = frames
@@ -1297,6 +1313,29 @@ impl CoreWorker {
             observer.cancel_expected_wake();
         }
 
+        if self.active_agy_turns.contains_key(&thread.id) {
+            // Reclaim replay can bypass the pre-submit flush. Detach the old
+            // filter before deciding whether another ACP request can start.
+            self.flush_agy_thought_block(&thread.id, now);
+            self.flush_agy_text_block(&thread.id, now);
+            if let Some(queue) = self
+                .active_agy_turns
+                .get_mut(&thread.id)
+                .and_then(ActiveAgyTurn::anonymous_steer_queue)
+            {
+                queue.push(QueuedAgyPrompt {
+                    thread: thread.clone(),
+                    content: content.to_owned(),
+                    images,
+                    model_id,
+                    thinking_level,
+                    submitted_at,
+                    prediction: None,
+                });
+                return;
+            }
+        }
+
         // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
         // while an earlier prompt is still active on the same session.
         let effective_content =
@@ -1363,9 +1402,6 @@ impl CoreWorker {
                 Ok(req_id) => {
                     self.touch_agy_activity(&thread.id);
                     self.record_child_turn_activity(&thread.id);
-                    // A queued dispatch can bypass the pre-submit flush.
-                    self.flush_agy_thought_block(&thread.id, now);
-                    self.flush_agy_text_block(&thread.id, now);
                     if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
                         turn.in_flight_prompt_ids.insert(req_id);
                         turn.last_persisted_text_item_id = None;
@@ -1518,6 +1554,7 @@ impl CoreWorker {
                         last_persisted_text_item_id: None,
                         prediction: TurnPrediction::new(prediction),
                         unfinished_frames: Vec::new(),
+                        deferred_steers: None,
                         active_thought_item_id: None,
                         in_flight_thought: FilteredText::default(),
                         tools_by_wire_id: HashMap::new(),
@@ -2115,24 +2152,18 @@ impl CoreWorker {
         let Some(turn) = self.active_agy_turns.get_mut(local_tid) else {
             return false;
         };
-        if !turn.in_flight_prompt_ids.contains(&request_id) {
-            return false;
-        }
+        let deferred = turn
+            .deferred_steers
+            .take_if(|(owner, _)| *owner == request_id);
         let mut ready = Vec::new();
         let mut retired = false;
         turn.unfinished_frames.retain_mut(|frame| {
             if frame.request_id == request_id {
                 retired = true;
-                for reply in frame.replies.drain(..) {
-                    // Without an authoritative message ID, a matching header
-                    // continuation or partial closing tag must stay private.
-                    let independent = match message_id {
-                        Some(owner) => reply.id != owner,
-                        None => frame.filter.tail_pending() && !reply.filter.has_partial_close(),
-                    };
-                    if independent {
-                        ready.push(reply);
-                    }
+                // With no authoritative owner ID, any remaining fragment
+                // could still be JSON string content. Never replay it.
+                if let Some(owner) = message_id {
+                    ready.extend(frame.replies.drain(..).filter(|reply| reply.id != owner));
                 }
                 return false;
             }
@@ -2147,6 +2178,22 @@ impl CoreWorker {
         });
         for reply in ready {
             self.append_agy_text(local_tid, Some(reply.id), reply.text, now);
+        }
+        if let Some((_, prompts)) = deferred {
+            // Keep the active turn across the handoff. The normal steer path
+            // registers the new IDs before the caller checks for terminal state.
+            for prompt in prompts {
+                self.dispatch_agy_prompt(
+                    &prompt.thread,
+                    &prompt.content,
+                    prompt.images,
+                    prompt.model_id,
+                    prompt.thinking_level,
+                    prompt.submitted_at,
+                    prompt.prediction,
+                );
+            }
+            return true;
         }
         retired
     }
@@ -3038,15 +3085,17 @@ impl CoreWorker {
                     return;
                 }
 
+                if let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
+                    && !turn.in_flight_prompt_ids.remove(&request_id)
+                {
+                    return;
+                }
                 // Do not bind a late completion for the detached text block to
                 // the new message that replaced it after a steer.
                 let retired =
                     self.settle_agy_frames(&local_tid, request_id, message_id.as_deref(), now);
                 let message_id = message_id.filter(|_| !retired);
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                    if !turn.in_flight_prompt_ids.remove(&request_id) {
-                        return;
-                    }
                     if !turn.in_flight_prompt_ids.is_empty()
                         || error.is_some()
                         || stop_reason != "end_turn"
