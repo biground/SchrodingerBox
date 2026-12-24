@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9"><img alt="Latest Release · v0.1.9" src="https://img.shields.io/badge/Release-v0.1.9-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.9/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.9/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10"><img alt="Latest Release · v0.1.10" src="https://img.shields.io/badge/Release-v0.1.10-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.10/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.10/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.10/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -47,13 +47,19 @@ SchrodingerBox（`sb`）是多引擎桌面工作台，通过各引擎的官方 C
 
 ## 核心能力
 
-- **并行委派与会话树** — 子会话可继续向下派发任务，侧栏完整呈现父子委派层级，并配合 Git worktree 隔离并发改动。悬停本地或远端会话时，侧栏会将标题和状态摘要分别压成单行，过长的内容以省略号结尾。注册持久化 [Watch](./crates/core/src/watch) 后，子会话结束时会自动唤醒父会话汇总结果。
+- **并行委派与会话树** — 子会话可继续派发任务，侧栏展示完整的委派层级。Git worktree 可隔离并发改动。注册持久化 [Watch](./crates/core/src/watch) 后，子会话结束时会自动唤醒父会话汇总结果。
+- **桌面布局** — 设置窗口默认大小为 1200×800，可拖动边缘调整。侧栏运行摘要限一行，悬停提示中的标题和摘要也各限一行。超长命令会截断，工具卡保留原文。
 - **统一输入坞** — 切换模型、编辑排队消息，或拖入其他会话来引用上下文。只有批注时也可按 `Enter` 提交。按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列，立即发送草稿或向运行中的任务追加纠偏指令（Steer）。
+- **[输入框智能预测](#输入框智能预测)** — 输入前缀后，输入框会在本地匹配常用历史短句和改动文件名，不消耗模型 Token。可另行开启主模型预测，在输入框为空时就看到建议的追问。
+- **右栏与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏。草稿纸可跨会话保存和复用正文与附件。调入草稿时，若输入框已有内容，可先另存再替换。
+- **聊天文件定位** — 点击聊天中的本地路径或 `file:///` 链接，右栏会展开「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外的文件仅提供手动定位或打开操作。
 - **引用、批注与侧栏解释** — 选中正文即可引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
 - **后台看门狗巡检** — 自动发现长时间停滞的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
 - **远程访问** — 在「设置 → 远程访问」中共享本机、连接远程主机或配置 MCP 网关。配对前可限定工作区、引擎、模型和操作权限，配对后可随时调整或撤销授权。
-- **Android 客户端** — 扫描桌面端二维码或粘贴 `sbpair2:` 配对码，即可在手机上查看流式输出、发送消息和处理审批。前台服务在应用退到后台时维持连接，点击任务完成或待审批的系统通知可直达对应会话。
+- **Android 客户端 v2** — 扫描桌面端二维码或粘贴 `sbpair2:` 配对码，即可查看流式输出、发送消息和处理审批。前台服务维持后台连接，点击完成或审批通知可直达会话。
+- **Android 主题与会话列表** — 深色哑光石墨与浅色暖纸两套主题沿用桌面配色。首页默认只列主会话，在会话内展开「子会话」抽屉可查看委派层级、筛选「待处理」或查看当前工作区的「定时与自动」任务。
+- **Android 文件预览与下载** — 经[桌面端授权](#远程访问)后，可在应用内预览并下载图片、PDF、文本（含代码和 Markdown）及 HTML 文件。HTML 在禁用脚本和网络访问的沙箱中显示。
 - **外部 MCP 网关** — 通过 Streamable HTTP 接入 ChatGPT Dot、Claude Desktop、Cursor、n8n 等客户端。支持 MCP Events 的客户端可订阅消息、任务完成和待审批事件，无需轮询。
 - **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
 - **长会话自动保养** — 本地会话默认关闭保养。点击输入框底部用量条最右侧的「保养」即可为当前会话开启。按默认设置，上下文用量达到 75% 后，工作台会在安全点压缩上下文。累计压缩 3 次后，下一次保养会切换到新的引擎会话，保留原会话 ID、聊天记录和子会话监听。点击 `?` 可查看当前阈值并进入设置。
@@ -104,14 +110,14 @@ flowchart LR
 
 ## 安装
 
-| 平台 | [v0.1.9 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9) | 安装方式 |
+| 平台 | [v0.1.10 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-windows-x64-v0.1.9-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-windows-x64-v0.1.9.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb_0.1.9_amd64.deb) | `sudo apt install ./sb_0.1.9_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-linux-x64-v0.1.9.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-macos-arm64-v0.1.9.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/sb-macos-arm64-v0.1.9.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-windows-x64-v0.1.10-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-windows-x64-v0.1.10.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb_0.1.10_amd64.deb) | `sudo apt install ./sb_0.1.10_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-linux-x64-v0.1.10.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-macos-arm64-v0.1.10.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/sb-macos-arm64-v0.1.10.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.9/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.10/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
@@ -125,11 +131,21 @@ xattr -dr com.apple.quarantine /Applications/SchrodingerBox.app
 2. 启动 SchrodingerBox，点击 **添加工作区**，选择本地项目目录。
 3. 在 **新建会话** 旁的菜单中选择目标 Harness，即可开始并行协作。
 
+### 输入框智能预测
+
+本地补全仅在输入前缀后显示灰字。在 **设置 → 外观与动效 → 输入框** 中可开启「主模型智能预测」（默认关闭）。主模型在用户发起的主会话中随回复生成追问建议，无需额外调用。启用预测的回合预计增加 **180–230 个输入 Token** 和 **50–90 个输出 Token**，实际用量取决于模型和候选长度。
+
+- **切换** — 有多个候选时，点击 `1/3 ›` 切到下一条，或按 `Alt+[`、`Alt+]` 前后切换。模型候选按会话缓存，直到下一条消息发送成功。输入一半再全部删除，原来的灰字会立即恢复。
+- **接受与撤回** — 按 `Tab` 接受灰字，按一次 `Ctrl+Z` 即可撤回整次补全。输入法正在组词或 `@`、`/` 菜单打开时，补全不会接管 `Tab`。按 `Esc` 仅隐藏当前提示，修改输入后可再次显示。
+
+Codex、Pi 和 Agy 使用专用哨兵标记分隔预测内容。工作台在流式渲染前过滤预测内容，避免候选在正文中闪现。保存和回放会话时也会过滤。引擎原生 CLI 历史仍可能保留预测信息。
+
 ### 远程访问
 
 在 **设置 → 远程访问** 中，按用途选择标签页。
 
-- **共享本机** — 从四张通道卡片中选择自建加密中转、同一 Wi-Fi、Tailscale 或自定义公网地址。自建中转时可复制 AI 部署 Prompt。新配对默认对所有已共享工作区开放全部引擎、模型和操作权限。可展开选项逐项收紧权限，再生成一次性配对码。设备访问总开关同时控制直连与中继。
+- **共享本机** — 可选择自建加密中转、同一 Wi-Fi、Tailscale 或自定义公网地址。自建中转时可复制 AI 部署 Prompt。新配对默认开放所有已共享工作区、引擎、模型和基础操作。生成一次性配对码前可限制授权范围。设备访问总开关同时控制直连与中继。
+- **读取文件原件** — 此权限（`allow_read_file_bytes`）独立授权，默认关闭。要在 Android 上读取原件，请在「共享本机」中启用「限制访问范围」，展开细粒度权限，勾选「读取文件原件」。传输仅限授权工作区，每块最多 192 KiB，单个文件上限 16 MiB，并校验 SHA-256。
 - **远程主机** — 在另一台桌面设备上粘贴 `sbpair2:` 配对码，核对权限摘要后确认连接。桌面端内置零依赖二维码生成器，供手机扫码。新版桌面端使用 `sbpair2:` 和 `sbpair1:`，仍可读取旧版 `wbpair2:` 和 `wbpair1:`。
 - **MCP 网关** — 网关默认关闭。启用后，将本机地址（默认 `http://127.0.0.1:41235/mcp`）和 Bearer Token 填入客户端。页面提供通用 MCP 配置和 ChatGPT Dot 订阅 Prompt。云端客户端可通过 Tailscale Funnel 访问公开的 HTTPS 端点。
 
@@ -152,7 +168,7 @@ cargo build --release --workspace --bins --locked
 
 macOS 在完成全量构建后，可运行 [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) 生成 `.app` 应用包。
 
-Android 首版支持 Android 9 及以上的 ARM64 设备。在 Windows 上准备好 JDK 17、Android SDK 35、NDK 和 Rust 的 `aarch64-linux-android` 目标后，运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 可生成调试 APK。
+Android 客户端支持 Android 9 及以上的 ARM64 设备。在 Windows 上准备好 JDK 17、Android SDK 35、NDK 和 Rust 的 `aarch64-linux-android` 目标后，运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 可生成调试 APK。
 
 ### 命令与环境变量
 

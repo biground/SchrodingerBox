@@ -2,6 +2,22 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [0.1.10] - 2026-12-24
+
+| 简体中文 | English |
+| --- | --- |
+| **输入框本地补全** — 输入前缀后，从常用历史短句和改动文件名中匹配灰字候选，不消耗模型 Token。 | **Local completions** — Type a prefix to see inline suggestions from frequent phrases in your history and the names of changed files. Local matching uses no model tokens. |
+| **主模型智能预测** — 在「设置 → 外观与动效 → 输入框」中按需开启，默认关闭。主模型随本轮回复生成追问建议，无需额外调用。启用预测的回合预计增加 180–230 个输入 Token 和 50–90 个输出 Token。 | **Main model predictions** — Off by default under **Settings → Appearance & motion → Composer**. The model suggests follow-ups in the same reply without an extra call. Each eligible turn uses an estimated 180–230 additional input tokens and 50–90 additional output tokens. |
+| **灰字操作** — 发送新消息前，清空输入即可恢复当前会话缓存的模型候选。点击 `1/3 ›` 或按 `Alt+[`、`Alt+]` 切换，按 `Tab` 接受、`Ctrl+Z` 整次撤回、`Esc` 临时隐藏。输入法组词和 `@`、`/` 菜单优先。 | **Inline suggestions** — Clear a partial draft before sending to restore the session’s cached model suggestion. Click `1/3 ›` or press `Alt+[` or `Alt+]` to cycle. Use `Tab` to accept, `Ctrl+Z` to undo the entire completion, or `Esc` to hide it temporarily. IME composition and the `@` and `/` menus take priority. |
+| **预测内容过滤** — Codex、Pi 和 Agy 通过专用哨兵标记分隔预测内容。工作台在流式渲染前拦截候选，避免正文闪现预测内容，保存与回放时也会过滤。原生 CLI 历史仍可能保留预测信息。 | **Prediction filtering** — Dedicated sentinel markers separate predictions from replies in Codex, Pi, and Agy. SchrodingerBox filters suggestions before rendering streamed text to prevent flicker, and filters them again when saving and replaying conversations. Native CLI history may retain prediction data. |
+| **Android v2 界面** — 深色哑光石墨与浅色暖纸主题沿用桌面配色。首页默认只列主会话，二级「子会话」抽屉展示委派层级，可筛选「待处理」或查看工作区的「定时与自动」任务。 | **Android v2 interface** — Dark matte graphite and light warm paper themes match the desktop palette. Home lists main sessions by default. The **Subsessions** drawer shows the delegation tree and offers **Pending** and **Scheduled & automated** filters. |
+| **Android 文件预览与下载** — 原生查看器支持图片、PDF、文本（含代码和 Markdown）及 HTML。HTML 沙箱禁用脚本和网络访问。桌面端「读取文件原件」（`allow_read_file_bytes`）需单独开启，默认关闭。授权工作区内的文件按每块最多 192 KiB 传输，单个文件上限 16 MiB，并校验 SHA-256。 | **Android file previews & downloads** — The native viewer supports images, PDFs, text (including code and Markdown), and HTML. The HTML sandbox blocks scripts and network access. The separate desktop permission **Read original files** (`allow_read_file_bytes`) is off by default. Transfers within authorized workspaces use SHA-256 verification and are limited to 192 KiB per chunk and 16 MiB per file. |
+| **右栏与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏。草稿纸可跨会话复用正文与附件，替换输入框内容前可先另存当前草稿。 | **Right panel & global scratchpad** — **Review**, **Files**, **Session**, and **Scratchpad** stay visible in the right panel. Reuse text and attachments across sessions and save the current draft before replacing it. |
+| **聊天文件定位** — 点击本地路径或 `file:///` 链接会展开右栏「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外文件不自动预览，仅提供手动定位或打开操作。 | **File links in chat** — Local paths and `file:///` links now reveal and highlight the target in **Files** without launching the default app. This includes artifacts such as `.apk` files in Git-ignored directories like `dist/`. Files outside the workspace can be located or opened explicitly and are excluded from automatic previews. |
+| **设置与侧栏** — 设置窗口默认以 1200×800 打开，恢复手动调整大小的功能。运行摘要在写入时压成单行，侧栏和悬停提示再分别截断过长文本，工具卡保留完整命令。 | **Settings & sidebar** — The settings window is resizable again and defaults to 1200×800. Running summaries are stored on one line. The sidebar and hover tooltips also truncate long text independently. Tool cards retain the full command. |
+
+[0.1.10]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10
+
 ## [0.1.9] - 2026-12-23
 
 | 简体中文 | English |
