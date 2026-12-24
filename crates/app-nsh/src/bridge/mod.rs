@@ -686,7 +686,13 @@ mod tests {
         let lag_out =
             driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 5 }], 0);
         assert!(lag_out.needs_ack_resync);
-        assert_eq!(driver.recovery.stage, RecoveryStage::AwaitingInitialState);
+        assert!(matches!(
+            driver.recovery.stage,
+            RecoveryStage::AwaitingInitialState {
+                missed_from_seq: Some(5),
+                ..
+            }
+        ));
 
         // Delta arriving before InitialStateLoaded MUST be isolated (not stacked onto stale text).
         let _ = driver.process_frames(
@@ -714,10 +720,10 @@ mod tests {
             })],
             10,
         );
-        assert_eq!(
+        assert!(matches!(
             driver.recovery.stage,
-            RecoveryStage::AwaitingActiveThreadReload
-        );
+            RecoveryStage::AwaitingActiveThreadReload { .. }
+        ));
 
         // User switches to a DIFFERENT thread `thr-b` while awaiting `thr-a` -> MUST unblock cleanly!
         let _ = driver.process_frames(
@@ -921,19 +927,21 @@ mod tests {
         // Register Stage 2 event observer and intent handler without modifying 205 parent files.
         let observed_events = Rc::new(RefCell::new(0usize));
         let obs_c = Rc::clone(&observed_events);
-        ui.event_observers.register(move |_ui, _ev| {
-            *obs_c.borrow_mut() += 1;
-        });
+        ui.event_observers
+            .register("test_observer", move |_ui, _ev| {
+                *obs_c.borrow_mut() += 1;
+            });
         let custom_hits = Rc::new(RefCell::new(Vec::<String>::new()));
         let hits_c = Rc::clone(&custom_hits);
-        ui.intent_handlers.register(move |_ui, intent| {
-            if let UiIntent::Custom { action, .. } = intent {
-                hits_c.borrow_mut().push(action.clone());
-                true
-            } else {
-                false
-            }
-        });
+        ui.intent_handlers
+            .register("test_handler", move |_ui, intent| {
+                if let UiIntent::Custom { action, .. } = intent {
+                    hits_c.borrow_mut().push(action.clone());
+                    true
+                } else {
+                    false
+                }
+            });
 
         let mut driver = PumpDriver::new();
         let _ = driver.process_frames(
@@ -1118,7 +1126,7 @@ mod tests {
 
         // Typed ToastActionIntent + Custom intent dispatch (`P1-8` + `P2`).
         ui.signals.toast_action.set(Some(ToastActionIntent::Custom {
-            domain: "annotations".to_owned(),
+            domain: "annotations",
             action: "jump-next".to_owned(),
         }));
         handle_intent(&ui, UiIntent::InvokeToastAction);

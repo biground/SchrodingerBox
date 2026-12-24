@@ -563,11 +563,11 @@ mod tests {
 
     #[test]
     fn esc_action_maps_all_18_layers_with_zero_silent_drops() {
-        // Layers 1..=2 intentionally let native IME / inline editor consume Esc.
-        assert!(intent_for_esc_action(MainWindowEscAction::Noop).is_none());
-        assert!(intent_for_esc_action(MainWindowEscAction::LetEditorHandle).is_none());
+        // IME passthrough and no-op intentionally emit no UiIntent.
+        assert!(intent_for_esc_action(MainWindowEscAction::PassThroughIme).is_none());
+        assert!(intent_for_esc_action(MainWindowEscAction::None).is_none());
 
-        // Layers 3..=18 MUST all map to explicit executable UiIntent variants (`P1-8`).
+        // All 17 executable layers MUST map to explicit UiIntent variants (`P1-8`).
         let executable = [
             MainWindowEscAction::CloseCommandPalette,
             MainWindowEscAction::DismissMentionMenu,
