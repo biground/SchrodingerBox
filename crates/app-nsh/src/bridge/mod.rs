@@ -89,7 +89,7 @@ mod tests {
             archived_history_pages: Vec::new(),
             transcript: vec![TranscriptItem::tool_call(ToolCallRecord {
                 id: "tool-1".to_owned(),
-                category: ToolCategory::Command,
+                category: ToolCategory::Exec,
                 tool_name: "shell".to_owned(),
                 summary: "cargo check".to_owned(),
                 status: ToolStatus::Running,
@@ -99,6 +99,7 @@ mod tests {
                     command: "echo ok".to_owned(),
                     output: String::new(),
                     exit_code: None,
+                    cwd: None,
                 },
                 expanded: false,
             })],
