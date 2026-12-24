@@ -1510,8 +1510,8 @@ impl CoreWorker {
     }
 
     pub(super) fn update_agy_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
-        let trimmed = summary.trim();
-        if trimmed.is_empty() {
+        let action_summary = crate::model::compact_action_summary(&summary);
+        if action_summary.is_empty() {
             return;
         }
         if self
@@ -1522,10 +1522,10 @@ impl CoreWorker {
             return;
         }
         let metrics = if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
-            if turn.last_action_summary == trimmed {
+            if turn.last_action_summary == action_summary {
                 return;
             }
-            turn.last_action_summary = trimmed.to_string();
+            turn.last_action_summary.clone_from(&action_summary);
             turn.turn_metrics.clone()
         } else {
             self.db
@@ -1535,9 +1535,7 @@ impl CoreWorker {
                 .map(|m| m.turn_metrics)
                 .unwrap_or_else(TurnMetrics::empty)
         };
-        let state = ThreadRunState::Running {
-            action_summary: trimmed.to_string(),
-        };
+        let state = ThreadRunState::Running { action_summary };
         let _ = self
             .db
             .update_thread_state_and_metrics(local_tid, &state, &metrics, now);

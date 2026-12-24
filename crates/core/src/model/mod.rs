@@ -373,6 +373,24 @@ pub struct PendingInteractionRef {
     pub summary: String,
 }
 
+/// Collapses whitespace and keeps at most `max_chars` Unicode scalars plus an optional ellipsis.
+pub fn compact_single_line(raw: &str, max_chars: usize) -> String {
+    // Prefix each word with a space and skip the first separator, without joining the whole script.
+    let mut chars = raw
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut short: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+pub(crate) fn compact_action_summary(raw: &str) -> String {
+    compact_single_line(raw, 120)
+}
+
 /// High-level execution state shown on a thread row and header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadRunState {
@@ -383,6 +401,12 @@ pub enum ThreadRunState {
 }
 
 impl ThreadRunState {
+    pub(crate) fn running(summary: &str) -> Self {
+        Self::Running {
+            action_summary: compact_action_summary(summary),
+        }
+    }
+
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Idle => "空闲",
@@ -8217,9 +8241,7 @@ impl WorkbenchStore {
                 if let Some(line) = latest_line {
                     rec.summary = format!("思考：{line}");
                     if thread.state.is_running() {
-                        thread.state = ThreadRunState::Running {
-                            action_summary: rec.summary.clone(),
-                        };
+                        thread.state = ThreadRunState::running(&rec.summary);
                     }
                 }
             }
@@ -8247,9 +8269,7 @@ impl WorkbenchStore {
             expanded: false,
         }));
         if thread.state.is_running() && is_summary {
-            thread.state = ThreadRunState::Running {
-                action_summary: summary,
-            };
+            thread.state = ThreadRunState::running(&summary);
         }
         thread.updated_label = "刚刚".into();
         Some(StreamApplyResult::AppendedNew { index })
@@ -9030,9 +9050,11 @@ impl WorkbenchStore {
         if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
         {
             thread.state = if approved {
-                ThreadRunState::Running {
-                    action_summary: summary_for_state.unwrap_or_else(|| "审批已通过，继续执行…".into()),
-                }
+                ThreadRunState::running(
+                    summary_for_state
+                        .as_deref()
+                        .unwrap_or("审批已通过，继续执行…"),
+                )
             } else {
                 ThreadRunState::Idle
             };
@@ -9114,9 +9136,11 @@ impl WorkbenchStore {
 
         if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
         {
-            thread.state = ThreadRunState::Running {
-                action_summary: summary_for_state.unwrap_or_else(|| "已提交回答，继续执行…".into()),
-            };
+            thread.state = ThreadRunState::running(
+                summary_for_state
+                    .as_deref()
+                    .unwrap_or("已提交回答，继续执行…"),
+            );
         }
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
@@ -9166,9 +9190,11 @@ impl WorkbenchStore {
         thread.updated_label = "刚刚".into();
         if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
         {
-            thread.state = ThreadRunState::Running {
-                action_summary: summary_for_state.unwrap_or_else(|| "已提交回答，继续执行…".into()),
-            };
+            thread.state = ThreadRunState::running(
+                summary_for_state
+                    .as_deref()
+                    .unwrap_or("已提交回答，继续执行…"),
+            );
         }
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
@@ -9391,6 +9417,27 @@ fn derive_thread_title(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wo_145_compact_action_summary_bounds_multiline_commands() {
+        let raw = format!("  执行命令:\r\n\tWrite-Output   {}  ", "中文".repeat(100));
+        let summary = compact_action_summary(&raw);
+        assert!(summary.starts_with("执行命令: Write-Output 中文"));
+        assert!(!summary.contains(['\r', '\n', '\t']));
+        assert!(summary.ends_with('…'));
+        assert_eq!(summary.chars().count(), 121);
+    }
+
+    #[test]
+    fn wo_145_compact_action_summary_preserves_short_commands() {
+        let command = "执行命令：cargo test -p workbench-core";
+        assert_eq!(compact_action_summary(command), command);
+        assert_eq!(compact_action_summary(" \t\r\n "), "");
+        assert_eq!(
+            compact_action_summary("  执行命令：git\t  status\n"),
+            "执行命令：git status"
+        );
+    }
 
     #[test]
     fn demo_data_groups_by_local_workspace_and_counts_pending_interactions() {
