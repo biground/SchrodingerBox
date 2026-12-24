@@ -346,6 +346,12 @@ impl Parser {
         super::markdown::parse(self, source)
     }
 
+    /// Markdown `source` read together with its bidirectional [`super::SourceMap`]
+    /// projecting display Markdown UTF-8 byte offsets to plain-text UTF-16 offsets.
+    pub fn markdown_with_source_map(&self, source: &str) -> (Document, super::SourceMap) {
+        super::markdown::parse_with_source_map(self, source, 0)
+    }
+
     /// HTML `source` read (a fragment or a whole page: its body).
     pub fn html(&self, source: &str) -> Document {
         super::html::parse(self, source)

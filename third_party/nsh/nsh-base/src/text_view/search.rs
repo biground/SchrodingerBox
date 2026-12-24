@@ -105,17 +105,105 @@ pub(crate) fn mark(parsed: &Parsed, ranges: &[TextViewRange], current: Option<u3
     }
 }
 
+/// Which top-level block of a [`Parsed`] document an offset or span belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BlockTarget {
+    /// A block in [`Parsed::blocks`] at this index.
+    Main(usize),
+    /// A child block inside [`Parsed::footnotes`].
+    Footnote {
+        /// Index into [`Parsed::footnotes`].
+        footnote: usize,
+        /// Index into `footnotes[footnote].children`.
+        block: usize,
+    },
+}
+
+/// The half-open UTF-16 range of one top-level block (main or footnote) in
+/// [`super::Document::plain_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockSpan {
+    /// Which block this span covers.
+    pub(crate) target: BlockTarget,
+    /// Its half-open UTF-16 range in `Document::plain_text`.
+    pub(crate) range: TextViewRange,
+}
+
+/// Clips `a` to `b`, returning `None` when the intersection is empty.
+pub(crate) fn clip_range(a: TextViewRange, b: TextViewRange) -> Option<TextViewRange> {
+    let start = a.start.max(b.start);
+    let end = a.end.min(b.end);
+    (start < end).then_some(TextViewRange::new(start, end))
+}
+
+/// The UTF-16 ranges of every block in `parsed` (main blocks followed by
+/// footnote child blocks), matching [`super::Document::plain_text`].
+pub(crate) fn block_starts(parsed: &Parsed) -> Vec<BlockSpan> {
+    let total = parsed.blocks.len()
+        + parsed
+            .footnotes
+            .iter()
+            .map(|f| f.children.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    let mut cursor = 0u32;
+    for (i, block) in parsed.blocks.iter().enumerate() {
+        if cursor > 0 {
+            cursor = cursor.saturating_add(2);
+        }
+        let start = cursor;
+        cursor = cursor.saturating_add(block_units(block));
+        out.push(BlockSpan {
+            target: BlockTarget::Main(i),
+            range: TextViewRange::new(start, cursor),
+        });
+    }
+    for (fi, note) in parsed.footnotes.iter().enumerate() {
+        for (bi, block) in note.children.iter().enumerate() {
+            if cursor > 0 {
+                cursor = cursor.saturating_add(2);
+            }
+            let start = cursor;
+            cursor = cursor.saturating_add(block_units(block));
+            out.push(BlockSpan {
+                target: BlockTarget::Footnote {
+                    footnote: fi,
+                    block: bi,
+                },
+                range: TextViewRange::new(start, cursor),
+            });
+        }
+    }
+    out
+}
+
+/// The block (main or footnote) of `parsed` that UTF-16 offset `at` falls in
+/// (a blank line between blocks resolves to the block after it), the last block
+/// past the end, or `None` in an empty document.
+pub(crate) fn block_target_at(parsed: &Parsed, at: u32) -> Option<BlockTarget> {
+    let spans = block_starts(parsed);
+    if spans.is_empty() {
+        return None;
+    }
+    let idx = spans.partition_point(|s| s.range.end <= at);
+    spans
+        .get(idx)
+        .or_else(|| spans.last())
+        .map(|s| s.target)
+}
+
 /// The place of the block of `parsed` that UTF-16 offset `at` of its plain
 /// text falls in (a blank line between blocks, the one after it), the
 /// last block past the end, none in an empty document.
+#[cfg(test)]
 pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
-    let mut cursor = 0;
+    let mut cursor = 0u32;
     for (i, block) in parsed.blocks.iter().enumerate() {
         // As `Document::plain_text`: a blank line after any text.
         if cursor > 0 {
-            cursor += 2;
+            cursor = cursor.saturating_add(2);
         }
-        cursor += block_units(block);
+        cursor = cursor.saturating_add(block_units(block));
         if at < cursor {
             return Some(i);
         }
@@ -124,7 +212,7 @@ pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
 }
 
 /// The length of `text` in UTF-16 code units.
-fn units(text: &str) -> u32 {
+pub(crate) fn units(text: &str) -> u32 {
     if text.is_ascii() {
         text.len() as u32
     } else {
@@ -133,12 +221,12 @@ fn units(text: &str) -> u32 {
 }
 
 /// The UTF-16 length of `blocks`, separated by `sep` units (`Block::write_text`).
-fn blocks_units(blocks: &[Block], sep: u32) -> u32 {
+pub(crate) fn blocks_units(blocks: &[Block], sep: u32) -> u32 {
     blocks.iter().map(block_units).sum::<u32>() + blocks.len().saturating_sub(1) as u32 * sep
 }
 
 /// The UTF-16 length of `block`'s plain text without allocating (`Block::write_text`).
-fn block_units(block: &Block) -> u32 {
+pub(crate) fn block_units(block: &Block) -> u32 {
     match block {
         Block::Paragraph { content, .. } | Block::Heading { content, .. } => inlines_units(content),
         Block::Blockquote { children, .. } => blocks_units(children, 2),
@@ -179,12 +267,12 @@ fn block_units(block: &Block) -> u32 {
 }
 
 /// The UTF-16 length of `inlines`'s plain text (`inline_text`).
-fn inlines_units(inlines: &[Inline]) -> u32 {
+pub(crate) fn inlines_units(inlines: &[Inline]) -> u32 {
     inlines.iter().map(inline_units).sum()
 }
 
 /// The UTF-16 length of `inline`'s plain text (`inline_text`).
-fn inline_units(inline: &Inline) -> u32 {
+pub(crate) fn inline_units(inline: &Inline) -> u32 {
     match inline {
         Inline::Text { text }
         | Inline::Keyboard { text }
@@ -209,7 +297,7 @@ fn inline_units(inline: &Inline) -> u32 {
 }
 
 /// The UTF-16 length of `node`'s plain text (`CustomNode::write_text`).
-fn custom_units(node: &CustomNode) -> u32 {
+pub(crate) fn custom_units(node: &CustomNode) -> u32 {
     if !node.content.is_empty() {
         inlines_units(&node.content)
     } else if !node.children.is_empty() {
@@ -936,5 +1024,56 @@ mod tests {
         for at in 0..=total + 5 {
             assert_eq!(block_at(&doc, at), reference_block_at(at), "at={at}");
         }
+    }
+
+    #[test]
+    fn block_starts_and_target_at_cover_main_blocks_and_footnotes() {
+        let doc = parsed("Body[^1] text.\n\nSecond.\n\n[^1]: Note one.\n\n    Note two.");
+        let plain = doc.document().plain_text();
+        let spans = block_starts(&doc);
+        // 2 main blocks + 2 footnote child blocks.
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].target, BlockTarget::Main(0));
+        assert_eq!(spans[1].target, BlockTarget::Main(1));
+        assert_eq!(
+            spans[2].target,
+            BlockTarget::Footnote {
+                footnote: 0,
+                block: 0,
+            }
+        );
+        assert_eq!(
+            spans[3].target,
+            BlockTarget::Footnote {
+                footnote: 0,
+                block: 1,
+            }
+        );
+        assert_eq!(spans.last().unwrap().range.end, units(&plain));
+
+        let note1_at = units(&plain[..plain.find("Note one.").unwrap()]);
+        let note2_at = units(&plain[..plain.find("Note two.").unwrap()]);
+        assert_eq!(
+            block_target_at(&doc, note1_at),
+            Some(BlockTarget::Footnote {
+                footnote: 0,
+                block: 0,
+            })
+        );
+        assert_eq!(
+            block_target_at(&doc, note2_at),
+            Some(BlockTarget::Footnote {
+                footnote: 0,
+                block: 1,
+            })
+        );
+        assert_eq!(
+            clip_range(TextViewRange::new(2, 10), TextViewRange::new(5, 12)),
+            Some(TextViewRange::new(5, 10))
+        );
+        assert_eq!(
+            clip_range(TextViewRange::new(2, 5), TextViewRange::new(5, 10)),
+            None
+        );
     }
 }

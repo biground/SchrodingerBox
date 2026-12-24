@@ -15,13 +15,25 @@ use super::{
     container::{fence_closes, fence_opens, is_blank_line, strip_containers},
     streaming::{Search, TexEnd, spans},
 };
+use crate::text_view::source_map::RewriteMap;
 
 /// `source` with its TeX delimiters rewritten as dollars.
 pub(super) fn rewrite(source: &str) -> Cow<'_, str> {
     if !source.contains("\\(") && !source.contains("\\[") {
         return Cow::Borrowed(source);
     }
-    Cow::Owned(rewrite_lines(source, &mut |_, _| {}))
+    Cow::Owned(rewrite_lines(source, &mut |_, _| {}, None))
+}
+
+/// [`rewrite`] of `source` together with a [`RewriteMap`] mapping rewritten
+/// byte offsets back to `source`.
+pub(super) fn rewrite_with_map(source: &str) -> (Cow<'_, str>, RewriteMap) {
+    if !source.contains("\\(") && !source.contains("\\[") {
+        return (Cow::Borrowed(source), RewriteMap::default());
+    }
+    let mut map = RewriteMap::default();
+    let rewritten = rewrite_lines(source, &mut |_, _| {}, Some(&mut map));
+    (Cow::Owned(rewritten), map)
 }
 
 /// [`rewrite`] of `source`, which also tells where its lines after a blank
@@ -39,10 +51,30 @@ pub(super) fn rewrite_blanks(source: &str, blank: &mut dyn FnMut(usize, usize)) 
     {
         return None;
     }
-    Some(rewrite_lines(source, blank))
+    Some(rewrite_lines(source, blank, None))
 }
 
-fn rewrite_lines(source: &str, blank: &mut dyn FnMut(usize, usize)) -> String {
+/// [`rewrite_blanks`] returning the [`RewriteMap`] alongside the rewritten text.
+pub(super) fn rewrite_blanks_with_map(
+    source: &str,
+    blank: &mut dyn FnMut(usize, usize),
+) -> Option<(String, RewriteMap)> {
+    if !source.contains("\\(")
+        && !source.contains("\\[")
+        && (!source.contains("$$") || (!source.contains("```") && !source.contains("~~~")))
+    {
+        return None;
+    }
+    let mut map = RewriteMap::default();
+    let rewritten = rewrite_lines(source, blank, Some(&mut map));
+    Some((rewritten, map))
+}
+
+fn rewrite_lines(
+    source: &str,
+    blank: &mut dyn FnMut(usize, usize),
+    mut edits: Option<&mut RewriteMap>,
+) -> String {
     let lines = lines(source);
     let mut out = String::with_capacity(source.len() + 16);
     // The lines of text (not code, not blank) not written out yet: a
@@ -73,7 +105,13 @@ fn rewrite_lines(source: &str, blank: &mut dyn FnMut(usize, usize)) -> String {
             fence = Some(open);
         } else if display && let Some(last) = display_end(source, &lines, i, &mut no_display_before)
         {
+            let orig_start = lines[i].0;
+            let orig_end = lines[last].2;
+            let out_start = out.len();
             display_formula(source, &lines, i, last, &mut out);
+            if let Some(map) = edits.as_deref_mut() {
+                map.push(orig_start..orig_end, out_start..out.len());
+            }
             i = last + 1;
             continue;
         } else if !is_blank_line(content) {
