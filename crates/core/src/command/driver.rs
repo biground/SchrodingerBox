@@ -401,6 +401,7 @@ impl CoreWorker {
                                 turn_metrics: metrics,
                             });
                         }
+                        self.replay_codex_launch_events(&thread.id, launch);
                     }
                     Err(err) => {
                         if self.active_turns.get(&thread.id).is_some_and(|active| {

@@ -872,6 +872,12 @@ impl CoreWorker {
                     "目标会话已主动取消",
                     now,
                 );
+                self.cancel_prediction(&thread_id);
+                // Persist the whole filtered stream before SQLite finalizes the first-delta row.
+                if let Some(turn) = self.active_turns.get_mut(&thread_id) {
+                    let mut prediction = std::mem::take(&mut turn.prediction);
+                    self.flush_codex_messages(&thread_id, &mut prediction, now);
+                }
                 let active_turn = self.active_turns.remove(&thread_id);
                 let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
                 if let Some(ref turn) = active_turn {

@@ -4,6 +4,51 @@ use super::*;
 use crate::harness::codex::CodexServerRequestKind;
 use crate::model::InteractionResolution;
 
+fn codex_turn_key(event: &CodexEvent) -> Option<(&str, &str)> {
+    match event {
+        CodexEvent::TurnStarted {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::TurnCompleted {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::ItemStarted {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::ItemCompleted {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::AgentMessageDelta {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::ReasoningSummaryTextDelta {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::ReasoningTextDelta {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::CommandOutputDelta {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::FileChangeOutputDelta {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::FileChangePatchUpdated {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::TokenUsageUpdated {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::TurnDiffUpdated {
+            thread_id, turn_id, ..
+        }
+        | CodexEvent::Error {
+            thread_id, turn_id, ..
+        } => Some((thread_id.as_str(), turn_id.as_str())),
+        _ => None,
+    }
+}
+
 /// Returns `true` when a Codex `warning` notification is a static configuration warning
 /// (e.g. unrecognized/deprecated `config.toml` settings) that should be surfaced as a
 /// non-intrusive toast rather than persisted into the session transcript (`WO-057`).
@@ -215,7 +260,70 @@ impl CoreWorker {
         (!self.stale_codex_turn(&id, turn_id)).then_some(id)
     }
 
+    pub(super) fn flush_codex_messages(
+        &mut self,
+        local_tid: &str,
+        prediction: &mut TurnPrediction,
+        now: i64,
+    ) {
+        let pending_ids: Vec<_> = prediction.messages.keys().cloned().collect();
+        for item_id in pending_ids {
+            let accept = prediction.messages[&item_id].final_answer;
+            let partial_text = prediction.complete(&item_id, None, accept);
+            if partial_text.trim().is_empty() {
+                continue;
+            }
+            let ts = crate::store::format_transcript_timestamp_label(now, now);
+            let finalized = TranscriptItem::assistant(item_id, partial_text, ts, false);
+            if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &finalized, now) {
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_owned(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    pub(super) fn replay_codex_launch_events(&mut self, id: &str, launch: PendingTurnLaunch) {
+        let Some(turn) = self.active_turns.get_mut(id) else {
+            return;
+        };
+        if turn.launch_id != launch.launch_id
+            || turn.connection_generation != launch.connection_generation
+            || turn.turn_id.trim().is_empty()
+        {
+            return;
+        }
+        let confirmed = turn.turn_id.clone();
+        for event in std::mem::take(&mut turn.early_events) {
+            if !codex_turn_key(&event).is_some_and(|(_, tid)| tid == confirmed.as_str()) {
+                continue;
+            }
+            let terminal = matches!(event, CodexEvent::TurnCompleted { .. });
+            self.handle_codex_event(event);
+            if terminal {
+                break;
+            }
+        }
+    }
+
     pub(super) fn handle_codex_event(&mut self, event: CodexEvent) {
+        // The RPC result and native notifications arrive on different channels.
+        // Once buffering begins, keep the entire launch ordered even if the old
+        // cancellation resolves before this launch receives its own ID.
+        if let Some((native, tid)) = codex_turn_key(&event)
+            && !tid.trim().is_empty()
+            && let Some(id) = self.native_to_local_thread.get(native)
+            && let Some(turn) = self.active_turns.get_mut(id)
+            && turn.native_thread_id == native
+            && turn.turn_id.is_empty()
+            && (!turn.early_events.is_empty()
+                || self.codex_cancelled_unconfirmed_launches.contains_key(id))
+            && self.pending_turn_launches.has_pending(id)
+        {
+            turn.early_events.push(event);
+            return;
+        }
         let now = unix_epoch_ms();
         match event {
             CodexEvent::TurnStarted {
@@ -1068,24 +1176,7 @@ impl CoreWorker {
                 let mut prediction = finished_turn
                     .map(|turn| turn.prediction)
                     .unwrap_or_default();
-                let pending_ids: Vec<_> = prediction.messages.keys().cloned().collect();
-                for item_id in pending_ids {
-                    let accept = prediction.messages[&item_id].final_answer;
-                    let partial_text = prediction.complete(&item_id, None, accept);
-                    if partial_text.trim().is_empty() {
-                        continue;
-                    }
-                    let ts = crate::store::format_transcript_timestamp_label(now, now);
-                    let finalized = TranscriptItem::assistant(item_id, partial_text, ts, false);
-                    if let Ok((seq_item, _)) =
-                        self.db.upsert_transcript_item(&local_tid, &finalized, now)
-                    {
-                        self.emit(CoreEvent::TranscriptItemUpserted {
-                            thread_id: local_tid.clone(),
-                            item: seq_item,
-                        });
-                    }
-                }
+                self.flush_codex_messages(&local_tid, &mut prediction, now);
 
                 // R-008: on Failed/Interrupted turns, settle any lingering ToolStatus::Running cards
                 // and clear pending ServerRequests bound to this terminated turn_id.

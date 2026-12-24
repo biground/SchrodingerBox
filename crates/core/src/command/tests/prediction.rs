@@ -54,6 +54,7 @@ fn register_codex(worker: &mut CoreWorker, id: &str, prediction: TurnPrediction)
             last_action_summary: String::new(),
             turn_metrics: TurnMetrics::empty(),
             prediction,
+            early_events: Vec::new(),
             in_flight_reasoning: HashMap::new(),
             in_flight_tool_output: HashMap::new(),
             pending_file_previews: HashMap::new(),
@@ -620,9 +621,18 @@ fn pi_idle_retries_exhausted_fail_the_turn_without_publication() {
 
 #[test]
 fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
+    exercise_agy_steer(false);
+}
+
+#[test]
+fn agy_anonymous_steer_preserves_new_reply_before_old_tail_or_cancel() {
+    exercise_agy_steer(true);
+}
+
+fn exercise_agy_steer(new_first: bool) {
     use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
     let dir = std::env::temp_dir().join(format!(
-        "sb1-steer-{}-{}",
+        "sb1-steer-{new_first}-{}-{}",
         std::process::id(),
         unix_epoch_ms()
     ));
@@ -636,12 +646,17 @@ fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
             "候选\"]⟦/SB1⟧",
         ),
     ] {
-        for (first, last) in [
-            (Some("old"), Some("old")),
-            (None, None),
-            (Some("old"), None),
-            (None, Some("old")),
+        for (first, last, cancel_old) in [
+            (Some("old"), Some("old"), false),
+            (None, None, false),
+            (Some("old"), None, false),
+            (None, Some("old"), false),
+            (None, None, true),
+            (None, Some("old"), true),
         ] {
+            if cancel_old && !new_first {
+                continue;
+            }
             let (mut worker, thread, user, mut agy, _) = user_turn(HarnessKind::Agy);
             let id = thread.id.clone();
             let req = worker
@@ -682,16 +697,38 @@ fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
                 references: vec![],
                 request_next_prompts: true,
             });
-            let prompts = worker.active_agy_turns[&id].in_flight_prompt_ids.clone();
+            let mut prompts = worker.active_agy_turns[&id].in_flight_prompt_ids.clone();
             assert_eq!(prompts.len(), 2);
             assert!(!worker.prediction_tails.contains(&id));
-            if first.is_some() && last.is_some() {
+            if new_first {
                 send(&mut worker, "新回答", Some("new"));
             }
-            for c in suffix.chars() {
-                send(&mut worker, &c.to_string(), last);
+            if cancel_old {
+                if last.is_some() {
+                    // The anonymous owner acquires an ID but is interrupted mid-close.
+                    send(&mut worker, suffix.strip_suffix("1⟧").unwrap(), last);
+                }
+                prompts.remove(&999);
+                worker.handle_agy_event(
+                    id.clone(),
+                    AgyEvent::PromptCompleted {
+                        request_id: 999,
+                        session_id: "native".into(),
+                        stop_reason: "cancelled".into(),
+                        message_id: None,
+                        usage: None,
+                        error: None,
+                    },
+                );
+                assert!(worker.active_agy_turns[&id].unfinished_frames.is_empty());
+            } else {
+                for c in suffix.chars() {
+                    send(&mut worker, &c.to_string(), last);
+                }
             }
-            if first.is_none() || last.is_none() {
+            if new_first {
+                send(&mut worker, "仍在继续", Some("new"));
+            } else {
                 send(&mut worker, "新回答", Some("new"));
             }
             assert!(!worker.prediction_tails.contains(&id));
@@ -717,7 +754,12 @@ fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
                     streamed.push_str(&delta);
                 }
             }
-            assert_eq!(streamed, "正文新回答");
+            let expected = if new_first {
+                "新回答仍在继续"
+            } else {
+                "新回答"
+            };
+            assert_eq!(streamed, format!("正文{expected}"));
             let page = worker.db.load_transcript_tail(&id, 20).unwrap();
             let replies = page
                 .items
@@ -727,7 +769,7 @@ fn agy_steer_during_probe_hidden_and_oversize_consumes_old_tail() {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(replies, ["正文", "新回答"]);
+            assert_eq!(replies, ["正文", expected]);
             assert_clean(&format!("{:?}", page.items));
         }
     }
@@ -1072,4 +1114,341 @@ fn confirmed_codex_interrupt_still_settles_without_a_replacement_turn() {
             thread_id, state: ThreadRunState::Idle, ..
         } if thread_id == &id)
     }));
+}
+
+#[test]
+fn malformed_multiline_frame_never_reaches_pi_journal() {
+    let (mut worker, thread, _, _, _) = user_turn(HarnessKind::Pi);
+    for eol in ["\n", "\r\n"] {
+        let frame = HIDDEN.replacen("⟧[", &format!("⟧{eol}["), 1);
+        worker.handle_pi_event(
+            thread.id.clone(),
+            PiEvent::CompactionCompleted {
+                outcome: PiCompactionOutcome::Completed,
+                summary: Some(format!("摘要{eol}{frame}")),
+                error_message: None,
+                tokens_before: None,
+                estimated_tokens_after: None,
+            },
+        );
+    }
+    let rows = journal(&worker, &thread.id, "pi.compaction.completed");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row.contains("摘要"));
+        assert_clean(&row);
+    }
+}
+
+#[test]
+fn codex_replays_only_new_turn_when_completion_precedes_start_result() {
+    // No attached client in this fixture: worker async results use generation zero.
+    for old_reply_first in [false, true] {
+        let (mut worker, thread, _, _, now) = user_turn(HarnessKind::Codex);
+        let id = &thread.id;
+        let start = |worker: &mut CoreWorker, prediction| {
+            let launch = worker.pending_turn_launches.begin_launch(id, 0).unwrap();
+            register_codex(worker, id, prediction);
+            let active = worker.active_turns.get_mut(id).unwrap();
+            active.turn_id.clear();
+            active.connection_generation = launch.connection_generation;
+            active.launch_id = launch.launch_id;
+            launch
+        };
+        let reply = |launch, turn: &str| WorkerAsyncResult::CodexTurnStarted {
+            thread: thread.clone(),
+            native_tid: "native".into(),
+            content: turn.into(),
+            images: vec![],
+            effective_model: None,
+            effective_thinking: None,
+            launch,
+            result: Ok(TurnStartResult {
+                turn_id: turn.into(),
+                status: "inProgress".into(),
+                raw: serde_json::Value::Null,
+            }),
+        };
+        let a = start(&mut worker, TurnPrediction::default());
+        worker.handle_command(UiCommand::StopTurn {
+            thread_id: id.clone(),
+        });
+        let (next, user, _) = worker
+            .db
+            .submit_prompt_with_attachments(
+                &thread.workspace_id,
+                Some(id),
+                "第二问",
+                HarnessKind::Codex,
+                None,
+                None,
+                &SubmitOrigin::default(),
+                &[],
+                &[],
+                &[],
+                now + 1,
+            )
+            .unwrap();
+        let req = worker
+            .prediction_request(true, &next, "第二问", &user)
+            .unwrap();
+        let answer = format!("第二问的答案\n⟦SB1:{}⟧[\"看第二问日志\"]⟦/SB1⟧", req.nonce);
+        let b = start(&mut worker, TurnPrediction::new(Some(req)));
+        let events = CoreEventReceiver {
+            subscription: worker.subscriptions.subscribe(128),
+        };
+        let completed = |turn: &str| CodexEvent::TurnCompleted {
+            thread_id: "native".into(),
+            turn_id: turn.into(),
+            status: CodexTurnStatus::Completed,
+            duration_ms: None,
+            error_message: None,
+        };
+        for turn in ["A", "B"] {
+            worker.handle_codex_event(CodexEvent::TurnStarted {
+                thread_id: "native".into(),
+                turn_id: turn.into(),
+                started_at: None,
+            });
+            worker.handle_codex_event(CodexEvent::ItemStarted {
+                thread_id: "native".into(),
+                turn_id: turn.into(),
+                item: codex_answer(""),
+            });
+            worker.handle_codex_event(CodexEvent::AgentMessageDelta {
+                thread_id: "native".into(),
+                turn_id: turn.into(),
+                item_id: "a".into(),
+                delta: if turn == "A" {
+                    "旧内容".into()
+                } else {
+                    answer.clone()
+                },
+            });
+        }
+        worker.handle_codex_event(CodexEvent::ItemCompleted {
+            thread_id: "native".into(),
+            turn_id: "A".into(),
+            item: codex_answer("旧内容"),
+        });
+        worker.handle_codex_event(completed("A"));
+        if old_reply_first {
+            worker.handle_worker_async_result(reply(a, "A"), now + 2);
+        }
+        worker.handle_codex_event(CodexEvent::ItemCompleted {
+            thread_id: "native".into(),
+            turn_id: "B".into(),
+            item: codex_answer(&answer),
+        });
+        worker.handle_codex_event(completed("B"));
+        assert!(events.drain_ready().is_empty());
+        assert!(worker.pending_turn_launches.is_current(id, b, 0));
+        worker.handle_worker_async_result(reply(b, "B"), now + 3);
+        if !old_reply_first {
+            worker.handle_worker_async_result(reply(a, "A"), now + 4);
+        }
+        assert!(!worker.active_turns.contains_key(id));
+        assert!(!worker.pending_turn_launches.has_pending(id));
+        assert!(!worker.prediction_tails.contains(id));
+        assert_eq!(
+            worker
+                .db
+                .get_thread_metadata(id, now)
+                .unwrap()
+                .unwrap()
+                .state,
+            ThreadRunState::Completed
+        );
+        let page = worker.db.load_transcript_tail(id, 20).unwrap();
+        assert!(!format!("{:?}", page.items).contains("旧内容"));
+        assert_eq!(
+            worker
+                .db
+                .read_thread_result(id, 4096)
+                .unwrap()
+                .result
+                .unwrap()
+                .content,
+            "第二问的答案"
+        );
+        let mut deltas = String::new();
+        let mut ready = 0;
+        for seq in events.drain_ready() {
+            assert!(!format!("{:?}", seq.event).contains("旧内容"));
+            match seq.event {
+                CoreEvent::StreamTextDelta { delta, .. } => deltas.push_str(&delta),
+                CoreEvent::NextPromptsReady {
+                    user_item_seq,
+                    candidates,
+                    ..
+                } => {
+                    assert_eq!(user_item_seq, user.item_seq);
+                    assert_eq!(candidates, ["看第二问日志"]);
+                    ready += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(deltas, "第二问的答案");
+        assert_eq!(ready, 1);
+        let completed = journal(&worker, id, "codex.turn.completed");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&completed[0]).unwrap()["turn_id"],
+            "B"
+        );
+    }
+}
+
+#[test]
+fn codex_stop_persists_all_visible_deltas_without_publishing() {
+    for suffix in [
+        "",
+        "\n⟦SB",
+        "\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏候选",
+        "\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏候选\"]⟦/SB1⟧",
+    ] {
+        let (mut worker, thread, user, _, _) = user_turn(HarnessKind::Codex);
+        let id = &thread.id;
+        let mut req = worker
+            .prediction_request(true, &thread, "原始问题", &user)
+            .unwrap();
+        req.nonce = "17d4f30ac8ab0123".into();
+        register_codex(&mut worker, id, TurnPrediction::new(Some(req)));
+        let events = CoreEventReceiver {
+            subscription: worker.subscriptions.subscribe(128),
+        };
+        worker.handle_codex_event(CodexEvent::ItemStarted {
+            thread_id: "native".into(),
+            turn_id: "t".into(),
+            item: codex_answer(""),
+        });
+        for delta in ["正在", "分析具体原因", "，已找到三个问题", suffix] {
+            worker.handle_codex_event(CodexEvent::AgentMessageDelta {
+                thread_id: "native".into(),
+                turn_id: "t".into(),
+                item_id: "a".into(),
+                delta: delta.into(),
+            });
+        }
+        let seq = worker.db.get_latest_transcript_seq(id).unwrap().unwrap();
+        worker.handle_command(UiCommand::StopTurn {
+            thread_id: id.clone(),
+        });
+        assert!(!worker.prediction_tails.contains(id));
+        let expected = "正在分析具体原因，已找到三个问题";
+        let saved: String = worker
+            .db
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM transcript_items WHERE thread_id=?1 AND item_seq=?2",
+                rusqlite::params![id, seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_clean(&saved);
+        assert!(saved.contains(expected));
+        let page = worker.db.load_transcript_tail(id, 20).unwrap();
+        let replies: Vec<_> = page
+            .items
+            .iter()
+            .filter(|row| matches!(&row.item, TranscriptItem::AssistantMessage { .. }))
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].item_seq, seq);
+        assert!(
+            matches!(&replies[0].item, TranscriptItem::AssistantMessage {
+                id, content, is_streaming: false, ..
+            } if id == "a" && content == expected)
+        );
+        let result = worker
+            .db
+            .read_thread_result(id, 4096)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(result.item_seq, seq);
+        assert_eq!(result.content, expected);
+        let mut visible = String::new();
+        for event in events.drain_ready() {
+            assert!(!matches!(event.event, CoreEvent::NextPromptsReady { .. }));
+            if let CoreEvent::StreamTextDelta { delta, .. } = event.event {
+                visible.push_str(&delta);
+            }
+        }
+        assert_eq!(visible, expected);
+    }
+}
+
+#[test]
+fn agy_new_completion_identifies_reply_before_anonymous_owner_cancels() {
+    let (mut worker, thread, _, agy, now) = user_turn(HarnessKind::Agy);
+    let id = thread.id;
+    worker.active_agy_turns.insert(id.clone(), agy);
+    let text = |s: &str, message_id: Option<&str>| AgyEvent::SessionUpdate {
+        session_id: "native".into(),
+        update: AgySessionUpdate::AgentText {
+            text: s.into(),
+            message_id: message_id.map(str::to_owned),
+        },
+    };
+    let done = |request_id, message_id: &str, stop_reason: &str| AgyEvent::PromptCompleted {
+        request_id,
+        session_id: "native".into(),
+        stop_reason: stop_reason.into(),
+        message_id: Some(message_id.into()),
+        usage: None,
+        error: None,
+    };
+    worker.handle_agy_event(
+        id.clone(),
+        text("正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏", None),
+    );
+    worker.flush_agy_text_block(&id, now);
+    worker
+        .active_agy_turns
+        .get_mut(&id)
+        .unwrap()
+        .in_flight_prompt_ids
+        .insert(2);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(128),
+    };
+    worker.handle_agy_event(id.clone(), text("新回答", Some("new")));
+    worker.handle_agy_event(id.clone(), text("候选", Some("old")));
+    worker.handle_agy_event(id.clone(), done(2, "new", "end_turn"));
+    let streamed: Vec<_> = events
+        .drain_ready()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            CoreEvent::StreamTextDelta { delta, .. } => Some(delta),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, ["新回答"]);
+    assert_eq!(worker.active_agy_turns[&id].unfinished_frames.len(), 1);
+    worker.handle_agy_event(id.clone(), done(1, "old", "cancelled"));
+    assert!(!worker.active_agy_turns.contains_key(&id));
+    assert_eq!(
+        worker
+            .db
+            .read_thread_result(&id, 4096)
+            .unwrap()
+            .result
+            .unwrap()
+            .content,
+        "新回答"
+    );
+    assert_eq!(
+        worker
+            .db
+            .get_transcript_item_native_message_id(&id, None)
+            .unwrap()
+            .as_deref(),
+        Some("new")
+    );
+    assert!(!events.drain_ready().iter().any(|e| matches!(
+        e.event,
+        CoreEvent::StreamTextDelta { .. } | CoreEvent::NextPromptsReady { .. }
+    )));
 }

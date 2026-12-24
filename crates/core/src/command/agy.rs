@@ -7,30 +7,87 @@ use crate::model::{
     InteractionResolution, WorktreePolicy,
 };
 
+pub(super) struct AgyUnfinishedFrame {
+    request_id: i64,
+    message_id: Option<String>,
+    filter: PredictionFilter,
+    // ACP text updates lack a request ID. If an anonymous message acquires
+    // an ID mid-frame, keep each possible continuation separate until resolved.
+    replies: Vec<AgyPossibleReply>,
+}
+
+struct AgyPossibleReply {
+    id: String,
+    text: String,
+    filter: PredictionFilter,
+}
+
 impl ActiveAgyTurn {
-    // ACP can continue an old message after a tool boundary or a concurrent steer.
-    // Consume that tail before splitting or allocating the new transcript row.
-    fn consume_unfinished_frame(&mut self, message_id: Option<&str>, text: String) -> String {
+    fn route_agy_text(
+        &mut self,
+        message_id: Option<String>,
+        text: String,
+    ) -> Vec<(Option<String>, String)> {
+        let concurrent = self.in_flight_prompt_ids.len() > 1;
         let frames = &mut self.unfinished_frames;
         let index = frames
             .iter()
-            .rposition(|(id, _)| id.as_deref() == message_id)
-            .or_else(|| {
-                frames
-                    .iter()
-                    .rposition(|(id, _)| id.is_none() || message_id.is_none())
+            .rposition(|f| f.message_id == message_id)
+            .or_else(|| match message_id.as_ref() {
+                None => frames.len().checked_sub(1),
+                Some(_) if self.active_text_message_id == message_id => None,
+                Some(_) => frames.iter().rposition(|f| f.message_id.is_none()),
             });
         let Some(index) = index else {
-            return text;
+            return vec![(message_id, text)];
         };
-        // When ACP omitted the original ID, do not bind this fallback to a
-        // potentially unrelated interleaved update.
-        let (_, filter) = &mut frames[index];
-        let visible = filter.push(&text);
-        if !filter.has_unfinished_frame() {
-            frames.remove(index);
+        let frame = &mut frames[index];
+        let visible = if frame.message_id.is_none()
+            && (concurrent || !frame.replies.is_empty())
+            && let Some(id) = &message_id
+        {
+            // Never advance the anonymous filter on a new ID alone. An old
+            // suffix may itself acquire an ID, even one character at a time.
+            let pos = match frame.replies.iter().position(|r| r.id == *id) {
+                Some(pos) => pos,
+                None => {
+                    frame.replies.push(AgyPossibleReply {
+                        id: id.clone(),
+                        text: String::new(),
+                        filter: frame.filter.clone(),
+                    });
+                    frame.replies.len() - 1
+                }
+            };
+            let reply = &mut frame.replies[pos];
+            reply.text.push_str(&text);
+            let Some(visible) = reply.filter.push_continuation(&text) else {
+                return vec![(message_id, frame.replies.remove(pos).text)];
+            };
+            if reply.filter.has_unfinished_frame() {
+                return Vec::new();
+            }
+            frame.replies.remove(pos);
+            visible
+        } else {
+            let Some(visible) = frame.filter.push_continuation(&text) else {
+                return vec![(message_id, text)];
+            };
+            if frame.filter.has_unfinished_frame() {
+                return Vec::new();
+            }
+            visible
+        };
+        let mut ready: Vec<_> = frames
+            .remove(index)
+            .replies
+            .into_iter()
+            .map(|reply| (Some(reply.id), reply.text))
+            .collect();
+        if !visible.is_empty() {
+            ready.push((message_id, visible));
         }
-        visible
+        ready
     }
 }
 
@@ -1623,16 +1680,23 @@ impl CoreWorker {
             let item_id = turn.active_text_item_id.take()?;
             let native_message_id = turn.active_text_message_id.take();
             // A split, tool, steer, stop or disconnect flushes only the visible body.
-            let settled = turn.in_flight_prompt_ids.is_empty();
-            if !settled
+            // Native ACP request IDs increase monotonically. The steer is
+            // registered only after flushing the preceding message.
+            let owner = turn.in_flight_prompt_ids.iter().max().copied();
+            let settled = owner.is_none();
+            if let Some(request_id) = owner
                 && let Some(filter) = turn
                     .prediction
                     .messages
                     .get_mut(&item_id)
                     .and_then(FilteredText::take_unfinished_frame)
             {
-                turn.unfinished_frames
-                    .push((native_message_id.clone(), filter));
+                turn.unfinished_frames.push(AgyUnfinishedFrame {
+                    request_id,
+                    message_id: native_message_id.clone(),
+                    filter,
+                    replies: Vec::new(),
+                });
             }
             let text = turn.prediction.complete(&item_id, None, settled);
             (!text.trim().is_empty()).then_some((item_id, native_message_id, text))
@@ -1977,6 +2041,116 @@ impl CoreWorker {
         !memory_is_plan
     }
 
+    fn append_agy_text(
+        &mut self,
+        local_tid: &str,
+        message_id: Option<String>,
+        text: String,
+        now: i64,
+    ) {
+        self.flush_agy_thought_block(local_tid, now);
+        let split_by_message_id = match (
+            self.active_agy_turns
+                .get(local_tid)
+                .and_then(|t| t.active_text_message_id.as_deref()),
+            message_id.as_deref(),
+        ) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => false,
+        };
+        if split_by_message_id {
+            self.flush_agy_text_block(local_tid, now);
+        }
+        let fallback_id = if self
+            .active_agy_turns
+            .get(local_tid)
+            .and_then(|t| t.active_text_item_id.as_ref())
+            .is_none()
+        {
+            Some(self.next_notice_id("agy-msg"))
+        } else {
+            None
+        };
+        let (item_id, text, pending) = if let Some(turn) = self.active_agy_turns.get_mut(local_tid)
+        {
+            if turn.first_output_at.is_none() && !text.is_empty() {
+                turn.first_output_at = Some(Instant::now());
+            }
+            let id = match turn.active_text_item_id {
+                Some(ref id) => id.clone(),
+                None => {
+                    let new_id = fallback_id.expect("allocated msg id");
+                    turn.active_text_item_id = Some(new_id.clone());
+                    new_id
+                }
+            };
+            if let Some(msg_id) = message_id {
+                turn.active_text_message_id = Some(msg_id);
+            }
+            let (delta, pending) = turn.prediction.push(&id, &text);
+            (id, delta, pending)
+        } else {
+            return;
+        };
+        self.set_prediction_tail(local_tid, pending);
+        if text.is_empty() {
+            return;
+        }
+        self.emit(CoreEvent::StreamTextDelta {
+            thread_id: local_tid.to_owned(),
+            item_id,
+            delta: text,
+        });
+    }
+
+    // Only a matching completion can retire an anonymous probe. A completion
+    // for another request can instead identify one of its buffered replies.
+    fn settle_agy_frames(
+        &mut self,
+        local_tid: &str,
+        request_id: i64,
+        message_id: Option<&str>,
+        now: i64,
+    ) -> bool {
+        let Some(turn) = self.active_agy_turns.get_mut(local_tid) else {
+            return false;
+        };
+        if !turn.in_flight_prompt_ids.contains(&request_id) {
+            return false;
+        }
+        let mut ready = Vec::new();
+        let mut retired = false;
+        turn.unfinished_frames.retain_mut(|frame| {
+            if frame.request_id == request_id {
+                retired = true;
+                for reply in frame.replies.drain(..) {
+                    // Without an authoritative message ID, a matching header
+                    // continuation or partial closing tag must stay private.
+                    let independent = match message_id {
+                        Some(owner) => reply.id != owner,
+                        None => frame.filter.tail_pending() && !reply.filter.has_partial_close(),
+                    };
+                    if independent {
+                        ready.push(reply);
+                    }
+                }
+                return false;
+            }
+            if let Some(pos) = frame
+                .replies
+                .iter()
+                .position(|r| Some(r.id.as_str()) == message_id)
+            {
+                ready.push(frame.replies.remove(pos));
+            }
+            true
+        });
+        for reply in ready {
+            self.append_agy_text(local_tid, Some(reply.id), reply.text, now);
+        }
+        retired
+    }
+
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
         let now = unix_epoch_ms();
         match event {
@@ -2064,66 +2238,17 @@ impl CoreWorker {
                         return;
                     }
                     self.record_child_turn_activity(&local_tid);
-                    let text = self
+                    let turn = self
                         .active_agy_turns
                         .get_mut(&local_tid)
-                        .expect("checked active turn")
-                        .consume_unfinished_frame(message_id.as_deref(), text);
-                    if text.is_empty() {
-                        return;
-                    }
-                    self.flush_agy_thought_block(&local_tid, now);
-                    let split_by_message_id = match (
-                        self.active_agy_turns
-                            .get(&local_tid)
-                            .and_then(|t| t.active_text_message_id.as_deref()),
-                        message_id.as_deref(),
-                    ) {
-                        (Some(prev), Some(next)) => prev != next,
-                        _ => false,
-                    };
-                    if split_by_message_id {
-                        self.flush_agy_text_block(&local_tid, now);
-                    }
-                    let fallback_id = if self
-                        .active_agy_turns
-                        .get(&local_tid)
-                        .and_then(|t| t.active_text_item_id.as_ref())
-                        .is_none()
-                    {
-                        Some(self.next_notice_id("agy-msg"))
+                        .expect("checked active turn");
+                    if turn.unfinished_frames.is_empty() {
+                        self.append_agy_text(&local_tid, message_id, text, now);
                     } else {
-                        None
-                    };
-                    let (item_id, text, pending) = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                        if turn.first_output_at.is_none() && !text.is_empty() {
-                            turn.first_output_at = Some(Instant::now());
+                        for (id, chunk) in turn.route_agy_text(message_id, text) {
+                            self.append_agy_text(&local_tid, id, chunk, now);
                         }
-                        let id = match turn.active_text_item_id {
-                            Some(ref id) => id.clone(),
-                            None => {
-                                let new_id = fallback_id.expect("allocated msg id");
-                                turn.active_text_item_id = Some(new_id.clone());
-                                new_id
-                            }
-                        };
-                        if let Some(msg_id) = message_id {
-                            turn.active_text_message_id = Some(msg_id);
-                        }
-                        let (delta, pending) = turn.prediction.push(&id, &text);
-                        (id, delta, pending)
-                    } else {
-                        return;
-                    };
-                    self.set_prediction_tail(&local_tid, pending);
-                    if text.is_empty() {
-                        return;
                     }
-                    self.emit(CoreEvent::StreamTextDelta {
-                        thread_id: local_tid,
-                        item_id,
-                        delta: text,
-                    });
                 }
                 AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
                     if self.is_stale_agy_stream_event(&local_tid) {
@@ -2913,6 +3038,11 @@ impl CoreWorker {
                     return;
                 }
 
+                // Do not bind a late completion for the detached text block to
+                // the new message that replaced it after a steer.
+                let retired =
+                    self.settle_agy_frames(&local_tid, request_id, message_id.as_deref(), now);
+                let message_id = message_id.filter(|_| !retired);
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                     if !turn.in_flight_prompt_ids.remove(&request_id) {
                         return;

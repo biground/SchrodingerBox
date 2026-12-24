@@ -98,9 +98,29 @@ pub fn strip_prediction_instruction(prompt: &str) -> String {
 /// Only for a compact native record explicitly flagged as truncated. A successful
 /// full-text lookup replaces this fallback before import.
 pub(crate) fn truncated_instruction_body(text: &str) -> Option<&str> {
-    text.rsplit_once("\n\n[SB1]\n仅本轮预测用户下句。")
-        .or_else(|| text.rsplit_once("\r\n\r\n[SB1]\r\n仅本轮预测用户下句。"))
-        .map(|(body, _)| body)
+    let (before, _) = text.rsplit_once("[SB1]")?;
+    let body = before
+        .strip_suffix("\n\n")
+        .or_else(|| before.strip_suffix("\r\n\r\n"))?;
+    // Compare the actual template, including a possibly partial random nonce.
+    // Compact ACP logs can add an ellipsis at the truncation boundary.
+    let fragment = text[body.len()..].trim_end_matches('…');
+    let mut nonce = "0000000000000000".to_owned();
+    if let Some((_, rest)) = fragment.split_once(OPEN) {
+        let partial: String = rest.chars().take(16).collect();
+        if !partial
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        nonce.replace_range(..partial.len(), &partial);
+    }
+    let mut template = build_prediction_instruction(&nonce);
+    if fragment.starts_with("\r\n") {
+        template = template.replace('\n', "\r\n");
+    }
+    template.starts_with(fragment).then_some(body)
 }
 
 /// RPC diagnostics can quote wire text inline or with escaped line breaks. Strip
@@ -180,7 +200,7 @@ fn parse_candidates(json: &str) -> Vec<String> {
     accepted
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum State {
     Body,
     #[default]
@@ -189,7 +209,7 @@ enum State {
     AfterFrame,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PredictionFilter {
     state: State,
     utf8: Vec<u8>,
@@ -219,6 +239,27 @@ impl PredictionFilter {
     pub(crate) fn has_unfinished_frame(&self) -> bool {
         matches!(self.state, State::Hidden)
             || (matches!(self.state, State::Probe) && !self.probe.is_empty())
+    }
+
+    pub(crate) fn has_partial_close(&self) -> bool {
+        self.close_len > 0
+    }
+
+    /// A detached probe may belong to an earlier ACP request. On mismatch let
+    /// the caller route the new delta independently, without flushing the probe.
+    pub(crate) fn push_continuation(&mut self, delta: &str) -> Option<String> {
+        if matches!(self.state, State::Probe) {
+            let mut trial = self.clone();
+            for (i, c) in delta.char_indices() {
+                if !trial.push(&delta[i..i + c.len_utf8()]).is_empty() {
+                    return None;
+                }
+                if trial.tail_pending() {
+                    break;
+                }
+            }
+        }
+        Some(self.push(delta))
     }
 
     /// Byte-oriented adapters may split a UTF-8 scalar. Never decode an incomplete
@@ -260,9 +301,9 @@ impl PredictionFilter {
     }
 
     fn consume(&mut self, c: char, eol: &'static str, out: &mut String) {
-        // A line break terminates a truncated header. A started payload, however,
-        // can contain malformed multiline JSON and stays hidden through CLOSE.
-        if c == '\n' && self.has_unfinished_frame() && self.payload.is_empty() && !self.invalid {
+        // Only an incomplete header ends at a newline. Once the full header
+        // matched, even a leading line break belongs to the invalid hidden payload.
+        if c == '\n' && matches!(self.state, State::Probe) && !self.probe.is_empty() {
             self.probe.clear();
             self.invalid = true;
             self.state = State::AfterFrame;
@@ -472,12 +513,7 @@ mod tests {
     #[test]
     fn truncated_header_before_lf_or_crlf_never_reaches_body() {
         let header = format!("{OPEN}{NONCE}⟧");
-        for cut in header
-            .char_indices()
-            .skip(1)
-            .map(|(i, _)| i)
-            .chain([header.len()])
-        {
+        for cut in header.char_indices().skip(1).map(|(i, _)| i) {
             for eol in ["\n", "\r\n"] {
                 for rest in ["", "后续正文"] {
                     let raw = format!("正文{eol}{}{eol}{rest}", &header[..cut]);
@@ -504,6 +540,52 @@ mod tests {
         for literal in ["讨论 ⟦SB1:123\n", "⟦SB1:xyz\n", "~~~\n⟦SB\n~~~\n"] {
             assert_eq!(sanitize_complete(literal, None).visible_text, literal);
         }
+    }
+
+    #[test]
+    fn newline_after_complete_header_hides_payload_until_close_or_eof() {
+        for eol in ["\n", "\r\n"] {
+            for tail in [
+                r#"["查看详细日志"]⟦/SB1⟧"#,
+                r#"["查看详细日志"]"#,
+                "尚未闭合",
+            ] {
+                let raw = format!("正文{eol}{OPEN}{NONCE}⟧{eol}{tail}");
+                let mut stream = PredictionFilter::default();
+                let mut visible = String::new();
+                for byte in raw.as_bytes() {
+                    visible.push_str(&stream.push_bytes(std::slice::from_ref(byte)));
+                    assert!("正文".starts_with(&visible));
+                }
+                let finished = stream.finish(Some(NONCE));
+                assert!(finished.candidates.is_empty());
+                assert_eq!(visible + &finished.visible_text, "正文");
+                let clean = sanitize_complete(&raw, Some(NONCE));
+                assert_eq!(clean.visible_text, "正文");
+                assert!(clean.candidates.is_empty());
+                assert_eq!(clean_diagnostic(&raw), "正文");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_instruction_matches_only_a_real_template_prefix() {
+        let suffix = build_prediction_instruction(NONCE);
+        for normalized in [suffix.clone(), suffix.replace('\n', "\r\n")] {
+            for (cut, _) in normalized.char_indices() {
+                let fragment = &normalized[..cut];
+                if fragment.contains("[SB1]") {
+                    let prompt = format!("原始问题{fragment}");
+                    assert_eq!(
+                        truncated_instruction_body(&prompt),
+                        Some("原始问题"),
+                        "{prompt:?}"
+                    );
+                    assert_eq!(strip_prediction_instruction(&prompt), prompt);
+                }
+            }
+        }
+        assert!(truncated_instruction_body("讨论\n\n[SB1]\n仅本轮预测用户的成本").is_none());
     }
 
     #[test]

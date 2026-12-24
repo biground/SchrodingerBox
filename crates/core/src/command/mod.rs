@@ -1150,6 +1150,8 @@ struct ActiveCodexTurn {
     last_action_summary: String,
     turn_metrics: TurnMetrics,
     prediction: TurnPrediction,
+    // Only during a race with a cancelled, unconfirmed turn/start. Dropped with this launch.
+    early_events: Vec<CodexEvent>,
     // Independent Markdown and prediction state per summary/content block.
     in_flight_reasoning: HashMap<String, BTreeMap<CodexReasoningBlock, FilteredText>>,
     in_flight_tool_output: HashMap<String, String>,
@@ -1254,7 +1256,7 @@ struct ActiveAgyTurn {
     active_text_message_id: Option<String>,
     last_persisted_text_item_id: Option<String>,
     prediction: TurnPrediction,
-    unfinished_frames: Vec<(Option<String>, PredictionFilter)>,
+    unfinished_frames: Vec<agy::AgyUnfinishedFrame>,
     active_thought_item_id: Option<String>,
     in_flight_thought: FilteredText,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,

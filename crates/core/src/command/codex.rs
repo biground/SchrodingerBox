@@ -642,6 +642,7 @@ impl CoreWorker {
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,
                 prediction: TurnPrediction::new(prediction),
+                early_events: Vec::new(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),

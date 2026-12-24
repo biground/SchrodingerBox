@@ -1820,6 +1820,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
                 last_action_summary: "working".into(),
                 turn_metrics: TurnMetrics::empty(),
                 prediction: Default::default(),
+                early_events: Vec::new(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),

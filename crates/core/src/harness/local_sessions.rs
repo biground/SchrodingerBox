@@ -2601,6 +2601,47 @@ not-json-line
     }
 
     #[test]
+    fn agy_import_strips_partial_first_sentence_only_when_unrestored() {
+        let tmp = TempTestDir::new("prediction_partial_sentence");
+        let roots = build_three_engine_fixtures(&tmp.path);
+        let path = roots
+            .agy_cli_root
+            .as_ref()
+            .unwrap()
+            .join("brain/agy-conv-001/.system_generated/logs/transcript.jsonl");
+        let text = "原始问题\n\n[SB1]\n仅本轮预测用户";
+        let record = serde_json::json!({
+            "type":"USER_INPUT","step_index":0, "content":text, "truncated_fields":["content"]
+        });
+        write_file(&path, &record.to_string());
+        let scan = scan_local_sessions(Some(&roots), &BTreeMap::new(), 0);
+        let session = scan
+            .sessions
+            .iter()
+            .find(|s| s.external_session_id == "agy-conv-001")
+            .unwrap()
+            .to_import_item();
+        let load = || load_local_session_transcript(&session, Some(&roots)).unwrap();
+        assert!(
+            matches!(&load()[0], TranscriptItem::UserMessage { content, .. } if content == "原始问题")
+        );
+        write_file(
+            &path.with_file_name("transcript_full.jsonl"),
+            &record.to_string(),
+        );
+        assert!(
+            matches!(&load()[0], TranscriptItem::UserMessage { content, .. } if content == text)
+        );
+        write_file(
+            &path,
+            &serde_json::json!({"type":"USER_INPUT","step_index":1,"content":text}).to_string(),
+        );
+        assert!(
+            matches!(&load()[0], TranscriptItem::UserMessage { content, .. } if content == text)
+        );
+    }
+
+    #[test]
     fn prediction_import_strips_wire_suffix_and_frames_in_all_three_formats() {
         let tmp = TempTestDir::new("prediction_import");
         let roots = build_three_engine_fixtures(&tmp.path);

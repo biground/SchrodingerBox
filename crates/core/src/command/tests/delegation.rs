@@ -1934,6 +1934,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
                 last_action_summary: String::new(),
                 turn_metrics: TurnMetrics::empty(),
                 prediction: Default::default(),
+                early_events: Vec::new(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),
