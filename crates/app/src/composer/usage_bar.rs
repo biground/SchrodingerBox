@@ -421,6 +421,14 @@ enum QuotaPaceStatus {
 }
 
 impl QuotaPaceStatus {
+    fn tick_tooltip(self, remaining_time_ratio: f32) -> String {
+        let mut tip = format!("时间基线 · 还剩 {:.0}% 时间", remaining_time_ratio * 100.);
+        if matches!(self, Self::Sustainable { .. } | Self::Depleting { .. }) {
+            tip.push_str("，额度条短于刻度时预计会提前耗尽");
+        }
+        tip
+    }
+
     fn priority(self, remaining_pct: f32) -> SignalPriority {
         match self {
             Self::Exhausted => SignalPriority::Error,
@@ -448,6 +456,10 @@ impl QuotaPaceStatus {
     }
 }
 
+fn quota_window_expired(resets_at_ms: Option<i64>, now_ms: i64) -> bool {
+    resets_at_ms.is_some_and(|reset| reset <= now_ms)
+}
+
 /// WO-148: the marker tracks time left, independently of the animated quota fill.
 fn quota_pace(
     remaining_pct: f32,
@@ -455,18 +467,21 @@ fn quota_pace(
     resets_at_ms: Option<i64>,
     now_ms: i64,
 ) -> (QuotaPaceStatus, Option<f32>) {
+    let unknown = (QuotaPaceStatus::Sampling, None);
+    if !remaining_pct.is_finite() || quota_window_expired(resets_at_ms, now_ms) {
+        return unknown;
+    }
     if remaining_pct <= 0.0 {
         return (QuotaPaceStatus::Exhausted, None);
     }
-    let unknown = (QuotaPaceStatus::Sampling, None);
     let Some(window_ms) = window_secs.checked_mul(1000) else {
         return unknown;
     };
-    let Some(reset) = resets_at_ms.filter(|&t| now_ms >= 0 && t > now_ms) else {
+    let Some(reset) = resets_at_ms.filter(|_| now_ms >= 0) else {
         return unknown;
     };
     let left_ms = (reset - now_ms) as u64;
-    if !remaining_pct.is_finite() || remaining_pct > 100.0 || left_ms > window_ms {
+    if remaining_pct > 100.0 || left_ms > window_ms {
         return unknown;
     }
     let elapsed_ms = window_ms - left_ms;
@@ -582,12 +597,7 @@ pub fn build_agy_quota_backcalc_specs(
         .iter()
         .map(|bucket| {
             let duration_ms = parse_quota_window_duration_ms(bucket.period, &bucket.window);
-            let reset_at_ms = bucket
-                .reset_time
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(parse_reset_utc_ms);
+            let reset_at_ms = agy_reset_ms(bucket);
             let (start_ms, end_ms) = resolve_quota_window_bounds(reset_at_ms, duration_ms, now_ms);
             QuotaBackcalcWindowSpec {
                 cache_key: agy_quota_backcalc_key(bucket),
@@ -1048,6 +1058,25 @@ pub fn codex_window_remaining_percent(window: &CodexRateLimitWindow) -> Option<u
         .map(|used| 100u8.saturating_sub(used.min(100)))
 }
 
+fn codex_reached_at(snap: &CodexRateLimitsSnapshot, now_ms: i64) -> Option<&str> {
+    let reason = snap.rate_limit_reached_type.as_deref()?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    // A cached limit reason can outlive its window. Keep it if another window
+    // is still exhausted, or if no exhausted window has a known past reset.
+    let mut expired = false;
+    for win in snap.primary.iter().chain(&snap.secondary) {
+        if codex_window_remaining_percent(win) == Some(0) {
+            if !quota_window_expired(win.resets_at.and_then(normalize_unix_epoch_ms), now_ms) {
+                return Some(reason);
+            }
+            expired = true;
+        }
+    }
+    (!expired).then_some(reason)
+}
+
 /// Compact window duration tag shown in the bottom strip (e.g. `5h`, `周`, `24h`, `30m`).
 pub fn codex_window_short_label(mins: Option<u64>, fallback: &'static str) -> String {
     match mins {
@@ -1177,6 +1206,18 @@ pub fn build_usage_strip_summary_with_codex_limits(
     state: &ComposerUsageMetricsState,
     codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
 ) -> UsageStripSummary {
+    build_usage_strip_summary_at(
+        state,
+        codex_rate_limits,
+        workbench_core::store::unix_epoch_ms(),
+    )
+}
+
+fn build_usage_strip_summary_at(
+    state: &ComposerUsageMetricsState,
+    codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    now_ms: i64,
+) -> UsageStripSummary {
     let usage = state.usage.as_ref();
 
     // 1. Quota (dynamically switched by active local Harness: Agy / Codex; Pi & remote hidden)
@@ -1184,15 +1225,22 @@ pub fn build_usage_strip_summary_with_codex_limits(
         let (quota_text, tone, rem_pm) = if let Some(ref snap) = state.agy_quota
             && let Some(bucket) = snap.leading_bucket_for_model(state.model_id.as_deref())
         {
-            (
-                format!(
-                    "额度 {}% ({})",
-                    bucket.remaining_percent,
-                    bucket.period.short_label()
-                ),
-                quota_tone(bucket.used_percent),
-                Some(bucket.remaining_permille.min(1000)),
-            )
+            let short = bucket.period.short_label();
+            if quota_window_expired(agy_reset_ms(bucket), now_ms) {
+                ("额度 待更新".into(), UsageMetricTone::Faint, None)
+            } else if QuotaBalance::agy(bucket) == QuotaBalance::BelowPrecision {
+                (
+                    format!("额度 <0.1% ({short})"),
+                    UsageMetricTone::Danger,
+                    None,
+                )
+            } else {
+                (
+                    format!("额度 {}% ({short})", bucket.remaining_percent),
+                    quota_tone(bucket.used_percent),
+                    Some(bucket.remaining_permille.min(1000)),
+                )
+            }
         } else if state.agy_quota_refreshing {
             ("额度 查询中…".to_string(), UsageMetricTone::Muted, None)
         } else if state.agy_quota_error.is_some() {
@@ -1222,22 +1270,27 @@ pub fn build_usage_strip_summary_with_codex_limits(
                     .filter(|w| w.used_percent.is_some())
                     .map(|w| (w, "副窗口"))
             });
+        let reached = codex_reached_at(snap, now_ms).is_some();
         let (quota_text, tone, rem_pm) = if let Some((win, fallback)) = leading
             && let Some(used) = win.used_percent
         {
-            let remaining = 100u8.saturating_sub(used.min(100));
-            let short = codex_window_short_label(win.window_duration_mins, fallback);
-            let tone = if snap.rate_limit_reached_type.is_some() {
-                UsageMetricTone::Danger
+            if quota_window_expired(win.resets_at.and_then(normalize_unix_epoch_ms), now_ms) {
+                ("额度 待更新".into(), UsageMetricTone::Faint, None)
             } else {
-                quota_tone(used)
-            };
-            (
-                format!("额度 {remaining}% ({short})"),
-                tone,
-                Some(u16::from(remaining) * 10),
-            )
-        } else if snap.rate_limit_reached_type.is_some() {
+                let remaining = 100u8.saturating_sub(used);
+                let short = codex_window_short_label(win.window_duration_mins, fallback);
+                let tone = if reached {
+                    UsageMetricTone::Danger
+                } else {
+                    quota_tone(used)
+                };
+                (
+                    format!("额度 {remaining}% ({short})"),
+                    tone,
+                    Some(u16::from(remaining) * 10),
+                )
+            }
+        } else if reached {
             (
                 "额度 已达上限".to_string(),
                 UsageMetricTone::Danger,
@@ -1529,9 +1582,9 @@ pub fn render_usage_metrics_bar(
                     let bar_col = quota_bar_color(item.tone);
                     let val_col = meter_value_color(item.tone);
                     row.child(
-                        div()
-                            .id("btn-composer-usage-quota-toggle")
+                        quota_hint(theme, "btn-composer-usage-quota-toggle", tip)
                             .h(px(30.))
+                            .text_size(px(15.))
                             .flex_shrink_0()
                             .px(px(8.))
                             .rounded(theme.r_control)
@@ -1541,7 +1594,6 @@ pub fn render_usage_metrics_bar(
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .capture_any_mouse_down(cx.listener(
                                 |this, event: &MouseDownEvent, window, cx| {
                                     if event.button == MouseButton::Left
@@ -1556,7 +1608,6 @@ pub fn render_usage_metrics_bar(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(theme.fonts.meta())
                                     .text_color(theme.text_muted)
                                     .whitespace_nowrap()
                                     .child("额度"),
@@ -1569,7 +1620,6 @@ pub fn render_usage_metrics_bar(
                                     .id(SharedString::from(item.id))
                                     .flex_shrink_0()
                                     .font_features(theme.tabular_nums())
-                                    .text_size(theme.fonts.meta())
                                     .text_color(val_col)
                                     .whitespace_nowrap()
                                     .child(value_text),
@@ -1578,7 +1628,6 @@ pub fn render_usage_metrics_bar(
                                 el.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(theme.fonts.meta())
                                         .text_color(if quota_open {
                                             theme.text_muted
                                         } else {
@@ -1914,6 +1963,7 @@ fn progress_bar_with_snap(
     fill_ratio: f32,
     fill_color: gpui::Hsla,
     leading: bool,
+    pace: QuotaPaceStatus,
     remaining_time_ratio: Option<f32>,
     snap_frame: Option<QuotaSnapFrame>,
 ) -> impl IntoElement {
@@ -1981,10 +2031,7 @@ fn progress_bar_with_snap(
             )
         })
         .when_some(remaining_time_ratio, |bar, ratio| {
-            let tip = format!(
-                "时间基线 · 还剩 {:.0}% 时间，额度条短于刻度时预计会提前耗尽",
-                ratio * 100.
-            );
+            let tip = pace.tick_tooltip(ratio);
             let opacity = if theme.mode == ThemeMode::Dark {
                 0.76
             } else {
@@ -2146,17 +2193,82 @@ fn session_io_label(usage: Option<&SessionUsageSnapshot>) -> String {
     }
 }
 
+/// A positive Agy balance can round to zero permille. It has no precise value
+/// to feed to the ETA, fill or dollar estimate, unlike an actual zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum QuotaBalance {
+    Percent(f32),
+    BelowPrecision,
+    Unknown,
+    Expired,
+}
+
+impl QuotaBalance {
+    fn agy(bucket: &QuotaBucket) -> Self {
+        if bucket.remaining_permille == 0 && bucket.remaining_percent > 0 {
+            Self::BelowPrecision
+        } else {
+            Self::Percent(f32::from(bucket.remaining_permille.min(1000)) / 10.)
+        }
+    }
+
+    fn percent(self) -> Option<f32> {
+        match self {
+            Self::Percent(pct) => Some(pct),
+            _ => None,
+        }
+    }
+
+    fn estimate(self, sample: &QuotaWindowUsageSample) -> Option<QuotaBackcalcEstimate> {
+        let remaining = f64::from(self.percent()?);
+        estimate_quota_backcalc(
+            100. - remaining,
+            remaining,
+            sample.cost_usd(),
+            sample.tokens,
+        )
+    }
+
+    fn display(self) -> (String, String) {
+        match self {
+            Self::Percent(pct) => (
+                format!("{}%", if pct > 0. { pct.round().max(1.) } else { 0. }),
+                format!("剩余 {:.1}% · 已用 {:.1}%", pct, 100. - pct),
+            ),
+            Self::BelowPrecision => ("<0.1%".into(), "仍有余额，剩余不足 0.1%".into()),
+            Self::Unknown => ("—".into(), "尚未收到额度占比".into()),
+            Self::Expired => ("—".into(), "已过重置时间，等待更新额度".into()),
+        }
+    }
+}
+
+fn agy_reset_ms(bucket: &QuotaBucket) -> Option<i64> {
+    bucket
+        .reset_time
+        .as_deref()
+        .map(str::trim)
+        .and_then(parse_reset_utc_ms)
+}
+
 /// Both harnesses share the same visual hierarchy, thresholds and units.
 struct QuotaCard {
     key: String,
     period: String,
     group: String,
-    remaining_pct: Option<f32>,
+    balance: QuotaBalance,
     window_secs: u64,
     resets_at_ms: Option<i64>,
 }
 
 impl QuotaCard {
+    fn balance_at(&self, now_ms: i64) -> QuotaBalance {
+        if quota_window_expired(self.resets_at_ms, now_ms) {
+            QuotaBalance::Expired
+        } else {
+            self.balance
+        }
+    }
+
     fn agy(bucket: &QuotaBucket) -> Self {
         let period = match bucket.period {
             QuotaPeriodKind::FiveHour => "5h".into(),
@@ -2174,14 +2286,10 @@ impl QuotaCard {
             key: agy_quota_backcalc_key(bucket),
             period,
             group,
-            remaining_pct: Some(f32::from(bucket.remaining_permille.min(1000)) / 10.),
+            balance: QuotaBalance::agy(bucket),
             window_secs: known_quota_window_ms(bucket.period, &bucket.window)
                 .map_or(0, |ms| ms as u64 / 1000),
-            resets_at_ms: bucket
-                .reset_time
-                .as_deref()
-                .map(str::trim)
-                .and_then(parse_reset_utc_ms),
+            resets_at_ms: agy_reset_ms(bucket),
         }
     }
 
@@ -2201,7 +2309,9 @@ impl QuotaCard {
             key: codex_quota_backcalc_key(role),
             period,
             group: group.into(),
-            remaining_pct: codex_window_remaining_percent(window).map(f32::from),
+            balance: codex_window_remaining_percent(window).map_or(QuotaBalance::Unknown, |pct| {
+                QuotaBalance::Percent(f32::from(pct))
+            }),
             window_secs: mins.and_then(|m| m.checked_mul(60)).unwrap_or_default(),
             resets_at_ms: window.resets_at.and_then(normalize_unix_epoch_ms),
         }
@@ -2219,8 +2329,11 @@ impl QuotaCard {
                 |clock| format!("已耗尽，预计 {clock} 恢复"),
             );
         }
+        if self.balance == QuotaBalance::BelowPrecision {
+            return "余额不足 0.1%，暂不预测耗尽时间".into();
+        }
         let Some((left, pct)) = reset_secs
-            .zip(self.remaining_pct)
+            .zip(self.balance.percent())
             .filter(|_| self.window_secs > 0)
         else {
             return "等待有效的额度和窗口时间".into();
@@ -2334,38 +2447,27 @@ fn render_quota_bucket_card(
     visual: &ComposerQuotaVisualState,
     now_ms: i64,
 ) -> impl IntoElement {
-    let remaining = card.remaining_pct;
+    let balance = card.balance_at(now_ms);
+    let remaining = balance.percent();
     let reset = card.resets_at_ms.filter(|&ms| {
         ms > now_ms
             && (card.window_secs == 0
                 || (ms - now_ms) as u64 <= card.window_secs.saturating_mul(1000))
     });
     let (pace, tick) = remaining.map_or((QuotaPaceStatus::Sampling, None), |pct| {
-        quota_pace(pct, card.window_secs, reset, now_ms)
+        quota_pace(pct, card.window_secs, card.resets_at_ms, now_ms)
     });
     let tone = remaining.map_or(SignalPriority::Idle, |pct| pace.priority(pct));
     let signal = quota_signal(theme, tone);
     let warning = matches!(tone, SignalPriority::Error | SignalPriority::Pending);
-    let (pct_text, pct_tip) = match remaining {
-        Some(pct) => (
-            format!("{}%", if pct > 0. { pct.round().max(1.) } else { 0. }),
-            format!("剩余 {:.1}% · 已用 {:.1}%", pct, 100. - pct),
-        ),
-        None => ("—".into(), "尚未收到额度占比".into()),
-    };
+    let (pct_text, pct_tip) = balance.display();
     let snap_frame = remaining
         .zip(visual.snap_elapsed_secs)
         .map(|(pct, elapsed)| compute_quota_snap_state(pct, elapsed, quota_snap_seed(&card.key)));
-    let estimate = remaining
-        .zip(visual.backcalc_samples.get(&card.key))
-        .and_then(|(pct, sample)| {
-            estimate_quota_backcalc(
-                100. - f64::from(pct),
-                f64::from(pct),
-                sample.cost_usd(),
-                sample.tokens,
-            )
-        });
+    let estimate = visual
+        .backcalc_samples
+        .get(&card.key)
+        .and_then(|sample| balance.estimate(sample));
 
     let reset_clock = reset
         .and_then(|ms| reset_calendar_parts(ms / 1000, true))
@@ -2380,8 +2482,15 @@ fn render_quota_bucket_card(
     let reset_label = reset_secs
         .map(format_quota_duration)
         .unwrap_or_else(|| "—".into());
-    let pace_tip = card.pace_tooltip(pace, reset_secs, reset_clock);
-    let pace_pill = render_quota_pace(theme, pace, tone, signal, leading, pace_tip);
+    let pace_pill = if balance == QuotaBalance::Expired {
+        div()
+            .text_color(theme.text_muted)
+            .child("待更新")
+            .into_any_element()
+    } else {
+        let tip = card.pace_tooltip(pace, reset_secs, reset_clock);
+        render_quota_pace(theme, pace, tone, signal, leading, tip).into_any_element()
+    };
 
     let has_period = !card.period.is_empty();
     let title = div()
@@ -2459,6 +2568,7 @@ fn render_quota_bucket_card(
                 pct / 100.,
                 signal.dot,
                 leading,
+                pace,
                 tick,
                 snap_frame,
             ))
@@ -2662,10 +2772,7 @@ fn render_quota_popover_body(
             "team" => "Team",
             _ => name,
         });
-    let reached = codex
-        .and_then(|s| s.rate_limit_reached_type.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let reached = codex.and_then(|snap| codex_reached_at(snap, now_ms));
     let windows: Vec<_> = if agy {
         state
             .agy_quota
@@ -2759,7 +2866,9 @@ fn render_quota_popover_body(
                 .items_center()
                 .gap(px(2.))
                 .when(
-                    agy || windows.iter().any(|w| w.remaining_pct.is_some()),
+                    agy || windows
+                        .iter()
+                        .any(|w| w.balance_at(now_ms).percent().is_some()),
                     |row| {
                         let id = if agy {
                             "btn-popover-refresh-agy-quota"
@@ -3468,7 +3577,7 @@ mod tests {
             agy_quota_error: None,
         };
 
-        let summary = build_usage_strip_summary(&state);
+        let summary = build_usage_strip_summary_at(&state, None, 1_797_741_686_000 - 60_000);
         assert_eq!(summary.items.len(), 3);
         assert_eq!(summary.items[0].text, "额度 24% (5h)");
         assert_eq!(summary.items[0].tone, UsageMetricTone::Caution);
@@ -3709,7 +3818,7 @@ mod tests {
         assert!(codex_state.has_codex_quota_data(Some(&codex_snap)));
         assert!(codex_state.supports_quota_popover(Some(&codex_snap)));
         let codex_summary =
-            build_usage_strip_summary_with_codex_limits(&codex_state, Some(&codex_snap));
+            build_usage_strip_summary_at(&codex_state, Some(&codex_snap), 1_798_253_000_000);
         assert_eq!(
             codex_summary
                 .quota_item
@@ -3804,6 +3913,133 @@ mod tests {
             quota_pace(-1.0, 0, None, NOW_MS).0,
             QuotaPaceStatus::Exhausted
         );
+    }
+
+    #[test]
+    fn wo_148_expired_zero_waits_for_a_new_snapshot_but_missing_reset_is_exhausted() {
+        for reset in [NOW_MS - 1, NOW_MS] {
+            assert_eq!(
+                quota_pace(0.0, FIVE_HOURS, Some(reset), NOW_MS),
+                (QuotaPaceStatus::Sampling, None)
+            );
+        }
+        for reset in [None, Some(NOW_MS + 1)] {
+            assert_eq!(
+                quota_pace(0.0, FIVE_HOURS, reset, NOW_MS),
+                (QuotaPaceStatus::Exhausted, None)
+            );
+        }
+    }
+
+    #[test]
+    fn wo_148_codex_expiry_suppresses_stale_card_balance_strip_and_limit_reason() {
+        let state = ComposerUsageMetricsState::default();
+        let window = CodexRateLimitWindow {
+            used_percent: Some(100),
+            resets_at: Some(NOW_MS / 1000),
+            window_duration_mins: Some(300),
+        };
+        let card = QuotaCard::codex("primary", &window);
+        let mut snap = CodexRateLimitsSnapshot {
+            primary: Some(window),
+            rate_limit_reached_type: Some("primary".into()),
+            ..Default::default()
+        };
+        let sample = QuotaWindowUsageSample {
+            cost_micros: 2_000_000,
+            tokens: 1_000,
+        };
+        assert_eq!(card.balance_at(NOW_MS - 1).percent(), Some(0.));
+        assert!(card.balance_at(NOW_MS - 1).estimate(&sample).is_some());
+        assert_eq!(codex_reached_at(&snap, NOW_MS - 1), Some("primary"));
+        for now in [NOW_MS, NOW_MS + 15_000] {
+            let balance = card.balance_at(now);
+            assert_eq!(balance, QuotaBalance::Expired);
+            assert_eq!(balance.display().0, "—");
+            assert_eq!(balance.percent(), None);
+            assert!(balance.estimate(&sample).is_none());
+            assert_eq!(codex_reached_at(&snap, now), None);
+            let summary = build_usage_strip_summary_at(&state, Some(&snap), now);
+            assert_eq!(summary.quota_item.unwrap().text, "额度 待更新");
+            assert_eq!(summary.quota_remaining_permille, None);
+        }
+        // A different exhausted window without a deadline is still authoritative.
+        snap.secondary = Some(CodexRateLimitWindow {
+            used_percent: Some(100),
+            ..Default::default()
+        });
+        assert!(codex_reached_at(&snap, NOW_MS).is_some());
+    }
+
+    #[test]
+    fn wo_148_agy_tiny_positive_is_distinct_from_zero_and_expiry() {
+        let (remaining_permille, used_percent, remaining_percent) =
+            QuotaBucket::percentages_from_remaining_fraction(0.0004).unwrap();
+        let mut bucket = QuotaBucket {
+            id: "gemini-5h".into(),
+            group_name: None,
+            group_order: 0,
+            window: "5h".into(),
+            period: QuotaPeriodKind::FiveHour,
+            remaining_permille,
+            used_percent,
+            remaining_percent,
+            reset_time: Some("2026-12-26T02:44:20.345Z".into()),
+            description: None,
+        };
+        let reset = 1_798_253_060_345;
+        let card = QuotaCard::agy(&bucket);
+        let tiny = card.balance_at(reset - 1);
+        assert_eq!(tiny, QuotaBalance::BelowPrecision);
+        assert_eq!(tiny.display().0, "<0.1%");
+        assert_eq!(tiny.percent(), None);
+        assert!(
+            card.pace_tooltip(QuotaPaceStatus::Sampling, Some(1), None)
+                .contains("不足 0.1%")
+        );
+        assert_eq!(card.balance_at(reset), QuotaBalance::Expired);
+        let state = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            agy_quota: Some(AgyQuotaSnapshot {
+                buckets: vec![bucket.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let before = build_usage_strip_summary_at(&state, None, reset - 1);
+        assert_eq!(before.quota_item.unwrap().text, "额度 <0.1% (5h)");
+        let after = build_usage_strip_summary_at(&state, None, reset);
+        assert_eq!(after.quota_item.unwrap().text, "额度 待更新");
+        bucket.remaining_percent = 0;
+        bucket.used_percent = 100;
+        assert_eq!(
+            QuotaCard::agy(&bucket).balance_at(reset - 1).percent(),
+            Some(0.)
+        );
+    }
+
+    #[test]
+    fn wo_148_non_finite_balances_never_signal_exhaustion_or_show_a_tick() {
+        for pct in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                pace_after(pct, 9_000_000),
+                (QuotaPaceStatus::Sampling, None)
+            );
+        }
+    }
+
+    #[test]
+    fn wo_148_tick_tooltip_defers_forecasts_until_five_percent() {
+        for elapsed in [540_000, 720_000, 899_999] {
+            let (pace, tick) = pace_after(80., elapsed);
+            let tip = pace.tick_tooltip(tick.expect("tick starts at 3%"));
+            assert!(!tip.contains("耗尽"));
+            if elapsed == 720_000 {
+                assert_eq!(tip, "时间基线 · 还剩 96% 时间");
+            }
+        }
+        let (pace, tick) = pace_after(80., 900_000);
+        assert!(pace.tick_tooltip(tick.unwrap()).contains("提前耗尽"));
     }
 
     #[test]
@@ -3950,10 +4186,6 @@ mod tests {
         }
         assert_eq!(
             quota_pace(15.0, FIVE_HOURS, reset, i64::MIN),
-            (QuotaPaceStatus::Sampling, None)
-        );
-        assert_eq!(
-            pace_after(f32::NAN, 9_000_000),
             (QuotaPaceStatus::Sampling, None)
         );
     }
