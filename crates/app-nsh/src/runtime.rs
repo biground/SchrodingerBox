@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig};
 use workbench_core::process::{
-    LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env,
-    spawn_parent_exit_watchdog,
+    LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
 };
 use workbench_core::replay::{ReplayScenario, generate_stress_sqlite_db};
 
@@ -120,7 +119,9 @@ pub fn maybe_run_stress_generator(automation: &AutomationConfig) -> bool {
 }
 
 /// Spawns the background `CoreRuntime` worker thread when running in SQLite persistence mode.
-pub fn spawn_core_runtime(automation: &AutomationConfig) -> (Option<PathBuf>, Option<Arc<CoreHandle>>) {
+pub fn spawn_core_runtime(
+    automation: &AutomationConfig,
+) -> (Option<PathBuf>, Option<Arc<CoreHandle>>) {
     let resolved_db_path = automation.resolved_db_path();
     let core_handle = resolved_db_path.clone().map(|db_path| {
         let mut runtime_cfg = CoreRuntimeConfig::default()
@@ -192,7 +193,10 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
 }
 
 /// Synchronously shuts down the installed `CoreRuntime` (if any) and clears bootstrap state.
-pub fn shutdown_core() {
+///
+/// Idempotent: only the first call claims the installed [`CoreHandle`] and executes
+/// [`CoreHandle::shutdown_sync`]; subsequent calls return `false` without blocking.
+pub fn shutdown_core() -> bool {
     let _ = INITIAL_CORE_HANDOFF
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -204,7 +208,16 @@ pub fn shutdown_core() {
         .and_then(|ctx| ctx.core);
     if let Some(core) = core {
         core.shutdown_sync();
+        true
+    } else {
+        false
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bootstrap_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Convenience helper constructing a [`BootstrapContext`] from parsed configs and spawned core.
@@ -220,5 +233,48 @@ pub fn build_bootstrap_context(
         host_label: local_host_label(),
         db_path,
         core,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_core_is_idempotent_with_live_in_memory_runtime() {
+        let _guard = test_bootstrap_lock();
+        let _ = shutdown_core();
+
+        let mut runtime_cfg = CoreRuntimeConfig::default();
+        runtime_cfg.primary_subscription = false;
+        runtime_cfg.enable_control_pipe = false;
+        let core = Arc::new(CoreRuntime::spawn_in_memory(runtime_cfg));
+        assert!(core.is_running());
+
+        let launch = LaunchConfig::default();
+        let automation = AutomationConfig::default();
+        install_bootstrap(build_bootstrap_context(
+            launch,
+            automation,
+            Some(PathBuf::from(":memory:")),
+            Some(Arc::clone(&core)),
+        ));
+
+        let snap = bootstrap_snapshot().expect("bootstrap snapshot should be installed");
+        assert!(snap.core_connected);
+        assert!(take_initial_core().is_some());
+        assert!(take_initial_core().is_none());
+
+        assert!(
+            shutdown_core(),
+            "first shutdown should tear down CoreRuntime"
+        );
+        assert!(!core.is_running());
+        assert!(bootstrap_snapshot().is_none());
+        assert!(shared_core().is_none());
+        assert!(
+            !shutdown_core(),
+            "repeated shutdown_core() calls must be idempotent no-ops"
+        );
     }
 }

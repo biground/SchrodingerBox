@@ -471,7 +471,10 @@ mod tests {
         // Action toast (e.g. undo closed session tab).
         let seq2 = toast.show_with_action(ToastTone::Info, "已关闭标签页", "撤销");
         assert!(seq2 > seq1);
-        assert_eq!(toast.current().and_then(ToastItem::action_label), Some("撤销"));
+        assert_eq!(
+            toast.current().and_then(ToastItem::action_label),
+            Some("撤销")
+        );
         assert!(!toast.dismiss_if_id(seq1));
         assert!(toast.dismiss_if_id(seq2));
         assert!(!toast.is_visible());

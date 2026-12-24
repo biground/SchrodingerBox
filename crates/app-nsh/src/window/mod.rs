@@ -6,9 +6,11 @@ pub mod tray;
 use std::sync::Mutex;
 
 use nsh_core::desktop::{
-    Backdrop as NshBackdrop, ResizeEdge, TitleBarControls, TitleBarOptions, TitleBarStyle,
-    WindowAttributes, WindowControl, WindowFrameStyle, WindowKind,
+    Backdrop as NshBackdrop, QuitMode, ResizeEdge, TitleBarControls, TitleBarOptions,
+    TitleBarStyle, WindowAttributes, WindowControl, WindowFrameStyle, WindowKind,
 };
+use nsh_core::element::desktop::set_quit_mode;
+use nsh_core::element::try_os;
 use nsh_core::geometry::{Bounds, Points, point, px, size};
 use nsh_core::prelude::*;
 use workbench_core::layout::WindowChromeMode;
@@ -19,11 +21,10 @@ use crate::theme::NshTheme;
 
 pub use crate::config::{WindowBackdrop as Backdrop, select_backdrop};
 pub use tray::{
-    MENU_ID_OPEN_SETTINGS, MENU_ID_OPEN_WORKBENCH, MENU_ID_QUIT_COMPLETELY,
-    MENU_ID_TOGGLE_BACKGROUND_MODE, TRAY_CLICK_RESTORE_ID, TRAY_COMMAND_CHANNEL_CAPACITY,
-    TrayCommand, TrayIconState, TrayMenuItemSpec, TraySyncOp, build_nsh_tray,
-    build_nsh_tray_descriptor, build_tray_menu_items, build_tray_tooltip, map_menu_command_id,
-    sync_nsh_tray,
+    MENU_ID_OPEN_WORKBENCH, MENU_ID_QUIT_COMPLETELY, MENU_ID_TOGGLE_BACKGROUND_MODE,
+    TRAY_CLICK_RESTORE_ID, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayIconState,
+    TrayMenuItemSpec, TraySyncOp, build_nsh_tray, build_nsh_tray_descriptor, build_tray_menu_items,
+    build_tray_tooltip, map_menu_command_id, sync_nsh_tray,
 };
 
 pub const TOPBAR_HEIGHT: f32 = 44.0;
@@ -54,6 +55,23 @@ pub fn initial_lifecycle_mode() -> LifecycleMode {
     *INITIAL_LIFECYCLE_MODE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Maps SchrodingerBox's [`LifecycleMode`] to NSH's [`QuitMode`] (`WO-200 §6.4`):
+/// `BackgroundHost` keeps the root alive via `QuitMode::Explicit` even when all visible windows
+/// close, while `DesktopCoupled` follows the platform default (`QuitMode::Platform`).
+pub const fn quit_mode_for_lifecycle(mode: LifecycleMode) -> QuitMode {
+    match mode {
+        LifecycleMode::BackgroundHost => QuitMode::Explicit,
+        LifecycleMode::DesktopCoupled => QuitMode::Platform,
+    }
+}
+
+/// Applies NSH's [`set_quit_mode`] for `mode` when invoked inside a live desktop NSH engine.
+pub fn sync_quit_mode_for_lifecycle(mode: LifecycleMode) {
+    if try_os().is_some() {
+        set_quit_mode(quit_mode_for_lifecycle(mode));
+    }
 }
 
 /// Returns the active window backdrop material preference (lazy-initialized from env).
@@ -470,8 +488,7 @@ pub fn settings_window_bounds_for_work_area(
         px(SETTINGS_WINDOW_DEFAULT_WIDTH),
         px(SETTINGS_WINDOW_DEFAULT_HEIGHT),
     );
-    let Some(work_area) = visible_bounds
-        .filter(|b| b.size.width.0 > 0.0 && b.size.height.0 > 0.0)
+    let Some(work_area) = visible_bounds.filter(|b| b.size.width.0 > 0.0 && b.size.height.0 > 0.0)
     else {
         return Bounds::new(point(px(0.), px(0.)), default_size);
     };
@@ -806,7 +823,10 @@ mod tests {
     fn settings_window_bounds_and_nsh_attributes_clamp_safely() {
         let (kind, bounds, attrs) = build_settings_window_attributes(
             "外观与动效",
-            Some(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))),
+            Some(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1920.), px(1080.)),
+            )),
         );
         assert_eq!(kind, WindowKind::Normal);
         assert_eq!(bounds.size, size(px(1200.), px(800.)));
@@ -824,7 +844,10 @@ mod tests {
         // Compact 1024x600 display clamps cleanly with breathing margin.
         let (_, compact, _) = build_settings_window_attributes(
             "外观与动效",
-            Some(Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(600.)))),
+            Some(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1024.), px(600.)),
+            )),
         );
         assert_eq!(compact.size, size(px(976.), px(552.)));
         assert_eq!(compact.origin, point(px(24.), px(24.)));
@@ -892,9 +915,14 @@ mod tests {
             to_nsh_backdrop(Backdrop::Acrylic, true),
             NshBackdrop::Popover
         );
+        assert_eq!(to_nsh_backdrop(Backdrop::Acrylic, false), NshBackdrop::None);
         assert_eq!(
-            to_nsh_backdrop(Backdrop::Acrylic, false),
-            NshBackdrop::None
+            quit_mode_for_lifecycle(LifecycleMode::BackgroundHost),
+            QuitMode::Explicit
+        );
+        assert_eq!(
+            quit_mode_for_lifecycle(LifecycleMode::DesktopCoupled),
+            QuitMode::Platform
         );
         assert!(!render_pipeline_label().is_empty());
     }

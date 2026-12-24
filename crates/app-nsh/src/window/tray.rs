@@ -1,9 +1,10 @@
 //! System tray state machine, dynamic tooltip, command channel, and NSH native `desktop::Tray`
 //! builders (`nsh_core::desktop::Tray` & `nsh_core::element::desktop::Tray`).
 //!
-//! Uses NSH's built-in cross-platform system tray (`set_tray`) instead of maintaining a raw Win32
-//! hidden HWND message loop, while preserving all menu IDs, tooltips, state transitions, and
-//! primary-click restore semantics.
+//! Strictly aligned with WO-200 §1.4 and `crates/app/src/window/tray.rs:21-27,135-182`:
+//! - 1001: 打开薛定谔的魔盒 (`TrayCommand::OpenWorkbench`)
+//! - 1002: 关闭后台被控模式 / 开启后台被控模式 (`TrayCommand::ToggleBackgroundHostMode`)
+//! - 1003: 彻底退出 (`TrayCommand::QuitCompletely`, preceded by a separator)
 
 use std::sync::Arc;
 
@@ -18,29 +19,23 @@ use workbench_core::process::LifecycleMode;
 /// Bounded command channel capacity from system tray callbacks into the app state loop (`M5-05`).
 pub const TRAY_COMMAND_CHANNEL_CAPACITY: usize = 16;
 
-/// Menu command ID: restore/toggle main workbench window.
+/// Menu command ID: restore or reopen the main workbench window (`crates/app/src/window/tray.rs`).
 pub const MENU_ID_OPEN_WORKBENCH: u32 = 1001;
-/// Menu command ID: toggle `background_host_mode`.
+/// Menu command ID: toggle `background_host_mode` (`crates/app/src/window/tray.rs`).
 pub const MENU_ID_TOGGLE_BACKGROUND_MODE: u32 = 1002;
-/// Menu command ID: open independent Settings window.
-pub const MENU_ID_OPEN_SETTINGS: u32 = 1003;
-/// Menu command ID: quit SchrodingerBox completely.
-pub const MENU_ID_QUIT_COMPLETELY: u32 = 1004;
+/// Menu command ID: remove tray icon, shut down `CoreRuntime`, and quit completely (`crates/app/src/window/tray.rs`).
+pub const MENU_ID_QUIT_COMPLETELY: u32 = 1003;
 /// Primary tray icon click action ID (restores/focuses the main window).
 pub const TRAY_CLICK_RESTORE_ID: u32 = 1099;
 
-/// Logical commands emitted by the system tray back into the NSH shell (`M5-05`).
+/// Logical commands emitted by the system tray back into the NSH shell (`M5-05` / WO-200 §1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
-    /// Restore / focus the main workbench window (primary click / double-click restore).
+    /// Restore or reopen the main workbench window (1001 / primary activation).
     OpenWorkbench,
-    /// Toggle main window visibility (show when hidden, hide when visible).
-    ToggleMainWindow,
-    /// Open or focus the independent Settings window.
-    OpenSettings,
-    /// Toggle `background_host_mode`.
+    /// Toggle `background_host_mode` (1002).
     ToggleBackgroundHostMode,
-    /// Remove tray icon, shut down `CoreRuntime`, and quit completely.
+    /// Remove tray icon, shut down `CoreRuntime`, and quit completely (1003).
     QuitCompletely,
 }
 
@@ -135,30 +130,30 @@ pub fn build_tray_tooltip(lifecycle_mode: LifecycleMode, hidden_to_tray: bool) -
     }
 }
 
-/// Builds the 3 standard system tray menu items:
-/// 1. 显示/隐藏主窗 (`MENU_ID_OPEN_WORKBENCH`)
-/// 2. 打开设置 (`MENU_ID_OPEN_SETTINGS`)
-/// 3. 退出薛定谔的魔盒 (`MENU_ID_QUIT_COMPLETELY`, preceded by a separator)
-pub fn build_tray_menu_items(hidden_to_tray: bool) -> [TrayMenuItemSpec; 3] {
-    let toggle_window_label = if hidden_to_tray {
-        "显示主窗口"
+/// Builds the fixed three-item system tray context menu specification (`M5-05` / WO-200 §1.4):
+/// 1. `1001`: 「打开薛定谔的魔盒」
+/// 2. `1002`: 「关闭后台被控模式」 / 「开启后台被控模式」
+/// 3. `1003`: 「彻底退出」 (preceded by a separator)
+pub fn build_tray_menu_items(background_host_mode: bool) -> [TrayMenuItemSpec; 3] {
+    let toggle_label = if background_host_mode {
+        "关闭后台被控模式"
     } else {
-        "隐藏主窗口"
+        "开启后台被控模式"
     };
     [
         TrayMenuItemSpec {
             id: MENU_ID_OPEN_WORKBENCH,
-            label: toggle_window_label,
+            label: "打开薛定谔的魔盒",
             separator_before: false,
         },
         TrayMenuItemSpec {
-            id: MENU_ID_OPEN_SETTINGS,
-            label: "打开设置",
+            id: MENU_ID_TOGGLE_BACKGROUND_MODE,
+            label: toggle_label,
             separator_before: false,
         },
         TrayMenuItemSpec {
             id: MENU_ID_QUIT_COMPLETELY,
-            label: "退出薛定谔的魔盒",
+            label: "彻底退出",
             separator_before: true,
         },
     ]
@@ -167,22 +162,21 @@ pub fn build_tray_menu_items(hidden_to_tray: bool) -> [TrayMenuItemSpec; 3] {
 /// Maps a tray menu command ID to a [`TrayCommand`].
 pub const fn map_menu_command_id(id: u32) -> Option<TrayCommand> {
     match id {
-        MENU_ID_OPEN_WORKBENCH => Some(TrayCommand::ToggleMainWindow),
+        MENU_ID_OPEN_WORKBENCH | TRAY_CLICK_RESTORE_ID => Some(TrayCommand::OpenWorkbench),
         MENU_ID_TOGGLE_BACKGROUND_MODE => Some(TrayCommand::ToggleBackgroundHostMode),
-        MENU_ID_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
         MENU_ID_QUIT_COMPLETELY => Some(TrayCommand::QuitCompletely),
-        TRAY_CLICK_RESTORE_ID => Some(TrayCommand::OpenWorkbench),
         _ => None,
     }
 }
 
 /// Pure function building NSH's native [`nsh_core::desktop::Tray`] descriptor with dynamic
-/// tooltip, 3 standard menu items (plus separator), and primary-click restore ID.
+/// tooltip, 3 fixed business menu items (1001/1002/1003 + separator), and primary-click restore ID.
 pub fn build_nsh_tray_descriptor(
     lifecycle_mode: LifecycleMode,
     hidden_to_tray: bool,
 ) -> DesktopTray {
-    let specs = build_tray_menu_items(hidden_to_tray);
+    let background_host_mode = lifecycle_mode == LifecycleMode::BackgroundHost;
+    let specs = build_tray_menu_items(background_host_mode);
     let mut items = Vec::with_capacity(4);
     for spec in specs {
         if spec.separator_before {
@@ -211,13 +205,14 @@ pub fn build_nsh_tray_descriptor(
 }
 
 /// Builds an NSH reactive [`nsh_core::element::desktop::Tray`] ready for [`set_tray`], wiring
-/// primary-click restore and all 3 standard menu actions into `command_tx`.
+/// primary-click restore and the 3 fixed business menu actions (1001/1002/1003) into `command_tx`.
 pub fn build_nsh_tray(
     lifecycle_mode: LifecycleMode,
     hidden_to_tray: bool,
     command_tx: flume::Sender<TrayCommand>,
 ) -> ElementTray {
-    let specs = build_tray_menu_items(hidden_to_tray);
+    let background_host_mode = lifecycle_mode == LifecycleMode::BackgroundHost;
+    let specs = build_tray_menu_items(background_host_mode);
     let mut menu_items = Vec::with_capacity(4);
     for spec in specs {
         if spec.separator_before {
@@ -280,17 +275,22 @@ mod tests {
             "薛定谔的魔盒 · 后台被控运行中（主窗已隐藏）"
         );
 
-        let visible_items = build_tray_menu_items(false);
-        assert_eq!(visible_items[0].id, MENU_ID_OPEN_WORKBENCH);
-        assert_eq!(visible_items[0].label, "隐藏主窗口");
-        assert_eq!(visible_items[1].id, MENU_ID_OPEN_SETTINGS);
-        assert_eq!(visible_items[1].label, "打开设置");
-        assert_eq!(visible_items[2].id, MENU_ID_QUIT_COMPLETELY);
-        assert_eq!(visible_items[2].label, "退出薛定谔的魔盒");
-        assert!(visible_items[2].separator_before);
+        let enabled_items = build_tray_menu_items(true);
+        assert_eq!(enabled_items[0].id, MENU_ID_OPEN_WORKBENCH);
+        assert_eq!(enabled_items[0].id, 1001);
+        assert_eq!(enabled_items[0].label, "打开薛定谔的魔盒");
+        assert!(!enabled_items[0].separator_before);
+        assert_eq!(enabled_items[1].id, MENU_ID_TOGGLE_BACKGROUND_MODE);
+        assert_eq!(enabled_items[1].id, 1002);
+        assert_eq!(enabled_items[1].label, "关闭后台被控模式");
+        assert!(!enabled_items[1].separator_before);
+        assert_eq!(enabled_items[2].id, MENU_ID_QUIT_COMPLETELY);
+        assert_eq!(enabled_items[2].id, 1003);
+        assert_eq!(enabled_items[2].label, "彻底退出");
+        assert!(enabled_items[2].separator_before);
 
-        let hidden_items = build_tray_menu_items(true);
-        assert_eq!(hidden_items[0].label, "显示主窗口");
+        let disabled_items = build_tray_menu_items(false);
+        assert_eq!(disabled_items[1].label, "开启后台被控模式");
 
         let descriptor = build_nsh_tray_descriptor(LifecycleMode::BackgroundHost, true);
         assert_eq!(
@@ -298,21 +298,26 @@ mod tests {
             "薛定谔的魔盒 · 后台被控运行中（主窗已隐藏）"
         );
         assert_eq!(descriptor.click, TRAY_CLICK_RESTORE_ID);
-        // 3 actions + 1 separator before quit
+        // 3 fixed actions + 1 separator before quit
         assert_eq!(descriptor.menu.len(), 4);
         assert!(matches!(descriptor.menu[2], DesktopMenuItem::Separator));
+        assert_eq!(
+            map_menu_command_id(MENU_ID_OPEN_WORKBENCH),
+            Some(TrayCommand::OpenWorkbench)
+        );
         assert_eq!(
             map_menu_command_id(TRAY_CLICK_RESTORE_ID),
             Some(TrayCommand::OpenWorkbench)
         );
         assert_eq!(
-            map_menu_command_id(MENU_ID_OPEN_SETTINGS),
-            Some(TrayCommand::OpenSettings)
+            map_menu_command_id(MENU_ID_TOGGLE_BACKGROUND_MODE),
+            Some(TrayCommand::ToggleBackgroundHostMode)
         );
         assert_eq!(
             map_menu_command_id(MENU_ID_QUIT_COMPLETELY),
             Some(TrayCommand::QuitCompletely)
         );
+        assert_eq!(map_menu_command_id(1004), None);
     }
 
     #[test]

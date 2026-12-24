@@ -15,9 +15,7 @@ use workbench_core::model::{
     AgyModeOption, CODEX_MODE_ASK, CODEX_MODE_AUTO, CODEX_MODE_FULL_ACCESS, HarnessDefaultConfig,
     HarnessKind, ThinkingLevel, ThreadReference,
 };
-use workbench_core::theme::{
-    MIN_CODE_DIP, MIN_FONT_SIZE_DIP, ThemeMode, TypographyScale,
-};
+use workbench_core::theme::{MIN_CODE_DIP, MIN_FONT_SIZE_DIP, ThemeMode, TypographyScale};
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
 pub const UI_PREFERENCES_FILE: &str = "ui-preferences.conf";
@@ -128,9 +126,7 @@ impl DefaultApprovalMode {
             Self::OnRequest => {
                 "默认安全档位：编辑与命令按权限策略请求确认（Codex: Ask / agy: default）"
             }
-            Self::AutoWorkspace => {
-                "工作区内安全修改自动放行（Codex: Auto / agy: accept-edits）"
-            }
+            Self::AutoWorkspace => "工作区内安全修改自动放行（Codex: Auto / agy: accept-edits）",
             Self::PlanOnly => "先只读分析或制定计划后再执行（Codex: Ask / agy: plan）",
             Self::FullAutoDangerous => {
                 "跳过所有权限与沙箱确认，直接执行命令与修改（agy: dangerously-skip-permissions / Codex: codex-full-access）"
@@ -742,9 +738,7 @@ impl UiPreferences {
     }
 
     pub fn set_custom_binary_path(&mut self, harness: HarnessKind, path: Option<String>) {
-        let cleaned = path
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        let cleaned = path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
         match harness {
             HarnessKind::Codex => self.codex_path = cleaned,
             HarnessKind::Pi => self.pi_path = cleaned,
@@ -927,10 +921,9 @@ impl UiPreferences {
     pub fn set_default_approval_mode(&mut self, mode: DefaultApprovalMode) -> bool {
         let mut changed = self.default_approval_mode != mode;
         self.default_approval_mode = mode;
-        if self.set_last_new_session_mode(
-            HarnessKind::Codex,
-            Some(mode.codex_mode_id().to_string()),
-        ) {
+        if self
+            .set_last_new_session_mode(HarnessKind::Codex, Some(mode.codex_mode_id().to_string()))
+        {
             changed = true;
         }
         if self.set_last_new_session_mode(HarnessKind::Agy, Some(mode.agy_mode_id().to_string())) {
@@ -1579,10 +1572,8 @@ impl UiPreferences {
                     );
                 }
                 "default_thinking_pi" => {
-                    prefs.set_default_thinking_level(
-                        HarnessKind::Pi,
-                        ThinkingLevel::from_code(val),
-                    );
+                    prefs
+                        .set_default_thinking_level(HarnessKind::Pi, ThinkingLevel::from_code(val));
                 }
                 "default_thinking_agy" => {
                     prefs.set_default_thinking_level(
@@ -2231,7 +2222,9 @@ pub fn record_last_new_session_mode_preference(harness: HarnessKind, mode_id: St
     let Some(cleaned) = sanitize_new_session_mode(harness, &mode_id) else {
         return false;
     };
-    update_ui_preferences_if_changed(|prefs| prefs.set_last_new_session_mode(harness, Some(cleaned)))
+    update_ui_preferences_if_changed(|prefs| {
+        prefs.set_last_new_session_mode(harness, Some(cleaned))
+    })
 }
 
 pub fn set_main_content_width_preference(width: Option<f32>) -> bool {
@@ -2349,7 +2342,9 @@ pub fn retain_session_tabs_preference(keep: impl Fn(&str) -> bool) -> usize {
     removed
 }
 
-pub fn reconcile_session_tabs_preference(reconcile: impl FnOnce(&mut UiPreferences) -> bool) -> bool {
+pub fn reconcile_session_tabs_preference(
+    reconcile: impl FnOnce(&mut UiPreferences) -> bool,
+) -> bool {
     update_ui_preferences_if_changed(reconcile)
 }
 
@@ -2529,7 +2524,7 @@ mod tests {
             "# legacy gpui conf\n",
             "prose_size=16\n",
             "code_size=15.5\n",
-            "prose_size_px=11\n", // below 15px floor -> rejected
+            "prose_size_px=11\n",   // below 15px floor -> rejected
             "code_size_px=20.24\n", // snapped to 20.0 -> 200
             "density=comfortable\n",
             "reduce_motion=reduced\n",
@@ -2581,7 +2576,10 @@ mod tests {
         assert!(!prefs.open_session_tab(local_thread_pref_key("t-0"), None));
 
         assert!(prefs.set_session_tab_active(Some(local_thread_pref_key("t-1"))));
-        assert_eq!(prefs.close_session_tab(&local_thread_pref_key("t-1")), Some(1));
+        assert_eq!(
+            prefs.close_session_tab(&local_thread_pref_key("t-1")),
+            Some(1)
+        );
         assert_eq!(prefs.session_tab_active, None);
 
         let unique = format!(

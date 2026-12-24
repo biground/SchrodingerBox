@@ -3,8 +3,8 @@
 //! Provides the modular foundation for Stage 1 & Stage 2 parallel development:
 //! - [`config`]: CLI flags (`AutomationConfig` / `LaunchConfig`), SQLite paths, host metadata.
 //! - [`runtime`]: `CoreRuntime` bootstrap, parent-exit watchdog, and thread-safe handle handoff.
-//! - [`theme`]: v7.2 material tokens (`NshTheme`), persisted `UiPreferences`, `ToastController`,
-//!   `FocusRingRegistry`, and finite precision `motion` primitives.
+//! - [`theme`]: v7.2 material tokens (`NshTheme`), `GlassRole`/`GlassStyle`, persisted
+//!   `UiPreferences`, `ToastController`, `FocusRingRegistry`, and finite precision `motion`.
 //! - [`platform_open`]: Unified shell-injection-safe OS folder/terminal/file/browser launchers.
 //! - [`window`]: Backdrop materials, CSD chrome/resize helpers, dual-window rules, and NSH tray.
 //! - [`App`]: Root NSH desktop component rendering the native window shell.
@@ -15,26 +15,41 @@ pub mod runtime;
 pub mod theme;
 pub mod window;
 
-use nsh_core::{element::desktop::window as app_window, prelude::*};
+use nsh_core::{
+    element::desktop::{on_app_quit, window as app_window},
+    prelude::*,
+};
 use workbench_core::layout::WindowChromeMode;
 
 use crate::config::{APP_DISPLAY_NAME, APP_SLOGAN, APP_WINDOW_TITLE};
-use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot};
+use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot, shutdown_core};
 
 /// Root NSH desktop component for SchrodingerBox (`sb-nsh`).
 #[component]
 pub fn App() -> impl IntoElement {
+    // Register graceful CoreRuntime teardown on app quit before platform backends
+    // (notably Windows `nsh-platform-windows::run_app`) call `std::process::exit`.
+    on_app_quit(|| {
+        let _ = shutdown_core();
+        async {}
+    });
+
     theme::sync_nsh_runtime_theme();
 
     let snapshot = bootstrap_snapshot().unwrap_or_else(BootstrapSnapshot::fallback);
     let width = snapshot.width;
     let height = snapshot.height;
     let backdrop = window::active_backdrop();
+    let lifecycle_mode = window::initial_lifecycle_mode();
+
+    // Per WO-200 §6.4: keep the NSH root alive in BackgroundHost mode via `QuitMode::Explicit`
+    // so closing all visible windows still allows restoring from the system tray.
+    window::sync_quit_mode_for_lifecycle(lifecycle_mode);
 
     // Wire NSH native system tray registration according to active lifecycle mode.
     let (tray_tx, _tray_rx) =
         flume::bounded::<window::TrayCommand>(window::TRAY_COMMAND_CHANNEL_CAPACITY);
-    window::tray::sync_nsh_tray(window::initial_lifecycle_mode(), false, tray_tx);
+    window::tray::sync_nsh_tray(lifecycle_mode, false, tray_tx);
 
     let content = move || {
         let status_line: SharedString = snapshot.connection_label().into();
@@ -125,7 +140,7 @@ mod tests {
     use crate::config::{AutomationConfig, LaunchConfig};
     use crate::runtime::{
         bootstrap_snapshot, build_bootstrap_context, clear_cli_lifecycle_override,
-        install_bootstrap, shutdown_core, take_initial_core,
+        install_bootstrap, shutdown_core, take_initial_core, test_bootstrap_lock,
     };
 
     #[test]
@@ -153,6 +168,7 @@ mod tests {
 
     #[test]
     fn bootstrap_context_installs_snapshot_and_clears_on_shutdown() {
+        let _guard = test_bootstrap_lock();
         let launch = LaunchConfig::parse_args(
             &[
                 "--width".to_owned(),
@@ -162,7 +178,8 @@ mod tests {
             ],
             false,
         );
-        let automation = AutomationConfig::parse_args(&["--scenario".to_owned(), "empty".to_owned()]);
+        let automation =
+            AutomationConfig::parse_args(&["--scenario".to_owned(), "empty".to_owned()]);
         install_bootstrap(build_bootstrap_context(launch, automation, None, None));
 
         let snap = bootstrap_snapshot().expect("bootstrap snapshot should be installed");
@@ -177,7 +194,8 @@ mod tests {
         let cleared = bootstrap_snapshot().expect("bootstrap snapshot should remain installed");
         assert!(!cleared.lifecycle_mode_explicit);
 
-        shutdown_core();
+        assert!(!shutdown_core());
         assert!(bootstrap_snapshot().is_none());
+        assert!(!shutdown_core());
     }
 }

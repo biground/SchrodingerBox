@@ -73,15 +73,9 @@ pub fn file_path_to_file_url(path: &Path) -> String {
     }
     for b in raw.bytes() {
         match b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'.'
-            | b'_'
-            | b'~'
-            | b'/'
-            | b':' => encoded.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                encoded.push(b as char)
+            }
             _ => {
                 encoded.push('%');
                 encoded.push(HEX[(b >> 4) as usize] as char);
@@ -385,13 +379,13 @@ pub fn macos_pi_login_osascript_args(pi_bin: Option<&Path>, dir: &Path) -> Vec<O
         }
         None => "pi".to_string(),
     };
-    let shell_cmd = if raw_dir.contains(['\r', '\n', '\0']) || target_str.contains(['\r', '\n', '\0'])
-    {
-        pi_cmd
-    } else {
-        let sh_dir = posix_single_quote(&target_str);
-        format!("cd {sh_dir} && {pi_cmd}")
-    };
+    let shell_cmd =
+        if raw_dir.contains(['\r', '\n', '\0']) || target_str.contains(['\r', '\n', '\0']) {
+            pi_cmd
+        } else {
+            let sh_dir = posix_single_quote(&target_str);
+            format!("cd {sh_dir} && {pi_cmd}")
+        };
     vec![
         "-e".into(),
         "on run argv".into(),
@@ -519,10 +513,8 @@ pub fn launch_pi_login_terminal(
     cwd: Option<&Path>,
 ) -> Result<&'static str, String> {
     let dir = match cwd {
-        Some(path) if !path.as_os_str().is_empty() => {
-            resolve_existing_dir(&path.to_string_lossy())
-                .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?
-        }
+        Some(path) if !path.as_os_str().is_empty() => resolve_existing_dir(&path.to_string_lossy())
+            .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?,
         _ => std::env::current_dir().map_err(|e| e.to_string())?,
     };
     let cleaned_dir = strip_windows_verbatim_prefix(dir);
@@ -754,10 +746,8 @@ mod tests {
         assert_eq!(bin, "explorer.exe");
         assert_eq!(args, vec![r"/select,C:\Users\dev\a.txt"]);
 
-        let (comma_bin, comma_args) = build_reveal_command_spec(
-            Path::new(r"C:\Users\dev\a,b.txt"),
-            RevealPlatform::Windows,
-        );
+        let (comma_bin, comma_args) =
+            build_reveal_command_spec(Path::new(r"C:\Users\dev\a,b.txt"), RevealPlatform::Windows);
         assert_eq!(comma_bin, "explorer.exe");
         assert_eq!(comma_args, vec![r"C:\Users\dev"]);
 
@@ -804,10 +794,8 @@ mod tests {
         }
 
         // macOS osascript helper quotes single quotes and strips newline injection attempts.
-        let mac_args = macos_pi_login_osascript_args(
-            Some(Path::new("/opt/it's/pi")),
-            Path::new("/tmp/a'b"),
-        );
+        let mac_args =
+            macos_pi_login_osascript_args(Some(Path::new("/opt/it's/pi")), Path::new("/tmp/a'b"));
         let cmd_str = mac_args.last().unwrap().to_string_lossy();
         assert!(cmd_str.contains("'\\''"));
 
@@ -826,7 +814,10 @@ mod tests {
         assert_eq!(args.first().map(String::as_str), Some("--headless=new"));
         assert!(args.iter().any(|a| a == "--window-size=320,200"));
         assert!(args.iter().any(|a| a == "--screenshot=/tmp/out.png"));
-        assert_eq!(args.last().map(String::as_str), Some("file:///C:/demo/index.html"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("file:///C:/demo/index.html")
+        );
 
         let encoded = file_path_to_file_url(Path::new(r"C:\demo folder\报告 #1.html"));
         assert!(encoded.starts_with("file:///"));

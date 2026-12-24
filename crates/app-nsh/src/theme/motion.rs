@@ -398,8 +398,7 @@ impl PeerLockFeedbackState {
             self.active.remove(key);
             return None;
         }
-        let t =
-            (elapsed.as_secs_f32() / PEER_LOCK_FEEDBACK_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let t = (elapsed.as_secs_f32() / PEER_LOCK_FEEDBACK_DURATION.as_secs_f32()).clamp(0.0, 1.0);
         Some(ease_out_cubic(t))
     }
 

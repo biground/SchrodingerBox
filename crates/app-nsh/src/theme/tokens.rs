@@ -87,6 +87,135 @@ pub struct BackdropSurfaceTints {
     pub glass_overlay: Hsla,
 }
 
+/// Frozen floating glass surface roles across the workbench (`WO-200 §4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlassRole {
+    /// Bottom composer dock (`A/composer/mod.rs:2384-2399`).
+    Dock,
+    /// Command palette modal (`A/layout/palette.rs:996-1011`).
+    Palette,
+    /// Runtime monitor / floating diagnostics overlay (`A/layout/view.rs:2957-2958`).
+    Monitor,
+    /// Right panel drawer or decision bar (`A/right_panel/mod.rs:1317-1324`).
+    Drawer,
+}
+
+impl GlassRole {
+    pub const ALL: [Self; 4] = [Self::Dock, Self::Palette, Self::Monitor, Self::Drawer];
+}
+
+/// Frozen style contract for floating glass surfaces (`WO-200 §4`), shared by Windows/macOS
+/// backdrop blur and Linux GTK4's approved high-opacity translucent fallback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlassStyle {
+    /// Background surface tint (alpha = `1.0` when `opaque == true`).
+    pub tint: Hsla,
+    /// 1px specular perimeter/top highlight (`--shine`).
+    pub edge: Hsla,
+    /// Elevation box shadows matching the role tier.
+    pub shadow: Vec<BoxShadow>,
+    /// Corner radius in logical points (`16` for Dock, `12` for Palette/Monitor/Drawer).
+    pub radius: Points,
+    /// Optional backdrop blur radius in logical points (`None` when `opaque == true` or on Linux GTK4).
+    pub blur: Option<Points>,
+}
+
+/// Resolves the frozen [`GlassStyle`] for `role`, polarity (`dark`), `opaque` override, and
+/// explicit `linux_gtk4` fallback flag (`WO-200 §4`).
+///
+/// Built-in tables:
+/// - GPUI / Windows / macOS (`linux_gtk4 == false`, `opaque == false`):
+///   - `Dock`: blur `18`, alpha `0.74` (dark) / `0.78` (light)
+///   - `Palette`: blur `22`, alpha `0.82` (dark) / `0.86` (light)
+///   - `Monitor`: blur `24`, alpha `0.88` (dark) / `0.90` (light)
+///   - `Drawer`: blur `16`, alpha `0.84` (dark) / `0.86` (light)
+/// - Linux GTK4 (`linux_gtk4 == true`, `opaque == false`, `blur == None`):
+///   - `Dock`: alpha `0.92` (dark) / `0.94` (light)
+///   - `Palette`: alpha `0.94` (dark) / `0.96` (light)
+///   - `Monitor`: alpha `0.94` (dark) / `0.96` (light)
+///   - `Drawer`: alpha `0.93` (dark) / `0.95` (light)
+/// - `opaque == true`: alpha `1.0`, `blur == None` on all platforms.
+pub fn glass_for_platform(
+    role: GlassRole,
+    dark: bool,
+    opaque: bool,
+    linux_gtk4: bool,
+) -> GlassStyle {
+    let mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let p = ColorPalette::for_mode(mode);
+    let r = ArchitecturalRadii::DEFAULT;
+    let choose = |d: f32, l: f32| if dark { d } else { l };
+
+    let base = Hsla::from(rgb(p.floating_surface(mode)));
+    let (alpha, blur) = if opaque {
+        (1.0, None)
+    } else if linux_gtk4 {
+        let a = match role {
+            GlassRole::Dock => choose(0.92, 0.94),
+            GlassRole::Palette => choose(0.94, 0.96),
+            GlassRole::Monitor => choose(0.94, 0.96),
+            GlassRole::Drawer => choose(0.93, 0.95),
+        };
+        (a, None)
+    } else {
+        match role {
+            GlassRole::Dock => (choose(0.74, 0.78), Some(px(18.0))),
+            GlassRole::Palette => (choose(0.82, 0.86), Some(px(22.0))),
+            GlassRole::Monitor => (choose(0.88, 0.90), Some(px(24.0))),
+            GlassRole::Drawer => (choose(0.84, 0.86), Some(px(16.0))),
+        }
+    };
+
+    let edge = Hsla::from(rgb(if dark { 0xffffff } else { 0xfcf9ef })).opacity(choose(0.09, 0.72));
+    let pigment = Hsla::from(rgb(if dark { 0x000000 } else { 0x1f1a12 }));
+    let shadow_layer = |x: f32, y: f32, blur_r: f32, spread: f32, a: f32| BoxShadow {
+        offset_x: px(x),
+        offset_y: px(y),
+        blur: px(blur_r),
+        spread: px(spread),
+        color: Color::from(pigment.opacity(a)),
+        inset: false,
+    };
+
+    let (radius, shadow) = match role {
+        GlassRole::Dock => (
+            px(r.dock),
+            vec![
+                shadow_layer(0., 2., 4., 0., choose(0.30, 0.05)),
+                shadow_layer(0., 18., 40., choose(-10., -14.), choose(0.62, 0.20)),
+            ],
+        ),
+        GlassRole::Palette | GlassRole::Monitor => (
+            px(r.shell),
+            vec![
+                shadow_layer(0., 2., 6., 0., choose(0.35, 0.06)),
+                shadow_layer(0., 32., 80., choose(-16., -20.), choose(0.70, 0.26)),
+            ],
+        ),
+        GlassRole::Drawer => (
+            px(r.shell),
+            vec![shadow_layer(-12., 0., 32., -16., choose(0.45, 0.12))],
+        ),
+    };
+
+    GlassStyle {
+        tint: base.opacity(alpha),
+        edge,
+        shadow,
+        radius,
+        blur,
+    }
+}
+
+/// Resolves the frozen [`GlassStyle`] for `role` on the current build target (`WO-200 §4`).
+pub fn glass(role: GlassRole, dark: bool, opaque: bool) -> GlassStyle {
+    glass_for_platform(role, dark, opaque, cfg!(target_os = "linux"))
+}
+
 /// Cross-platform UI sans-serif & monospace font stacks (with CJK fallbacks) for NSH.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontConfig {
@@ -183,7 +312,11 @@ fn filter_preferred_stack(
 ) -> Vec<String> {
     let mut matched: Vec<String> = preferred
         .iter()
-        .filter(|name| installed.iter().any(|avail| avail.eq_ignore_ascii_case(name)))
+        .filter(|name| {
+            installed
+                .iter()
+                .any(|avail| avail.eq_ignore_ascii_case(name))
+        })
         .map(|name| (*name).to_string())
         .collect();
     if matched.is_empty() {
@@ -795,12 +928,18 @@ impl NshTheme {
         let mut tokens = Tokens::default();
         tokens.set_color(
             "background",
-            pair(light.backdrop_tints.window_root, dark.backdrop_tints.window_root),
+            pair(
+                light.backdrop_tints.window_root,
+                dark.backdrop_tints.window_root,
+            ),
         );
         tokens.set_color("foreground", pair(light.text, dark.text));
         tokens.set_color("card", pair(light.panel, dark.panel));
         tokens.set_color("card-foreground", pair(light.text, dark.text));
-        tokens.set_color("popover", pair(light.backdrop_tints.popover, dark.backdrop_tints.popover));
+        tokens.set_color(
+            "popover",
+            pair(light.backdrop_tints.popover, dark.backdrop_tints.popover),
+        );
         tokens.set_color("popover-foreground", pair(light.text, dark.text));
         tokens.set_color("primary", pair(light.ink, dark.ink));
         tokens.set_color("primary-foreground", pair(light.ink_fg, dark.ink_fg));
@@ -818,10 +957,16 @@ impl NshTheme {
             "selection",
             pair(light.brand.opacity(0.22), dark.brand.opacity(0.32)),
         );
-        tokens.set_color("sidebar", pair(light.backdrop_tints.sidebar, dark.backdrop_tints.sidebar));
+        tokens.set_color(
+            "sidebar",
+            pair(light.backdrop_tints.sidebar, dark.backdrop_tints.sidebar),
+        );
         tokens.set_color("sidebar-foreground", pair(light.text, dark.text));
         tokens.set_color("sidebar-primary", pair(light.brand, dark.brand));
-        tokens.set_color("sidebar-primary-foreground", pair(light.brand_fg, dark.brand_fg));
+        tokens.set_color(
+            "sidebar-primary-foreground",
+            pair(light.brand_fg, dark.brand_fg),
+        );
         tokens.set_color("sidebar-accent", pair(light.hover, dark.hover));
         tokens.set_color("sidebar-accent-foreground", pair(light.text, dark.text));
         tokens.set_color("sidebar-border", pair(light.line, dark.line));
@@ -1106,5 +1251,60 @@ mod tests {
         assert!(cfg.mono_stack.contains("monospace"));
         assert_eq!(cfg.engine_badge(), px(10.0));
         assert_eq!(cfg.micro_label(), px(11.0));
+    }
+
+    #[test]
+    fn wo_200_glass_roles_match_gpui_blur_linux_gtk4_and_opaque_tables() {
+        let gpui_expected = [
+            (GlassRole::Dock, 18.0, 0.74_f32, 0.78_f32, 16.0),
+            (GlassRole::Palette, 22.0, 0.82, 0.86, 12.0),
+            (GlassRole::Monitor, 24.0, 0.88, 0.90, 12.0),
+            (GlassRole::Drawer, 16.0, 0.84, 0.86, 12.0),
+        ];
+        let linux_expected = [
+            (GlassRole::Dock, 0.92_f32, 0.94_f32),
+            (GlassRole::Palette, 0.94, 0.96),
+            (GlassRole::Monitor, 0.94, 0.96),
+            (GlassRole::Drawer, 0.93, 0.95),
+        ];
+
+        for ((role, blur_px, dark_a, light_a, radius_px), (_, linux_dark_a, linux_light_a)) in
+            gpui_expected.into_iter().zip(linux_expected)
+        {
+            // Non-Linux translucent (Windows/macOS): exact GPUI blur & alpha table.
+            let g_dark = glass_for_platform(role, true, false, false);
+            let g_light = glass_for_platform(role, false, false, false);
+            assert_eq!(g_dark.blur, Some(px(blur_px)));
+            assert_eq!(g_light.blur, Some(px(blur_px)));
+            assert!((g_dark.tint.a - dark_a).abs() < 1e-5);
+            assert!((g_light.tint.a - light_a).abs() < 1e-5);
+            assert_eq!(g_dark.radius, px(radius_px));
+            assert_eq!(g_light.radius, px(radius_px));
+            assert!(!g_dark.shadow.is_empty());
+            assert!(!g_light.shadow.is_empty());
+
+            // Linux GTK4 translucent: blur = None and approved higher opacity table.
+            let l_dark = glass_for_platform(role, true, false, true);
+            let l_light = glass_for_platform(role, false, false, true);
+            assert_eq!(l_dark.blur, None);
+            assert_eq!(l_light.blur, None);
+            assert!((l_dark.tint.a - linux_dark_a).abs() < 1e-5);
+            assert!((l_light.tint.a - linux_light_a).abs() < 1e-5);
+            assert_eq!(l_dark.edge, g_dark.edge);
+            assert_eq!(l_light.edge, g_light.edge);
+
+            // Opaque mode: fully opaque (alpha = 1.0) and blur = None on every platform.
+            for dark in [true, false] {
+                for linux_gtk4 in [false, true] {
+                    let op = glass_for_platform(role, dark, true, linux_gtk4);
+                    assert_eq!(op.tint.a, 1.0);
+                    assert_eq!(op.blur, None);
+                    assert_eq!(op.radius, px(radius_px));
+                }
+                let target = glass(role, dark, true);
+                assert_eq!(target.tint.a, 1.0);
+                assert_eq!(target.blur, None);
+            }
+        }
     }
 }
