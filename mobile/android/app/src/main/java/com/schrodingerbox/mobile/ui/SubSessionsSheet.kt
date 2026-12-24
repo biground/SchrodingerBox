@@ -262,7 +262,7 @@ internal fun SubSessionsSheet(
                 val off = listState.firstVisibleItemScrollOffset
                 val dragging = listState.isScrollInProgress
                 val restoring = cur.pendingAutomationAnchorThreadId != null
-                val row = if (!restoring && cur.automationError == null && !cur.isLoadingAutomation) {
+                val row = if (!restoring && cur.automationError == null) {
                     cur.automationRows.getOrNull(idx)?.summary
                 } else null
                 listOf<Any?>(idx, off, dragging, restoring, row?.threadId, row?.updatedAtMs)
