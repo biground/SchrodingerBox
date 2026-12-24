@@ -41,6 +41,11 @@ pub fn normalize_slash_command_name(raw: &str) -> String {
     raw.trim().trim_start_matches('/').trim().to_string()
 }
 
+// ACP and skill names can contain punctuation. Only templates have a 64-byte cap.
+pub(super) fn has_command_path_separator(name: &str) -> bool {
+    name.contains(['/', '\\'])
+}
+
 /// Validates a local `/` template command name (non-empty, single token without whitespace or `/`).
 pub fn validate_slash_template_name(raw: &str) -> Result<String, String> {
     let normalized = normalize_slash_command_name(raw);
@@ -50,9 +55,10 @@ pub fn validate_slash_template_name(raw: &str) -> Result<String, String> {
     if normalized.len() > 64 {
         return Err("模板命令名不能超过 64 字节".to_string());
     }
-    if normalized
-        .chars()
-        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c.is_control())
+    if has_command_path_separator(&normalized)
+        || normalized
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(format!(
             "模板命令名 '{normalized}' 不能包含空白、斜杠或控制字符"

@@ -7,6 +7,33 @@ use crate::model::{
     InteractionResolution, WorktreePolicy,
 };
 
+impl ActiveAgyTurn {
+    // ACP can continue an old message after a tool boundary or a concurrent steer.
+    // Consume that tail before splitting or allocating the new transcript row.
+    fn consume_unfinished_frame(&mut self, message_id: Option<&str>, text: String) -> String {
+        let frames = &mut self.unfinished_frames;
+        let index = frames
+            .iter()
+            .rposition(|(id, _)| id.as_deref() == message_id)
+            .or_else(|| {
+                frames
+                    .iter()
+                    .rposition(|(id, _)| id.is_none() || message_id.is_none())
+            });
+        let Some(index) = index else {
+            return text;
+        };
+        // When ACP omitted the original ID, do not bind this fallback to a
+        // potentially unrelated interleaved update.
+        let (_, filter) = &mut frames[index];
+        let visible = filter.push(&text);
+        if !filter.has_unfinished_frame() {
+            frames.remove(index);
+        }
+        visible
+    }
+}
+
 impl CoreWorker {
     pub(super) fn effective_worktree_forbid_dirs(
         &self,
@@ -943,7 +970,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "desired_mode": persisted_mode,
                                     "fallback_mode": reported_mode,
-                                    "error": err.message,
+                                    "error": clean_diagnostic(&err.message),
                                 })
                                 .to_string(),
                                 now,
@@ -1265,12 +1292,12 @@ impl CoreWorker {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "agy-err",
-                        format!("agy 图像引导被拒绝：{}", err.message),
+                        format!("agy 图像引导被拒绝：{}", clean_diagnostic(&err.message)),
                         now,
                     );
                     self.emit(CoreEvent::Error {
                         operation: "AgySteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                     return;
                 }
@@ -1279,14 +1306,12 @@ impl CoreWorker {
                 Ok(req_id) => {
                     self.touch_agy_activity(&thread.id);
                     self.record_child_turn_activity(&thread.id);
+                    // A queued dispatch can bypass the pre-submit flush.
+                    self.flush_agy_thought_block(&thread.id, now);
+                    self.flush_agy_text_block(&thread.id, now);
                     if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
                         turn.in_flight_prompt_ids.insert(req_id);
-                        turn.active_text_item_id = None;
-                        turn.active_text_message_id = None;
                         turn.last_persisted_text_item_id = None;
-                        turn.prediction = TurnPrediction::default();
-                        turn.active_thought_item_id = None;
-                        turn.in_flight_thought = FilteredText::default();
                         if Self::is_compact_slash_prompt(content) {
                             turn.prompt_is_compact = true;
                         }
@@ -1310,7 +1335,7 @@ impl CoreWorker {
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "AgySteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                 }
             }
@@ -1435,6 +1460,7 @@ impl CoreWorker {
                         active_text_message_id: None,
                         last_persisted_text_item_id: None,
                         prediction: TurnPrediction::new(prediction),
+                        unfinished_frames: Vec::new(),
                         active_thought_item_id: None,
                         in_flight_thought: FilteredText::default(),
                         tools_by_wire_id: HashMap::new(),
@@ -1471,6 +1497,7 @@ impl CoreWorker {
                 });
             }
             Err((err, attempted)) => {
+                let message = clean_diagnostic(&err.message);
                 self.clear_child_turn_activity(&thread.id);
                 self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
@@ -1480,22 +1507,23 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                let watch_failure_action = if attempted && is_unknown_acceptance_transport_error(&err) {
-                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
-                    WatchWakeFailureAction::NotAWatchWake
-                } else {
-                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
-                };
+                let watch_failure_action =
+                    if attempted && is_unknown_acceptance_transport_error(&err) {
+                        self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
+                        WatchWakeFailureAction::NotAWatchWake
+                    } else {
+                        self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+                    };
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 self.on_target_thread_terminal(
                     &thread.id,
                     WatchTerminalOutcome::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 self.emit(CoreEvent::ThreadStateUpdated {
@@ -1507,13 +1535,13 @@ impl CoreWorker {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "agy-err",
-                        format!("agy 启动/派发失败：{}", err.message),
+                        format!("agy 启动/派发失败：{}", message),
                         now,
                     );
                 }
                 self.emit(CoreEvent::Error {
                     operation: "AgySubmitPrompt".into(),
-                    message: err.message,
+                    message,
                 });
             }
         }
@@ -1596,6 +1624,16 @@ impl CoreWorker {
             let native_message_id = turn.active_text_message_id.take();
             // A split, tool, steer, stop or disconnect flushes only the visible body.
             let settled = turn.in_flight_prompt_ids.is_empty();
+            if !settled
+                && let Some(filter) = turn
+                    .prediction
+                    .messages
+                    .get_mut(&item_id)
+                    .and_then(FilteredText::take_unfinished_frame)
+            {
+                turn.unfinished_frames
+                    .push((native_message_id.clone(), filter));
+            }
             let text = turn.prediction.complete(&item_id, None, settled);
             (!text.trim().is_empty()).then_some((item_id, native_message_id, text))
         });
@@ -1639,7 +1677,7 @@ impl CoreWorker {
         recent_stderr: Vec<String>,
         now: i64,
     ) {
-        let reason = clean_harness_text(&reason);
+        let reason = clean_diagnostic(&reason);
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
@@ -1699,10 +1737,7 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!(
-                "（{}）",
-                clean_harness_text(&recent_stderr.join("\n")).replace('\n', " ; ")
-            )
+            format!("（{}）", clean_stderr(&recent_stderr))
         };
         let settled_note = if settled_ids.is_empty() {
             String::new()
@@ -2029,6 +2064,14 @@ impl CoreWorker {
                         return;
                     }
                     self.record_child_turn_activity(&local_tid);
+                    let text = self
+                        .active_agy_turns
+                        .get_mut(&local_tid)
+                        .expect("checked active turn")
+                        .consume_unfinished_frame(message_id.as_deref(), text);
+                    if text.is_empty() {
+                        return;
+                    }
                     self.flush_agy_thought_block(&local_tid, now);
                     let split_by_message_id = match (
                         self.active_agy_turns
@@ -2833,6 +2876,7 @@ impl CoreWorker {
                 }
             }
             AgyEvent::ServerRequestRejected { method, reason, .. } => {
+                let reason = clean_diagnostic(&reason);
                 let notice_text =
                     format!("暂未支持的 agy 双向请求 `{method}`（已返回 -32601）：{reason}");
                 let _ = self.db.append_journal_event(
@@ -3146,7 +3190,7 @@ impl CoreWorker {
                 });
 
                 if let Some(mut err) = error {
-                    err.message = clean_harness_text(&err.message);
+                    err.message = clean_diagnostic(&err.message);
                     self.record_delegation_terminal_for_child(
                         &local_tid,
                         DelegationPhase::Failed,
@@ -3823,7 +3867,10 @@ impl CoreWorker {
                 Err(err) => {
                     emit_err(
                         self,
-                        format!("克隆并裁剪 agy 原生会话库失败（未修改当前记录）：{}", err.message),
+                        format!(
+                            "克隆并裁剪 agy 原生会话库失败（未修改当前记录）：{}",
+                            clean_diagnostic(&err.message)
+                        ),
                     );
                     return;
                 }

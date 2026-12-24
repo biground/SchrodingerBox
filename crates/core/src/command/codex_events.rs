@@ -191,16 +191,28 @@ impl CoreWorker {
         self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &response);
     }
 
-    fn stale_codex_item(&self, id: &str, turn_id: &str) -> bool {
-        !turn_id.is_empty()
-            && (self
-                .cancelled_codex_turns
-                .get(id)
-                .is_some_and(|ids| ids.contains(turn_id))
-                || self
-                    .active_turns
-                    .get(id)
-                    .is_some_and(|turn| !turn.turn_id.is_empty() && turn.turn_id != turn_id))
+    fn stale_codex_turn(&self, id: &str, turn_id: &str) -> bool {
+        let active = self.active_turns.get(id);
+        // An aborted turn/start RPC may race a newly pre-registered launch.
+        // Until its reply identifies the cancelled turn, require positive ownership.
+        if self
+            .codex_cancelled_unconfirmed_launches
+            .get(id)
+            .is_some_and(|&n| n > 0)
+            && !active.is_some_and(|t| !t.turn_id.trim().is_empty() && t.turn_id == turn_id)
+        {
+            return true;
+        }
+        self.cancelled_codex_turns
+            .get(id)
+            .is_some_and(|ids| ids.contains(turn_id))
+            || (!turn_id.trim().is_empty()
+                && active.is_some_and(|t| !t.turn_id.trim().is_empty() && t.turn_id != turn_id))
+    }
+
+    fn resolve_codex_turn(&mut self, native_tid: &str, turn_id: &str) -> Option<String> {
+        let id = self.resolve_local_thread_id(native_tid)?;
+        (!self.stale_codex_turn(&id, turn_id)).then_some(id)
     }
 
     pub(super) fn handle_codex_event(&mut self, event: CodexEvent) {
@@ -211,37 +223,10 @@ impl CoreWorker {
                 turn_id,
                 ..
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
-                if self
-                    .cancelled_codex_turns
-                    .get(&local_tid)
-                    .is_some_and(|turns| turns.contains(&turn_id))
-                {
-                    return;
-                }
-                let has_unconfirmed_cancel = self
-                    .codex_cancelled_unconfirmed_launches
-                    .get(&local_tid)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0;
-                if has_unconfirmed_cancel {
-                    // R-018 race guard: while an aborted `turn/start` RPC reply is still in flight,
-                    // ignore ambiguous `TurnStarted` notifications so an old cancelled turn cannot
-                    // clobber a newly re-submitted turn's `turn_id` before `CodexTurnStarted` confirms it.
-                    let matches_confirmed_active = self.active_turns.get(&local_tid).is_some_and(
-                        |t| !t.turn_id.trim().is_empty() && t.turn_id == turn_id,
-                    );
-                    if !matches_confirmed_active {
-                        return;
-                    }
-                }
-                if let Some(active) = self.active_turns.get(&local_tid)
-                    && !active.turn_id.trim().is_empty()
-                    && active.turn_id != turn_id
-                {
+                if turn_id.trim().is_empty() {
                     return;
                 }
                 self.codex_hosted_threads.insert(local_tid.clone());
@@ -297,12 +282,9 @@ impl CoreWorker {
                 item,
                 turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
-                if self.stale_codex_item(&local_tid, &turn_id) {
-                    return;
-                }
                 self.codex_hosted_threads.insert(local_tid.clone());
                 let started = if let Some(turn) = self.active_turns.get_mut(&local_tid)
                     && let CodexThreadItem::AgentMessage { id, text, phase } = &item
@@ -372,10 +354,10 @@ impl CoreWorker {
                 delta,
                 turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
-                if delta.is_empty() || self.stale_codex_item(&local_tid, &turn_id) {
+                if delta.is_empty() {
                     return;
                 }
                 self.record_child_turn_activity(&local_tid);
@@ -383,10 +365,36 @@ impl CoreWorker {
                     return;
                 };
                 turn.first_output_at.get_or_insert_with(Instant::now);
+                let first_visible = turn
+                    .prediction
+                    .messages
+                    .get(&item_id)
+                    .is_none_or(|msg| msg.visible.trim_start().is_empty());
                 let (delta, pending) = turn.prediction.push(&item_id, &delta);
                 self.set_prediction_tail(&local_tid, pending);
                 if delta.is_empty() {
                     return;
+                }
+                // Peer appends deltas only to an existing item. Allocate its real sequence
+                // on the first visible body, never for an empty start or a hidden frame.
+                if first_visible {
+                    let row =
+                        TranscriptItem::assistant(item_id.clone(), delta.clone(), "刚刚", true);
+                    if let Ok((mut item, blob)) =
+                        self.db.upsert_transcript_item(&local_tid, &row, now)
+                    {
+                        if let Some(meta) = blob {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        // SQLite already has the body. Stream subscribers get it once below.
+                        if let TranscriptItem::AssistantMessage { content, .. } = &mut item.item {
+                            content.clear();
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item,
+                        });
+                    }
                 }
                 self.emit(CoreEvent::StreamTextDelta {
                     thread_id: local_tid,
@@ -398,9 +406,10 @@ impl CoreWorker {
                 thread_id: native_tid,
                 item_id,
                 delta,
-                ..
+                summary_index,
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 if !delta.is_empty() {
@@ -409,7 +418,12 @@ impl CoreWorker {
                 let Some(turn) = self.active_turns.get_mut(&local_tid) else {
                     return;
                 };
-                let buf = turn.in_flight_reasoning.entry(item_id.clone()).or_default();
+                let buf = turn
+                    .in_flight_reasoning
+                    .entry(item_id.clone())
+                    .or_default()
+                    .entry(CodexReasoningBlock::Summary(summary_index))
+                    .or_default();
                 let delta = buf.push(&delta);
                 if delta.is_empty() {
                     return;
@@ -434,9 +448,10 @@ impl CoreWorker {
                 thread_id: native_tid,
                 item_id,
                 delta,
-                ..
+                content_index,
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 if !delta.is_empty() {
@@ -449,6 +464,8 @@ impl CoreWorker {
                 let delta = turn
                     .in_flight_reasoning
                     .entry(item_id.clone())
+                    .or_default()
+                    .entry(CodexReasoningBlock::Content(content_index))
                     .or_default()
                     .push(&delta);
                 if delta.is_empty() {
@@ -465,15 +482,15 @@ impl CoreWorker {
                 thread_id: native_tid,
                 item_id,
                 delta,
-                ..
+                turn_id,
             }
             | CodexEvent::FileChangeOutputDelta {
                 thread_id: native_tid,
                 item_id,
                 delta,
-                ..
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 if !delta.is_empty() {
@@ -495,9 +512,9 @@ impl CoreWorker {
                 thread_id: native_tid,
                 item_id,
                 changes,
-                ..
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 self.record_child_turn_activity(&local_tid);
@@ -557,12 +574,9 @@ impl CoreWorker {
                 item,
                 turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
-                if self.stale_codex_item(&local_tid, &turn_id) {
-                    return;
-                }
                 self.record_child_turn_activity(&local_tid);
                 match &item {
                     CodexThreadItem::Other { item_type, .. }
@@ -603,7 +617,14 @@ impl CoreWorker {
                         let accumulated = turn
                             .in_flight_reasoning
                             .remove(&item_id)
-                            .map(|text| text.finish(None).visible_text)
+                            .map(|blocks| {
+                                blocks
+                                    .into_values()
+                                    .map(|text| text.finish(None).visible_text)
+                                    .filter(|text| !text.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
                             .or_else(|| turn.in_flight_tool_output.remove(&item_id));
                         item.to_transcript_item(true, accumulated.as_deref())
                     }
@@ -693,9 +714,9 @@ impl CoreWorker {
                 last_input_tokens,
                 last_cached_input_tokens,
                 last_output_tokens,
-                ..
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 let (metrics, turn_model, turn_ttft_ms, turn_stream_ms) =
@@ -960,19 +981,17 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
-                let is_cancelled_turn = self
-                    .cancelled_codex_turns
-                    .get(&local_tid)
-                    .is_some_and(|turns| turns.contains(&turn_id));
-                if let Some(active) = self.active_turns.get(&local_tid) {
-                    let mismatched_turn = !active.turn_id.trim().is_empty()
-                        && !turn_id.trim().is_empty()
-                        && active.turn_id != turn_id;
-                    if is_cancelled_turn || mismatched_turn {
-                        // Stale completion from a previously stopped turn must never clobber a
-                        // newer active turn on the same thread (`R-018`).
-                        return;
+                // The acknowledgement of our own interrupt still settles running tools
+                // and emits Idle, but can never consume another launch on this thread.
+                let interrupt_ack = status == CodexTurnStatus::Interrupted
+                    && self.interrupting_turns.get(&local_tid) == Some(&turn_id)
+                    && !self.active_turns.contains_key(&local_tid)
+                    && !self.pending_turn_launches.has_pending(&local_tid);
+                if !interrupt_ack && self.stale_codex_turn(&local_tid, &turn_id) {
+                    if self.interrupting_turns.get(&local_tid) == Some(&turn_id) {
+                        self.interrupting_turns.remove(&local_tid);
                     }
+                    return;
                 }
                 let finished_turn = self.active_turns.remove(&local_tid);
                 if finished_turn.is_some() {
@@ -1138,7 +1157,6 @@ impl CoreWorker {
                 if matches!(updated, Ok(Some(_)))
                     && final_state == ThreadRunState::Completed
                     && error_message.is_none()
-                    && !is_cancelled_turn
                 {
                     self.publish_prediction(&local_tid, prediction);
                 }
@@ -1161,7 +1179,7 @@ impl CoreWorker {
 
                 if status == CodexTurnStatus::Failed {
                     let msg = error_message
-                        .map(|s| clean_harness_text(&s))
+                        .map(|s| clean_diagnostic(&s))
                         .unwrap_or_else(|| "回合执行失败".to_string());
                     if !has_pending_interactions {
                         self.record_delegation_terminal_for_child(
@@ -1267,10 +1285,10 @@ impl CoreWorker {
                 message,
                 will_retry,
                 codex_error_info,
-                ..
+                turn_id,
             } => {
-                let message = clean_harness_text(&message);
-                let codex_error_info = codex_error_info.map(|s| clean_harness_text(&s));
+                let message = clean_diagnostic(&message);
+                let codex_error_info = codex_error_info.map(|s| clean_diagnostic(&s));
                 let is_usage_limit = is_codex_usage_limit_exceeded(codex_error_info.as_deref());
                 let display_message = if is_usage_limit {
                     let reset_hint = self
@@ -1289,6 +1307,9 @@ impl CoreWorker {
                     message.clone()
                 };
                 if let Some(local_tid) = self.resolve_local_thread_id(&native_tid) {
+                    if self.stale_codex_turn(&local_tid, &turn_id) {
+                        return;
+                    }
                     let _ = self.db.append_journal_event(
                         Some(&local_tid),
                         "codex.error",
@@ -1342,7 +1363,7 @@ impl CoreWorker {
                 thread_id: native_tid,
                 message,
             } => {
-                let message = clean_harness_text(&message);
+                let message = clean_diagnostic(&message);
                 if is_codex_config_warning(&message) {
                     self.emit(CoreEvent::CodexConfigWarning { message });
                 } else if let Some(ref ntid) = native_tid
@@ -1522,6 +1543,7 @@ impl CoreWorker {
                 reason,
                 ..
             } => {
+                let reason = clean_diagnostic(&reason);
                 let notice_text =
                     format!("暂未支持的服务端请求 `{method}`（已返回 -32601）：{reason}");
                 let mut target_threads: Vec<String> = Vec::new();
@@ -1551,9 +1573,9 @@ impl CoreWorker {
             CodexEvent::TurnDiffUpdated {
                 thread_id: native_tid,
                 diff,
-                ..
+                turn_id,
             } => {
-                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
                 if self.active_turns.contains_key(&local_tid) {

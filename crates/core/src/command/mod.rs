@@ -91,7 +91,8 @@ use crate::lifecycle::{
     parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
 };
 use crate::model::next_prompts::{
-    PredictionFilter, PredictionRequest, sanitize_complete, strip_prediction_instruction,
+    PredictionFilter, PredictionRequest, clean_diagnostic, clean_stderr, sanitize_complete,
+    strip_prediction_instruction,
 };
 use crate::model::{
     AgyBackgroundStatus, CodexRateLimitsSnapshot,
@@ -1124,6 +1125,12 @@ fn flush_coalesced_drafts(
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CodexReasoningBlock {
+    Summary(i64),
+    Content(i64),
+}
+
 struct ActiveCodexTurn {
     /// Connection generation of the `CodexClient` that owns this turn (`M4-03`).
     connection_generation: u64,
@@ -1143,7 +1150,8 @@ struct ActiveCodexTurn {
     last_action_summary: String,
     turn_metrics: TurnMetrics,
     prediction: TurnPrediction,
-    in_flight_reasoning: HashMap<String, FilteredText>,
+    // Independent Markdown and prediction state per summary/content block.
+    in_flight_reasoning: HashMap<String, BTreeMap<CodexReasoningBlock, FilteredText>>,
     in_flight_tool_output: HashMap<String, String>,
     pending_file_previews: HashMap<String, Vec<UnifiedDiffFile>>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
@@ -1246,6 +1254,7 @@ struct ActiveAgyTurn {
     active_text_message_id: Option<String>,
     last_persisted_text_item_id: Option<String>,
     prediction: TurnPrediction,
+    unfinished_frames: Vec<(Option<String>, PredictionFilter)>,
     active_thought_item_id: Option<String>,
     in_flight_thought: FilteredText,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,

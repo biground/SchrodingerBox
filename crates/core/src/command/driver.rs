@@ -473,7 +473,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": native_tid,
                                     "expected_turn_id": expected_turn_id,
-                                    "reason": err.message,
+                                    "reason": clean_diagnostic(&err.message),
                                 })
                                 .to_string(),
                                 now,
@@ -486,7 +486,7 @@ impl CoreWorker {
                             &serde_json::json!({
                                 "native_session_id": native_tid,
                                 "expected_turn_id": expected_turn_id,
-                                "reason": err.message,
+                                "reason": clean_diagnostic(&err.message),
                             })
                             .to_string(),
                             now,

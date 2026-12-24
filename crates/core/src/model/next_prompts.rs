@@ -48,10 +48,9 @@ pub(crate) fn eligible(
         && !db_confirmed_delegated_child
         && !steer_or_compacting
         && !content.split_whitespace().next().is_some_and(|first| {
-            first.strip_prefix('/').is_some_and(|name| {
-                name.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':'))
-            })
+            first
+                .strip_prefix('/')
+                .is_some_and(|name| !super::slash::has_command_path_separator(name))
         })
 }
 
@@ -96,8 +95,44 @@ pub fn strip_prediction_instruction(prompt: &str) -> String {
     prompt.to_owned()
 }
 
+/// Only for a compact native record explicitly flagged as truncated. A successful
+/// full-text lookup replaces this fallback before import.
+pub(crate) fn truncated_instruction_body(text: &str) -> Option<&str> {
+    text.rsplit_once("\n\n[SB1]\n仅本轮预测用户下句。")
+        .or_else(|| text.rsplit_once("\r\n\r\n[SB1]\r\n仅本轮预测用户下句。"))
+        .map(|(body, _)| body)
+}
+
+/// RPC diagnostics can quote wire text inline or with escaped line breaks. Strip
+/// private tails before adding context or joining stderr lines. Never apply this
+/// stricter rule to ordinary assistant messages or user input.
+pub(crate) fn clean_diagnostic(text: &str) -> String {
+    // Retain unrelated diagnostic lines after a standalone frame. Inline and
+    // JSON-escaped echoes have no reliable body boundary, so discard their tail.
+    let mut cleaned = sanitize_complete(text, None).visible_text;
+    if let Some(end) = ["[SB1]", "[/SB1]", OPEN, CLOSE, "仅本轮预测用户下句。"]
+        .into_iter()
+        .filter_map(|marker| cleaned.find(marker))
+        .min()
+    {
+        cleaned.truncate(cleaned[..end].trim_end().len());
+    }
+    cleaned
+}
+
+pub(crate) fn clean_stderr(lines: &[String]) -> String {
+    clean_diagnostic(&lines.join("\n")).replace('\n', " ; ")
+}
+
 fn parse_candidates(json: &str) -> Vec<String> {
     const GENERIC: &[&str] = &[
+        "好",
+        "行",
+        "没问题",
+        "继续做",
+        "接着做吧",
+        "好的继续",
+        "还有吗",
         "继续",
         "好的",
         "可以",
@@ -119,18 +154,20 @@ fn parse_candidates(json: &str) -> Vec<String> {
     let mut accepted = Vec::new();
     for raw in values {
         let text = raw.trim();
-        if text.is_empty()
+        let key: String = text
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。！？、：；…～".contains(*c)
+            })
+            .collect();
+        if key.is_empty()
             || raw.chars().count() > 40
             || raw
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
             || text.contains(OPEN)
             || text.contains(CLOSE)
-            || GENERIC.contains(
-                &text
-                    .trim_end_matches(['。', '！', '？', '.', '!', '?'])
-                    .trim_end(),
-            )
+            || GENERIC.contains(&key.as_str())
             || accepted.iter().any(|s| s == text)
         {
             continue;
@@ -179,6 +216,10 @@ impl PredictionFilter {
     pub fn tail_pending(&self) -> bool {
         matches!(self.state, State::Hidden | State::AfterFrame)
     }
+    pub(crate) fn has_unfinished_frame(&self) -> bool {
+        matches!(self.state, State::Hidden)
+            || (matches!(self.state, State::Probe) && !self.probe.is_empty())
+    }
 
     /// Byte-oriented adapters may split a UTF-8 scalar. Never decode an incomplete
     /// sentinel as a replacement character, or flush it at EOF.
@@ -219,6 +260,14 @@ impl PredictionFilter {
     }
 
     fn consume(&mut self, c: char, eol: &'static str, out: &mut String) {
+        // A line break terminates a truncated header. A started payload, however,
+        // can contain malformed multiline JSON and stays hidden through CLOSE.
+        if c == '\n' && self.has_unfinished_frame() && self.payload.is_empty() && !self.invalid {
+            self.probe.clear();
+            self.invalid = true;
+            self.state = State::AfterFrame;
+            return;
+        }
         if matches!(self.state, State::Hidden) {
             // Keep scanning for the terminator even after a malformed or oversized payload.
             if matches!(c, '\n' | '\r') {
@@ -404,12 +453,86 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_wire_echo_and_stderr_are_cleaned_before_joining() {
+        let wire = format!("RPC: 问题{} (code 1)", build_prediction_instruction(NONCE));
+        assert_eq!(clean_diagnostic(&wire), "RPC: 问题");
+        let escaped = serde_json::to_string(&wire).unwrap();
+        assert!(!clean_diagnostic(&escaped).contains("SB1"));
+        assert_eq!(
+            clean_stderr(&["first".into(), "last".into(), FRAME.into()]),
+            "first ; last"
+        );
+        assert_eq!(clean_stderr(&["first".into(), "⟦SB1:17".into()]), "first");
+        assert_eq!(
+            clean_stderr(&["first".into(), FRAME.into(), "last".into()]),
+            "first ; last"
+        );
+    }
+
+    #[test]
+    fn truncated_header_before_lf_or_crlf_never_reaches_body() {
+        let header = format!("{OPEN}{NONCE}⟧");
+        for cut in header
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain([header.len()])
+        {
+            for eol in ["\n", "\r\n"] {
+                for rest in ["", "后续正文"] {
+                    let raw = format!("正文{eol}{}{eol}{rest}", &header[..cut]);
+                    let expected = if rest.is_empty() {
+                        "正文".to_string()
+                    } else {
+                        format!("正文{eol}{rest}")
+                    };
+                    let mut filter = PredictionFilter::default();
+                    let mut streamed = String::new();
+                    for ch in raw.chars() {
+                        streamed.push_str(&filter.push(&ch.to_string()));
+                        assert!(
+                            expected.starts_with(&streamed),
+                            "{raw:?} leaked {streamed:?}"
+                        );
+                    }
+                    assert_eq!(streamed, expected);
+                    assert!(filter.finish(Some(NONCE)).candidates.is_empty());
+                    assert_eq!(sanitize_complete(&raw, Some(NONCE)).visible_text, expected);
+                }
+            }
+        }
+        for literal in ["讨论 ⟦SB1:123\n", "⟦SB1:xyz\n", "~~~\n⟦SB\n~~~\n"] {
+            assert_eq!(sanitize_complete(literal, None).visible_text, literal);
+        }
+    }
+
+    #[test]
+    fn generic_punctuation_variants_do_not_displace_specific_suggestions() {
+        assert_eq!(
+            candidates(
+                r#"["好", "行。", "没问题！", "继续做", "接着做吧", "好的，继续", "好的, 继续!", "还有吗？", "继续，补上回归"]"#
+            ),
+            ["继续，补上回归"]
+        );
+    }
+
+    #[test]
     fn truncation_never_flushes_a_probe_or_hidden_payload() {
         for (i, _) in FRAME.char_indices().skip(1) {
-            let text = format!("已输出\n{}", &FRAME[..i]);
-            let result = sanitize_complete(&text, Some(NONCE));
-            assert_eq!(result.visible_text, "已输出");
-            assert!(result.candidates.is_empty());
+            for ending in ["", "\n", "\r\n"] {
+                let text = format!("已输出\n{}{ending}", &FRAME[..i]);
+                let result = sanitize_complete(&text, Some(NONCE));
+                assert_eq!(result.visible_text, "已输出");
+                assert!(result.candidates.is_empty());
+                let mut stream = PredictionFilter::default();
+                let mut visible = String::new();
+                for byte in text.as_bytes() {
+                    visible.push_str(&stream.push_bytes(std::slice::from_ref(byte)));
+                    assert!("已输出".starts_with(&visible));
+                }
+                visible.push_str(&stream.finish(Some(NONCE)).visible_text);
+                assert_eq!(visible, "已输出");
+            }
         }
     }
 

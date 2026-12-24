@@ -31,6 +31,12 @@ impl FilteredText {
         visible
     }
 
+    pub fn take_unfinished_frame(&mut self) -> Option<PredictionFilter> {
+        self.filter
+            .has_unfinished_frame()
+            .then(|| std::mem::take(&mut self.filter))
+    }
+
     pub fn finish(mut self, nonce: Option<&str>) -> FilterResult {
         let mut result = self.filter.finish(nonce);
         self.visible.push_str(&result.visible_text);

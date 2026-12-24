@@ -545,7 +545,7 @@ impl CoreWorker {
                     if let Some(err) = config_err {
                         self.emit(CoreEvent::Error {
                             operation: "PreparePiSession".into(),
-                            message: err.message,
+                            message: clean_diagnostic(&err.message),
                         });
                     } else {
                         self.touch_pi_activity(&thread.id);
@@ -556,12 +556,12 @@ impl CoreWorker {
                 self.persist_and_emit_notice(
                     &thread.id,
                     "pi-prepare-err",
-                    format!("Pi 会话冷续/准备失败：{}", err.message),
+                    format!("Pi 会话冷续/准备失败：{}", clean_diagnostic(&err.message)),
                     now,
                 );
                 self.emit(CoreEvent::Error {
                     operation: "PreparePiSession".into(),
-                    message: err.message,
+                    message: clean_diagnostic(&err.message),
                 });
             }
         }
@@ -645,12 +645,12 @@ impl CoreWorker {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-err",
-                        format!("Pi 图像引导被拒绝：{}", err.message),
+                        format!("Pi 图像引导被拒绝：{}", clean_diagnostic(&err.message)),
                         now,
                     );
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                     return;
                 }
@@ -674,7 +674,7 @@ impl CoreWorker {
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                 }
             }
@@ -823,6 +823,7 @@ impl CoreWorker {
                 });
             }
             Err((err, attempted)) => {
+                let message = clean_diagnostic(&err.message);
                 self.clear_child_turn_activity(&thread.id);
                 self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
@@ -832,12 +833,13 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                let watch_failure_action = if attempted && is_unknown_acceptance_transport_error(&err) {
-                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
-                    WatchWakeFailureAction::NotAWatchWake
-                } else {
-                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
-                };
+                let watch_failure_action =
+                    if attempted && is_unknown_acceptance_transport_error(&err) {
+                        self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
+                        WatchWakeFailureAction::NotAWatchWake
+                    } else {
+                        self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+                    };
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: idle,
@@ -846,26 +848,26 @@ impl CoreWorker {
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 self.on_target_thread_terminal(
                     &thread.id,
                     WatchTerminalOutcome::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-err",
-                        format!("Pi 启动/派发失败：{}", err.message),
+                        format!("Pi 启动/派发失败：{}", message),
                         now,
                     );
                 }
                 self.emit(CoreEvent::Error {
                     operation: "PiSubmitPrompt".into(),
-                    message: err.message,
+                    message,
                 });
             }
         }
@@ -915,7 +917,7 @@ impl CoreWorker {
         recent_stderr: Vec<String>,
         now: i64,
     ) {
-        let reason = clean_harness_text(&reason);
+        let reason = clean_diagnostic(&reason);
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Pi));
         if let Some(mut client) = self.pi_clients.remove(&local_tid) {
@@ -966,10 +968,7 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!(
-                "（{}）",
-                clean_harness_text(&recent_stderr.join("\n")).replace('\n', " ; ")
-            )
+            format!("（{}）", clean_stderr(&recent_stderr))
         };
         let settled_note = if settled_ids.is_empty() {
             String::new()
@@ -1292,7 +1291,7 @@ impl CoreWorker {
                         turn.had_error = true;
                     }
                     let msg = error_message
-                        .map(|s| clean_harness_text(&s))
+                        .map(|s| clean_diagnostic(&s))
                         .unwrap_or_else(|| "Pi 消息以错误终止".to_string());
                     self.persist_and_emit_notice(
                         &local_tid,
@@ -1471,6 +1470,7 @@ impl CoreWorker {
                 }
             }
             PiEvent::CompactionStarted { reason } => {
+                let reason = reason.as_deref().map(clean_diagnostic);
                 self.cancel_prediction(&local_tid);
                 self.pi_compacting_threads.insert(local_tid.clone());
                 if let Some(client) = self.pi_clients.get(&local_tid) {
@@ -1500,6 +1500,8 @@ impl CoreWorker {
                 tokens_before,
                 estimated_tokens_after,
             } => {
+                let summary = summary.as_deref().map(clean_diagnostic);
+                let error_message = error_message.as_deref().map(clean_diagnostic);
                 self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
                 if self.active_pi_turns.contains_key(&local_tid) {
@@ -1702,7 +1704,7 @@ impl CoreWorker {
                 self.persist_and_emit_notice(&local_tid, "pi-notify", message, now);
             }
             PiEvent::Error { message } => {
-                let message = clean_harness_text(&message);
+                let message = clean_diagnostic(&message);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     turn.had_error = true;
                 }
@@ -1831,12 +1833,21 @@ impl CoreWorker {
                             );
                         }
                     }
-                    PiIdleCheckOutcome::Failed(_err) => {
-                        if let Some(taken) = self
+                    PiIdleCheckOutcome::Failed(err) => {
+                        if let Some(mut taken) = self
                             .pi_clients
                             .get(&local_tid)
                             .and_then(|c| c.take_settling_if_revision(revision))
                         {
+                            // Exhausted get_state retries are not evidence of a successful turn.
+                            taken.stop_reason = Some("error".into());
+                            let reason = format!("空闲核验失败：{}", clean_diagnostic(&err));
+                            taken.error_message = Some(match taken.error_message {
+                                Some(previous) => {
+                                    format!("{}，{reason}", clean_diagnostic(&previous))
+                                }
+                                None => reason,
+                            });
                             self.finalize_pi_turn(&local_tid, taken, None, now);
                         }
                     }
@@ -2171,7 +2182,7 @@ impl CoreWorker {
 
         let pi_err_notice = settling
             .error_message
-            .map(|s| clean_harness_text(&s))
+            .map(|s| clean_diagnostic(&s))
             .filter(|s| !s.trim().is_empty());
         if let Some(ref err_msg) = pi_err_notice {
             had_error = true;

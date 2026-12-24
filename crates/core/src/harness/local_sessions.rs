@@ -1578,6 +1578,18 @@ fn parse_agy_transcript_file(
     if message_count == 0 {
         messages.clear();
     }
+    // Clean only the compact fallback. A restored full record must retain literal
+    // discussions of the marker and use normal exact-suffix stripping below.
+    for entry in &mut messages {
+        if entry["type"] == "USER_INPUT"
+            && agy_field_truncated(entry, "content")
+            && let Some(body) =
+                crate::model::next_prompts::truncated_instruction_body(agy_message_text(entry))
+        {
+            let body = body.trim().strip_prefix("<USER_REQUEST>").unwrap_or(body);
+            entry["content"] = Value::String(body.trim().to_owned());
+        }
+    }
     hydrate_agy_steps(path, messages.iter_mut());
     let mut first_user_text = None;
     let mut items = Vec::new();
@@ -1593,16 +1605,12 @@ fn parse_agy_transcript_file(
         };
         match val["type"].as_str() {
             Some("USER_INPUT") => {
-                let content = strip_user_request_tags(text);
+                let content = strip_prediction_instruction(strip_user_request_tags(text));
                 if first_user_text.is_none() {
-                    first_user_text = Some(sanitize_title(content, ""));
+                    first_user_text = Some(sanitize_title(&content, ""));
                 }
                 if collect_items {
-                    items.push(TranscriptItem::user(
-                        item_id("u"),
-                        strip_prediction_instruction(content),
-                        ts,
-                    ));
+                    items.push(TranscriptItem::user(item_id("u"), content, ts));
                 }
             }
             Some("PLANNER_RESPONSE") => {
@@ -1630,7 +1638,7 @@ fn parse_agy_transcript_file(
                 }
             }
             Some("ERROR_MESSAGE") => {
-                let text = sanitize_complete(text, None).visible_text;
+                let text = crate::model::next_prompts::clean_diagnostic(text);
                 if !text.trim().is_empty() {
                     items.push(TranscriptItem::system_notice(item_id("e"), text, ts));
                 }
@@ -2047,7 +2055,7 @@ fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSessi
                 }
             }
             "message" => {
-                let Some(msg) = val.get("message").and_then(Value::as_object) else {
+                let Some(msg) = val.get("message").filter(|v| v.is_object()) else {
                     continue;
                 };
                 let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
@@ -2078,7 +2086,9 @@ fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSessi
                         }
                     }
                     "assistant" => {
-                        let text = extract_pi_message_text(msg.get("content"));
+                        // Use exactly the same block ordering and concatenation as live Pi.
+                        let (text, _) = super::pi::extract_assistant_message_blocks(msg);
+                        let text = text.unwrap_or_default();
                         let text = sanitize_complete(&text, None).visible_text;
                         let trimmed_text = text.trim();
                         if !trimmed_text.is_empty() {
@@ -2535,6 +2545,59 @@ not-json-line
             agy_cli_root: Some(agy_root),
             pi_sessions_dir: Some(pi_sessions),
         }
+    }
+
+    #[test]
+    fn native_import_handles_pi_split_blocks_and_agy_unrestored_instruction() {
+        let tmp = TempTestDir::new("prediction_fragments");
+        let roots = build_three_engine_fixtures(&tmp.path);
+        let pi = roots
+            .pi_sessions_dir
+            .as_ref()
+            .unwrap()
+            .join("--work-repo-gamma--/2026-12-19T07-00-00Z_pi-sid-001.jsonl");
+        let pi_source = fs::read_to_string(&pi).unwrap();
+        let replacement =
+            r#"正文\n⟦SB"},{"type":"text","text":"1:17d4f30ac8ab0123⟧[\"隐藏候选\"]⟦/SB1⟧"#;
+        write_file(
+            &pi,
+            &pi_source.replace("好的，我将拆分配置解析与校验两层。", replacement),
+        );
+        let agy = roots
+            .agy_cli_root
+            .as_ref()
+            .unwrap()
+            .join("brain/agy-conv-001/.system_generated/logs/transcript.jsonl");
+        let fragment = "问题\n\n[SB1]\n仅本轮预测用户下句。沿用用户叫法和口吻……";
+        let truncated = serde_json::json!({"step_index":0, "type":"USER_INPUT",
+            "content":format!("<USER_REQUEST>\n{fragment}"), "truncated_fields":["content"]});
+        write_file(&agy, &truncated.to_string());
+        let scan = scan_local_sessions(Some(&roots), &BTreeMap::new(), 0);
+        let load = |sid: &str| {
+            let session = scan
+                .sessions
+                .iter()
+                .find(|s| s.external_session_id == sid)
+                .unwrap();
+            load_local_session_transcript(&session.to_import_item(), Some(&roots)).unwrap()
+        };
+        let items = load("pi-sid-001");
+        assert!(
+            matches!(&items[1], TranscriptItem::AssistantMessage { content, .. } if content == "正文")
+        );
+        assert!(!serde_json::to_string(&items).unwrap().contains("隐藏候选"));
+        assert!(
+            matches!(&load("agy-conv-001")[0], TranscriptItem::UserMessage { content, .. } if content == "问题")
+        );
+        // A successful full restore must preserve even a literal discussion of the prefix.
+        let restored = serde_json::json!({"step_index":0,"content":fragment});
+        write_file(
+            &agy.with_file_name("transcript_full.jsonl"),
+            &restored.to_string(),
+        );
+        assert!(
+            matches!(&load("agy-conv-001")[0], TranscriptItem::UserMessage { content, .. } if content == fragment)
+        );
     }
 
     #[test]
