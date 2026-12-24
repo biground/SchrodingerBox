@@ -123,8 +123,8 @@ pub const APP_ENGLISH_NAME: &str = "SchrodingerBox";
 pub const APP_SHORT_NAME: &str = "SB";
 /// Product brand slogan displayed on the empty-state welcome hero.
 pub const APP_SLOGAN: &str = "你永远不知道，你的下一个token会变成什么";
-pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1755.0;
-pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 1260.0;
+pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1200.0;
+pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
 pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
 pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
 const SETTINGS_WINDOW_WORK_AREA_MARGIN: f32 = 48.0;
@@ -310,7 +310,7 @@ pub(crate) fn settings_window_options_template(section_title: &str) -> WindowOpt
             traffic_light_position: None,
         }),
         kind: WindowKind::Normal,
-        is_resizable: false,
+        is_resizable: true,
         focus: true,
         show: true,
         ..Default::default()
@@ -766,10 +766,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_template_enforces_normal_non_modal_native_titlebar() {
+    fn settings_window_template_is_resizable_and_non_modal_with_native_titlebar() {
         let opts = settings_window_options_template("外观与动效");
         assert_eq!(opts.kind, WindowKind::Normal);
-        assert!(!opts.is_resizable);
+        assert!(opts.is_resizable);
         assert!(opts.focus);
         assert!(opts.show);
         assert_eq!(
@@ -884,38 +884,38 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_default_size_is_1_5x_and_centered_on_large_displays() {
-        assert_eq!(SETTINGS_WINDOW_DEFAULT_WIDTH, 1755.0);
-        assert_eq!(SETTINGS_WINDOW_DEFAULT_HEIGHT, 1260.0);
+    fn settings_window_defaults_to_1200x800_and_centers_on_large_displays() {
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_WIDTH, 1200.0);
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_HEIGHT, 800.0);
 
-        // A large display fits the full window. Full HD constrains just the height.
+        // Both Full HD and larger displays fit the default size.
         let full_hd = settings_window_bounds_for_work_area(Some(Bounds::new(
             point(px(0.), px(0.)),
             size(px(1920.), px(1080.)),
         )));
-        assert_eq!(full_hd.size, size(px(1755.), px(1032.)));
-        assert_eq!(full_hd.origin, point(px(82.5), px(24.)));
+        assert_eq!(full_hd.size, size(px(1200.), px(800.)));
+        assert_eq!(full_hd.origin, point(px(360.), px(140.)));
 
         let large = settings_window_bounds_for_work_area(Some(Bounds::new(
             point(px(0.), px(0.)),
             size(px(2560.), px(1440.)),
         )));
-        assert_eq!(large.size, size(px(1755.), px(1260.)));
-        assert_eq!(large.origin, point(px(402.5), px(90.)));
+        assert_eq!(large.size, size(px(1200.), px(800.)));
+        assert_eq!(large.origin, point(px(680.), px(320.)));
 
-        // Missing display falls back to default 1.5x size at origin.
+        // Missing display falls back to the default size at the origin.
         let no_display = settings_window_bounds_for_work_area(None);
-        assert_eq!(no_display.size, size(px(1755.), px(1260.)));
+        assert_eq!(no_display.size, size(px(1200.), px(800.)));
         assert_eq!(no_display.origin, point(px(0.), px(0.)));
     }
 
     #[test]
     fn settings_window_bounds_clamp_and_center_on_compact_displays() {
-        // 1366x768: both axes clamp to the work area minus margin.
+        // 1366x768: only the height clamps to the work area minus margin.
         let work_1366 = Bounds::new(point(px(0.), px(0.)), size(px(1366.), px(768.)));
         let b_1366 = settings_window_bounds_for_work_area(Some(work_1366));
-        assert_eq!(b_1366.size, size(px(1318.), px(720.)));
-        assert_eq!(b_1366.origin, point(px(24.), px(24.)));
+        assert_eq!(b_1366.size, size(px(1200.), px(720.)));
+        assert_eq!(b_1366.origin, point(px(83.), px(24.)));
         assert!(b_1366.origin.x >= work_1366.origin.x);
         assert!(b_1366.origin.y >= work_1366.origin.y);
         assert!(b_1366.origin.x + b_1366.size.width <= work_1366.origin.x + work_1366.size.width);
@@ -924,8 +924,14 @@ mod tests {
         // 1280x720: height clamps to 672, centered without overflowing.
         let work_1280 = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
         let b_1280 = settings_window_bounds_for_work_area(Some(work_1280));
-        assert_eq!(b_1280.size, size(px(1232.), px(672.)));
-        assert_eq!(b_1280.origin, point(px(24.), px(24.)));
+        assert_eq!(b_1280.size, size(px(1200.), px(672.)));
+        assert_eq!(b_1280.origin, point(px(40.), px(24.)));
+
+        // 1024x768: both axes clamp to the work area minus margin.
+        let work_1024x768 = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(768.)));
+        let b_1024x768 = settings_window_bounds_for_work_area(Some(work_1024x768));
+        assert_eq!(b_1024x768.size, size(px(976.), px(720.)));
+        assert_eq!(b_1024x768.origin, point(px(24.), px(24.)));
 
         // 1024x600: both axes clamp while staying above minimum size.
         let work_1024 = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(600.)));
@@ -945,8 +951,8 @@ mod tests {
         // Non-zero origin (secondary monitor or top panel offset): stays inside work area.
         let work_offset = Bounds::new(point(px(1920.), px(28.)), size(px(1280.), px(692.)));
         let b_offset = settings_window_bounds_for_work_area(Some(work_offset));
-        assert_eq!(b_offset.size, size(px(1232.), px(644.)));
-        assert_eq!(b_offset.origin, point(px(1944.), px(52.)));
+        assert_eq!(b_offset.size, size(px(1200.), px(644.)));
+        assert_eq!(b_offset.origin, point(px(1960.), px(52.)));
 
         // Pathological display smaller than min size: never overflows display bounds.
         let work_tiny = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)));
@@ -956,18 +962,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_options_keep_min_size_within_clamped_bounds() {
-        // Normal display keeps full 640x460 min size and 1755x1032 initial bounds.
+    fn settings_window_options_allow_resizing_and_keep_min_size_within_bounds() {
+        // Normal display keeps full 640x460 min size and 1200x800 initial bounds.
         let normal = settings_window_options_for_work_area(
             "外观与动效",
             Some(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))),
         );
-        assert!(!normal.is_resizable);
+        assert!(normal.is_resizable);
         assert_eq!(
             normal.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(82.5), px(24.)),
-                size(px(1755.), px(1032.)),
+                point(px(360.), px(140.)),
+                size(px(1200.), px(800.)),
             )))
         );
         assert_eq!(
@@ -980,11 +986,12 @@ mod tests {
             "外观与动效",
             Some(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)))),
         );
+        assert!(compact.is_resizable);
         assert_eq!(
             compact.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(24.), px(24.)),
-                size(px(1232.), px(672.)),
+                point(px(40.), px(24.)),
+                size(px(1200.), px(672.)),
             )))
         );
         assert_eq!(
@@ -997,6 +1004,7 @@ mod tests {
             "外观与动效",
             Some(Bounds::new(point(px(0.), px(0.)), size(px(500.), px(720.)))),
         );
+        assert!(narrow.is_resizable);
         assert_eq!(
             narrow.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
@@ -1014,6 +1022,7 @@ mod tests {
             "外观与动效",
             Some(Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)))),
         );
+        assert!(tiny.is_resizable);
         assert_eq!(
             tiny.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
@@ -1021,7 +1030,6 @@ mod tests {
                 size(px(500.), px(400.)),
             )))
         );
-        assert!(!tiny.is_resizable);
         assert_eq!(tiny.window_min_size, Some(size(px(500.), px(400.))));
     }
 }
