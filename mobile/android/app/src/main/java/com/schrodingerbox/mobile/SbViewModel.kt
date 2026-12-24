@@ -97,6 +97,7 @@ data class HomeScrollAnchor(
     val boardScope: HomeBoardScope = HomeBoardScope.ALL,
     val attentionAllWorkspaces: Boolean = false,
     val anchorThreadId: String? = null,
+    val neighborAnchorThreadIds: List<String> = emptyList(),
     val firstVisibleIndex: Int = 0,
     val firstVisibleOffset: Int = 0,
     val loadedPages: Int = 1,
@@ -134,6 +135,7 @@ data class HomeUiState(
     val pendingAnchorThreadId: String? = null,
     val pendingAnchorIndex: Int? = null,
     val pendingAnchorOffset: Int = 0,
+    val pendingAnchorIsBackgroundAdjust: Boolean = false,
     val errorMessage: String? = null,
 ) {
     val threads: List<RemoteThreadSummary> get() = indexRows.map { it.summary }
@@ -398,6 +400,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     private val openGenerationCounter = AtomicLong(0L)
     private val detailSessionRevisionCounter = AtomicLong(0L)
     private val detailCapabilitiesReqGen = AtomicLong(0L)
+    private val homeUserScrollGen = AtomicLong(0L)
     private val threadSubscribeReqGen = AtomicLong(0L)
     private val homeRefreshCounter = AtomicLong(0L)
     private val attentionRefreshCounter = AtomicLong(0L)
@@ -413,6 +416,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
     // Structured job handles
     private var activeThreadSubscribeJob: Job? = null
+    private var detailCapabilitiesJob: Job? = null
     private var deepLinkJob: Job? = null
     private var olderHistoryJob: Job? = null
     private var locatePendingJob: Job? = null
@@ -616,38 +620,35 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         expectedDetailCapReqGen: Long? = null,
     ): Boolean {
         val curServiceEpoch = currentHostEpoch(hostId)
-        // P1-R8-01: Reject if Service advanced past `expectedLiveEpoch` (stale E1 response after E2
-        // event arrived), while allowing valid brand-new E2 capabilities fetched right before Service
-        // delivers the E2 connected event (already verified by `postLiveStatus.connectionEpoch == E2`)!
+        // P1-R8-01 / P1-R10-01: Reject BEFORE touching `capabilityCache` or UI state if Service
+        // advanced past `expectedLiveEpoch`, capGen/authGen changed, OR a detail capability request
+        // has already been superseded by a newer owner!
         if (curServiceEpoch != expectedServiceEpoch ||
             (expectedLiveEpoch > 0L && curServiceEpoch > expectedLiveEpoch) ||
             currentHostCapGen(hostId) != expectedCapGen ||
             RemoteFileTransfer.currentHostAuthGeneration(hostId) != expectedAuthGen ||
-            (startedConnected && hostStatuses.value[hostId]?.connected == false)
+            (startedConnected && hostStatuses.value[hostId]?.connected == false) ||
+            (expectedDetailCapReqGen != null && detailCapabilitiesReqGen.get() != expectedDetailCapReqGen)
         ) {
             return false
         }
         capabilityCache[CapabilityScopeKey(hostId, expectedServiceEpoch, expectedCapGen, sharedWorkspaceId)] =
             CachedCapabilitiesEntry(caps = caps, liveEpoch = expectedLiveEpoch)
         // P1-R6-01 / P2-R6-01 / P1-R7-02 / P1-R9-02: Require confirmed active subscription ON THIS
-        // SAME LIVE EPOCH, NOT revoked/inaccessible, AND matching monotonic detail capability owner!
-        val detailOwnerMatches = expectedDetailCapReqGen == null ||
-            detailCapabilitiesReqGen.get() == expectedDetailCapReqGen
-        if (detailOwnerMatches) {
-            _threadState.update { st ->
-                val epochMatchesDetail = (expectedLiveEpoch > 0L && st.connectionEpoch == expectedLiveEpoch) ||
-                    (expectedLiveEpoch == 0L && st.connectionEpoch == 0L)
-                val accessibleActiveDetail = _route.value is SbRoute.ThreadDetail &&
-                    st.hostId == hostId &&
-                    st.sharedWorkspaceId == sharedWorkspaceId &&
-                    st.subscriptionId != null &&
-                    epochMatchesDetail &&
-                    !st.isLoading &&
-                    !st.isAccessRevokedOrInaccessible
-                if (accessibleActiveDetail) {
-                    st.copy(capabilities = caps, capabilitiesError = null)
-                } else st
-            }
+        // SAME LIVE EPOCH and NOT revoked/inaccessible.
+        _threadState.update { st ->
+            val epochMatchesDetail = (expectedLiveEpoch > 0L && st.connectionEpoch == expectedLiveEpoch) ||
+                (expectedLiveEpoch == 0L && st.connectionEpoch == 0L)
+            val accessibleActiveDetail = _route.value is SbRoute.ThreadDetail &&
+                st.hostId == hostId &&
+                st.sharedWorkspaceId == sharedWorkspaceId &&
+                st.subscriptionId != null &&
+                epochMatchesDetail &&
+                !st.isLoading &&
+                !st.isAccessRevokedOrInaccessible
+            if (accessibleActiveDetail) {
+                st.copy(capabilities = caps, capabilitiesError = null)
+            } else st
         }
         if (selectedHostId.value == hostId && _homeState.value.selectedWorkspaceId == sharedWorkspaceId) {
             _homeState.update { it.copy(capabilities = caps, capabilitiesError = null) }
@@ -838,6 +839,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     private fun cancelAllDetailBackgroundJobs() {
         activeThreadSubscribeJob?.cancel()
         activeThreadSubscribeJob = null
+        detailCapabilitiesJob?.cancel()
+        detailCapabilitiesJob = null
         transcriptRecoveryJob?.cancel()
         transcriptRecoveryJob = null
         olderHistoryJob?.cancel()
@@ -1173,8 +1176,17 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 pendingAnchorThreadId = null,
                 pendingAnchorIndex = null,
                 pendingAnchorOffset = 0,
+                pendingAnchorIsBackgroundAdjust = false,
             )
         }
+    }
+
+    /**
+     * P2-R10-03: Signals that the user actively scrolled Home (including while a background
+     * refresh is in flight) so returning background refreshes never yank them back to an old row.
+     */
+    fun notifyHomeUserScrolled() {
+        homeUserScrollGen.incrementAndGet()
     }
 
     fun saveHomeScrollAnchor(
@@ -1189,10 +1201,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         if (st.isRestoringAnchor || st.pendingAnchorThreadId != null || st.pendingAnchorIndex != null) {
             return
         }
-        val activeEmpty = when (st.boardScope) {
-            HomeBoardScope.ATTENTION -> st.attentionRows.isEmpty()
-            else -> st.indexRows.isEmpty()
+        val activeRows = when (st.boardScope) {
+            HomeBoardScope.ATTENTION -> st.attentionRows
+            else -> st.indexRows
         }
+        val activeEmpty = activeRows.isEmpty()
         if (activeEmpty &&
             firstVisibleIndex == 0 &&
             firstVisibleOffset == 0 &&
@@ -1212,6 +1225,31 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             homeLoadedPages.coerceAtLeast(1)
         }
+        val cleanAnchorId = anchorThreadId?.takeIf { it.isNotBlank() }
+        // P2-R10-02: Capture immediate adjacent rows as ephemeral neighbor fallbacks so if the
+        // primary visible row is archived/deleted on Page 1, ordinary background refresh stops at
+        // Page 1 instead of deep-scanning 100+ pages!
+        val neighborIds = if (cleanAnchorId != null) {
+            val anchorIdx = activeRows.indexOfFirst { it.summary.threadId == cleanAnchorId }
+            if (anchorIdx >= 0) {
+                buildList(2) {
+                    activeRows.getOrNull(anchorIdx + 1)?.summary?.threadId
+                        ?.takeIf { it.isNotBlank() && it != cleanAnchorId }
+                        ?.let(::add)
+                    activeRows.getOrNull(anchorIdx - 1)?.summary?.threadId
+                        ?.takeIf { it.isNotBlank() && it != cleanAnchorId }
+                        ?.let(::add)
+                }
+            } else emptyList()
+        } else emptyList()
+        val clampedIdx = firstVisibleIndex.coerceAtLeast(0)
+        val clampedOff = firstVisibleOffset.coerceAtLeast(0)
+        if (cleanAnchorId != homeScrollAnchor.anchorThreadId ||
+            clampedIdx != homeScrollAnchor.firstVisibleIndex ||
+            clampedOff != homeScrollAnchor.firstVisibleOffset
+        ) {
+            homeUserScrollGen.incrementAndGet()
+        }
         val next = HomeScrollAnchor(
             hostId = hostId,
             workspaceId = st.selectedWorkspaceId,
@@ -1219,9 +1257,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             boardMode = st.boardMode,
             boardScope = st.boardScope,
             attentionAllWorkspaces = st.attentionAllWorkspaces,
-            anchorThreadId = anchorThreadId?.takeIf { it.isNotBlank() },
-            firstVisibleIndex = firstVisibleIndex.coerceAtLeast(0),
-            firstVisibleOffset = firstVisibleOffset.coerceAtLeast(0),
+            anchorThreadId = cleanAnchorId,
+            neighborAnchorThreadIds = neighborIds,
+            firstVisibleIndex = clampedIdx,
+            firstVisibleOffset = clampedOff,
             loadedPages = pagesLoaded,
         )
         homeScrollAnchor = next
@@ -1452,10 +1491,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else {
                 val openGen = openGenerationCounter.get()
-                viewModelScope.launch {
+                detailCapabilitiesJob?.cancel()
+                detailCapabilitiesJob = viewModelScope.launch {
                     val wsId = detail.sharedWorkspaceId ?: currentRoute.sharedWorkspaceId
-                    // P1-R9-02: Use monotonic `fetchDetailCapabilitiesOwned` so current failure ALWAYS
-                    // surfaces `capabilitiesError` (retry banner) AND valid caps ALWAYS drive path reload!
+                    // P1-R9-02 / P1-R10-02: Monotonic capability ownership + post-suspend openGen/route check!
                     val outcome = fetchDetailCapabilitiesOwned(
                         hostId = event.hostId,
                         threadId = currentRoute.threadId,
@@ -1466,18 +1505,38 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     val caps = outcome.caps
                     if (caps != null) {
                         ensureThreadIndexSubscription(event.hostId, caps)
+                        // P1-R10-02: Re-verify openGen, active route & detail identity AFTER
+                        // `ensureThreadIndexSubscription` resumes so a stale calibration job NEVER
+                        // cancels a newly opened thread's ancestry path query!
+                        val curRouteNow = _route.value
+                        val curDetailNow = _threadState.value
+                        if (openGenerationCounter.get() != openGen ||
+                            curRouteNow !is SbRoute.ThreadDetail ||
+                            curRouteNow.hostId != event.hostId ||
+                            curRouteNow.threadId != currentRoute.threadId ||
+                            curDetailNow.hostId != event.hostId ||
+                            curDetailNow.threadId != currentRoute.threadId
+                        ) {
+                            return@launch
+                        }
                         if (caps.supportsThreadIndex) {
                             scheduleThreadPathReload(currentRoute.hostId, currentRoute.threadId, openGen)
                         } else {
                             _threadState.update { st ->
-                                if (st.hostId == event.hostId && st.threadId == currentRoute.threadId) {
+                                if (openGenerationCounter.get() == openGen &&
+                                    st.hostId == event.hostId &&
+                                    st.threadId == currentRoute.threadId
+                                ) {
                                     st.copy(isLoadingPath = false)
                                 } else st
                             }
                         }
                     } else {
                         _threadState.update { st ->
-                            if (st.hostId == event.hostId && st.threadId == currentRoute.threadId) {
+                            if (openGenerationCounter.get() == openGen &&
+                                st.hostId == event.hostId &&
+                                st.threadId == currentRoute.threadId
+                            ) {
                                 st.copy(isLoadingPath = false)
                             } else st
                         }
@@ -2953,6 +3012,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val gen = homeRefreshCounter.incrementAndGet()
         val attnGen = attentionRefreshCounter.incrementAndGet()
         attentionLoadMoreReqGen.incrementAndGet()
+        val startScrollGen = homeUserScrollGen.get()
 
         val initialSt = _homeState.value
         val candidateColdAnchor = pendingColdStartHomeAnchor?.takeIf { anchor ->
@@ -3100,10 +3160,21 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         currentHostCapGen(hostId) == capGen
                 }
 
+                val boardFallbackIds = if (effectiveColdAnchor == null && visibleReadingAnchor?.boardScope != HomeBoardScope.ATTENTION) {
+                    visibleReadingAnchor?.neighborAnchorThreadIds.orEmpty()
+                } else emptyList()
+                val attnFallbackIds = if (effectiveColdAnchor == null && visibleReadingAnchor?.boardScope == HomeBoardScope.ATTENTION) {
+                    visibleReadingAnchor?.neighborAnchorThreadIds.orEmpty()
+                } else emptyList()
+                val boardExtraPages = when {
+                    effectiveColdAnchor != null && boardTargetAnchorId != null -> 2
+                    visibleReadingAnchor != null && boardTargetAnchorId != null -> MAX_ANCHOR_SHIFT_EXTRA_PAGES
+                    else -> 0
+                }
                 val boardRefreshBudget = if (effectiveColdAnchor != null) {
                     MAX_PRESERVE_REFRESH_PAGES
                 } else {
-                    maxOf(MAX_DEEP_REFRESH_PAGES, targetPages + MAX_PRESERVE_REFRESH_PAGES)
+                    targetPages + boardExtraPages
                 }
                 val boardPage = fetchBoardPagesMulti(
                     hostId = hostId,
@@ -3117,12 +3188,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     } else targetPages,
                     maxPagesBudget = boardRefreshBudget,
                     targetAnchorThreadId = boardTargetAnchorId,
-                    maxExtraAnchorPages = when {
-                        effectiveColdAnchor != null && boardTargetAnchorId != null -> 2
-                        visibleReadingAnchor != null && boardTargetAnchorId != null ->
-                            (boardRefreshBudget - targetPages).coerceAtLeast(0)
-                        else -> 0
-                    },
+                    fallbackAnchorThreadIds = boardFallbackIds,
+                    maxExtraAnchorPages = boardExtraPages,
                     isStillValid = isRefreshStillActive,
                 )
                 val mainPage = if (st.boardMode == HomeBoardMode.MAIN && st.boardScope == HomeBoardScope.ALL && st.selectedHarness == null) {
@@ -3142,10 +3209,15 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }.getOrNull()
                 }
+                val attnExtraPages = when {
+                    effectiveColdAnchor != null && attnTargetAnchorId != null -> 2
+                    visibleReadingAnchor != null && attnTargetAnchorId != null -> MAX_ANCHOR_SHIFT_EXTRA_PAGES
+                    else -> 0
+                }
                 val attnRefreshBudget = if (effectiveColdAnchor != null) {
                     MAX_PRESERVE_REFRESH_PAGES
                 } else {
-                    maxOf(MAX_DEEP_REFRESH_PAGES, targetAttnPages + MAX_PRESERVE_REFRESH_PAGES)
+                    targetAttnPages + attnExtraPages
                 }
                 val attnResult = runCatching {
                     fetchAttentionPagesMulti(
@@ -3157,12 +3229,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         } else targetAttnPages,
                         maxPagesBudget = attnRefreshBudget,
                         targetAnchorThreadId = attnTargetAnchorId,
-                        maxExtraAnchorPages = when {
-                            effectiveColdAnchor != null && attnTargetAnchorId != null -> 2
-                            visibleReadingAnchor != null && attnTargetAnchorId != null ->
-                                (attnRefreshBudget - targetAttnPages).coerceAtLeast(0)
-                            else -> 0
-                        },
+                        fallbackAnchorThreadIds = attnFallbackIds,
+                        maxExtraAnchorPages = attnExtraPages,
                         isStillValid = isRefreshStillActive,
                     )
                 }
@@ -3355,39 +3423,48 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         // P2-R9-03: Attention batch-1 failure is retryable — NEVER consume anchor!
                         preserveFailedAttnAnchor = true
                     }
-                    val targetAnchorForCheck = appliedAnchor ?: activeVisibleAnchor
+                    // P2-R10-02: ONLY genuine cold-start anchors (`appliedAnchor`) may continue into
+                    // `continueColdStartHomeAnchorFetch` or hold `pendingColdStartHomeAnchor`!
+                    // Ordinary background refreshes NEVER promote vanished visible rows into cold recovery.
                     val activeRowsForAnchor = if (isAttnAnchor) attnUpdate.attentionRows else board.rows
                     val activeHasMore = if (isAttnAnchor) attnUpdate.attentionHasMore else board.hasMore
                     val activeNextCursor = if (isAttnAnchor) attnUpdate.attentionNextCursor else board.nextCursor
                     val activePagesLoaded = if (isAttnAnchor) attentionLoadedPages else homeLoadedPages
-                    val targetFound = targetAnchorForCheck?.anchorThreadId?.let { tid ->
+                    val coldTargetFound = appliedAnchor?.anchorThreadId?.let { tid ->
                         activeRowsForAnchor.any { it.summary.threadId == tid }
-                    } ?: (targetAnchorForCheck != null && activePagesLoaded >= targetAnchorForCheck.loadedPages)
-                    val shouldContinue = targetAnchorForCheck != null &&
+                    } ?: (appliedAnchor != null && activePagesLoaded >= appliedAnchor.loadedPages)
+                    val shouldContinue = appliedAnchor != null &&
                         !attnBatchFailed &&
-                        !targetFound &&
+                        !coldTargetFound &&
                         activeHasMore &&
                         !activeNextCursor.isNullOrBlank()
                     if (shouldContinue) {
                         needsAnchorContinuation = true
                         continuationCursor = activeNextCursor
                         continuationIsAttention = isAttnAnchor
-                        continuationAnchor = targetAnchorForCheck
-                        // P2-R9-04: Promote >100-page visible reading anchor into `pendingColdStartHomeAnchor`
-                        // so `continueColdStartHomeAnchorFetch` keeps fetching authoritative pages until hit!
-                        pendingColdStartHomeAnchor = targetAnchorForCheck
+                        continuationAnchor = appliedAnchor
                     }
+                    // P2-R10-03: For ordinary background refresh, ONLY emit scroll compensation when
+                    // the user has NOT actively scrolled during this refresh AND the primary row shifted!
+                    val userScrolledDuringRefresh = homeUserScrollGen.get() != startScrollGen
                     val prevRowsForAnchor = if (isAttnAnchor) st.attentionRows else st.indexRows
-                    val visibleRowShifted = activeVisibleAnchor?.anchorThreadId?.let { tid ->
-                        val newIdx = activeRowsForAnchor.indexOfFirst { it.summary.threadId == tid }
-                        val prevIdx = prevRowsForAnchor.indexOfFirst { it.summary.threadId == tid }
-                        newIdx >= 0 && newIdx != prevIdx
-                    } == true
+                    val visibleRowShifted = !userScrolledDuringRefresh &&
+                        activeVisibleAnchor?.anchorThreadId?.let { tid ->
+                            val newIdx = activeRowsForAnchor.indexOfFirst { it.summary.threadId == tid }
+                            val prevIdx = prevRowsForAnchor.indexOfFirst { it.summary.threadId == tid }
+                            newIdx >= 0 && prevIdx >= 0 && newIdx != prevIdx
+                        } == true
+                    val emitColdAnchor = appliedAnchor != null &&
+                        !attnBatchFailed &&
+                        !shouldContinue &&
+                        activeRowsForAnchor.isNotEmpty()
+                    val emitBgAnchor = !emitColdAnchor &&
+                        activeVisibleAnchor != null &&
+                        !attnBatchFailed &&
+                        visibleRowShifted
                     val emitAnchorTarget = when {
-                        appliedAnchor != null && !attnBatchFailed && !shouldContinue && activeRowsForAnchor.isNotEmpty() ->
-                            appliedAnchor
-                        activeVisibleAnchor != null && !attnBatchFailed && !shouldContinue && targetFound && visibleRowShifted ->
-                            activeVisibleAnchor
+                        emitColdAnchor -> appliedAnchor
+                        emitBgAnchor -> activeVisibleAnchor
                         else -> null
                     }
 
@@ -3410,6 +3487,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         pendingAnchorThreadId = emitAnchorTarget?.anchorThreadId,
                         pendingAnchorIndex = emitAnchorTarget?.firstVisibleIndex,
                         pendingAnchorOffset = emitAnchorTarget?.firstVisibleOffset ?: 0,
+                        pendingAnchorIsBackgroundAdjust = emitBgAnchor,
                         errorMessage = null,
                     )
                 }
@@ -3591,6 +3669,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                             pendingAnchorThreadId = if (emitNow) anchor.anchorThreadId else null,
                             pendingAnchorIndex = if (emitNow) anchor.firstVisibleIndex else null,
                             pendingAnchorOffset = if (emitNow) anchor.firstVisibleOffset else 0,
+                            pendingAnchorIsBackgroundAdjust = false,
                         )
                     }
                     if (indexRefreshPendingAfterColdAnchor) {
@@ -3646,9 +3725,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val capAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
         val capGen = currentHostCapGen(hostId)
         val startedConnected = hostStatuses.value[hostId]?.connected != false
+        val startScrollGen = homeUserScrollGen.get()
 
-        // P2-R7-04 / P2-R8-03 / P2-R9-04: Refresh full loaded depth covering current visible reading
-        // anchor without clamping >100 pages down to 100 and without splicing stale tails!
+        // P2-R7-04 / P2-R8-03 / P2-R9-04 / P2-R10-02: Refresh full loaded depth covering current
+        // visible reading anchor without clamping >100 pages and without deep-scanning vanished rows!
         val targetPages = if (preserveLoadedPages) {
             homeLoadedPages.coerceAtLeast(1)
         } else {
@@ -3669,15 +3749,21 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     a.boardMode == snapshot.boardMode &&
                     a.boardScope == snapshot.boardScope &&
                     a.attentionAllWorkspaces == snapshot.attentionAllWorkspaces &&
-                    (a.anchorThreadId != null || a.loadedPages > MAX_DEEP_REFRESH_PAGES)
+                    a.anchorThreadId != null
             }
         } else null
         val boardTargetAnchorId = visibleReadingAnchor
             ?.takeIf { it.boardScope != HomeBoardScope.ATTENTION }
             ?.anchorThreadId
+        val boardFallbackIds = visibleReadingAnchor
+            ?.takeIf { it.boardScope != HomeBoardScope.ATTENTION }
+            ?.neighborAnchorThreadIds.orEmpty()
         val attnTargetAnchorId = visibleReadingAnchor
             ?.takeIf { it.boardScope == HomeBoardScope.ATTENTION }
             ?.anchorThreadId
+        val attnFallbackIds = visibleReadingAnchor
+            ?.takeIf { it.boardScope == HomeBoardScope.ATTENTION }
+            ?.neighborAnchorThreadIds.orEmpty()
 
         // P2-R4-03: Mark `attentionIsLoading = true` while this joint refresh owns attention data!
         _homeState.update {
@@ -3702,8 +3788,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         selectedHostId.value == hostId &&
                         currentHostCapGen(hostId) == capGen
                 }
-                val boardRefreshBudget = maxOf(MAX_DEEP_REFRESH_PAGES, targetPages + MAX_PRESERVE_REFRESH_PAGES)
-                val attnRefreshBudget = maxOf(MAX_DEEP_REFRESH_PAGES, targetAttnPages + MAX_PRESERVE_REFRESH_PAGES)
+                val boardExtraPages = if (boardTargetAnchorId != null) MAX_ANCHOR_SHIFT_EXTRA_PAGES else 0
+                val attnExtraPages = if (attnTargetAnchorId != null) MAX_ANCHOR_SHIFT_EXTRA_PAGES else 0
                 val board = fetchBoardPagesMulti(
                     hostId = hostId,
                     caps = caps,
@@ -3712,11 +3798,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     mode = snapshot.boardMode,
                     scope = snapshot.boardScope,
                     pageCount = targetPages,
-                    maxPagesBudget = boardRefreshBudget,
+                    maxPagesBudget = targetPages + boardExtraPages,
                     targetAnchorThreadId = boardTargetAnchorId,
-                    maxExtraAnchorPages = if (boardTargetAnchorId != null) {
-                        (boardRefreshBudget - targetPages).coerceAtLeast(0)
-                    } else 0,
+                    fallbackAnchorThreadIds = boardFallbackIds,
+                    maxExtraAnchorPages = boardExtraPages,
                     isStillValid = isStillActive,
                 )
                 val main = if (snapshot.boardMode == HomeBoardMode.MAIN && snapshot.boardScope == HomeBoardScope.ALL && snapshot.selectedHarness == null) {
@@ -3730,11 +3815,10 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         caps = caps,
                         workspaceId = attnWs,
                         pageCount = targetAttnPages,
-                        maxPagesBudget = attnRefreshBudget,
+                        maxPagesBudget = targetAttnPages + attnExtraPages,
                         targetAnchorThreadId = attnTargetAnchorId,
-                        maxExtraAnchorPages = if (attnTargetAnchorId != null) {
-                            (attnRefreshBudget - targetAttnPages).coerceAtLeast(0)
-                        } else 0,
+                        fallbackAnchorThreadIds = attnFallbackIds,
+                        maxExtraAnchorPages = attnExtraPages,
                         isStillValid = isStillActive,
                     )
                 }
@@ -3773,11 +3857,6 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 val canWriteAttention = attentionRefreshCounter.get() == attnGen &&
                     currentAttentionQueryKey() == attnKey
 
-                var needsReadingContinuation = false
-                var readingContinuationCursor: String? = null
-                var readingContinuationIsAttn = false
-                var readingContinuationAnchor: HomeScrollAnchor? = null
-
                 _homeState.update { st ->
                     // P2-R7-04: Install authoritative fresh prefix + `freshNextCursor` directly!
                     homeLoadedPages = board.fetchedPages
@@ -3809,9 +3888,9 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     } else st
 
-                    // P2-R9-04: If `preserveLoadedPages` hit the 100-page batch budget without finding
-                    // the user's >100-page visible reading anchor while server still has more pages,
-                    // continue fetching authoritative batches cleanly instead of truncating their position!
+                    // P2-R10-02 / P2-R10-03: Ordinary background refresh NEVER promotes a vanished row
+                    // into cold-start recovery, and ONLY emits scroll compensation when the user has
+                    // NOT scrolled during the refresh AND the primary visible row shifted index!
                     val activeVisible = visibleReadingAnchor?.takeIf { a ->
                         a.hostId == hostId &&
                             a.workspaceId == st.selectedWorkspaceId &&
@@ -3823,34 +3902,16 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val isAttnScope = st.boardScope == HomeBoardScope.ATTENTION
                     val activeRows = if (isAttnScope) attnUpdated.attentionRows else board.rows
-                    val activeHasMore = if (isAttnScope) attnUpdated.attentionHasMore else board.hasMore
-                    val activeCursor = if (isAttnScope) attnUpdated.attentionNextCursor else board.nextCursor
-                    val activePages = if (isAttnScope) attentionLoadedPages else homeLoadedPages
-                    val foundVisible = activeVisible?.anchorThreadId?.let { tid ->
-                        activeRows.any { it.summary.threadId == tid }
-                    } ?: (activeVisible != null && activePages >= activeVisible.loadedPages)
-                    val shouldContinueDeep = activeVisible != null &&
-                        !(isAttnScope && attnErr != null) &&
-                        !foundVisible &&
-                        activeHasMore &&
-                        !activeCursor.isNullOrBlank()
-                    if (shouldContinueDeep) {
-                        needsReadingContinuation = true
-                        readingContinuationCursor = activeCursor
-                        readingContinuationIsAttn = isAttnScope
-                        readingContinuationAnchor = activeVisible
-                        pendingColdStartHomeAnchor = activeVisible
-                    }
                     val prevRows = if (isAttnScope) st.attentionRows else st.indexRows
-                    val visibleRowShifted = activeVisible?.anchorThreadId?.let { tid ->
-                        val newIdx = activeRows.indexOfFirst { it.summary.threadId == tid }
-                        val prevIdx = prevRows.indexOfFirst { it.summary.threadId == tid }
-                        newIdx >= 0 && newIdx != prevIdx
-                    } == true
+                    val userScrolledDuringRefresh = homeUserScrollGen.get() != startScrollGen
+                    val visibleRowShifted = !userScrolledDuringRefresh &&
+                        activeVisible?.anchorThreadId?.let { tid ->
+                            val newIdx = activeRows.indexOfFirst { it.summary.threadId == tid }
+                            val prevIdx = prevRows.indexOfFirst { it.summary.threadId == tid }
+                            newIdx >= 0 && prevIdx >= 0 && newIdx != prevIdx
+                        } == true
                     val emitShiftedAnchor = if (activeVisible != null &&
                         !(isAttnScope && attnErr != null) &&
-                        !shouldContinueDeep &&
-                        foundVisible &&
                         visibleRowShifted
                     ) activeVisible else null
 
@@ -3865,26 +3926,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         isLegacyHost = board.isLegacy,
                         isRefreshing = false,
                         isLoadingMore = false,
-                        isRestoringAnchor = shouldContinueDeep,
                         pendingAnchorThreadId = emitShiftedAnchor?.anchorThreadId ?: st.pendingAnchorThreadId,
                         pendingAnchorIndex = emitShiftedAnchor?.firstVisibleIndex ?: st.pendingAnchorIndex,
                         pendingAnchorOffset = if (emitShiftedAnchor != null) emitShiftedAnchor.firstVisibleOffset else st.pendingAnchorOffset,
+                        pendingAnchorIsBackgroundAdjust = if (emitShiftedAnchor != null) true else st.pendingAnchorIsBackgroundAdjust,
                         errorMessage = null,
-                    )
-                }
-                if (needsReadingContinuation && readingContinuationAnchor != null && !readingContinuationCursor.isNullOrBlank()) {
-                    continueColdStartHomeAnchorFetch(
-                        hostId = hostId,
-                        caps = caps,
-                        anchor = readingContinuationAnchor!!,
-                        startCursor = readingContinuationCursor!!,
-                        isAttentionScope = readingContinuationIsAttn,
-                        expectedHomeGen = gen,
-                        expectedAttnGen = attnGen,
-                        expectedCapGen = capGen,
-                        expectedEpoch = capEpoch,
-                        expectedAuthGen = capAuthGen,
-                        startedConnected = startedConnected,
                     )
                 }
             }.onFailure { err ->
@@ -3917,6 +3963,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         pageCount: Int,
         maxPagesBudget: Int = MAX_PRESERVE_REFRESH_PAGES,
         targetAnchorThreadId: String? = null,
+        fallbackAnchorThreadIds: Collection<String> = emptyList(),
         maxExtraAnchorPages: Int = 0,
         isStillValid: () -> Boolean = { true },
     ): BoardPageFetchResult {
@@ -3929,7 +3976,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val budget = maxPagesBudget.coerceAtLeast(1)
         val minPages = pageCount.coerceIn(1, budget)
         val maxPages = (minPages + maxExtraAnchorPages.coerceAtLeast(0)).coerceAtMost(budget)
-        var foundAnchor = targetAnchorThreadId.isNullOrBlank()
+        val anchorMatchIds = buildSet {
+            if (!targetAnchorThreadId.isNullOrBlank()) add(targetAnchorThreadId)
+            addAll(fallbackAnchorThreadIds)
+        }
+        var foundAnchor = anchorMatchIds.isEmpty()
         for (i in 0 until maxPages) {
             if (i > 0 && !isStillValid()) break
             if (i > 0 && i % MAX_DEEP_REFRESH_PAGES == 0) kotlinx.coroutines.yield()
@@ -3940,7 +3991,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             for (r in page.rows) {
                 if (seen.add(r.key)) {
                     rows.add(r)
-                    if (!foundAnchor && r.summary.threadId == targetAnchorThreadId) {
+                    if (!foundAnchor && r.summary.threadId in anchorMatchIds) {
                         foundAnchor = true
                     }
                 }
@@ -3972,6 +4023,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         pageCount: Int,
         maxPagesBudget: Int = MAX_PRESERVE_REFRESH_PAGES,
         targetAnchorThreadId: String? = null,
+        fallbackAnchorThreadIds: Collection<String> = emptyList(),
         maxExtraAnchorPages: Int = 0,
         isStillValid: () -> Boolean = { true },
     ): BoardPageFetchResult {
@@ -3984,7 +4036,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val budget = maxPagesBudget.coerceAtLeast(1)
         val minPages = pageCount.coerceIn(1, budget)
         val maxPages = (minPages + maxExtraAnchorPages.coerceAtLeast(0)).coerceAtMost(budget)
-        var foundAnchor = targetAnchorThreadId.isNullOrBlank()
+        val anchorMatchIds = buildSet {
+            if (!targetAnchorThreadId.isNullOrBlank()) add(targetAnchorThreadId)
+            addAll(fallbackAnchorThreadIds)
+        }
+        var foundAnchor = anchorMatchIds.isEmpty()
         for (i in 0 until maxPages) {
             if (i > 0 && !isStillValid()) break
             if (i > 0 && i % MAX_DEEP_REFRESH_PAGES == 0) kotlinx.coroutines.yield()
@@ -3995,7 +4051,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             for (r in page.rows) {
                 if (seen.add(r.key)) {
                     rows.add(r)
-                    if (!foundAnchor && r.summary.threadId == targetAnchorThreadId) {
+                    if (!foundAnchor && r.summary.threadId in anchorMatchIds) {
                         foundAnchor = true
                     }
                 }
@@ -4100,6 +4156,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         pendingAnchorThreadId = if (anchorHit) pausedAnchor!!.anchorThreadId else st.pendingAnchorThreadId,
                         pendingAnchorIndex = if (anchorHit) pausedAnchor!!.firstVisibleIndex else st.pendingAnchorIndex,
                         pendingAnchorOffset = if (anchorHit) pausedAnchor!!.firstVisibleOffset else st.pendingAnchorOffset,
+                        pendingAnchorIsBackgroundAdjust = if (anchorHit) false else st.pendingAnchorIsBackgroundAdjust,
                     )
                 }
                 if (anchorCompleted) {
@@ -4286,6 +4343,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         pendingAnchorThreadId = if (anchorHit) pausedAnchor!!.anchorThreadId else st.pendingAnchorThreadId,
                         pendingAnchorIndex = if (anchorHit) pausedAnchor!!.firstVisibleIndex else st.pendingAnchorIndex,
                         pendingAnchorOffset = if (anchorHit) pausedAnchor!!.firstVisibleOffset else st.pendingAnchorOffset,
+                        pendingAnchorIsBackgroundAdjust = if (anchorHit) false else st.pendingAnchorIsBackgroundAdjust,
                     )
                 }
                 if (anchorCompleted) {
@@ -5000,15 +5058,28 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // P1-R8-01 / P1-R9-02: Only reuse cached capabilities explicitly verified for `reqLiveEpoch`;
-                // track monotonic `capReqGen` so a superseded fetch NEVER overwrites a newer success!
+                // P1-R8-01 / P1-R9-02 / P1-R10-01:
+                // - Distinguish: (a) active capability fetch needed, (b) valid same-epoch cache reuse.
+                // - Capture `(capStartGen, capReqGen)` BEFORE fetching/reading cache and RE-VERIFY
+                //   ownership AFTER the final `hostConnectionStatus` suspension point!
+                // - NEVER fall back to stale cache when an active capability fetch failed!
                 val resolvedWsId = sub.thread.sharedWorkspaceId
                 val epochChanged = reqLiveEpoch > 0L && (oldEpoch == null || oldEpoch != reqLiveEpoch)
-                var freshCaps: RemoteCapabilities? = getCachedCapabilitiesForLiveEpoch(hostId, resolvedWsId, reqLiveEpoch)
+                var capStartGen = currentHostCapGen(hostId)
+                var capReqGen = detailCapabilitiesReqGen.get()
+                val cachedCapsForReuse = if (!isInitialOpen &&
+                    !epochChanged &&
+                    _threadState.value.capabilities != null &&
+                    _threadState.value.capabilitiesError == null
+                ) {
+                    getCachedCapabilitiesForLiveEpoch(hostId, resolvedWsId, reqLiveEpoch)
+                } else null
+                val didFetchCaps = isInitialOpen || epochChanged || cachedCapsForReuse == null
+                var freshCaps: RemoteCapabilities? = cachedCapsForReuse
                 var freshCapsErr: String? = null
-                var capsSuperseded = false
-                if (isInitialOpen || epochChanged || freshCaps == null) {
-                    val capReqGen = detailCapabilitiesReqGen.incrementAndGet()
+                if (didFetchCaps) {
+                    capStartGen = currentHostCapGen(hostId)
+                    capReqGen = detailCapabilitiesReqGen.incrementAndGet()
                     val capsRes = fetchAndStoreScopedCapabilities(
                         hostId = hostId,
                         sharedWorkspaceId = resolvedWsId,
@@ -5017,9 +5088,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     if (!isCurrentRequest()) {
                         return@launch
                     }
-                    capsSuperseded = detailCapabilitiesReqGen.get() != capReqGen
                     freshCaps = capsRes.getOrNull()
-                    freshCapsErr = if (capsSuperseded) null else capsRes.exceptionOrNull()?.message
+                    freshCapsErr = capsRes.exceptionOrNull()?.message
                 }
 
                 // FINAL atomic validity + live Rust epoch check right before committing state (`P1-R7-02`)!
@@ -5030,6 +5100,11 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 if (!commitEpochValid || !isCurrentRequest()) {
                     return@launch
                 }
+
+                // P1-R10-01: Re-check capability ownership AFTER the final suspension point so a
+                // newer calibration owner B (success OR failure) is NEVER overwritten by S2!
+                val capsSupersededAtCommit = detailCapabilitiesReqGen.get() != capReqGen ||
+                    currentHostCapGen(hostId) != capStartGen
 
                 if (oldSubId != null && oldSubId != sub.subscriptionId) {
                     PeerClient.unsubscribeThreadFireAndForget(hostId, oldSubId, oldEpoch)
@@ -5046,9 +5121,21 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                             ref.copy(sharedWorkspaceId = resolvedWsId, title = sub.thread.title)
                         } else ref
                     }
-                    val resolvedCapsForCommit = freshCaps
-                        ?: getCachedCapabilitiesForLiveEpoch(hostId, resolvedWsId, reqLiveEpoch)
-                        ?: if (capsSuperseded && st.connectionEpoch == sub.connectionEpoch) st.capabilities else null
+                    val nextCapabilities: RemoteCapabilities?
+                    val nextCapabilitiesError: String?
+                    if (capsSupersededAtCommit) {
+                        // A newer calibration owner owns capabilities/error on this connection —
+                        // commit transcript & subscription cleanly without clobbering B's result!
+                        nextCapabilities = st.capabilities
+                        nextCapabilitiesError = st.capabilitiesError
+                    } else if (freshCaps != null) {
+                        nextCapabilities = freshCaps
+                        nextCapabilitiesError = null
+                    } else {
+                        // Active capability query genuinely failed — NEVER fall back to old cache!
+                        nextCapabilities = null
+                        nextCapabilitiesError = freshCapsErr ?: "获取权限配置失败"
+                    }
                     st.copy(
                         sharedWorkspaceId = resolvedWsId,
                         subscriptionId = sub.subscriptionId,
@@ -5062,10 +5149,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         isAccessRevokedOrInaccessible = false,
                         // P1-R5-01: Preserve any `isSending` / `isResolvingInteractionId` started in this openGen!
                         errorMessage = null,
-                        // P1-R4-02 / P1-R9-02: Never reuse unverified E1 caps, and never let a superseded
-                        // fetch wipe a newer request's valid same-epoch capabilities!
-                        capabilities = resolvedCapsForCommit,
-                        capabilitiesError = if (resolvedCapsForCommit != null) null else freshCapsErr ?: st.capabilitiesError,
+                        capabilities = nextCapabilities,
+                        capabilitiesError = nextCapabilitiesError,
                     )
                 }
 
@@ -5138,8 +5223,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     _threadState.update { it.copy(isRestoringAnchor = false) }
                 }
 
-                if (!capsSuperseded) {
-                    val effectiveCaps = _threadState.value.capabilities
+                if (!capsSupersededAtCommit) {
+                    val effectiveCaps = freshCaps
                     if (shouldRunInitialSetup) {
                         if (effectiveCaps?.supportsThreadIndex == true) {
                             scheduleThreadPathReload(hostId, threadId, openGen)
@@ -5320,7 +5405,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         }
         val gen = openGenerationCounter.get()
         val wsId = detail.sharedWorkspaceId
-        viewModelScope.launch {
+        detailCapabilitiesJob?.cancel()
+        detailCapabilitiesJob = viewModelScope.launch {
             val outcome = fetchDetailCapabilitiesOwned(
                 hostId = detail.hostId,
                 threadId = detail.threadId,
@@ -5563,6 +5649,19 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun scheduleThreadPathReload(hostId: String, threadId: String, expectedGen: Long) {
+        // P1-R10-02: Shared entry guard BEFORE cancelling any live `threadPathJob` so a stale
+        // coroutine can NEVER cancel a newly opened thread's ancestry query!
+        val curRoute = _route.value
+        val curDetail = _threadState.value
+        if (openGenerationCounter.get() != expectedGen ||
+            curRoute !is SbRoute.ThreadDetail ||
+            curRoute.hostId != hostId ||
+            curRoute.threadId != threadId ||
+            curDetail.hostId != hostId ||
+            curDetail.threadId != threadId
+        ) {
+            return
+        }
         threadPathJob?.cancel()
         threadPathJob = viewModelScope.launch {
             loadThreadPath(hostId, threadId, expectedGen)
@@ -5924,7 +6023,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 while (_subSessionsState.value.isOpen && subSessionsGen.get() == sheetGen) {
                     delay(5_000L)
                     if (_subSessionsState.value.isOpen && subSessionsGen.get() == sheetGen) {
-                        refreshOpenSubSessions()
+                        refreshOpenSubSessions(fromPoller = true)
                     }
                 }
             }
@@ -5999,7 +6098,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 while (_subSessionsState.value.isOpen && subSessionsGen.get() == sheetGen) {
                     delay(5_000L)
                     if (_subSessionsState.value.isOpen && subSessionsGen.get() == sheetGen) {
-                        refreshOpenSubSessions()
+                        refreshOpenSubSessions(fromPoller = true)
                     }
                 }
             }
@@ -6064,16 +6163,21 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun refreshOpenSubSessions() {
+    fun refreshOpenSubSessions(fromPoller: Boolean = false) {
         val st = _subSessionsState.value
         if (!st.isOpen) return
         val sheetGen = subSessionsGen.get()
         if (st.filterMode == SubSessionFilterMode.AUTOMATION) {
-            loadAutomationSessionsForSheet(cursor = null, expectedSheetGen = sheetGen)
+            if (!fromPoller || automationSheetJob?.isActive != true) {
+                loadAutomationSessionsForSheet(cursor = null, expectedSheetGen = sheetGen)
+            }
         } else if (st.isLegacyIncomplete) {
-            // P2-R4-02: Never cancel an in-flight manual/slow legacy scan from the 5s poller — coalesce!
+            // P2-R4-02 / P2-R10-01: Never cancel an in-flight manual/slow legacy scan; periodic
+            // 5s poller yields without chaining endless zero-gap re-scans!
             if (legacySheetScanJob?.isActive == true) {
-                legacyScanPollPending = true
+                if (!fromPoller) {
+                    legacyScanPollPending = true
+                }
                 return
             }
             scanLegacySubTreeSingleFlight(
@@ -6083,16 +6187,23 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
             )
         } else {
             st.expandedParents.forEach { parentId ->
-                // P2-R9-05: Coalesce 5s poll ticks per parent so a >5s deep refresh is NEVER
-                // repeatedly cancelled and starved by the poller!
+                // P2-R9-05 / P2-R10-01:
+                // - Explicit invalidations (`fromPoller = false`) coalesce one follow-up refresh.
+                // - Periodic 5s poller (`fromPoller = true`) yields if a job is already active
+                //   (never cancelling slow refreshes AND never chaining back-to-back zero-gap
+                //   refreshes), and runs silently (`isBackgroundPoll = true`) so manual "加载更多"
+                //   always stays visible, clickable, and able to preempt polling!
                 if (subSessionChildrenJobs[parentId]?.isActive == true) {
-                    subSessionChildPollPending.add(parentId)
+                    if (!fromPoller) {
+                        subSessionChildPollPending.add(parentId)
+                    }
                 } else {
                     loadChildrenForParent(
                         parentThreadId = parentId,
                         cursor = null,
                         expectedSheetGen = sheetGen,
                         preserveTailOnRefresh = true,
+                        isBackgroundPoll = fromPoller,
                     )
                 }
             }
@@ -6236,6 +6347,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         cursor: String?,
         expectedSheetGen: Long,
         preserveTailOnRefresh: Boolean = false,
+        isBackgroundPoll: Boolean = false,
     ) {
         val st = _subSessionsState.value
         val hostId = st.rootHostId.ifBlank { _threadState.value.hostId }
@@ -6258,13 +6370,17 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
         subSessionChildrenJobs[parentThreadId]?.cancel()
         subSessionChildPollPending.remove(parentThreadId)
-        _subSessionsState.update { cur ->
-            if (!cur.isOpen) cur
-            else cur.copy(
-                childrenByParent = cur.childrenByParent + (
-                    parentThreadId to prevPage.copy(isLoading = true, errorMessage = null)
+        // P2-R10-01: Keep `isLoading = false` during silent background poll refreshes when rows
+        // are already visible so manual "加载更多子会话" stays reachable and immediately preempts!
+        if (!isBackgroundPoll || prevPage.rows.isEmpty()) {
+            _subSessionsState.update { cur ->
+                if (!cur.isOpen) cur
+                else cur.copy(
+                    childrenByParent = cur.childrenByParent + (
+                        parentThreadId to prevPage.copy(isLoading = true, errorMessage = null)
+                    )
                 )
-            )
+            }
         }
 
         fun isCurrentChildReq(): Boolean {
@@ -6354,7 +6470,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-                // P2-R9-05: Drain any 5s poll tick coalesced for this parent while the deep refresh ran!
+                // P2-R9-05 / P2-R10-01: Drain any explicit invalidation coalesced for this parent
+                // while the previous request ran, silently so manual pagination stays unblocked!
                 if (subSessionChildPollPending.remove(parentThreadId) &&
                     isCurrentChildReq() &&
                     parentThreadId in _subSessionsState.value.expandedParents
@@ -6364,6 +6481,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         cursor = null,
                         expectedSheetGen = expectedSheetGen,
                         preserveTailOnRefresh = true,
+                        isBackgroundPoll = true,
                     )
                 }
             } catch (e: CancellationException) {
@@ -7690,6 +7808,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_LOCATE_PENDING_PAGES = 10
         private const val MAX_ANCHOR_RESTORE_PAGES = 15
         private const val MAX_LEGACY_FILL_PAGES = 6
+        private const val MAX_ANCHOR_SHIFT_EXTRA_PAGES = 8
         private const val MAX_PRESERVE_REFRESH_PAGES = 25
         private const val MAX_DEEP_REFRESH_PAGES = 100
         private const val LEGACY_TARGET_PAGE_FILL = 20

@@ -170,6 +170,7 @@ fun HomeScreen(viewModel: SbViewModel) {
                         homeState = homeState,
                         initialScrollAnchor = remember { viewModel.getHomeScrollAnchor() },
                         onSaveScrollAnchor = { tid, idx, off -> viewModel.saveHomeScrollAnchor(tid, idx, off) },
+                        onNotifyUserScrolled = { viewModel.notifyHomeUserScrolled() },
                         onClearHomeAnchorTarget = { viewModel.clearHomeAnchorTarget() },
                         onFlushScrollAnchor = { viewModel.flushPersistedScrollAnchors() },
                         pinnedIds = pinnedIds,
@@ -278,6 +279,7 @@ private fun SessionsBoardPage(
     homeState: HomeUiState,
     initialScrollAnchor: HomeScrollAnchor,
     onSaveScrollAnchor: (String?, Int, Int) -> Unit,
+    onNotifyUserScrolled: () -> Unit,
     onClearHomeAnchorTarget: () -> Unit,
     onFlushScrollAnchor: () -> Unit,
     pinnedIds: Set<String>,
@@ -377,30 +379,56 @@ private fun SessionsBoardPage(
     val latestHeaderCount by rememberUpdatedState(headerItemCount)
     val latestIsScopeLoading by rememberUpdatedState(isScopeLoading)
 
-    // P2-R5-01: Pause scroll writeback while cold-start deep-page anchor restore is in flight,
-    // and save stable `threadId` + index + offset once data is loaded!
+    // P2-R5-01 / P2-R10-03: Pause scroll writeback while cold-start deep-page anchor restore is
+    // in flight, notify ViewModel whenever the user actively scrolls (including during an in-flight
+    // background refresh), and save stable `threadId` + index + offset once data is loaded!
     LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .collect { (idx, off) ->
+        var lastObservedPos: Pair<Int, Int>? = null
+        snapshotFlow {
+            val cur = latestHomeState
+            val restoring = cur.isRestoringAnchor ||
+                cur.pendingAnchorThreadId != null ||
+                cur.pendingAnchorIndex != null
+            listOf(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+                latestIsScopeLoading,
+                restoring,
+            )
+        }.collect { snap ->
+            val idx = snap[0] as Int
+            val off = snap[1] as Int
+            val dragging = snap[2] as Boolean
+            val loading = snap[3] as Boolean
+            val restoring = snap[4] as Boolean
+            val curPos = idx to off
+            val posChanged = lastObservedPos != null && lastObservedPos != curPos
+            if (dragging || posChanged) {
                 revealedKey = null
-                val cur = latestHomeState
-                val restoring = cur.isRestoringAnchor ||
-                    cur.pendingAnchorThreadId != null ||
-                    cur.pendingAnchorIndex != null
-                if (restoring || latestIsScopeLoading || latestVisibleRows.isEmpty()) return@collect
-                val rowIdx = idx - latestHeaderCount
-                val anchorThreadId = latestVisibleRows.getOrNull(rowIdx)?.summary?.threadId
-                onSaveScrollAnchor(anchorThreadId, idx, off)
             }
+            val movedWhileLoading = loading && posChanged
+            if (!restoring && (dragging || movedWhileLoading)) {
+                onNotifyUserScrolled()
+            }
+            lastObservedPos = curPos
+            if (restoring || loading || latestVisibleRows.isEmpty()) return@collect
+            val rowIdx = idx - latestHeaderCount
+            val anchorThreadId = latestVisibleRows.getOrNull(rowIdx)?.summary?.threadId
+            onSaveScrollAnchor(anchorThreadId, idx, off)
+        }
     }
 
-    // P2-R5-01: After cold-start multi-page hydration reaches the saved target, scroll ONCE by
-    // stable `ThreadKey` (fallback clamped index) and clear the pending target!
+    // P2-R5-01 / P2-R10-03: After cold-start multi-page hydration reaches the saved target (or
+    // background refresh shifts the stationary user's row), scroll ONCE by stable `ThreadKey`
+    // (fallback clamped index) and clear the pending target! Never yank an actively scrolling user
+    // on ordinary background refresh adjustments.
     LaunchedEffect(
         homeState.isRestoringAnchor,
         homeState.pendingAnchorThreadId,
         homeState.pendingAnchorIndex,
         homeState.pendingAnchorOffset,
+        homeState.pendingAnchorIsBackgroundAdjust,
         isScopeLoading,
         visibleRows.size,
         headerItemCount,
@@ -408,6 +436,10 @@ private fun SessionsBoardPage(
         val targetThreadId = homeState.pendingAnchorThreadId
         val targetIndex = homeState.pendingAnchorIndex
         if (homeState.isRestoringAnchor || isScopeLoading || (targetThreadId == null && targetIndex == null)) {
+            return@LaunchedEffect
+        }
+        if (homeState.pendingAnchorIsBackgroundAdjust && listState.isScrollInProgress) {
+            onClearHomeAnchorTarget()
             return@LaunchedEffect
         }
         if (visibleRows.isEmpty()) {
