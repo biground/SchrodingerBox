@@ -190,6 +190,7 @@ impl PumpDriver {
                         enqueued_at,
                         &mut dirty,
                         &mut effects,
+                        &mut outcome,
                     );
                 }
             }
@@ -205,9 +206,7 @@ impl PumpDriver {
         // Release all model borrows and publish accumulated dirty domains in ONE reactive `batch`.
         ui.commit_dirty(&dirty);
 
-        // Execute ordered post-publish effects (checking active recovery generation; `P1-4`).
-        let prefs_snapshot = ui.preferences.get_untracked();
-        let active_gen = self.recovery.current_generation();
+        // Execute ordered post-publish effects.
         for eff in effects {
             match eff {
                 EffectRequest::RebindRemoteStreamScope { host_id, thread_id } => {
@@ -223,27 +222,6 @@ impl PumpDriver {
                         self.commit_remote_flushes(ui, vec![prev], enqueued_at, &mut late_dirty);
                         ui.commit_dirty(&late_dirty);
                     }
-                }
-                EffectRequest::AdvanceRecoveryInitialStateLoaded => {
-                    if let Some(cmd) = self
-                        .recovery
-                        .on_initial_state_loaded(active_gen, &prefs_snapshot)
-                    {
-                        outcome.commands.push(cmd);
-                    }
-                }
-                EffectRequest::AdvanceRecoveryPinnedHydrated => {
-                    if let Some(cmd) = self.recovery.on_pinned_threads_hydrated(active_gen) {
-                        outcome.commands.push(cmd);
-                    }
-                }
-                EffectRequest::AdvanceRecoveryActiveThread { local_id, remote } => {
-                    let remote_ref = remote.as_ref().map(|(h, t)| (h.as_str(), t.as_str()));
-                    self.recovery.on_active_thread_reloaded(
-                        active_gen,
-                        local_id.as_deref(),
-                        remote_ref,
-                    );
                 }
                 EffectRequest::StopPump => {
                     self.stopped = true;
@@ -270,6 +248,7 @@ impl PumpDriver {
         enqueued_at: Instant,
         dirty: &mut DirtyFlags,
         effects: &mut Vec<EffectRequest>,
+        outcome: &mut PumpStepOutcome,
     ) {
         match event {
             CoreEvent::StreamTextDelta {
@@ -422,11 +401,62 @@ impl PumpDriver {
                     } => Some((host_id.clone(), thread.thread_id.clone())),
                     _ => None,
                 };
+                // P1-R2-1 & P2-10: capture authoritative snapshot markers BEFORE `reduce` so we
+                // advance `self.recovery` synchronously on THIS frame with THIS frame's generation.
+                // That guarantees same-batch deltas arriving immediately after a snapshot are NEVER
+                // dropped by stale isolation flags, and a later same-batch `Lagged` cannot be
+                // mis-advanced by an earlier snapshot.
+                let recovery_advance = match &other {
+                    CoreEvent::InitialStateLoaded(_) => Some(InBandRecoveryAdvance::InitialState),
+                    CoreEvent::PinnedThreadsHydrated { .. } => {
+                        Some(InBandRecoveryAdvance::PinnedHydrated)
+                    }
+                    CoreEvent::ThreadSelected { thread, .. } => {
+                        Some(InBandRecoveryAdvance::ActiveThread {
+                            local_id: Some(thread.id.clone()),
+                            remote: None,
+                        })
+                    }
+                    CoreEvent::RemoteThreadOpened {
+                        host_id, thread, ..
+                    } => Some(InBandRecoveryAdvance::ActiveThread {
+                        local_id: None,
+                        remote: Some((host_id.clone(), thread.thread_id.clone())),
+                    }),
+                    _ => None,
+                };
                 reduce(ui, other, dirty, effects);
                 if let Some((host_id, thread_id)) = opened_remote_scope
                     && let Some(prev) = self.remote_stream.bind_scope(host_id, thread_id)
                 {
                     self.commit_remote_flushes(ui, vec![prev], enqueued_at, dirty);
+                }
+                if let Some(advance) = recovery_advance {
+                    let frame_gen = self.recovery.current_generation();
+                    match advance {
+                        InBandRecoveryAdvance::InitialState => {
+                            let prefs_snapshot = ui.preferences.get_untracked();
+                            if let Some(cmd) = self
+                                .recovery
+                                .on_initial_state_loaded(frame_gen, &prefs_snapshot)
+                            {
+                                outcome.commands.push(cmd);
+                            }
+                        }
+                        InBandRecoveryAdvance::PinnedHydrated => {
+                            if let Some(cmd) = self.recovery.on_pinned_threads_hydrated(frame_gen) {
+                                outcome.commands.push(cmd);
+                            }
+                        }
+                        InBandRecoveryAdvance::ActiveThread { local_id, remote } => {
+                            let remote_ref = remote.as_ref().map(|(h, t)| (h.as_str(), t.as_str()));
+                            self.recovery.on_active_thread_reloaded(
+                                frame_gen,
+                                local_id.as_deref(),
+                                remote_ref,
+                            );
+                        }
+                    }
                 }
                 let mut metrics = ui.metrics.borrow_mut();
                 self.tracker.mark_applied(seq, &mut metrics);
@@ -568,6 +598,15 @@ impl PumpDriver {
         }
         flushed
     }
+}
+
+enum InBandRecoveryAdvance {
+    InitialState,
+    PinnedHydrated,
+    ActiveThread {
+        local_id: Option<String>,
+        remote: Option<(String, String)>,
+    },
 }
 
 fn active_reload_targets(

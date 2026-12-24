@@ -45,16 +45,17 @@ mod tests {
 
     use nsh_core::element::create_root;
     use nsh_core::element::reactive::Runtime;
+    use nsh_core::prelude::effect;
     use workbench_core::command::{
         CommandSendError, CoreEvent, SendDisposition, SequencedEvent, UiCommand,
     };
     use workbench_core::control::SubscriberFrame;
     use workbench_core::layout::WindowChromeMode;
     use workbench_core::model::{
-        DraftPayload, HarnessKind, InitialStoreSnapshot, LocalSessionScanSummary,
-        SequencedTranscriptItem, StopTurnOutcome, ThreadRunState, ThreadSearchPage, ThreadSummary,
-        ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-        WorkbenchStore,
+        DraftPayload, HarnessKind, InitialStoreSnapshot, LocalSessionImportOutcome,
+        LocalSessionScanSummary, SequencedTranscriptItem, StopTurnOutcome, ThreadRunState,
+        ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+        TranscriptPage, TurnMetrics, WorkbenchStore,
     };
     use workbench_core::peer::{
         IssuedPairingCode, PairingPayload, PeerCapabilities, PeerPermissionGrant, RemoteDirEntry,
@@ -62,7 +63,7 @@ mod tests {
     };
     use workbench_core::theme::{ThemeMode, ToolCategory};
 
-    use crate::contracts::{ToastActionIntent, UiIntent};
+    use crate::contracts::{OverlayDismissTarget, ToastActionIntent, UiIntent};
     use crate::store::{BackpressuredCommand, Origin, RowKey, UiStore};
     use crate::theme::{UiPreferences, current_ui_preferences, preferences::update_ui_preferences};
 
@@ -1132,6 +1133,248 @@ mod tests {
         handle_intent(&ui, UiIntent::InvokeToastAction);
         assert_eq!(custom_hits.borrow().as_slice(), &["jump-next"]);
 
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_r2_1_same_batch_snapshot_and_trailing_deltas_are_not_isolated_and_preserve_generations() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let thread_id = "thr-same-batch";
+        let ui = make_test_ui_store(make_active_thread_store(thread_id));
+        let mut driver = PumpDriver::new();
+
+        // Enter Lagged recovery (generation 1, active thread `thr-same-batch` isolated).
+        let lag_out =
+            driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 3 }], 0);
+        assert!(lag_out.needs_ack_resync);
+
+        // Single batch delivers InitialStateLoaded -> ThreadSelected -> live StreamTextDelta &
+        // ReasoningDelta right behind the snapshot. None of the trailing deltas may be isolated!
+        let snapshot_thread = make_active_thread_store(thread_id).threads.remove(0);
+        let tail_items: Vec<SequencedTranscriptItem> = snapshot_thread
+            .transcript
+            .iter()
+            .enumerate()
+            .map(|(i, item)| SequencedTranscriptItem {
+                item_seq: (i as i64) + 1,
+                item: item.clone(),
+            })
+            .collect();
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 11,
+                    event: CoreEvent::ThreadSelected {
+                        thread: snapshot_thread,
+                        tail_page: TranscriptPage {
+                            thread_id: thread_id.to_owned(),
+                            items: tail_items,
+                            total_items: 2,
+                            earliest_seq: Some(1),
+                            latest_seq: Some(2),
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        draft: None,
+                        usage: None,
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 12,
+                    event: CoreEvent::StreamTextDelta {
+                        thread_id: thread_id.to_owned(),
+                        item_id: "msg-stream-1".to_owned(),
+                        delta: "快照后第1段 ".to_owned(),
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 13,
+                    event: CoreEvent::StreamTextDelta {
+                        thread_id: thread_id.to_owned(),
+                        item_id: "msg-stream-1".to_owned(),
+                        delta: "快照后第2段".to_owned(),
+                    },
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 14,
+                    event: CoreEvent::ReasoningDelta {
+                        thread_id: thread_id.to_owned(),
+                        item_id: "reason-after-snap".to_owned(),
+                        delta: "同批思考增量".to_owned(),
+                        is_summary: false,
+                    },
+                }),
+            ],
+            5,
+        );
+
+        assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+        assert_eq!(ui.metrics.borrow().isolated_during_recovery, 0);
+        assert!(driver.poll_tail_flush(&ui, 25));
+        assert!(!driver.has_pending_stream());
+
+        let transcript = &ui.model.borrow().threads[0].transcript;
+        let assistant_text = match &transcript[1] {
+            TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
+            other => panic!("expected assistant message, got {other:?}"),
+        };
+        assert_eq!(assistant_text, "快照后第1段 快照后第2段");
+        assert!(transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::ToolCall(rec)
+                if rec.id == "reason-after-snap"
+                    && matches!(&rec.payload, ToolPayload::Text { detail } if detail == "同批思考增量")
+        )));
+        assert_eq!(ui.metrics.borrow().last_applied, 14);
+
+        // P2-10: Same-batch [InitialStateLoaded (old gen) -> Lagged (new gen)] must NOT let
+        // the earlier snapshot advance the newly created Lagged generation.
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Lagged {
+                missed_from_seq: 15,
+            }],
+            30,
+        );
+        assert!(matches!(
+            driver.recovery.stage,
+            RecoveryStage::AwaitingInitialState { generation: 2, .. }
+        ));
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 20,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                }),
+                SubscriberFrame::Lagged {
+                    missed_from_seq: 21,
+                },
+            ],
+            35,
+        );
+        assert!(matches!(
+            driver.recovery.stage,
+            RecoveryStage::AwaitingInitialState {
+                generation: 3,
+                missed_from_seq: Some(21),
+            }
+        ));
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn p2_2_p2_4_p2_8_retry_rearm_transient_import_and_drawer_dismiss_reentrancy() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = Rc::new(make_test_ui_store(WorkbenchStore::empty_state()));
+
+        // P2-2: remaining backpressured commands after retry MUST re-arm `backpressure_retry_hook`.
+        let hook_hits = Rc::new(RefCell::new(0usize));
+        {
+            let hits_c = Rc::clone(&hook_hits);
+            *ui.backpressure_retry_hook.borrow_mut() = Some(Rc::new(move || {
+                *hits_c.borrow_mut() += 1;
+            }));
+        }
+        ui.pending_backpressure
+            .borrow_mut()
+            .push(BackpressuredCommand {
+                command: UiCommand::SetBackgroundHostMode { enabled: true },
+                idempotent: false,
+                attempts: 0,
+            });
+        let sent = retry_backpressured_with(&ui, |cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        });
+        assert_eq!(sent, 0);
+        assert_eq!(ui.pending_backpressure.borrow().len(), 1);
+        assert_eq!(*hook_hits.borrow(), 1);
+
+        // P2-4: `LocalSessionsImported` and `RemoteDelegationsReconciled` preserve summaries.
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                        imported_count: 2,
+                        skipped_duplicate_count: 1,
+                        failed_count: 1,
+                        created_workspaces: Vec::new(),
+                        workspaces: Vec::new(),
+                        imported_threads: Vec::new(),
+                        errors: vec!["corrupt.jsonl".to_owned()],
+                    }),
+                }),
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::RemoteDelegationsReconciled {
+                        host_id: "peer-z".to_owned(),
+                        updated: Vec::new(),
+                    },
+                }),
+            ],
+            0,
+        );
+        {
+            let tr = ui.transient.borrow();
+            let imp = tr
+                .last_local_sessions_import
+                .as_ref()
+                .expect("import summary must be preserved");
+            assert_eq!(imp.imported_count, 2);
+            assert_eq!(imp.skipped_duplicate_count, 1);
+            assert_eq!(imp.failed_count, 1);
+            assert_eq!(imp.errors, vec!["corrupt.jsonl"]);
+            let rec = tr
+                .last_remote_delegations_reconciled
+                .as_ref()
+                .expect("remote delegation reconciliation must be preserved");
+            assert_eq!(rec.host_id, "peer-z");
+        }
+
+        // P2-8: `DismissOverlay(ResponsiveDrawer)` must not hold `ui.overlays.borrow_mut()`
+        // across `right_panel_open.set(false)` so reactive readers borrowing `ui.overlays`
+        // cannot panic with RefCell reentrancy.
+        ui.signals.right_panel_open.set(true);
+        let ui_eff = Rc::clone(&ui);
+        let observed_close = Rc::new(RefCell::new(false));
+        let obs_c = Rc::clone(&observed_close);
+        let (eff_owner, ()) = create_root(|| {
+            effect(move || {
+                let open = ui_eff.signals.right_panel_open.get();
+                let _ = ui_eff.overlays.borrow().palette_open;
+                if !open {
+                    *obs_c.borrow_mut() = true;
+                }
+            });
+        });
+        handle_intent(
+            &ui,
+            UiIntent::DismissOverlay(OverlayDismissTarget::ResponsiveDrawer),
+        );
+        assert!(!ui.signals.right_panel_open.get_untracked());
+        assert!(*observed_close.borrow());
+
+        eff_owner.dispose();
         owner.dispose();
     }
 }

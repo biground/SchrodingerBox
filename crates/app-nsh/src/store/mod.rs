@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreHandle, UiCommand};
+use workbench_core::delegation::DelegationRecord;
 use workbench_core::layout::{LayoutState, WindowChromeMode};
 use workbench_core::model::{
     CodexRateLimitsSnapshot, LocalSessionScanSummary, ThreadReferenceExcerpt, WorkbenchStore,
@@ -90,6 +91,22 @@ pub struct NextPromptsSnapshot {
     pub candidates: Vec<String>,
 }
 
+/// Preserved import summary for `CoreEvent::LocalSessionsImported` (`213`, `P2-4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSessionsImportSummary {
+    pub imported_count: usize,
+    pub skipped_duplicate_count: usize,
+    pub failed_count: usize,
+    pub errors: Vec<String>,
+}
+
+/// Preserved payload for `CoreEvent::RemoteDelegationsReconciled` (`206`, `P2-4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDelegationsReconciledSnapshot {
+    pub host_id: String,
+    pub updated: Vec<DelegationRecord>,
+}
+
 /// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`) so
 /// `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
@@ -102,6 +119,8 @@ pub struct TransientPayloads {
     pub remote_workspace_file: Option<RemoteWorkspaceFileSnapshot>,
     pub thread_descendant_counts: BTreeMap<String, usize>,
     pub last_local_sessions_scan: Option<LocalSessionScanSummary>,
+    pub last_local_sessions_import: Option<LocalSessionsImportSummary>,
+    pub last_remote_delegations_reconciled: Option<RemoteDelegationsReconciledSnapshot>,
     pub next_prompts: Option<NextPromptsSnapshot>,
     pub prediction_tail_pending: BTreeMap<String, bool>,
     pub last_reference_excerpt: Option<ThreadReferenceExcerpt>,

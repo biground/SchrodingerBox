@@ -13,7 +13,8 @@ use workbench_core::peer::RemoteThreadViewUpdate;
 use workbench_core::process::LifecycleMode;
 
 use crate::store::{
-    BtwStreamState, DirtyFlags, NextPromptsSnapshot, Origin, PermissionedPairingCodePayload,
+    BtwStreamState, DirtyFlags, LocalSessionsImportSummary, NextPromptsSnapshot, Origin,
+    PermissionedPairingCodePayload, RemoteDelegationsReconciledSnapshot,
     RemoteWorkspaceDirSnapshot, RemoteWorkspaceFileSnapshot, RowKey, UiStore,
 };
 use crate::theme::{
@@ -49,12 +50,6 @@ pub enum EffectRequest {
         thread_id: String,
     },
     ClearRemoteStreamScope,
-    AdvanceRecoveryInitialStateLoaded,
-    AdvanceRecoveryPinnedHydrated,
-    AdvanceRecoveryActiveThread {
-        local_id: Option<String>,
-        remote: Option<(String, String)>,
-    },
     NotifyObservers(Box<CoreEvent>),
     StopPump,
     Tray(TrayCommand),
@@ -186,7 +181,6 @@ pub fn reduce(
                 LifecycleMode::DesktopCoupled
             };
             effects.push(EffectRequest::SyncLifecycleMode(mode));
-            effects.push(EffectRequest::AdvanceRecoveryInitialStateLoaded);
 
             // P1-7: always read latest authoritative persisted preferences instead of stale Signal.
             let authoritative_prefs = ui.sync_preferences_from_authoritative();
@@ -215,7 +209,6 @@ pub fn reduce(
                 let model = ui.model.borrow();
                 let _ = ui.session_tabs.borrow_mut().reconcile_with_store(&model);
             }
-            effects.push(EffectRequest::AdvanceRecoveryPinnedHydrated);
             dirty.sidebar = true;
             dirty.session_tabs = true;
         }
@@ -280,10 +273,6 @@ pub fn reduce(
             let _ = ui.sync_preferences_from_authoritative();
             ui.session_tabs.borrow_mut().open_tab(pref_key);
             effects.push(EffectRequest::ClearRemoteStreamScope);
-            effects.push(EffectRequest::AdvanceRecoveryActiveThread {
-                local_id: Some(tid.clone()),
-                remote: None,
-            });
             dirty.mark_thread_list_rebuild(Origin::Local, tid);
             dirty.sidebar = true;
             dirty.session_tabs = true;
@@ -965,10 +954,6 @@ pub fn reduce(
                 host_id: host_id.clone(),
                 thread_id: tid.clone(),
             });
-            effects.push(EffectRequest::AdvanceRecoveryActiveThread {
-                local_id: None,
-                remote: Some((host_id.clone(), tid.clone())),
-            });
             dirty.mark_thread_list_rebuild(origin, tid);
             dirty.sidebar = true;
             dirty.session_tabs = true;
@@ -1179,9 +1164,12 @@ pub fn reduce(
             dirty.sidebar = true;
             dirty.workspace = true;
         }
-        CoreEvent::RemoteDelegationsReconciled { .. } => {
+        CoreEvent::RemoteDelegationsReconciled { host_id, updated } => {
+            ui.transient.borrow_mut().last_remote_delegations_reconciled =
+                Some(RemoteDelegationsReconciledSnapshot { host_id, updated });
             dirty.sidebar = true;
             dirty.peers = true;
+            dirty.transient = true;
         }
         CoreEvent::ThreadForked {
             thread,
@@ -1258,12 +1246,20 @@ pub fn reduce(
             dirty.transient = true;
         }
         CoreEvent::LocalSessionsImported(outcome) => {
+            ui.transient.borrow_mut().last_local_sessions_import =
+                Some(LocalSessionsImportSummary {
+                    imported_count: outcome.imported_count,
+                    skipped_duplicate_count: outcome.skipped_duplicate_count,
+                    failed_count: outcome.failed_count,
+                    errors: outcome.errors,
+                });
             ui.model
                 .borrow_mut()
                 .apply_local_sessions_imported(outcome.workspaces, outcome.imported_threads);
             dirty.sidebar = true;
             dirty.settings = true;
             dirty.overlay = true;
+            dirty.transient = true;
         }
         CoreEvent::CodexConfigWarning { message } => {
             effects.push(EffectRequest::ShowToast {

@@ -22,10 +22,12 @@ use workbench_core::process::LifecycleMode;
 
 use crate::bridge::{begin_graceful_quit, handle_intent, install_core_pump, spawn_tray_pump};
 use crate::config::APP_WINDOW_TITLE;
-use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent, WindowScope};
+use crate::contracts::{
+    FeatureCtx, OverlayDismissTarget, UiIntent, UnfocusedSelectionAction, WindowScope,
+};
 use crate::features;
 use crate::runtime::{BootstrapSnapshot, bootstrap_snapshot, take_initial_core_ingress};
-use crate::store::UiStore;
+use crate::store::{OverlayFlags, UiStore};
 use crate::theme::{current_theme_mode, current_ui_preferences, sync_nsh_runtime_theme};
 use crate::window::{
     TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, active_backdrop, build_main_window_attributes,
@@ -58,6 +60,37 @@ pub use splitter::{
     step_sidebar_width,
 };
 pub use topbar::{format_update_pill_label, render_topbar};
+
+/// Maps a resolved [`UnfocusedSelectionKey`] to its cross-domain [`UiIntent`] (`P1-R2-2`).
+pub const fn intent_for_unfocused_selection_key(key: UnfocusedSelectionKey) -> UiIntent {
+    let action = match key {
+        UnfocusedSelectionKey::CopySelection => UnfocusedSelectionAction::Copy,
+        UnfocusedSelectionKey::QuoteSelection => UnfocusedSelectionAction::Quote,
+        UnfocusedSelectionKey::AnnotateSelection => UnfocusedSelectionAction::Annotate,
+        UnfocusedSelectionKey::SendSelectionToBtw => UnfocusedSelectionAction::SendToBtw,
+    };
+    UiIntent::TriggerSelectionAction(action)
+}
+
+/// Resolves unfocused transcript selection quick keys (`Ctrl/Cmd+C`, `Q`, `A`, `B`) against
+/// current overlay, IME, and input-focus guards (`P1-R2-2`).
+pub fn resolve_unfocused_selection_intent(
+    key: &str,
+    mods: &Modifiers,
+    overlays: &OverlayFlags,
+) -> Option<UiIntent> {
+    let text_input_focused =
+        overlays.composer_focused || overlays.editing_user_message || overlays.diff_editor_open;
+    decide_unfocused_selection_key(
+        key,
+        mods,
+        overlays.is_composing,
+        text_input_focused,
+        overlays.has_clearable_selection,
+        overlays.to_blocking_modal_state(),
+    )
+    .map(intent_for_unfocused_selection_key)
+}
 
 /// Maps every executable layer of the 18-layer [`MainWindowEscAction`] priority stack to its
 /// authoritative [`UiIntent`] (`P1-8`: zero silent `_ => {}` swallowing).
@@ -537,6 +570,23 @@ fn install_workbench_window_shortcuts(cx: FeatureCtx) {
         });
     }
 
+    // Unfocused transcript selection quick actions: Ctrl/Cmd+C, Q, A, B (`P1-R2-2`)
+    let no_mods = Modifiers::default();
+    for (stroke, key, mods) in [
+        ("mod+c", "c", ctrl_mods),
+        ("q", "q", no_mods),
+        ("a", "a", no_mods),
+        ("b", "b", no_mods),
+    ] {
+        let cx_c = cx.clone();
+        on_key_with(stroke, opts, move |_| {
+            let overlays = cx_c.store.overlays.borrow().clone();
+            if let Some(intent) = resolve_unfocused_selection_intent(key, &mods, &overlays) {
+                cx_c.dispatch(intent);
+            }
+        });
+    }
+
     // Escape -> Full 18-layer MainWindowEscAction routing (`P1-8`, zero silent drops)
     {
         let cx_esc = cx;
@@ -593,5 +643,72 @@ mod tests {
                 "Esc action {action:?} must not be silently dropped"
             );
         }
+    }
+
+    #[test]
+    fn unfocused_selection_shortcuts_map_all_four_keys_and_respect_guards() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let bare = Modifiers::default();
+        let active_selection = OverlayFlags {
+            has_clearable_selection: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_unfocused_selection_intent("c", &ctrl, &active_selection),
+            Some(UiIntent::TriggerSelectionAction(
+                UnfocusedSelectionAction::Copy
+            ))
+        );
+        assert_eq!(
+            resolve_unfocused_selection_intent("q", &bare, &active_selection),
+            Some(UiIntent::TriggerSelectionAction(
+                UnfocusedSelectionAction::Quote
+            ))
+        );
+        assert_eq!(
+            resolve_unfocused_selection_intent("a", &bare, &active_selection),
+            Some(UiIntent::TriggerSelectionAction(
+                UnfocusedSelectionAction::Annotate
+            ))
+        );
+        assert_eq!(
+            resolve_unfocused_selection_intent("b", &bare, &active_selection),
+            Some(UiIntent::TriggerSelectionAction(
+                UnfocusedSelectionAction::SendToBtw
+            ))
+        );
+
+        // Blocked when composer or inline editor is focused, when no selection exists,
+        // during IME composition, or under any blocking modal overlay.
+        let mut composer_focused = active_selection.clone();
+        composer_focused.composer_focused = true;
+        assert_eq!(
+            resolve_unfocused_selection_intent("q", &bare, &composer_focused),
+            None
+        );
+
+        let no_selection = OverlayFlags::default();
+        assert_eq!(
+            resolve_unfocused_selection_intent("c", &ctrl, &no_selection),
+            None
+        );
+
+        let mut modal_open = active_selection.clone();
+        modal_open.palette_open = true;
+        assert_eq!(
+            resolve_unfocused_selection_intent("a", &bare, &modal_open),
+            None
+        );
+
+        let mut composing = active_selection;
+        composing.is_composing = true;
+        assert_eq!(
+            resolve_unfocused_selection_intent("b", &bare, &composing),
+            None
+        );
     }
 }

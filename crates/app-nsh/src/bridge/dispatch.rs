@@ -210,6 +210,15 @@ where
         ui.signals.toast_rev.set(next);
     }
 
+    // P2-2: if backpressured commands remain (e.g. triggered via Toast action), re-arm the
+    // bounded retry timer so they do not wait idly for the next Core event.
+    if !ui.pending_backpressure.borrow().is_empty()
+        && !*ui.shutdown_closing.borrow()
+        && let Some(hook) = ui.backpressure_retry_hook.borrow().clone()
+    {
+        hook();
+    }
+
     sent
 }
 
@@ -449,7 +458,12 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.overlay = true;
         }
         UiIntent::DismissOverlay(target) => {
-            {
+            if matches!(target, OverlayDismissTarget::ResponsiveDrawer) {
+                // P2-8: never hold `ui.overlays.borrow_mut()` while firing reactive Signal setters.
+                ui.layout.borrow_mut().right_panel_user_open = Some(false);
+                ui.signals.right_panel_open.set(false);
+                dirty.workspace = true;
+            } else {
                 let mut overlays = ui.overlays.borrow_mut();
                 match target {
                     OverlayDismissTarget::CommandPalette => {
@@ -483,11 +497,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     OverlayDismissTarget::AnnotationPopover => {
                         overlays.annotation_popover_open = false
                     }
-                    OverlayDismissTarget::ResponsiveDrawer => {
-                        ui.layout.borrow_mut().right_panel_user_open = Some(false);
-                        ui.signals.right_panel_open.set(false);
-                        dirty.workspace = true;
-                    }
+                    OverlayDismissTarget::ResponsiveDrawer => unreachable!(),
                 }
             }
             dirty.overlay = true;
