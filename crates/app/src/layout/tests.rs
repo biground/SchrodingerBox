@@ -6630,9 +6630,32 @@ fn wo_064_transcript_links_route_local_and_remote_threads() {
 }
 
 #[test]
-fn wo_064_transcript_links_preserve_external_urls_and_assistant_anchors() {
+fn wo_143_transcript_file_links_reveal_instead_of_opening_urls() {
     for url in [
         "file:///C:/demo.md",
+        "file:///C:/build/app.apk#L10-L20",
+        r"C:\outside\app.apk",
+        "/tmp/report.txt",
+        "./src/main.rs#L10",
+        "dist/android/sb-android-arm64-debug.apk",
+        "README.md",
+    ] {
+        for anchors in [false, true] {
+            assert!(
+                matches!(
+                    parse_transcript_link(url, anchors),
+                    TranscriptLink::RevealFile(_)
+                ),
+                "{url}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wo_064_transcript_links_preserve_external_urls_and_assistant_anchors() {
+    for url in [
+        "mailto:owner@example.org",
         "https://example.org",
         "http://localhost",
     ] {

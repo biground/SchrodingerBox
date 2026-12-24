@@ -7176,6 +7176,7 @@ fn render_user_message(
                                     references,
                                     &trailing_files,
                                     paired_peers,
+                                    shell.clone(),
                                 ))
                             }),
                     )
@@ -7942,6 +7943,7 @@ fn render_evidence_chips(
     references: &[ThreadReference],
     files: &[FilePathAttachment],
     paired_peers: &[PairedPeerRecord],
+    shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("user-msg-refs-{item_id}")))
@@ -8033,6 +8035,8 @@ fn render_evidence_chips(
             };
             let display_name = file.display_name();
             let full_path = file.path.clone();
+            let path = full_path.clone();
+            let file_shell = shell.clone();
 
             div()
                 .id(SharedString::from(format!(
@@ -8046,6 +8050,20 @@ fn render_evidence_chips(
                 .border_color(slip.chip_border)
                 .hover(|s| s.bg(slip.chip_hover))
                 .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+                .when(file.can_reveal(), |chip| {
+                    chip.cursor_pointer().on_click(move |_, window, cx| {
+                        let _ = file_shell.update(cx, |this, cx| {
+                            this.reveal_transcript_file(
+                                workbench_core::model::files::LocalFileLink {
+                                    path: path.clone(),
+                                    lines: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                })
                 .flex()
                 .flex_row()
                 .items_center()

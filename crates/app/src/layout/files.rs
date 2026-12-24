@@ -11,14 +11,16 @@ use std::path::PathBuf;
 use gpui::{Context, Window};
 use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
+use workbench_core::model::files::{LocalFileLink, list_workspace_dir_for_tree};
 use workbench_core::model::{
     DEFAULT_MAX_FILE_PREVIEW_BYTES, FileBrowseError, format_file_mention_token,
-    list_workspace_dir_children, read_artifact_markdown_preview, read_workspace_file_preview,
+    is_ignored_workspace_dir, read_artifact_markdown_preview, read_workspace_file_preview,
 };
 
 use crate::right_panel::{FilesSubTab, RightPanelRoute, RightPanelViewTab};
 use crate::right_panel::files::{
-    CachedFilePreview, REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RightPanelFilesState,
+    CachedFilePreview, FileReveal, LibraryFilter, REMOTE_FILES_PERMISSION_DENIED_MESSAGE,
+    RightPanelFilesState,
 };
 
 use super::WorkbenchShell;
@@ -26,7 +28,7 @@ use super::WorkbenchShell;
 impl WorkbenchShell {
     /// Returns the active local workspace root eligible for file browsing, or `None` when a remote
     /// host thread or remote new-thread draft is active or no local workspace is selected.
-    pub(super) fn eligible_local_files_root(&self) -> Option<String> {
+    pub(crate) fn eligible_local_files_root(&self) -> Option<String> {
         let is_remote = self.store.is_remote_composer_target();
         let ws_path = self.store.active_thread_workspace().map(|w| w.path.as_str());
         RightPanelFilesState::eligible_local_root(is_remote, ws_path)
@@ -95,7 +97,9 @@ impl WorkbenchShell {
             return;
         }
         let Some(root) = self.eligible_local_files_root() else {
-            self.right_files.reset_for_workspace_or_remote(None, cx);
+            if self.right_files.workspace_root.is_some() {
+                self.right_files.reset_for_workspace_or_remote(None, cx);
+            }
             return;
         };
         if self.right_files.workspace_root.as_deref() != Some(root.as_str()) {
@@ -107,7 +111,7 @@ impl WorkbenchShell {
         {
             return;
         }
-        self.spawn_right_files_dir_load(root, String::new(), cx);
+        self.spawn_right_files_dir_load(root, String::new(), None, cx);
     }
 
     /// Lazily loads the remote authorized workspace root via `UiCommand::LoadRemoteWorkspaceDir` (`WO-119C-2`).
@@ -251,6 +255,74 @@ impl WorkbenchShell {
         }
     }
 
+    pub(crate) fn reveal_transcript_file(
+        &mut self,
+        link: LocalFileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.is_remote_composer_target() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "远端会话无法定位本机文件",
+                cx,
+            );
+            return;
+        }
+        let root = self.eligible_local_files_root();
+        let Some(reveal) = FileReveal::from_link(link, root.as_deref()) else {
+            self.show_toast(crate::theme::ToastTone::Info, "无法解析本机文件路径", cx);
+            return;
+        };
+        let sub = reveal.sub_tab();
+        let path = reveal.asset.display_path.clone();
+        let show_ignored = reveal.needs_ignored_dirs();
+        self.right_files.invalidate_tree_reveal();
+        self.set_files_sub_tab(sub, window, cx);
+        self.right_files.clear_preview();
+        self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
+        let scope = self
+            .store
+            .active_display_thread()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "__draft__".to_string());
+        self.library_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.right_files.library.update(cx, |lib, cx| {
+            lib.last_thread_key = Some(scope);
+            lib.filter = LibraryFilter::All;
+            lib.query.clear();
+            lib.html_detail_key = None;
+            lib.selected_asset_key = Some(reveal.asset.key.clone());
+            lib.scroll.set_offset(Default::default());
+            cx.notify();
+        });
+        self.right_files.revealed_file = Some(reveal);
+        if sub == FilesSubTab::WorkspaceTree
+            && let Some(root) = root
+        {
+            self.right_files.selected_path = Some(path.clone());
+            if show_ignored && !self.right_files.show_ignored {
+                self.right_files.show_ignored = true;
+                self.refresh_right_panel_files_tree(cx);
+            } else {
+                // Re-read the chain even if a stale snapshot predates the build.
+                self.spawn_right_files_dir_load(root, String::new(), Some(path), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_show_ignored_files(&mut self, cx: &mut Context<Self>) {
+        self.right_files.show_ignored = !self.right_files.show_ignored;
+        if !self.right_files.show_ignored {
+            self.right_files
+                .expanded_dirs
+                .retain(|dir| !dir.split('/').any(is_ignored_workspace_dir));
+        }
+        self.refresh_right_panel_files_tree(cx);
+    }
+
     /// Manually refreshes the workspace root and currently expanded directories (on-demand only,
     /// strictly zero background directory watchers).
     pub fn refresh_right_panel_files_tree(&mut self, cx: &mut Context<Self>) {
@@ -259,16 +331,50 @@ impl WorkbenchShell {
             cx.notify();
             return;
         };
-        let expanded: Vec<String> = self.right_files.expanded_dirs.iter().cloned().collect();
+        let target = self
+            .right_files
+            .revealed_file
+            .as_ref()
+            .and_then(|file| file.workspace_target(self.right_files.selected_path.as_deref()))
+            .map(str::to_owned);
+        self.right_files.invalidate_tree_reveal();
+        // The reveal itself reloads its ancestors in order. Refresh other expanded folders
+        // independently, without racing a second request for the same directory.
+        let expanded: Vec<String> = self
+            .right_files
+            .expanded_dirs
+            .iter()
+            .filter(|dir| {
+                !target
+                    .as_ref()
+                    .is_some_and(|path| std::path::Path::new(path).starts_with(dir))
+            })
+            .cloned()
+            .collect();
         self.right_files.loaded_dirs.clear();
         self.right_files.loading_dirs.clear();
         self.right_files.dir_tasks.clear();
         self.right_files.root_error = None;
-        self.spawn_right_files_dir_load(root.clone(), String::new(), cx);
+        self.spawn_right_files_dir_load(root.clone(), String::new(), target, cx);
+        self.right_files
+            .reveal_requests
+            .track_refresh_dirs(&expanded);
         for dir in expanded {
-            self.spawn_right_files_dir_load(root.clone(), dir, cx);
+            self.spawn_right_files_dir_load(root.clone(), dir, None, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn cancel_file_tree_scroll(&mut self) {
+        self.right_files.reveal_requests.cancel_scroll();
+    }
+
+    pub(crate) fn file_preview_target(&self, cx: &gpui::App) -> (u64, Option<String>) {
+        // Selecting a Library tile (image or HTML) need not change the tree selection.
+        (
+            self.right_files.reveal_requests.generation(),
+            self.right_files.library.read(cx).selected_asset_key.clone(),
+        )
     }
 
     pub(super) fn on_file_tree_dir_expanded(&mut self, dir_rel: String, cx: &mut Context<Self>) {
@@ -284,7 +390,7 @@ impl WorkbenchShell {
         {
             return;
         }
-        self.spawn_right_files_dir_load(root, dir_rel, cx);
+        self.spawn_right_files_dir_load(root, dir_rel, None, cx);
     }
 
     pub(super) fn on_file_tree_dir_collapsed(&mut self, dir_rel: String) {
@@ -295,38 +401,111 @@ impl WorkbenchShell {
         &mut self,
         expected_root: String,
         dir_rel: String,
+        reveal_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.right_files.loading_dirs.insert(dir_rel.clone());
+        let show_ignored = self.right_files.show_ignored;
+        let request = reveal_path.as_ref().map(|_| {
+            let generation = self.right_files.reveal_requests.start(&dir_rel);
+            let thread = self.store.active_display_thread().map(|t| t.id.clone());
+            (generation, thread)
+        });
+        let refresh_generation = self.right_files.reveal_requests.generation();
+        let selected = reveal_path.clone();
         let root_path = PathBuf::from(&expected_root);
         let dir_for_bg = dir_rel.clone();
         let dir_for_cb = dir_rel.clone();
         let task = cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { list_workspace_dir_children(&root_path, &dir_for_bg) })
+                .spawn(async move {
+                    list_workspace_dir_for_tree(
+                        &root_path,
+                        &dir_for_bg,
+                        show_ignored,
+                        selected.as_deref(),
+                    )
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.store.active_remote_thread.is_some()
+                if this.store.is_remote_composer_target()
+                    || this.right_files.show_ignored != show_ignored
                     || this.right_files.workspace_root.as_deref() != Some(expected_root.as_str())
+                {
+                    return;
+                }
+                // An old callback must not remove a newer task for the same directory,
+                // install a stale listing or change selection/scroll state.
+                if let Some((generation, thread)) = request
+                    && !this.right_files.reveal_requests.finish(
+                        generation,
+                        &dir_for_cb,
+                        thread.as_deref(),
+                        this.store.active_display_thread().map(|t| t.id.as_str()),
+                    )
                 {
                     return;
                 }
                 this.right_files.loading_dirs.remove(&dir_for_cb);
                 this.right_files.dir_tasks.remove(&dir_for_cb);
+                if reveal_path.is_some() && reveal_path != this.right_files.selected_path {
+                    this.cancel_file_tree_scroll();
+                    return;
+                }
+                let realign = this
+                    .right_files
+                    .reveal_requests
+                    .finish_refresh_dir(refresh_generation, &dir_for_cb);
                 match result {
                     Ok(listing) => {
                         if dir_for_cb.is_empty() {
                             this.right_files.root_error = None;
                         }
+                        let child = reveal_path
+                            .as_deref()
+                            .and_then(|path| listing.reveal_child(path))
+                            .map(str::to_owned);
                         this.right_files.loaded_dirs.insert(dir_for_cb, listing);
                         this.right_files.sync_tree_items(cx);
-                    }
-                    Err(err) => {
-                        if dir_for_cb.is_empty() {
-                            this.right_files.root_error = Some(err.to_string());
+                        if let Some(target) = reveal_path {
+                            match child {
+                                Some(rel) if rel == target => {
+                                    this.right_files.scroll_to_selected_file()
+                                }
+                                Some(dir) => {
+                                    this.right_files.expanded_dirs.insert(dir.clone());
+                                    this.spawn_right_files_dir_load(
+                                        expected_root,
+                                        dir,
+                                        Some(target),
+                                        cx,
+                                    );
+                                }
+                                None => {
+                                    this.cancel_file_tree_scroll();
+                                    this.show_toast(
+                                        crate::theme::ToastTone::Info,
+                                        "目录中未找到目标文件，请检查路径或刷新",
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     }
+                    Err(err) => {
+                        if reveal_path.is_some() {
+                            this.cancel_file_tree_scroll();
+                        }
+                        if dir_for_cb.is_empty() {
+                            this.right_files.root_error = Some(err.to_string());
+                        } else if reveal_path.is_some() {
+                            this.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
+                        }
+                    }
+                }
+                if realign {
+                    this.right_files.scroll_to_selected_file();
                 }
                 cx.notify();
             });
@@ -342,6 +521,7 @@ impl WorkbenchShell {
             cx.notify();
         } else {
             self.on_file_tree_dir_expanded(dir_rel, cx);
+            cx.notify();
         }
     }
 
@@ -352,6 +532,11 @@ impl WorkbenchShell {
 
     pub fn close_right_file_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.right_files.clear_preview();
+        if let Some(reveal) = &self.right_files.revealed_file
+            && reveal.sub_tab() == FilesSubTab::WorkspaceTree
+        {
+            self.right_files.selected_path = Some(reveal.asset.display_path.clone());
+        }
         TextSelection::clear(window, cx);
         cx.notify();
     }
@@ -369,6 +554,9 @@ impl WorkbenchShell {
         if self.right_files.workspace_root.as_deref() != Some(root.as_str()) {
             self.right_files
                 .reset_for_workspace_or_remote(Some(root.clone()), cx);
+        }
+        if self.right_files.selected_path.as_ref() != Some(&relative_path) {
+            self.right_files.invalidate_tree_reveal();
         }
         self.right_files.selected_path = Some(relative_path.clone());
         self.right_files.preview_loading_path = Some(relative_path.clone());
@@ -459,6 +647,7 @@ impl WorkbenchShell {
             self.right_files
                 .reset_for_workspace_or_remote(Some(root.clone()), cx);
         }
+        self.right_files.invalidate_tree_reveal();
         self.ensure_right_files_root_loaded(cx);
 
         self.right_files.selected_path = Some(raw_path.clone());
@@ -514,6 +703,12 @@ impl WorkbenchShell {
                 let cached = CachedFilePreview::from_document(doc, cx);
                 if let Some((pending_path, range)) = self.right_files.pending_reveal_range.take()
                     && (pending_path == cached.doc.relative_path || pending_path == expected_path)
+                {
+                    cached.reveal_source_range(range, cx);
+                } else if let Some(file) = &self.right_files.revealed_file
+                    && file.asset.display_path == expected_path
+                    && let Some(lines) = &file.lines
+                    && let Some(range) = cached.doc.source_range_for_lines(lines)
                 {
                     cached.reveal_source_range(range, cx);
                 }

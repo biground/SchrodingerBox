@@ -1209,10 +1209,7 @@ impl WorkbenchShell {
     ) {
         self.capture_overlay_restore_focus(window, cx);
         let fallback_img = self.draft_thumb_cache.get(&att.sha256).cloned();
-        let disk_path = {
-            let candidate = self.attachments_dir.join(&att.rel_path);
-            candidate.exists().then_some(candidate)
-        };
+        let disk_path = self.original_image_path(&att.rel_path);
         let title = att.display_name();
         let display_path = format!(
             "{}×{} · {}",

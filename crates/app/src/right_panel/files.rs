@@ -2,9 +2,9 @@
 //! - Automatic session asset aggregation (generated/modified files, `@` mentions, read tools,
 //!   attached images, and generated HTML/report artifacts) with filter chips (`全部 / 已产生 /
 //!   已引用 / 媒体 / 文件`).
-//! - Semantic dual layout: media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) always render in a
+//! - Semantic dual layout: previewable media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) render in a
 //!   2-column 16:10 thumbnail grid with async image decoding and full-window `LibraryLightbox`,
-//!   while non-media files (`代码 / 文档 / HTML / 其他`) always render in a compact, thumbnail-free
+//!   while external references and non-media files render in a compact, thumbnail-free
 //!   single-column list without background thumbnail or snippet preloading.
 //! - On-demand zero-WebView HTML static snapshot cache keyed by `(path, mtime, len)` under system
 //!   cache `thumbs/<hash>.png` when the user opens an HTML detail preview, plus cross-platform
@@ -13,7 +13,7 @@
 //!   fields/methods for zero-breaking compatibility with `layout/*` and `thread/annotations.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +30,9 @@ use gpui_component::text::{CaretAffinity, RangeHighlight, TextView, TextViewStat
 use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::{TreeItem, TreeState};
 use gpui_kit_assets::IconName;
+use workbench_core::model::files::{
+    LocalFileLink, is_markdown_path, is_trusted_agy_artifact_path, resolve_workspace_path,
+};
 use workbench_core::model::{
     DraftAnnotation, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind, ImageAttachment,
     MAX_IMAGE_ATTACHMENT_BYTES, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, ThreadSummary, ToolPayload,
@@ -518,6 +521,29 @@ pub struct SessionAsset {
 }
 
 impl SessionAsset {
+    fn referenced(raw: &str, root: Option<&str>, is_remote: bool) -> Option<Self> {
+        let (key, display_path, resolved_path) =
+            normalize_asset_path_and_resolve(raw, root, is_remote)?;
+        let name = Path::new(&display_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&display_path)
+            .to_owned();
+        Some(Self {
+            key,
+            name,
+            kind: AssetKind::from_path(&display_path),
+            display_path,
+            resolved_path,
+            origin: AssetOrigin::Referenced,
+            was_referenced: true,
+            inline_excerpt: None,
+            image_attachment: None,
+            diff_stats: None,
+            source: None,
+        })
+    }
+
     pub fn is_media(&self) -> bool {
         self.kind.is_media() || self.image_attachment.is_some()
     }
@@ -525,6 +551,9 @@ impl SessionAsset {
     pub fn view_mode(&self) -> LibraryViewMode {
         if self.image_attachment.is_some() {
             LibraryViewMode::Grid
+        } else if self.resolved_path.is_some() && is_absolute_asset_path(&self.display_path) {
+            // The compact row provides the path and explicit copy/open/reveal actions.
+            LibraryViewMode::List
         } else {
             self.kind.view_mode()
         }
@@ -540,8 +569,103 @@ impl SessionAsset {
 
     pub fn is_workspace_relative(&self) -> bool {
         !self.display_path.is_empty()
-            && !Path::new(&self.display_path).is_absolute()
-            && !self.display_path.starts_with("attachments/")
+            && !is_absolute_asset_path(&self.display_path)
+            && self.image_attachment.is_none()
+            && normalize_workspace_relative_path(Path::new(&self.display_path)).is_some()
+    }
+
+    // Lexical eligibility only. Actual reads must check canonical paths in the worker.
+    fn allows_inline_preview(&self) -> bool {
+        self.image_attachment.is_some()
+            || self.is_workspace_relative()
+            || (is_markdown_path(&self.display_path)
+                && self
+                    .resolved_path
+                    .as_deref()
+                    .is_some_and(is_trusted_agy_artifact_path))
+    }
+
+    fn workspace_preview(&self, root: Option<&str>) -> Option<WorkspacePreview> {
+        let root = root.filter(|r| !r.trim().is_empty())?;
+        if !self.is_workspace_relative() {
+            return None;
+        }
+        let path = self.resolved_path.as_deref()?.to_str()?;
+        let (_, relative_path, _) = normalize_asset_path_and_resolve(path, Some(root), false)?;
+        (relative_path == self.display_path).then(|| WorkspacePreview {
+            root: PathBuf::from(root),
+            relative_path,
+        })
+    }
+}
+
+/// A candidate, never a permission to read the raw chat path. Only resolve on a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspacePreview {
+    root: PathBuf,
+    relative_path: String,
+}
+
+impl WorkspacePreview {
+    fn resolve_blocking(&self) -> Option<PathBuf> {
+        let (path, _) = resolve_workspace_path(&self.root, &self.relative_path, false).ok()?;
+        path.is_file().then_some(path)
+    }
+}
+
+/// A clicked file stays available even when it was outside the loaded transcript page.
+pub(crate) struct FileReveal {
+    pub asset: SessionAsset,
+    pub lines: Option<RangeInclusive<usize>>,
+}
+
+impl FileReveal {
+    pub fn from_link(link: LocalFileLink, root: Option<&str>) -> Option<Self> {
+        let asset = SessionAsset::referenced(&link.path, root, false)?;
+        asset.resolved_path.as_ref()?;
+        Some(Self {
+            asset,
+            lines: link.lines,
+        })
+    }
+
+    pub fn sub_tab(&self) -> super::FilesSubTab {
+        if is_absolute_asset_path(&self.asset.display_path) {
+            super::FilesSubTab::Library
+        } else {
+            super::FilesSubTab::WorkspaceTree
+        }
+    }
+
+    /// Deduplication folds case. Only take provenance from the aggregate, never its
+    /// path, type or attachment authorization.
+    fn with_metadata(&self, other: &SessionAsset) -> Self {
+        Self {
+            asset: SessionAsset {
+                origin: other.origin,
+                was_referenced: other.was_referenced,
+                diff_stats: other.diff_stats,
+                source: other.source.clone(),
+                ..self.asset.clone()
+            },
+            lines: self.lines.clone(),
+        }
+    }
+
+    pub(crate) fn workspace_target(&self, selected: Option<&str>) -> Option<&str> {
+        let path = self.asset.display_path.as_str();
+        (self.sub_tab() == super::FilesSubTab::WorkspaceTree && selected == Some(path))
+            .then_some(path)
+    }
+
+    pub fn needs_ignored_dirs(&self) -> bool {
+        self.sub_tab() == super::FilesSubTab::WorkspaceTree
+            && self
+                .asset
+                .display_path
+                .rsplit('/')
+                .skip(1)
+                .any(workbench_core::model::is_ignored_workspace_dir)
     }
 }
 
@@ -553,7 +677,18 @@ pub struct LibrarySectionLayout<'a> {
     pub show_section_headers: bool,
 }
 
-impl LibrarySectionLayout<'_> {
+impl<'a> LibrarySectionLayout<'a> {
+    fn take_selected(&mut self, key: &str) -> Option<&'a SessionAsset> {
+        let selected = [&mut self.file_list, &mut self.media_grid]
+            .into_iter()
+            .find_map(|section| {
+                let ix = section.iter().position(|asset| asset.key == key)?;
+                Some(section.remove(ix))
+            });
+        self.show_section_headers = !self.media_grid.is_empty() && !self.file_list.is_empty();
+        selected
+    }
+
     pub fn total_len(&self) -> usize {
         self.media_grid.len() + self.file_list.len()
     }
@@ -600,17 +735,18 @@ pub fn partition_library_assets<'a>(
 /// Strictly queues only media image assets (`AssetKind::Image` / image attachments) and never
 /// triggers background thumbnail or text snippet reads for non-media files.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct MediaThumbPrefetchPlan {
-    pub attachments: Vec<(String, ImageAttachment)>,
-    pub local_images: Vec<(String, PathBuf)>,
+struct MediaThumbPrefetchPlan {
+    attachments: Vec<(String, ImageAttachment)>,
+    local_images: Vec<(String, WorkspacePreview)>,
 }
 
-pub fn plan_media_thumb_prefetch(
+fn plan_media_thumb_prefetch(
     media_grid: &[&SessionAsset],
     visible_start: usize,
     cached_keys: &BTreeSet<String>,
     in_flight_keys: &BTreeSet<String>,
     is_remote: bool,
+    workspace_root: Option<&str>,
 ) -> MediaThumbPrefetchPlan {
     let mut plan = MediaThumbPrefetchPlan::default();
     if is_remote {
@@ -626,9 +762,9 @@ pub fn plan_media_thumb_prefetch(
             continue;
         }
         if asset.kind.supports_image_thumbnail()
-            && let Some(ref path) = asset.resolved_path
+            && let Some(preview) = asset.workspace_preview(workspace_root)
         {
-            plan.local_images.push((asset.key.clone(), path.clone()));
+            plan.local_images.push((asset.key.clone(), preview));
         }
     }
     plan
@@ -893,10 +1029,18 @@ pub fn file_path_to_file_url(path: &Path) -> String {
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path
+        // Preserve the share root. "UNC\server\share" alone is a relative path.
+        if stripped
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{}", &stripped[4..]));
+        }
+        if stripped.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(stripped);
+        }
     }
+    path
 }
 
 /// Detects an installed local Edge / Chromium / Chrome executable once per process.
@@ -1269,6 +1413,75 @@ pub fn reveal_file_in_os(path: &Path) -> Result<(), String> {
     }
 }
 
+// Even explicit OS actions can block on metadata for slow network paths.
+enum FileAction {
+    Open(PathBuf),
+    Reveal(PathBuf),
+    Play(WorkspacePreview),
+}
+
+impl FileAction {
+    fn run_blocking(self) -> Result<(), String> {
+        match self {
+            Self::Open(path) => open_file_in_os(&path),
+            Self::Reveal(path) => reveal_file_in_os(&path),
+            Self::Play(preview) => {
+                let path = preview
+                    .resolve_blocking()
+                    .ok_or("无法预览工作区外或不存在的媒体文件")?;
+                open_file_in_os(&path)
+            }
+        }
+    }
+
+    fn schedule(
+        self,
+        shell: &WorkbenchShell,
+        success: Option<String>,
+        preview_fallback: Option<String>,
+        cx: &mut Context<WorkbenchShell>,
+    ) {
+        if shell.store().is_remote_composer_target() {
+            return;
+        }
+        let root = shell.eligible_local_files_root();
+        let thread = shell.store().active_display_thread().map(|t| t.id.clone());
+        let preview_fallback = preview_fallback.map(|path| (path, shell.file_preview_target(cx)));
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { self.run_blocking() })
+                .await;
+            let _ = weak.update(cx, |shell, cx| {
+                if shell.store().is_remote_composer_target()
+                    || shell.eligible_local_files_root() != root
+                    || shell.store().active_display_thread().map(|t| t.id.as_str())
+                        != thread.as_deref()
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(message) = success {
+                            shell.show_toast(ToastTone::Success, message, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some((relative, target)) = preview_fallback
+                            && shell.file_preview_target(cx) == target
+                        {
+                            shell.open_workspace_file_preview(relative, cx);
+                        } else {
+                            shell.show_toast(ToastTone::Error, err, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
 // ============================================================================
 // Session Asset Aggregation (Produced + Referenced + Media)
 // ============================================================================
@@ -1323,48 +1536,55 @@ pub fn extract_at_file_mentions(text: &str) -> Vec<String> {
     out
 }
 
-/// Extracts explicit `file:///...` or backticked file paths with known extensions from text.
+/// Extracts explicit local links, backticked paths and bare build output paths.
 fn extract_explicit_file_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    // 1. file:/// links
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find("file:///") {
-        let start = from + rel + "file:///".len();
-        let rest = &text[start..];
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | '#' | '?')
-            })
-            .unwrap_or(rest.len());
-        let candidate = rest[..end].replace("%20", " ");
-        if looks_like_file_path(&candidate) && !out.iter().any(|p| p == &candidate) {
-            out.push(candidate);
+    let mut seen = BTreeSet::new();
+    let mut add = |path: String| {
+        if !path.is_empty() && !path.contains('\0') && seen.insert(path.clone()) {
+            out.push(path);
         }
-        from = start + end;
-    }
-    // 2. Backticked path tokens (`path/to/file.ext`)
-    let mut in_tick = false;
-    let mut tick_start = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if ch == '`' {
-            if in_tick {
-                let token = text[tick_start..idx].trim();
-                if token.len() <= 220
-                    && !token.contains(' ')
-                    && looks_like_file_path(token)
-                    && (token.contains('/') || token.contains('\\'))
-                    && !out.iter().any(|p| p == token)
-                {
-                    out.push(token.to_string());
-                }
-                in_tick = false;
-            } else {
-                in_tick = true;
-                tick_start = idx + 1;
+    };
+    for (index, span) in text.split('`').enumerate() {
+        let quoted = index % 2 == 1;
+        for token in span.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')' | '"' | '\'' | '<' | '>' | '，' | '。' | '、' | '：' | '；'
+                )
+        }) {
+            let token = token.trim_end_matches([',', ';', '.']);
+            let file_uri = token
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+            if !token.starts_with(['@', '['])
+                && (file_uri || quoted || token.contains(['/', '\\']) || is_apk_path(token))
+                && let Some(link) = LocalFileLink::parse(token)
+                && (file_uri || looks_like_file_path(&link.path))
+            {
+                add(link.path);
             }
         }
     }
+    // Markdown also permits a bare filename, or a destination containing spaces inside <...>.
+    for destination in text.split("](").skip(1) {
+        let Some((raw, _)) = destination.split_once(')') else {
+            continue;
+        };
+        let raw = raw.trim().trim_matches(['<', '>']);
+        if let Some(link) = LocalFileLink::parse(raw)
+            && looks_like_file_path(&link.path)
+        {
+            add(link.path);
+        }
+    }
     out
+}
+
+fn is_apk_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("apk"))
 }
 
 fn looks_like_file_path(raw: &str) -> bool {
@@ -1404,6 +1624,13 @@ fn strip_workspace_prefix<'a>(
     abs_norm[root_trim.len()..].strip_prefix('/')
 }
 
+fn is_absolute_asset_path(path: &str) -> bool {
+    Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
 fn normalize_asset_path_and_resolve(
     raw: &str,
     workspace_root: Option<&str>,
@@ -1413,13 +1640,14 @@ fn normalize_asset_path_and_resolve(
         .trim()
         .trim_matches(['"', '\'', '`'])
         .trim_start_matches("./");
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let path_obj = Path::new(trimmed);
+    let absolute = is_absolute_asset_path(trimmed);
     let resolved = if is_remote {
         None
-    } else if path_obj.is_absolute() {
+    } else if absolute {
         Some(path_obj.to_path_buf())
     } else {
         workspace_root
@@ -1438,14 +1666,14 @@ fn normalize_asset_path_and_resolve(
         let abs_clean = strip_windows_verbatim_prefix(abs.clone());
         let abs_norm = abs_clean.to_string_lossy().replace('\\', "/");
         if let Some(rel) = strip_workspace_prefix(&abs_norm, root_trim, cfg!(windows)) {
-            normalize_workspace_relative_path(Path::new(rel)).unwrap_or_else(|| rel.to_string())
-        } else if !path_obj.is_absolute() {
+            normalize_workspace_relative_path(Path::new(rel)).unwrap_or(abs_norm)
+        } else if !absolute {
             normalize_workspace_relative_path(Path::new(trimmed))
                 .unwrap_or_else(|| trimmed.replace('\\', "/"))
         } else {
             abs_norm
         }
-    } else if !path_obj.is_absolute() {
+    } else if !absolute {
         normalize_workspace_relative_path(Path::new(trimmed))
             .unwrap_or_else(|| trimmed.replace('\\', "/"))
     } else {
@@ -1552,7 +1780,7 @@ pub fn collect_session_assets(
     store: &workbench_core::model::WorkbenchStore,
     workspace_root: Option<&str>,
 ) -> Vec<SessionAsset> {
-    let is_remote = store.active_remote_thread.is_some();
+    let is_remote = store.is_remote_composer_target();
     let remote_meta = store.active_remote_thread.as_ref().map(|r| {
         (
             r.host_id.clone(),
@@ -1572,33 +1800,21 @@ pub fn collect_session_assets(
                       diff_stats: Option<(usize, usize)>,
                       image_attachment: Option<ImageAttachment>,
                       source: Option<(AssetSourcePriority, AssetSourceLocation)>| {
-        let Some((key, display_path, resolved_path)) =
-            normalize_asset_path_and_resolve(raw_path, workspace_root, is_remote)
-        else {
+        let Some(asset) = SessionAsset::referenced(raw_path, workspace_root, is_remote) else {
             return;
         };
+        let key = &asset.key;
         if let Some((priority, src)) = source
             && src.is_valid()
         {
-            match best_sources.get(&key) {
+            match best_sources.get(key) {
                 Some((existing_prio, _)) if *existing_prio > priority => {}
                 _ => {
                     best_sources.insert(key.clone(), (priority, src));
                 }
             }
         }
-        let name = Path::new(&display_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| display_path.clone());
-        let kind = if image_attachment.is_some() {
-            AssetKind::Image
-        } else {
-            AssetKind::from_path(&display_path)
-        };
-
-        if let Some(existing) = map.get_mut(&key) {
+        if let Some(existing) = map.get_mut(key) {
             if origin > existing.origin {
                 existing.origin = origin;
             }
@@ -1618,17 +1834,13 @@ pub fn collect_session_assets(
             map.insert(
                 key.clone(),
                 SessionAsset {
-                    key,
-                    name,
-                    display_path,
-                    resolved_path,
                     origin,
                     was_referenced,
-                    kind,
+                    kind: if image_attachment.is_some() { AssetKind::Image } else { asset.kind },
                     inline_excerpt: excerpt,
                     image_attachment,
                     diff_stats,
-                    source: None,
+                    ..asset
                 },
             );
         }
@@ -1721,7 +1933,18 @@ pub fn collect_session_assets(
                     TranscriptItem::UserMessage {
                         content, images, ..
                     } => {
-                        for mention in extract_at_file_mentions(content) {
+                        let (body, paths) =
+                            workbench_core::model::split_trailing_file_paths(content);
+                        for mention in extract_at_file_mentions(body)
+                            .into_iter()
+                            .chain(extract_explicit_file_paths(body))
+                            .chain(
+                                paths
+                                    .into_iter()
+                                    .filter(|file| file.can_reveal())
+                                    .map(|file| file.path),
+                            )
+                        {
                             upsert(
                                 &mention,
                                 AssetOrigin::Referenced,
@@ -1830,7 +2053,8 @@ pub fn collect_session_assets(
                         ToolPayload::Command { output, .. } if rec.status.is_succeeded() => {
                             for cand in extract_explicit_file_paths(output) {
                                 let kind = AssetKind::from_path(&cand);
-                                if kind == AssetKind::Html || kind.is_media() {
+                                if kind == AssetKind::Html || kind.is_media() || is_apk_path(&cand)
+                                {
                                     upsert(
                                         &cand,
                                         AssetOrigin::Generated,
@@ -1846,34 +2070,33 @@ pub fn collect_session_assets(
                         _ => {}
                     },
                     TranscriptItem::AssistantMessage { content, .. } => {
-                        for cand in extract_explicit_file_paths(content) {
+                        for cand in extract_explicit_file_paths(content)
+                            .into_iter()
+                            .chain(extract_at_file_mentions(content))
+                        {
                             let kind = AssetKind::from_path(&cand);
-                            let exists_locally = !is_remote
-                                && normalize_asset_path_and_resolve(&cand, workspace_root, false)
-                                    .and_then(|(_, _, p)| p)
-                                    .is_some_and(|p| p.is_file());
-                            if exists_locally || kind == AssetKind::Html || kind.is_media() {
-                                let (origin, prio) = if kind == AssetKind::Html || kind.is_media() {
-                                    (
-                                        AssetOrigin::Generated,
-                                        AssetSourcePriority::TextOrCommandMention,
-                                    )
-                                } else {
-                                    (
-                                        AssetOrigin::Referenced,
-                                        AssetSourcePriority::ReferencedMention,
-                                    )
-                                };
-                                upsert(
-                                    &cand,
-                                    origin,
-                                    origin == AssetOrigin::Referenced,
-                                    None,
-                                    None,
-                                    None,
-                                    with_prio(prio),
-                                );
-                            }
+                            // A reference survives even if a build is still running. Do not
+                            // stat every link on the UI thread during each Library render.
+                            let (origin, prio) = if kind == AssetKind::Html || kind.is_media() {
+                                (
+                                    AssetOrigin::Generated,
+                                    AssetSourcePriority::TextOrCommandMention,
+                                )
+                            } else {
+                                (
+                                    AssetOrigin::Referenced,
+                                    AssetSourcePriority::ReferencedMention,
+                                )
+                            };
+                            upsert(
+                                &cand,
+                                origin,
+                                origin == AssetOrigin::Referenced,
+                                None,
+                                None,
+                                None,
+                                with_prio(prio),
+                            );
                         }
                     }
                     _ => {}
@@ -1935,7 +2158,6 @@ pub fn collect_session_assets(
 
 #[derive(Clone)]
 pub struct CachedThumbEntry {
-    pub fingerprint: Option<(u64, u32, u64)>,
     pub image: Option<Arc<Image>>,
     pub html_skeleton: Option<HtmlSkeletonPreview>,
     pub cache_hit: bool,
@@ -1992,54 +2214,31 @@ impl LibraryPanelState {
             .insert(item_key);
     }
 
-    pub fn schedule_image_thumb_load(
+    fn schedule_image_thumb_load(
         &mut self,
         asset_key: String,
-        path: PathBuf,
+        preview: WorkspacePreview,
         shell: WeakEntity<WorkbenchShell>,
         cx: &mut Context<Self>,
     ) {
-        if self.in_flight_thumbs.contains(&asset_key) {
-            return;
-        }
-        let fp = file_cache_fingerprint(&path);
-        if let Some(existing) = self.thumb_cache.get(&asset_key)
-            && existing.fingerprint == fp
-            && (existing.image.is_some() || existing.failed)
-        {
+        if self.in_flight_thumbs.contains(&asset_key) || self.thumb_cache.contains_key(&asset_key) {
             return;
         }
         self.in_flight_thumbs.insert(asset_key.clone());
         let task_key = format!("img:{asset_key}");
         let key_cb = asset_key.clone();
         let task = cx.spawn(async move |weak, cx| {
-            let loaded = cx
+            let image = cx
                 .background_executor()
                 .spawn(async move {
-                    let fp = file_cache_fingerprint(&path);
-                    let fmt = AssetKind::image_format_for_path(&path)?;
-                    let max_bytes = if fmt == ImageFormat::Svg {
-                        MAX_SVG_PREVIEW_BYTES
-                    } else {
-                        MAX_IMAGE_ATTACHMENT_BYTES
-                    };
-                    let meta_len = std::fs::metadata(&path).ok()?.len() as usize;
-                    if meta_len == 0 || meta_len > max_bytes {
-                        return Some((fp, None));
-                    }
-                    let bytes = std::fs::read(&path).ok()?;
-                    let img = Arc::new(Image::from_bytes(fmt, bytes));
-                    Some((fp, Some(img)))
+                    let path = preview.resolve_blocking()?;
+                    load_preview_image_blocking(&path)
                 })
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
                 this.in_flight_thumbs.remove(&key_cb);
                 this.tasks.remove(&format!("img:{key_cb}"));
-                let (fp, image) = match loaded {
-                    Some((fp, img)) => (fp, img),
-                    None => (None, None),
-                };
                 if let Some(prev) = this.thumb_cache.remove(&key_cb)
                     && prev.owns_gpu_asset
                     && let Some(old_img) = prev.image
@@ -2050,7 +2249,6 @@ impl LibraryPanelState {
                 this.thumb_cache.insert(
                     key_cb,
                     CachedThumbEntry {
-                        fingerprint: fp,
                         image,
                         html_skeleton: None,
                         cache_hit: false,
@@ -2065,10 +2263,10 @@ impl LibraryPanelState {
         self.tasks.insert(task_key, task);
     }
 
-    pub fn schedule_html_snapshot_load(
+    fn schedule_html_snapshot_load(
         &mut self,
         asset_key: String,
-        path: PathBuf,
+        preview: WorkspacePreview,
         force_refresh: bool,
         shell: WeakEntity<WorkbenchShell>,
         cx: &mut Context<Self>,
@@ -2076,12 +2274,7 @@ impl LibraryPanelState {
         if self.in_flight_thumbs.contains(&asset_key) {
             return;
         }
-        let fp = file_cache_fingerprint(&path);
-        if !force_refresh
-            && let Some(existing) = self.thumb_cache.get(&asset_key)
-            && existing.fingerprint == fp
-            && (existing.image.is_some() || existing.failed)
-        {
+        if !force_refresh && self.thumb_cache.contains_key(&asset_key) {
             return;
         }
         if self.active_html_captures >= MAX_CONCURRENT_HTML_CAPTURES {
@@ -2095,11 +2288,13 @@ impl LibraryPanelState {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let fp = file_cache_fingerprint(&path);
+                    let Some(path) = preview.resolve_blocking() else {
+                        return (None, false, None);
+                    };
                     let (png_bytes, cache_hit, skeleton) =
                         load_or_capture_html_snapshot_blocking(&path, force_refresh);
                     let image = png_bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)));
-                    (fp, image, cache_hit, skeleton)
+                    (image, cache_hit, skeleton)
                 })
                 .await;
 
@@ -2107,7 +2302,7 @@ impl LibraryPanelState {
                 this.in_flight_thumbs.remove(&key_cb);
                 this.active_html_captures = this.active_html_captures.saturating_sub(1);
                 this.tasks.remove(&format!("html:{key_cb}"));
-                let (fp, image, cache_hit, skeleton) = result;
+                let (image, cache_hit, skeleton) = result;
                 if let Some(prev) = this.thumb_cache.remove(&key_cb)
                     && prev.owns_gpu_asset
                     && let Some(old_img) = prev.image
@@ -2118,7 +2313,6 @@ impl LibraryPanelState {
                 this.thumb_cache.insert(
                     key_cb,
                     CachedThumbEntry {
-                        fingerprint: fp,
                         image,
                         html_skeleton: skeleton,
                         cache_hit,
@@ -2132,6 +2326,27 @@ impl LibraryPanelState {
         });
         self.tasks.insert(task_key, task);
     }
+}
+
+fn load_preview_image_blocking(path: &Path) -> Option<Arc<Image>> {
+    let fmt = AssetKind::image_format_for_path(path)?;
+    let max_bytes = if fmt == ImageFormat::Svg {
+        MAX_SVG_PREVIEW_BYTES
+    } else {
+        MAX_IMAGE_ATTACHMENT_BYTES
+    };
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > max_bytes as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Arc::new(Image::from_bytes(fmt, bytes)))
+}
+
+// Only actual image attachments may use the application's private attachment store.
+enum LightboxSource {
+    Workspace(WorkspacePreview),
+    Attachment(PathBuf),
 }
 
 /// Full-window darkroom lightbox for `Library` media assets (`PNG/JPG/WebP/GIF/SVG`).
@@ -2168,7 +2383,14 @@ impl LibraryLightbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_path(title, display_path, resolved_path, fallback_image, window, cx);
+        self.open_path(
+            title,
+            display_path,
+            resolved_path.map(LightboxSource::Attachment),
+            fallback_image,
+            window,
+            cx,
+        );
         self.source_attachment_id = Some(attachment_id);
         cx.notify();
     }
@@ -2179,11 +2401,11 @@ impl LibraryLightbox {
         }
     }
 
-    pub fn open_path(
+    fn open_path(
         &mut self,
         title: String,
         display_path: String,
-        resolved_path: Option<PathBuf>,
+        source: Option<LightboxSource>,
         fallback_image: Option<Arc<Image>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2199,7 +2421,10 @@ impl LibraryLightbox {
         self.source_attachment_id = None;
         self.title = title;
         self.display_path = display_path;
-        self.resolved_path = resolved_path.clone();
+        self.resolved_path = source.as_ref().map(|source| match source {
+            LightboxSource::Workspace(preview) => preview.root.join(&preview.relative_path),
+            LightboxSource::Attachment(path) => path.clone(),
+        });
         self.zoom = 0;
         self.pan = Default::default();
         self.drag = None;
@@ -2209,7 +2434,7 @@ impl LibraryLightbox {
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         window.focus(&focus, cx);
 
-        if let Some(path) = resolved_path {
+        if let Some(source) = source {
             self.loading = true;
             self.image = fallback_image;
             self.owns_image_asset = false;
@@ -2217,18 +2442,11 @@ impl LibraryLightbox {
                 let loaded = cx
                     .background_executor()
                     .spawn(async move {
-                        let fmt = AssetKind::image_format_for_path(&path)?;
-                        let max_bytes = if fmt == ImageFormat::Svg {
-                            MAX_SVG_PREVIEW_BYTES
-                        } else {
-                            MAX_IMAGE_ATTACHMENT_BYTES
+                        let path = match source {
+                            LightboxSource::Workspace(preview) => preview.resolve_blocking()?,
+                            LightboxSource::Attachment(path) => path,
                         };
-                        let len = std::fs::metadata(&path).ok()?.len() as usize;
-                        if len == 0 || len > max_bytes {
-                            return None;
-                        }
-                        let bytes = std::fs::read(&path).ok()?;
-                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                        load_preview_image_blocking(&path)
                     })
                     .await;
                 let _ = weak.update(cx, |view, cx| {
@@ -2485,7 +2703,12 @@ impl Render for LibraryLightbox {
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            let _ = open_file_in_os(&path);
+                                            let path = path.clone();
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    let _ = open_file_in_os(&path);
+                                                })
+                                                .detach();
                                         })
                                         .child("直接打开"),
                                 )
@@ -2504,7 +2727,12 @@ impl Render for LibraryLightbox {
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            let _ = reveal_file_in_os(&path);
+                                            let path = path.clone();
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    let _ = reveal_file_in_os(&path);
+                                                })
+                                                .detach();
                                         })
                                         .child("所在位置"),
                                 )
@@ -2920,12 +3148,98 @@ impl RemoteFileBrowserState {
     }
 }
 
+/// A reveal loads one ancestor at a time. Ordinary expansions have their own tasks
+/// and do not belong to this generation.
+#[derive(Default)]
+pub(crate) struct TreeRevealRequests {
+    reveal_generation: u64,
+    loading_dir: Option<String>,
+    scroll: Option<RevealScroll>,
+}
+
+#[derive(Default)]
+struct RevealScroll {
+    pending_dirs: BTreeSet<String>,
+    last_row: Option<usize>,
+}
+
+impl TreeRevealRequests {
+    pub(crate) fn generation(&self) -> u64 {
+        self.reveal_generation
+    }
+
+    pub(crate) fn track_refresh_dirs(&mut self, dirs: &[String]) {
+        if let Some(scroll) = &mut self.scroll {
+            scroll.pending_dirs.extend(dirs.iter().cloned());
+        }
+    }
+
+    pub(crate) fn cancel_scroll(&mut self) {
+        self.scroll = None;
+    }
+
+    // Retire each parallel refresh once. Before the target arrives its own callback
+    // will account for all rows already inserted by earlier directories.
+    pub(crate) fn finish_refresh_dir(&mut self, generation: u64, dir: &str) -> bool {
+        self.reveal_generation == generation
+            && self
+                .scroll
+                .as_mut()
+                .is_some_and(|scroll| scroll.pending_dirs.remove(dir) && scroll.last_row.is_some())
+    }
+
+    fn scroll_index(&mut self, row: Option<usize>) -> Option<usize> {
+        let scroll = self.scroll.as_mut()?;
+        let next = row.filter(|_| row != scroll.last_row);
+        scroll.last_row = row;
+        if scroll.pending_dirs.is_empty() || row.is_none() {
+            self.scroll = None;
+        }
+        next
+    }
+
+    pub(crate) fn start(&mut self, dir: &str) -> u64 {
+        if dir.is_empty() {
+            self.scroll = Some(RevealScroll::default());
+        }
+        self.loading_dir = Some(dir.to_owned());
+        self.reveal_generation
+    }
+
+    fn invalidate(&mut self) -> Option<String> {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        self.cancel_scroll();
+        self.loading_dir.take()
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        generation: u64,
+        dir: &str,
+        expected_thread: Option<&str>,
+        active_thread: Option<&str>,
+    ) -> bool {
+        if self.reveal_generation != generation
+            || self.loading_dir.as_deref() != Some(dir)
+            || expected_thread != active_thread
+        {
+            return false;
+        }
+        self.loading_dir = None;
+        true
+    }
+}
+
 /// Controller state for the right panel owned by [`WorkbenchShell`].
 pub struct RightPanelFilesState {
     pub(crate) panel: super::PanelState,
     pub library: Entity<LibraryPanelState>,
     pub lightbox: Entity<LibraryLightbox>,
     pub tree_state: Entity<TreeState>,
+    pub tree_scroll: gpui::ScrollHandle,
+    pub show_ignored: bool,
+    pub(crate) revealed_file: Option<FileReveal>,
+    pub(crate) reveal_requests: TreeRevealRequests,
     pub workspace_root: Option<String>,
     pub loaded_dirs: BTreeMap<String, WorkspaceDirListing>,
     pub expanded_dirs: BTreeSet<String>,
@@ -2950,6 +3264,10 @@ impl RightPanelFilesState {
         let lightbox = cx.new(|_| LibraryLightbox::default());
         Self {
             tree_state,
+            tree_scroll: gpui::ScrollHandle::default(),
+            show_ignored: false,
+            revealed_file: None,
+            reveal_requests: TreeRevealRequests::default(),
             library,
             lightbox,
             panel: Default::default(),
@@ -3057,8 +3375,17 @@ impl RightPanelFilesState {
         self.pending_reveal_range = None;
     }
 
+    pub(crate) fn invalidate_tree_reveal(&mut self) {
+        if let Some(dir) = self.reveal_requests.invalidate() {
+            self.dir_tasks.remove(&dir);
+            self.loading_dirs.remove(&dir);
+        }
+    }
+
     /// Releases preview `Entity<TextViewState>` cache when switching active thread (`V3-17`).
     pub fn evict_preview_on_thread_switch(&mut self) {
+        self.invalidate_tree_reveal();
+        self.revealed_file = None;
         self.clear_preview();
         self.clear_remote_preview();
     }
@@ -3073,6 +3400,9 @@ impl RightPanelFilesState {
             return;
         }
         self.workspace_root = normalized;
+        self.invalidate_tree_reveal();
+        self.revealed_file = None;
+        self.show_ignored = false;
         self.loaded_dirs.clear();
         self.expanded_dirs.clear();
         self.loading_dirs.clear();
@@ -3100,6 +3430,20 @@ impl RightPanelFilesState {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string)
+    }
+
+    pub(crate) fn scroll_to_selected_file(&mut self) {
+        if self.reveal_requests.scroll.is_none() {
+            return;
+        }
+        let mut rows = Vec::new();
+        collect_visible_local_tree_rows(self, "", 0, &mut rows);
+        let index = rows
+            .iter()
+            .position(|row| Some(&row.1) == self.selected_path.as_ref());
+        if let Some(ix) = self.reveal_requests.scroll_index(index) {
+            self.tree_scroll.scroll_to_item(ix);
+        }
     }
 
     /// Rebuilds the `gpui_component::tree::TreeState` item hierarchy from already-loaded single-level
@@ -3267,8 +3611,11 @@ pub fn render_workspace_tree_tab(
     let mut rows: Vec<(usize, String, String, bool, bool)> = Vec::new();
     collect_visible_local_tree_rows(props.files, "", 0, &mut rows);
 
+    let show_ignored = props.files.show_ignored;
     let mut scroll = div()
         .id("workspace-tree-scroll")
+        .track_scroll(&props.files.tree_scroll)
+        .on_scroll(cx.listener(|this, _, _, _| this.cancel_file_tree_scroll()))
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
@@ -3278,7 +3625,7 @@ pub fn render_workspace_tree_tab(
         .flex_col()
         .gap(px(2.));
 
-    scroll = scroll.child(
+    let toolbar = div().px(px(12.)).pt(px(10.)).flex_shrink_0().child(
         div()
             .pb(px(8.))
             .mb(px(4.))
@@ -3302,6 +3649,45 @@ pub fn render_workspace_tree_tab(
                             .unwrap_or(ws_path)
                             .to_string(),
                     ),
+            )
+            .child(
+                div()
+                    .id("btn-workspace-tree-show-ignored")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_control)
+                    .border_1()
+                    .border_color(if show_ignored {
+                        theme.brand
+                    } else {
+                        theme.line
+                    })
+                    .bg(if show_ignored {
+                        theme.brand.opacity(0.14)
+                    } else {
+                        theme.raised
+                    })
+                    .text_color(if show_ignored {
+                        theme.brand
+                    } else {
+                        theme.text_muted
+                    })
+                    .text_size(px(theme.typo.prose_size))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("显示或隐藏 dist、build、target 等忽略目录，仅展开时加载")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_show_ignored_files(cx)))
+                    .child(if show_ignored {
+                        "✓ 显示忽略目录"
+                    } else {
+                        "显示忽略目录"
+                    }),
             )
             .child(
                 div()
@@ -3366,12 +3752,13 @@ pub fn render_workspace_tree_tab(
             scroll = scroll.child(
                 div()
                     .id(("workspace-tree-row", ix))
+                    .flex_shrink_0()
                     .h(px(32.))
                     .pl(px(8.0 + indent))
                     .pr(px(6.))
                     .rounded(theme.r_control)
                     .bg(if is_selected {
-                        theme.raised
+                        theme.brand.opacity(0.18)
                     } else {
                         theme.panel.opacity(0.0)
                     })
@@ -3464,7 +3851,29 @@ pub fn render_workspace_tree_tab(
         }
     }
 
-    scroll.into_any_element()
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(toolbar)
+        .when_some(
+            props
+                .files
+                .revealed_file
+                .as_ref()
+                .filter(|file| file.sub_tab() == super::FilesSubTab::WorkspaceTree),
+            |panel, file| {
+                panel.child(div().p(px(12.)).flex_shrink_0().child(render_revealed_file(
+                    theme,
+                    file,
+                    props.files,
+                    (None, None),
+                    cx,
+                )))
+            },
+        )
+        .child(scroll)
+        .into_any_element()
 }
 
 fn collect_visible_local_tree_rows(
@@ -3753,7 +4162,17 @@ pub fn render_library_tab(
         }
     }
 
-    let all_assets = collect_session_assets(props.store, props.workspace_path);
+    let mut all_assets = collect_session_assets(props.store, props.workspace_path);
+    let revealed = props
+        .files
+        .revealed_file
+        .as_ref()
+        .filter(|_| !props.is_remote);
+    if let Some(file) = revealed
+        && !all_assets.iter().any(|a| a.key == file.asset.key)
+    {
+        all_assets.push(file.asset.clone());
+    }
 
     // Snapshot state from LibraryPanelState without mutating during render.
     let (
@@ -3823,7 +4242,16 @@ pub fn render_library_tab(
         .into_any_element();
     }
 
-    let layout = partition_library_assets(&all_assets, active_filter, &query);
+    let mut layout = partition_library_assets(&all_assets, active_filter, &query);
+    // Keep a chat selection visible above both sections, without duplicating it.
+    let total_shown = layout.total_len();
+    let pinned = revealed
+        .filter(|file| selected_asset_key.as_ref() == Some(&file.asset.key))
+        .and_then(|file| {
+            layout
+                .take_selected(&file.asset.key)
+                .map(|asset| file.with_metadata(asset))
+        });
 
     // Schedule lazy non-blocking thumbnail loads ONLY for visible media assets (max 24/batch).
     // Non-media files (code/docs/HTML/other) never trigger background thumbnail or snippet reads.
@@ -3837,55 +4265,46 @@ pub fn render_library_tab(
             &cached_keys,
             &lib_snap.in_flight_thumbs,
             props.is_remote,
+            props.workspace_path,
         );
-        let mut to_load_images: Vec<(String, PathBuf)> = Vec::new();
-        let mut to_load_attachments: Vec<(String, ImageAttachment)> = Vec::new();
-        for item in prefetch.attachments {
-            to_load_attachments.push(item);
-        }
-        for item in prefetch.local_images {
-            to_load_images.push(item);
-        }
-        let _ = lib_snap;
 
-        if !to_load_images.is_empty() || !to_load_attachments.is_empty() {
+        if !prefetch.local_images.is_empty() || !prefetch.attachments.is_empty() {
             let lib_for_defer = library_entity.clone();
             let shell_for_defer = props.shell.clone();
+            let root = props.workspace_path.map(str::to_owned);
+            let thread = props.store.active_display_thread().map(|t| t.id.clone());
             cx.defer(move |cx| {
-                if !to_load_attachments.is_empty() {
-                    let lib_att = lib_for_defer.clone();
-                    let _ = shell_for_defer.update(cx, |shell_this, cx| {
-                        let resolved: Vec<(String, Option<Arc<Image>>)> = to_load_attachments
-                            .into_iter()
-                            .map(|(k, att)| (k, shell_this.ensure_thread_thumbnail(&att)))
-                            .collect();
-                        lib_att.update(cx, |lib, cx| {
-                            for (k, image) in resolved {
-                                let ok = image.is_some();
-                                lib.thumb_cache.insert(
-                                    k,
-                                    CachedThumbEntry {
-                                        fingerprint: None,
-                                        image,
-                                        html_skeleton: None,
-                                        cache_hit: ok,
-                                        failed: !ok,
-                                        owns_gpu_asset: false,
-                                    },
-                                );
-                            }
-                            cx.notify();
-                        });
+                let _ = shell_for_defer.update(cx, |shell, cx| {
+                    if shell.store().is_remote_composer_target()
+                        || shell.eligible_local_files_root() != root
+                        || shell.store().active_display_thread().map(|t| t.id.as_str())
+                            != thread.as_deref()
+                    {
+                        return;
+                    }
+                    let weak = cx.weak_entity();
+                    lib_for_defer.update(cx, |lib, cx| {
+                        for (key, attachment) in prefetch.attachments {
+                            let image = shell.ensure_thread_thumbnail(&attachment);
+                            let ok = image.is_some();
+                            lib.thumb_cache.insert(
+                                key,
+                                CachedThumbEntry {
+                                    image,
+                                    html_skeleton: None,
+                                    cache_hit: ok,
+                                    failed: !ok,
+                                    owns_gpu_asset: false,
+                                },
+                            );
+                        }
+                        for (key, preview) in prefetch.local_images {
+                            lib.schedule_image_thumb_load(key, preview, weak.clone(), cx);
+                        }
                         cx.notify();
                     });
-                }
-                if !to_load_images.is_empty() {
-                    lib_for_defer.update(cx, |lib, cx| {
-                        for (k, p) in to_load_images {
-                            lib.schedule_image_thumb_load(k, p, shell_for_defer.clone(), cx);
-                        }
-                    });
-                }
+                    cx.notify();
+                });
             });
         }
     }
@@ -3923,7 +4342,7 @@ pub fn render_library_tab(
                         .font_features(theme.tabular_nums())
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_faint)
-                        .child(format!("{} / {}", layout.total_len(), all_assets.len())),
+                        .child(format!("{} / {}", total_shown, all_assets.len())),
                 ),
         )
         .child(
@@ -4067,7 +4486,7 @@ pub fn render_library_tab(
             .map(|r| r.host_id.as_str()),
     );
 
-    let body_content: gpui::AnyElement = if layout.is_empty() {
+    let body_content: gpui::AnyElement = if total_shown == 0 {
         render_library_empty_state(
             theme,
             all_assets.is_empty(),
@@ -4078,6 +4497,13 @@ pub fn render_library_tab(
         .into_any_element()
     } else {
         let mut sections: Vec<gpui::AnyElement> = Vec::new();
+
+        if let Some(file) = pinned {
+            sections.push(
+                render_revealed_file(theme, &file, props.files, active_jump_scope, cx)
+                    .into_any_element(),
+            );
+        }
 
         // Section 1: Media assets -> 2-column thumbnail grid.
         if !layout.media_grid.is_empty() {
@@ -4203,6 +4629,7 @@ pub fn render_library_tab(
                                     ix,
                                     active_filter,
                                     is_selected,
+                                    None,
                                     &library_entity,
                                     &lightbox_entity,
                                     props.is_remote,
@@ -4426,6 +4853,41 @@ fn render_media_grid_card(
         )
 }
 
+fn render_revealed_file(
+    theme: &GpuiTheme,
+    file: &FileReveal,
+    files: &RightPanelFilesState,
+    active_jump_scope: (Option<&str>, Option<&str>),
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let mut path = file
+        .asset
+        .resolved_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&file.asset.display_path))
+        .display()
+        .to_string();
+    if let Some(lines) = &file.lines {
+        path.push_str(&format!("#L{}", lines.start()));
+        if lines.start() != lines.end() {
+            path.push_str(&format!("-L{}", lines.end()));
+        }
+    }
+    render_file_list_row(
+        theme,
+        &file.asset,
+        usize::MAX,
+        LibraryFilter::All,
+        true,
+        Some(path),
+        &files.library,
+        &files.lightbox,
+        false,
+        active_jump_scope,
+        cx,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_file_list_row(
     theme: &GpuiTheme,
@@ -4433,6 +4895,7 @@ fn render_file_list_row(
     ix: usize,
     active_filter: LibraryFilter,
     is_selected: bool,
+    full_path: Option<String>,
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
@@ -4446,7 +4909,17 @@ fn render_file_list_row(
         AssetKind::Code => theme.signal(SignalPriority::Running).ink,
         AssetKind::Document | AssetKind::Other => theme.text_muted,
     };
-    let meta_line = format_file_list_meta(asset);
+    let show_path = full_path.is_some();
+    let meta_line = full_path
+        .clone()
+        .unwrap_or_else(|| format_file_list_meta(asset));
+    let path_tooltip = full_path.or_else(|| {
+        asset
+            .resolved_path
+            .as_ref()
+            .filter(|_| is_absolute_asset_path(&asset.display_path))
+            .map(|p| p.display().to_string())
+    });
     let diff_stats = asset.diff_stats;
     let click_asset = asset.clone();
     let click_lib = library_entity.clone();
@@ -4456,6 +4929,7 @@ fn render_file_list_row(
     div()
         .id(("library-list-row", ix))
         .w_full()
+        .flex_shrink_0()
         .px(px(6.))
         .py(px(5.))
         .rounded(theme.r_control)
@@ -4477,6 +4951,9 @@ fn render_file_list_row(
         .child(
             div()
                 .id(("library-list-open", ix))
+                .when_some(path_tooltip, |row, path| {
+                    row.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                })
                 .flex_1()
                 .min_w(px(0.))
                 .cursor_pointer()
@@ -4489,6 +4966,13 @@ fn render_file_list_row(
                         lib.selected_asset_key = Some(sel_key);
                         cx.notify();
                     });
+                    if show_path
+                        && click_asset.kind == AssetKind::Html
+                        && click_asset.is_workspace_relative()
+                    {
+                        this.open_workspace_file_preview(click_asset.display_path.clone(), cx);
+                        return;
+                    }
                     open_library_asset_preview(
                         this,
                         &click_asset,
@@ -4556,10 +5040,20 @@ fn render_file_list_row(
                         )
                         .child(
                             div()
+                                .id(("library-list-meta", ix))
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(theme.fonts.micro_label())
-                                .text_color(theme.text_faint)
-                                .truncate()
+                                .when(show_path, |line| {
+                                    line.text_size(px(theme.typo.prose_size))
+                                        .text_color(theme.text_muted)
+                                        .whitespace_normal()
+                                        .max_h(px(112.))
+                                        .overflow_y_scroll()
+                                })
+                                .when(!show_path, |line| {
+                                    line.text_size(theme.fonts.micro_label())
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                })
                                 .child(meta_line),
                         ),
                 ),
@@ -4619,6 +5113,8 @@ fn render_media_thumbnail_surface(
         AssetKind::Image => {
             if is_loading {
                 "异步解码中…"
+            } else if thumb_entry.is_some_and(|entry| entry.failed) {
+                "无法预览"
             } else {
                 "媒体预览"
             }
@@ -4747,10 +5243,45 @@ fn render_asset_quick_actions(
                     ),
             )
         })
+        .when_some(
+            asset
+                .resolved_path
+                .clone()
+                .filter(|_| !is_remote && scope == "list"),
+            |row, path| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("btn-asset-copy-{scope}-{ix}")))
+                        .w(btn_w)
+                        .h(px(22.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(|window, cx| Tooltip::new("复制完整路径").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ));
+                            this.show_toast(ToastTone::Success, "已复制文件路径", cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Copy.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+            },
+        )
         // Action 1: Direct open file (OS default app, fallback to inline preview)
         .child(
             div()
                 .id(SharedString::from(format!("btn-asset-open-{scope}-{ix}")))
+                .tooltip(|window, cx| Tooltip::new("使用系统默认应用打开").build(window, cx))
                 .w(btn_w)
                 .h(px(22.))
                 .rounded(px(5.))
@@ -4771,20 +5302,12 @@ fn render_asset_quick_actions(
                         return;
                     }
                     if let Some(ref p) = open_path {
-                        match open_file_in_os(p) {
-                            Ok(()) => this.show_toast(
-                                ToastTone::Success,
-                                format!("已调用系统应用打开 {name_open}"),
-                                cx,
-                            ),
-                            Err(err) => {
-                                if let Some(ref rel) = open_rel {
-                                    this.open_workspace_file_preview(rel.clone(), cx);
-                                } else {
-                                    this.show_toast(ToastTone::Error, err, cx);
-                                }
-                            }
-                        }
+                        FileAction::Open(p.clone()).schedule(
+                            this,
+                            Some(format!("已调用系统应用打开 {name_open}")),
+                            open_rel.clone(),
+                            cx,
+                        );
                     } else if let Some(ref rel) = open_rel {
                         this.open_workspace_file_preview(rel.clone(), cx);
                     } else {
@@ -4806,6 +5329,7 @@ fn render_asset_quick_actions(
         .child(
             div()
                 .id(SharedString::from(format!("btn-asset-reveal-{scope}-{ix}")))
+                .tooltip(|window, cx| Tooltip::new("在文件管理器中显示").build(window, cx))
                 .w(btn_w)
                 .h(px(22.))
                 .rounded(px(5.))
@@ -4826,14 +5350,12 @@ fn render_asset_quick_actions(
                         return;
                     }
                     if let Some(ref p) = reveal_path {
-                        match reveal_file_in_os(p) {
-                            Ok(()) => this.show_toast(
-                                ToastTone::Success,
-                                format!("已打开所在位置：{name_reveal}"),
-                                cx,
-                            ),
-                            Err(err) => this.show_toast(ToastTone::Error, err, cx),
-                        }
+                        FileAction::Reveal(p.clone()).schedule(
+                            this,
+                            Some(format!("已打开所在位置：{name_reveal}")),
+                            None,
+                            cx,
+                        );
                     } else {
                         this.show_toast(
                             ToastTone::Info,
@@ -4863,76 +5385,64 @@ fn open_library_asset_preview(
     window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) {
+    if is_remote || shell_this.store().is_remote_composer_target() {
+        if asset.is_workspace_relative() && !asset.is_media() {
+            shell_this.open_remote_workspace_file_preview(asset.display_path.clone(), cx);
+        } else {
+            shell_this.show_toast(ToastTone::Info, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, cx);
+        }
+        return;
+    }
+
+    let preview = asset.workspace_preview(shell_this.eligible_local_files_root().as_deref());
+    if !asset.allows_inline_preview() || (asset.is_workspace_relative() && preview.is_none()) {
+        shell_this.show_toast(ToastTone::Info, "工作区外文件可通过右侧按钮定位或打开", cx);
+        return;
+    }
     match asset.kind {
         AssetKind::Image => {
-            if is_remote && cached_image.is_none() {
-                shell_this.show_toast(ToastTone::Info, "远端媒体暂不支持本机灯箱解码", cx);
-                return;
-            }
-            let title = asset.name.clone();
-            let display_path = asset.display_path.clone();
-            let resolved_path = asset.resolved_path.clone();
+            let source = if let Some(attachment) = &asset.image_attachment {
+                shell_this
+                    .original_image_path(&attachment.rel_path)
+                    .map(LightboxSource::Attachment)
+            } else {
+                preview.map(LightboxSource::Workspace)
+            };
             lightbox_entity.update(cx, |lb, cx| {
-                lb.open_path(title, display_path, resolved_path, cached_image, window, cx);
+                lb.open_path(
+                    asset.name.clone(),
+                    asset.display_path.clone(),
+                    source,
+                    cached_image,
+                    window,
+                    cx,
+                );
             });
             cx.notify();
         }
         AssetKind::Video | AssetKind::Audio => {
-            if is_remote {
-                shell_this.show_toast(
-                    ToastTone::Info,
-                    format!("远端媒体 {} 无法在本机直接打开", asset.name),
-                    cx,
-                );
-                return;
-            }
-            if let Some(ref p) = asset.resolved_path {
-                match open_file_in_os(p) {
-                    Ok(()) => shell_this.show_toast(
-                        ToastTone::Success,
-                        format!("已调用系统应用打开 {}", asset.name),
-                        cx,
-                    ),
-                    Err(err) => shell_this.show_toast(ToastTone::Error, err, cx),
-                }
-            } else {
-                shell_this.show_toast(
-                    ToastTone::Info,
-                    format!("暂无本机路径可打开 {}", asset.name),
+            if let Some(preview) = preview {
+                FileAction::Play(preview).schedule(
+                    shell_this,
+                    Some(format!("已调用系统应用打开 {}", asset.name)),
+                    None,
                     cx,
                 );
             }
         }
         AssetKind::Html => {
+            let Some(preview) = preview else { return };
             let key = asset.key.clone();
-            let resolved = asset.resolved_path.clone();
             library_entity.update(cx, |lib, cx| {
                 lib.html_detail_key = Some(key.clone());
-                if !is_remote
-                    && let Some(path) = resolved
-                    && !lib.thumb_cache.contains_key(&key)
-                {
-                    lib.schedule_html_snapshot_load(key, path, false, shell_weak, cx);
-                }
+                lib.schedule_html_snapshot_load(key, preview, false, shell_weak, cx);
                 cx.notify();
             });
             cx.notify();
         }
         AssetKind::Code | AssetKind::Document | AssetKind::Other => {
-            if is_remote {
-                if asset.is_workspace_relative() {
-                    shell_this.open_remote_workspace_file_preview(asset.display_path.clone(), cx);
-                } else {
-                    shell_this.show_toast(
-                        ToastTone::Info,
-                        REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
-                        cx,
-                    );
-                }
-                return;
-            }
-            if asset.is_workspace_relative() {
-                shell_this.open_workspace_file_preview(asset.display_path.clone(), cx);
+            if let Some(preview) = preview {
+                shell_this.open_workspace_file_preview(preview.relative_path, cx);
             } else if let Some(ref p) = asset.resolved_path {
                 shell_this.open_artifact_preview(p.to_string_lossy().to_string(), window, cx);
             }
@@ -4962,8 +5472,7 @@ fn render_html_detail_view(
 
     let lib_back = library_entity.clone();
     let lib_refresh = library_entity.clone();
-    let refresh_key = asset.key.clone();
-    let refresh_path = asset.resolved_path.clone();
+    let refresh_asset = asset.clone();
     let open_path = asset.resolved_path.clone();
     let reveal_path = asset.resolved_path.clone();
     let name_open = asset.name.clone();
@@ -5010,8 +5519,7 @@ fn render_html_detail_view(
                         }))
                         .child("← 返回文件库"),
                 )
-                .when(!is_remote && refresh_path.is_some(), |bar| {
-                    let rp = refresh_path.clone().unwrap();
+                .when(!is_remote && asset.is_workspace_relative(), |bar| {
                     let sh = shell.clone();
                     bar.child(
                         div()
@@ -5026,11 +5534,16 @@ fn render_html_detail_view(
                             .gap(px(4.))
                             .text_size(theme.fonts.meta())
                             .text_color(theme.text_muted)
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(preview) = refresh_asset
+                                    .workspace_preview(this.eligible_local_files_root().as_deref())
+                                else {
+                                    return;
+                                };
                                 lib_refresh.update(cx, |lib, cx| {
                                     lib.schedule_html_snapshot_load(
-                                        refresh_key.clone(),
-                                        rp.clone(),
+                                        refresh_asset.key.clone(),
+                                        preview,
                                         true,
                                         sh.clone(),
                                         cx,
@@ -5162,16 +5675,12 @@ fn render_html_detail_view(
                                             .text_size(theme.fonts.meta())
                                             .text_color(theme.text)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                match open_file_in_os(&p) {
-                                                    Ok(()) => this.show_toast(
-                                                        ToastTone::Success,
-                                                        format!("已在浏览器打开 {name_open}"),
-                                                        cx,
-                                                    ),
-                                                    Err(err) => {
-                                                        this.show_toast(ToastTone::Error, err, cx)
-                                                    }
-                                                }
+                                                FileAction::Open(p.clone()).schedule(
+                                                    this,
+                                                    Some(format!("已在浏览器打开 {name_open}")),
+                                                    None,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 svg()
@@ -5200,16 +5709,12 @@ fn render_html_detail_view(
                                             .text_size(theme.fonts.meta())
                                             .text_color(theme.text_muted)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                match reveal_file_in_os(&p) {
-                                                    Ok(()) => this.show_toast(
-                                                        ToastTone::Success,
-                                                        format!("已打开所在位置：{name_reveal}"),
-                                                        cx,
-                                                    ),
-                                                    Err(err) => {
-                                                        this.show_toast(ToastTone::Error, err, cx)
-                                                    }
-                                                }
+                                                FileAction::Reveal(p.clone()).schedule(
+                                                    this,
+                                                    Some(format!("已打开所在位置：{name_reveal}")),
+                                                    None,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 svg()
@@ -5487,9 +5992,7 @@ fn render_file_preview_pane(
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = open_file_in_os(&p) {
-                                            this.show_toast(ToastTone::Error, err, cx);
-                                        }
+                                        FileAction::Open(p.clone()).schedule(this, None, None, cx);
                                     }))
                                     .child(
                                         svg()
@@ -5512,9 +6015,8 @@ fn render_file_preview_pane(
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = reveal_file_in_os(&p) {
-                                            this.show_toast(ToastTone::Error, err, cx);
-                                        }
+                                        FileAction::Reveal(p.clone())
+                                            .schedule(this, None, None, cx);
                                     }))
                                     .child(
                                         svg()
@@ -6381,7 +6883,17 @@ pub(crate) fn verify_v3_17_headless_preview_and_cache_eviction(cx: &mut App) {
     assert!(state.has_preview_text_view());
 
     // 3. Switching threads immediately evicts preview `Entity<TextViewState>`.
+    let pending = state.reveal_requests.start("dist");
+    state.loading_dirs.insert("dist".into());
+    state.loading_dirs.insert("manual".into());
     state.evict_preview_on_thread_switch();
+    assert!(!state.loading_dirs.contains("dist"));
+    assert!(state.loading_dirs.contains("manual"));
+    assert!(
+        !state
+            .reveal_requests
+            .finish(pending, "dist", Some("t"), Some("t"))
+    );
     assert!(!state.has_preview_text_view());
     assert!(state.preview.is_none());
 
@@ -6515,6 +7027,344 @@ mod tests {
             build_reveal_command_spec(Path::new("/home/dev/reports/preview.html"), RevealPlatform::Xdg);
         assert_eq!(lin_bin, "xdg-open");
         assert_eq!(lin_args, vec!["/home/dev/reports"]);
+    }
+
+    #[test]
+    fn wo_143_stale_reveal_cannot_finish_a_newer_load_of_the_same_directory() {
+        let mut requests = TreeRevealRequests::default();
+        let a = requests.start("dist");
+        assert_eq!(requests.invalidate().as_deref(), Some("dist"));
+        let b = requests.start("dist");
+        assert!(!requests.finish(a, "dist", Some("t"), Some("t")));
+        assert!(requests.finish(b, "dist", Some("t"), Some("t")));
+        assert!(!requests.finish(a, "dist", Some("t"), Some("t")));
+        assert!(requests.invalidate().is_none());
+    }
+
+    #[test]
+    fn wo_143_same_workspace_thread_switch_rejects_pending_reveal() {
+        let mut requests = TreeRevealRequests::default();
+        let old = requests.start("src");
+        assert!(!requests.finish(old, "src", Some("first"), Some("second")));
+        assert_eq!(requests.invalidate().as_deref(), Some("src"));
+        let next = requests.start("src");
+        assert!(!requests.finish(old, "src", Some("first"), Some("first")));
+        assert!(requests.finish(next, "src", Some("second"), Some("second")));
+    }
+
+    #[test]
+    fn wo_143_refresh_restarts_only_the_selected_workspace_reveal() {
+        let target = "dist/android/app.apk";
+        let link = LocalFileLink::parse(target).unwrap();
+        let file = FileReveal::from_link(link, Some("C:/repo")).unwrap();
+        assert_eq!(file.workspace_target(Some(target)), Some(target));
+        assert_eq!(file.workspace_target(Some("src/other.rs")), None);
+        assert_eq!(file.workspace_target(None), None);
+        let outside = LocalFileLink::parse("file:///C:/other/app.apk").unwrap();
+        let file = FileReveal::from_link(outside, Some("C:/repo")).unwrap();
+        assert_eq!(file.workspace_target(Some(&file.asset.display_path)), None);
+        let mut requests = TreeRevealRequests::default();
+        let old = requests.start("dist");
+        requests.invalidate();
+        let refreshed = requests.start("");
+        assert!(!requests.finish(old, "dist", None, None));
+        assert!(requests.finish(refreshed, "", None, None));
+    }
+
+    #[test]
+    fn wo_143_late_refresh_realigns_the_target_until_the_user_scrolls() {
+        for user_scrolled in [false, true] {
+            let mut requests = TreeRevealRequests::default();
+            let generation = requests.start("");
+            requests.track_refresh_dirs(&["aaa-large".into(), "zzz".into()]);
+            assert!(requests.finish(generation, "", Some("t"), Some("t")));
+            let mut rows = vec!["aaa-large", "dist", "dist/android", "dist/android/app.apk"];
+            let index = |rows: &[&str]| rows.iter().position(|p| *p == "dist/android/app.apk");
+            assert_eq!(requests.scroll_index(index(&rows)), Some(3));
+            assert!(requests.finish_refresh_dir(generation, "zzz"));
+            assert_eq!(requests.scroll_index(index(&rows)), None);
+            assert!(!requests.finish_refresh_dir(generation.wrapping_sub(1), "aaa-large"));
+            if user_scrolled {
+                requests.cancel_scroll();
+            }
+            rows.splice(1..1, std::iter::repeat_n("aaa-large/entry", 300));
+            let adjusted = if requests.finish_refresh_dir(generation, "aaa-large") {
+                requests.scroll_index(index(&rows))
+            } else {
+                None
+            };
+            assert_eq!(adjusted, (!user_scrolled).then_some(303));
+            assert!(requests.scroll.is_none());
+            assert!(!requests.finish_refresh_dir(generation, "aaa-large"));
+        }
+    }
+
+    #[test]
+    fn wo_143_external_png_and_unc_are_not_thumb_candidates() {
+        let links = extract_explicit_file_paths(
+            "[图片](file:///C:/outside/private.png) [共享](file://server/share/x.png) [项目](img/local.png)",
+        );
+        assert_eq!(
+            links,
+            [
+                "C:/outside/private.png",
+                "//server/share/x.png",
+                "img/local.png"
+            ]
+        );
+        let mut assets: Vec<_> = links
+            .iter()
+            .map(|p| SessionAsset::referenced(p, Some("C:/repo"), false).unwrap())
+            .collect();
+        assets.push(SessionAsset::referenced("../private.png", Some("C:/repo"), false).unwrap());
+        #[cfg(windows)]
+        assets.push(
+            SessionAsset::referenced(r"\\?\UNC\server\share\img.png", Some("C:/repo"), false)
+                .unwrap(),
+        );
+        let layout = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert_eq!(layout.media_grid.len(), 1);
+        assert_eq!(layout.file_list.len(), assets.len() - 1);
+        // Verify the scheduler also rejects them independently of the choice of view.
+        let all: Vec<_> = assets.iter().collect();
+        let plan = plan_media_thumb_prefetch(
+            &all,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            Some("C:/repo"),
+        );
+        assert_eq!(plan.local_images.len(), 1);
+        assert_eq!(plan.local_images[0].0, "img/local.png");
+    }
+
+    #[test]
+    fn wo_143_external_html_and_media_offer_only_explicit_os_actions() {
+        for name in [
+            "report.html",
+            "secret.png",
+            "audio.mp3",
+            "movie.mp4",
+            "app.apk",
+            "plain.md",
+        ] {
+            let link = LocalFileLink::parse(&format!("file:///C:/outside/{name}")).unwrap();
+            let asset = FileReveal::from_link(link, Some("C:/repo")).unwrap().asset;
+            assert!(!asset.allows_inline_preview(), "{name}");
+            assert!(asset.workspace_preview(Some("C:/repo")).is_none(), "{name}");
+        }
+        let report = SessionAsset::referenced("reports/out.html", Some("C:/repo"), false).unwrap();
+        assert!(report.workspace_preview(Some("C:/repo")).is_some());
+        assert!(report.workspace_preview(None).is_none());
+        assert!(report.workspace_preview(Some("C:/other")).is_none());
+        let artifact =
+            SessionAsset::referenced("C:/home/.gemini/antigravity/brain/id/plan.md", None, false)
+                .unwrap();
+        assert!(artifact.allows_inline_preview());
+        assert!(artifact.workspace_preview(Some("C:/repo")).is_none());
+    }
+
+    #[test]
+    fn wo_143_canonical_preview_rejects_symlink_escape_for_image_and_html() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-wo143-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        let link = root.join("linked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for file in ["image.png", "index.html"] {
+            std::fs::write(root.join(file), b"local").unwrap();
+            std::fs::write(outside.join(file), b"private").unwrap();
+            let local = SessionAsset::referenced(file, root.to_str(), false).unwrap();
+            let escaped =
+                SessionAsset::referenced(&format!("linked/{file}"), root.to_str(), false).unwrap();
+            assert_eq!(
+                local
+                    .workspace_preview(root.to_str())
+                    .unwrap()
+                    .resolve_blocking(),
+                Some(root.join(file).canonicalize().unwrap())
+            );
+            assert_eq!(
+                escaped
+                    .workspace_preview(root.to_str())
+                    .unwrap()
+                    .resolve_blocking(),
+                None
+            );
+        }
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn wo_143_pinned_actions_use_the_clicked_file_even_on_key_collision() {
+        let link = LocalFileLink::parse("file:///C:/Outside/Report.HTML#L20").unwrap();
+        let clicked = FileReveal::from_link(link, Some("C:/repo")).unwrap();
+        let mut other =
+            SessionAsset::referenced("C:/outside/report.html", Some("C:/repo"), false).unwrap();
+        other.origin = AssetOrigin::Generated;
+        assert_eq!(clicked.asset.key, other.key);
+        let pinned = clicked.with_metadata(&other);
+        assert_eq!(pinned.asset.name, "Report.HTML");
+        assert_eq!(pinned.asset.display_path, "C:/Outside/Report.HTML");
+        assert_eq!(
+            pinned.asset.resolved_path.as_deref().unwrap().to_str(),
+            Some("C:/Outside/Report.HTML")
+        );
+        assert_eq!(pinned.lines, Some(20..=20));
+        assert_eq!(pinned.asset.origin, AssetOrigin::Generated);
+        assert!(!pinned.asset.allows_inline_preview());
+    }
+
+    #[test]
+    fn wo_143_explicit_links_keep_absolute_paths_and_decode_apk_names() {
+        assert_eq!(
+            extract_explicit_file_paths(
+                "[包](file:///C:/dist/%E6%B5%8B%E8%AF%95%20app.apk#L10) \
+                 <file:///tmp/app%23debug.apk> [APK](dist/android/debug.apk) \
+                 [web](https://example.org/other.apk) `debug.apk`"
+            ),
+            [
+                "C:/dist/测试 app.apk",
+                "/tmp/app#debug.apk",
+                "dist/android/debug.apk",
+                "debug.apk"
+            ]
+        );
+        assert_eq!(
+            extract_explicit_file_paths("构建完成`dist/android/中文.apk`，或复制 app-release.APK"),
+            ["dist/android/中文.apk", "app-release.APK"]
+        );
+    }
+
+    #[test]
+    fn wo_143_file_reveal_selects_workspace_chain_or_external_library_entry() {
+        use crate::right_panel::FilesSubTab;
+        let root = "C:/work/repo";
+        let apk = "dist/android/sb-android-arm64-debug.apk";
+        let local = LocalFileLink::parse(&format!("file:///{root}/{apk}#L10-L20")).unwrap();
+        let selected = FileReveal::from_link(local, Some(root)).unwrap();
+        assert_eq!(selected.sub_tab(), FilesSubTab::WorkspaceTree);
+        assert!(selected.needs_ignored_dirs());
+        assert_eq!(selected.asset.display_path, apk);
+        assert_eq!(
+            selected.asset.resolved_path,
+            Some(Path::new(root).join(apk))
+        );
+        assert_eq!(selected.lines, Some(10..=20));
+
+        for workspace in [Some(root), None] {
+            let outside = LocalFileLink::parse("file:///C:/work/repo2/app%20debug.apk").unwrap();
+            let reveal = FileReveal::from_link(outside, workspace).unwrap();
+            assert_eq!(reveal.sub_tab(), FilesSubTab::Library);
+            assert_eq!(reveal.asset.name, "app debug.apk");
+            assert_eq!(
+                reveal.asset.resolved_path,
+                Some(PathBuf::from("C:/work/repo2/app debug.apk"))
+            );
+            assert!(!reveal.asset.is_workspace_relative());
+        }
+        assert!(
+            FileReveal::from_link(LocalFileLink::parse("file:///C:/bad%00name").unwrap(), None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wo_143_revealed_asset_moves_out_of_its_section_without_losing_metadata() {
+        let assets = vec![
+            make_test_asset("photos/file.jpg", AssetOrigin::Generated, false),
+            make_test_asset("dist/debug.apk", AssetOrigin::Modified, true),
+        ];
+        let mut layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        let apk = layout.take_selected(&assets[1].key).unwrap();
+        assert_eq!(apk.origin, AssetOrigin::Modified);
+        assert!(layout.file_list.is_empty());
+        assert!(!layout.show_section_headers);
+        assert_eq!(layout.take_selected(&assets[0].key), Some(&assets[0]));
+        assert!(layout.is_empty());
+        let mut filtered = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert!(filtered.take_selected(&assets[1].key).is_none());
+        assert_eq!(filtered.total_len(), 1);
+    }
+
+    #[test]
+    fn wo_143_session_collects_ignored_apk_from_user_and_assistant() {
+        let root = std::env::temp_dir().join(format!(
+            "sb-wo143-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rel = "dist/android/sb-android-arm64-debug.apk";
+        let apk = root.join(rel);
+        std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(&apk, b"PK\0").unwrap();
+        let root = strip_windows_verbatim_prefix(root.canonicalize().unwrap());
+        let apk = root.join(rel);
+        let mut store = WorkbenchStore::with_demo_data();
+        let thread = store.active_thread_mut().unwrap();
+        thread.transcript = vec![
+            TranscriptItem::user(
+                "user-apk",
+                format!("查看 [APK]({rel}) 和 build/user.apk"),
+                "10:00",
+            ),
+            TranscriptItem::AssistantMessage {
+                id: "reply-apk".into(),
+                content: format!("下载 [APK]({}#L10)", file_path_to_file_url(&apk)),
+                timestamp: "10:01".into(),
+                blocks: Vec::new(),
+                is_streaming: false,
+            },
+        ];
+        let assets = collect_session_assets(&store, root.to_str());
+        assert!(
+            assets
+                .iter()
+                .any(|a| a.display_path == "build/user.apk" && a.was_referenced)
+        );
+        let matches: Vec<_> = assets.iter().filter(|a| a.display_path == rel).collect();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].was_referenced);
+        assert_eq!(matches[0].resolved_path.as_deref(), Some(apk.as_path()));
+        assert_eq!(
+            matches[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .target_item_id
+                .as_deref(),
+            Some("reply-apk")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6727,15 +7577,37 @@ mod tests {
         let in_flight: BTreeSet<String> = BTreeSet::new();
 
         // Local session: queues only uncached Image & attachment; Video and all non-media excluded.
-        let plan = plan_media_thumb_prefetch(&layout.media_grid, 0, &cached, &in_flight, false);
+        let plan = plan_media_thumb_prefetch(
+            &layout.media_grid,
+            0,
+            &cached,
+            &in_flight,
+            false,
+            Some("/repo"),
+        );
         assert_eq!(plan.attachments.len(), 1);
         assert_eq!(plan.attachments[0].0, "attachments/paste.png");
+        assert!(assets[0].allows_inline_preview());
+        assert!(assets[0].workspace_preview(Some("/repo")).is_none());
+        let clicked = FileReveal::from_link(
+            LocalFileLink::parse("attachments/paste.png").unwrap(),
+            Some("/repo"),
+        )
+        .unwrap();
+        let pinned = clicked.with_metadata(&assets[0]);
+        assert!(pinned.asset.image_attachment.is_none());
         assert_eq!(plan.local_images.len(), 1);
         assert_eq!(plan.local_images[0].0, "assets/a.png");
 
         // Remote session: strictly zero local disk/thumbnail prefetches.
-        let remote_plan =
-            plan_media_thumb_prefetch(&layout.media_grid, 0, &BTreeSet::new(), &in_flight, true);
+        let remote_plan = plan_media_thumb_prefetch(
+            &layout.media_grid,
+            0,
+            &BTreeSet::new(),
+            &in_flight,
+            true,
+            Some("/repo"),
+        );
         assert!(remote_plan.attachments.is_empty());
         assert!(remote_plan.local_images.is_empty());
 
