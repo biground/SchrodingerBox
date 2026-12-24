@@ -1,0 +1,1210 @@
+//! Single authoritative event reducer for `UiStore` (`WO-200 §6.2`).
+//!
+//! All `CoreEvent` variants flow through an exhaustive `match` here, mutating
+//! `UiStore::model` under a short `RefCell` borrow and accumulating fine-grained
+//! [`DirtyFlags`] plus ordered [`EffectRequest`] items executed strictly **after**
+//! the model borrow is released and signals are published in one `batch`.
+
+use workbench_core::command::{CoreEvent, UiCommand};
+use workbench_core::lifecycle::DisconnectBannerState;
+use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult};
+use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::process::LifecycleMode;
+
+use crate::store::{BtwStreamState, DirtyFlags, Origin, RowKey, UiStore};
+use crate::theme::{
+    ToastTone, TurnOutcome, clear_thread_unread_preference, hydrate_harness_defaults_if_unset,
+    local_thread_pref_key, remote_thread_pref_key, set_thread_unread_preference,
+};
+use crate::window::{TrayCommand, sync_quit_mode_for_lifecycle};
+
+use super::stream::{LocalStreamFlush, RemoteStreamFlush, StreamDeltaKind};
+
+/// Ordered side-effect queued during pure model reduction and executed after `batch` publish.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffectRequest {
+    DispatchCommand(Box<UiCommand>),
+    ShowToast {
+        tone: ToastTone,
+        message: String,
+        dedup_key: Option<String>,
+    },
+    SyncLifecycleMode(LifecycleMode),
+    RebindRemoteStreamScope {
+        host_id: String,
+        thread_id: String,
+    },
+    ClearRemoteStreamScope,
+    AdvanceRecoveryInitialStateLoaded,
+    AdvanceRecoveryPinnedHydrated,
+    AdvanceRecoveryActiveThread {
+        local_id: Option<String>,
+        remote: Option<(String, String)>,
+    },
+    StopPump,
+    Tray(TrayCommand),
+}
+
+/// Commits one coalesced [`LocalStreamFlush`] into `UiStore::model` and marks only the
+/// affected row's `content_rev` (or rebuilds the thread's row list on append).
+pub fn apply_local_stream_flush(ui: &UiStore, flush: &LocalStreamFlush, dirty: &mut DirtyFlags) {
+    let apply_result = {
+        let mut model = ui.model.borrow_mut();
+        match flush.kind {
+            StreamDeltaKind::AssistantText => model.apply_stream_batch(&flush.as_stream_batch()),
+            StreamDeltaKind::ReasoningSummary => {
+                model.apply_reasoning_delta(&flush.thread_id, &flush.item_id, &flush.delta, true)
+            }
+            StreamDeltaKind::ReasoningDetail => {
+                model.apply_reasoning_delta(&flush.thread_id, &flush.item_id, &flush.delta, false)
+            }
+            StreamDeltaKind::ToolOutput => {
+                model.apply_tool_output_delta(&flush.thread_id, &flush.item_id, &flush.delta)
+            }
+        }
+    };
+
+    let row_key = RowKey::local(flush.thread_id.clone(), flush.item_id.clone());
+    match apply_result {
+        Some(StreamApplyResult::UpdatedExisting { .. }) => {
+            // Pure row-local update: zero sidebar/settings/composer invalidation.
+            dirty.mark_row_content(row_key);
+        }
+        Some(StreamApplyResult::AppendedNew { .. }) => {
+            dirty.mark_thread_list_rebuild(Origin::Local, flush.thread_id.clone());
+            dirty.mark_row_content(row_key);
+        }
+        None => {
+            // Non-resident thread: do not fabricate blank transcript items (`WO-200 §6.2`).
+        }
+    }
+}
+
+/// Commits one coalesced [`RemoteStreamFlush`] into the open remote thread view.
+pub fn apply_remote_stream_flush(ui: &UiStore, flush: &RemoteStreamFlush, dirty: &mut DirtyFlags) {
+    let update = flush.to_view_update();
+    let apply_result = ui.model.borrow_mut().apply_remote_thread_stream_delta(
+        &flush.host_id,
+        &flush.thread_id,
+        &update,
+    );
+    let origin = Origin::Remote {
+        host: flush.host_id.clone(),
+    };
+    let row_key = RowKey::remote(
+        flush.host_id.clone(),
+        flush.thread_id.clone(),
+        flush.item_id.clone(),
+    );
+    match apply_result {
+        Some(StreamApplyResult::UpdatedExisting { .. }) => {
+            dirty.mark_row_content(row_key);
+        }
+        Some(StreamApplyResult::AppendedNew { .. }) => {
+            dirty.mark_thread_list_rebuild(origin, flush.thread_id.clone());
+            dirty.mark_row_content(row_key);
+        }
+        None => {}
+    }
+}
+
+/// Single authoritative reducer translating one [`CoreEvent`] into `WorkbenchStore` mutations,
+/// fine-grained [`DirtyFlags`], and ordered [`EffectRequest`] items.
+pub fn reduce(
+    ui: &UiStore,
+    event: CoreEvent,
+    dirty: &mut DirtyFlags,
+    effects: &mut Vec<EffectRequest>,
+) {
+    match event {
+        CoreEvent::InitialStateLoaded(snapshot) => {
+            if !snapshot.harness_defaults.is_empty() {
+                let _ = hydrate_harness_defaults_if_unset(&snapshot.harness_defaults);
+            }
+            let explicit_override = *ui.lifecycle_mode_explicit.borrow();
+            let current_bg = ui.signals.background_host_mode.get_untracked();
+            let effective_bg = {
+                let mut model = ui.model.borrow_mut();
+                model.apply_initial_snapshot(snapshot);
+                if explicit_override {
+                    model.set_background_host_mode(current_bg);
+                }
+                model.background_host_mode
+            };
+            *ui.initial_state_loaded.borrow_mut() = true;
+            ui.signals.background_host_mode.set(effective_bg);
+            let mode = if effective_bg {
+                LifecycleMode::BackgroundHost
+            } else {
+                LifecycleMode::DesktopCoupled
+            };
+            effects.push(EffectRequest::SyncLifecycleMode(mode));
+            effects.push(EffectRequest::AdvanceRecoveryInitialStateLoaded);
+
+            let prefs_snapshot = ui.preferences.get_untracked();
+            {
+                let model = ui.model.borrow();
+                let mut tabs = ui.session_tabs.borrow_mut();
+                tabs.sync_from_preferences(&prefs_snapshot);
+                tabs.reconcile_with_store(&model);
+            }
+
+            dirty.app = true;
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.peers = true;
+            dirty.settings = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::PinnedThreadsHydrated { threads } => {
+            {
+                let mut model = ui.model.borrow_mut();
+                model.apply_hydrated_pinned_threads(threads);
+            }
+            {
+                let model = ui.model.borrow();
+                ui.session_tabs.borrow_mut().reconcile_with_store(&model);
+            }
+            effects.push(EffectRequest::AdvanceRecoveryPinnedHydrated);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+        }
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            ui.model
+                .borrow_mut()
+                .apply_workspace_opened(project, projects);
+            dirty.sidebar = true;
+            dirty.workspace = true;
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::WorkspaceRemoved {
+            project_id,
+            projects,
+            shared_workspaces,
+            ..
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_workspace_removed(&project_id, projects, shared_workspaces);
+            dirty.sidebar = true;
+            dirty.workspace = true;
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ThreadCreated { thread, tail_page } => {
+            let tid = thread.id.clone();
+            ui.model
+                .borrow_mut()
+                .apply_thread_tail_page(thread, tail_page, None);
+            let pref_key = local_thread_pref_key(&tid);
+            clear_thread_unread_preference(&pref_key);
+            dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.prompt_rail = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+            usage,
+        } => {
+            let tid = thread.id.clone();
+            {
+                let mut model = ui.model.borrow_mut();
+                model.apply_thread_tail_page(thread, tail_page, draft);
+                if let Some(usage_snap) = usage {
+                    model.apply_thread_usage_updated(&tid, usage_snap);
+                }
+            }
+            let pref_key = local_thread_pref_key(&tid);
+            clear_thread_unread_preference(&pref_key);
+            effects.push(EffectRequest::ClearRemoteStreamScope);
+            effects.push(EffectRequest::AdvanceRecoveryActiveThread {
+                local_id: Some(tid.clone()),
+                remote: None,
+            });
+            dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.usage = true;
+            dirty.prompt_rail = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
+            let tid = thread.id.clone();
+            ui.model
+                .borrow_mut()
+                .apply_thread_tail_page(thread, tail_page, None);
+            dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            dirty.sidebar = true;
+            dirty.workspace = true;
+            dirty.prompt_rail = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::SearchResults(page) => {
+            let append = page.page > 0;
+            ui.model.borrow_mut().apply_search_page(page, append);
+            dirty.sidebar = true;
+        }
+        CoreEvent::OlderTranscriptPageLoaded(page) => {
+            let tid = page.thread_id.clone();
+            let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
+            if prepended > 0 {
+                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                dirty.prompt_rail = true;
+            }
+        }
+        CoreEvent::NewerTranscriptPageLoaded(page) => {
+            let tid = page.thread_id.clone();
+            let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
+            if appended > 0 {
+                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                dirty.prompt_rail = true;
+            }
+        }
+        CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
+            ui.model
+                .borrow_mut()
+                .apply_thread_prompt_anchors(thread_id, anchors);
+            dirty.prompt_rail = true;
+        }
+        CoreEvent::PayloadChunkLoaded(slice) => {
+            let tid = slice.thread_id.clone();
+            let item_id = slice.item_id.clone();
+            if ui.model.borrow_mut().apply_payload_slice(slice).is_some() {
+                dirty.mark_row_meta(RowKey::local(tid, item_id));
+            }
+        }
+        CoreEvent::DraftSaved { .. } => {
+            // Draft acknowledgement does not mutate transcript or sidebar state.
+        }
+        CoreEvent::ThreadConfigUpdated {
+            thread_id,
+            model_id,
+            thinking_level,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_thread_config_updated(&thread_id, model_id, thinking_level);
+            dirty.composer = true;
+        }
+        CoreEvent::NativeSessionUpdated {
+            thread_id,
+            native_session_id,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_native_session_updated(&thread_id, native_session_id);
+            dirty.workspace = true;
+        }
+        CoreEvent::NativeSessionFileUpdated {
+            thread_id,
+            native_session_file,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_native_session_file_updated(&thread_id, native_session_file);
+            dirty.workspace = true;
+        }
+        CoreEvent::ThreadTitleUpdated { thread_id, title } => {
+            ui.model
+                .borrow_mut()
+                .apply_thread_title_updated(&thread_id, title);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.settings = true;
+        }
+        CoreEvent::SessionModeUpdated { thread_id, mode_id } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_session_mode_updated(&thread_id, mode_id)
+            {
+                dirty.composer = true;
+            }
+        }
+        CoreEvent::AgyModesLoaded { modes } => {
+            if ui.model.borrow_mut().apply_agy_modes_loaded(modes) {
+                dirty.composer = true;
+            }
+        }
+        CoreEvent::PromptSubmitted {
+            thread,
+            user_item,
+            created_new_thread,
+            origin,
+        } => {
+            let tid = thread.id.clone();
+            ui.model.borrow_mut().apply_prompt_submitted(
+                thread,
+                user_item,
+                created_new_thread,
+                &origin,
+            );
+            dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+            dirty.prompt_rail = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::TurnStopped {
+            updated_thread,
+            notice_item,
+            ..
+        } => {
+            let tid = updated_thread.id.clone();
+            let _ = ui
+                .model
+                .borrow_mut()
+                .apply_turn_stopped(updated_thread, notice_item);
+            dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            dirty.sidebar = true;
+            dirty.composer = true;
+            dirty.prompt_rail = true;
+        }
+        CoreEvent::InteractionRequested {
+            updated_thread,
+            item,
+        } => {
+            let tid = updated_thread.id.clone();
+            let item_id = item.item.id().to_owned();
+            let res = ui
+                .model
+                .borrow_mut()
+                .apply_interaction_requested(updated_thread, item);
+            match res {
+                Some(StreamApplyResult::UpdatedExisting { .. }) => {
+                    dirty.mark_row_meta(RowKey::local(tid, item_id));
+                }
+                Some(StreamApplyResult::AppendedNew { .. }) => {
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                }
+                None => {}
+            }
+            dirty.sidebar = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::InteractionResolved {
+            updated_thread,
+            interaction_id,
+            resolution,
+        } => {
+            let tid = updated_thread.id.clone();
+            if ui
+                .model
+                .borrow_mut()
+                .apply_interaction_resolved(updated_thread, &interaction_id, resolution)
+                .is_some()
+            {
+                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+            }
+            dirty.sidebar = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::TurnChangesUpdated { thread_id, changes } => {
+            let viewing_diff = matches!(
+                ui.signals.right_panel_route.get_untracked(),
+                crate::contracts::RightPanelRoute::Review(crate::contracts::ReviewSubTab::Diff)
+            ) && ui.signals.right_panel_open.get_untracked();
+            if ui
+                .model
+                .borrow_mut()
+                .apply_turn_changes_updated(&thread_id, changes, viewing_diff)
+            {
+                dirty.workspace = true;
+                dirty.sidebar = true;
+            }
+        }
+        CoreEvent::TranscriptItemAppended { thread_id, item }
+        | CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+            let item_id = item.item.id().to_owned();
+            let res = ui
+                .model
+                .borrow_mut()
+                .apply_transcript_item_upserted(&thread_id, item);
+            match res {
+                Some(StreamApplyResult::UpdatedExisting { .. }) => {
+                    dirty.mark_row_content(RowKey::local(thread_id.clone(), item_id.clone()));
+                    dirty.mark_row_meta(RowKey::local(thread_id, item_id));
+                }
+                Some(StreamApplyResult::AppendedNew { .. }) => {
+                    dirty.mark_thread_list_rebuild(Origin::Local, thread_id);
+                    dirty.prompt_rail = true;
+                }
+                None => {}
+            }
+        }
+        CoreEvent::StreamTextDelta {
+            thread_id,
+            item_id,
+            delta,
+        } => {
+            let flush = LocalStreamFlush {
+                thread_id,
+                item_id,
+                kind: StreamDeltaKind::AssistantText,
+                delta,
+                merged_chunks: 1,
+                min_seq: 0,
+                max_seq: 0,
+            };
+            apply_local_stream_flush(ui, &flush, dirty);
+        }
+        CoreEvent::ReasoningDelta {
+            thread_id,
+            item_id,
+            delta,
+            is_summary,
+        } => {
+            let flush = LocalStreamFlush {
+                thread_id,
+                item_id,
+                kind: if is_summary {
+                    StreamDeltaKind::ReasoningSummary
+                } else {
+                    StreamDeltaKind::ReasoningDetail
+                },
+                delta,
+                merged_chunks: 1,
+                min_seq: 0,
+                max_seq: 0,
+            };
+            apply_local_stream_flush(ui, &flush, dirty);
+        }
+        CoreEvent::ToolOutputDelta {
+            thread_id,
+            item_id,
+            delta,
+        } => {
+            let flush = LocalStreamFlush {
+                thread_id,
+                item_id,
+                kind: StreamDeltaKind::ToolOutput,
+                delta,
+                merged_chunks: 1,
+                min_seq: 0,
+                max_seq: 0,
+            };
+            apply_local_stream_flush(ui, &flush, dirty);
+        }
+        CoreEvent::PayloadBlobStored { meta } => {
+            ui.model
+                .borrow_mut()
+                .payload_blob_metas
+                .insert(meta.item_id.clone(), meta);
+            dirty.workspace = true;
+        }
+        CoreEvent::ModelsLoaded { harness, models } => {
+            ui.model.borrow_mut().apply_models_loaded(harness, models);
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
+            ui.model
+                .borrow_mut()
+                .apply_thinking_levels_loaded(harness, levels);
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::MemoryTelemetryUpdated(telemetry) => {
+            let next_summary = {
+                let mut model = ui.model.borrow_mut();
+                model.apply_memory_telemetry(&telemetry);
+                model
+                    .memory_readings
+                    .tree_current_kib
+                    .or(model.memory_readings.app_private_ws_kib)
+                    .map(|kib| format!("{:.0} MB", kib as f64 / 1024.0))
+            };
+            if ui.signals.memory_summary_label.get_untracked() != next_summary {
+                ui.signals.memory_summary_label.set(next_summary);
+            }
+            dirty.monitor = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ProcessReclaimUpdated(report) => {
+            ui.model.borrow_mut().apply_process_reclaim_updated(report);
+            dirty.monitor = true;
+            dirty.settings = true;
+        }
+        CoreEvent::AgyBackgroundStatusUpdated { thread_id, status } => {
+            ui.model
+                .borrow_mut()
+                .apply_agy_background_status_updated(thread_id, status);
+            dirty.workspace = true;
+            dirty.sidebar = true;
+        }
+        CoreEvent::AgyPlanUpdated { thread_id, plan } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_agy_plan_updated(thread_id, plan)
+            {
+                dirty.composer = true;
+                dirty.workspace = true;
+            }
+        }
+        CoreEvent::AgyCommandsUpdated {
+            workspace_id,
+            thread_id,
+            commands,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_agy_commands_updated(workspace_id, thread_id, commands);
+            dirty.composer = true;
+        }
+        CoreEvent::SlashTemplatesUpdated { templates } => {
+            ui.model.borrow_mut().set_slash_templates(templates);
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::HarnessDefaultsUpdated { defaults } => {
+            ui.model
+                .borrow_mut()
+                .apply_harness_defaults_updated(defaults);
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::MentionPinnedMessagesLoaded { messages, .. } => {
+            ui.model
+                .borrow_mut()
+                .apply_mention_pinned_messages_loaded(messages);
+            dirty.composer = true;
+        }
+        CoreEvent::DisconnectCheckPending {
+            thread_id,
+            native_session_id,
+            prompt_text,
+            expected_turn_id,
+            reason,
+        } => {
+            ui.model.borrow_mut().set_disconnect_banner(
+                thread_id,
+                DisconnectBannerState::PendingCheck {
+                    native_session_id,
+                    prompt_text,
+                    expected_turn_id,
+                    reason,
+                },
+            );
+            dirty.composer = true;
+        }
+        CoreEvent::DisconnectRetryPrompt {
+            thread_id,
+            prompt_text,
+            reason,
+        } => {
+            ui.model.borrow_mut().set_disconnect_banner(
+                thread_id,
+                DisconnectBannerState::RetryPrompt {
+                    prompt_text,
+                    reason,
+                },
+            );
+            dirty.composer = true;
+        }
+        CoreEvent::DisconnectRecoveryResolved {
+            thread_id, message, ..
+        } => {
+            ui.model.borrow_mut().clear_disconnect_banner(&thread_id);
+            dirty.composer = true;
+            if !message.trim().is_empty() {
+                effects.push(EffectRequest::ShowToast {
+                    tone: ToastTone::Info,
+                    message,
+                    dedup_key: Some(format!("disconnect-recovery:{thread_id}")),
+                });
+            }
+        }
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state,
+            turn_metrics,
+        } => {
+            let is_active =
+                ui.model.borrow().active_thread_id.as_deref() == Some(thread_id.as_str());
+            let terminal_outcome = match &state {
+                workbench_core::model::ThreadRunState::Completed => Some(TurnOutcome::Done),
+                workbench_core::model::ThreadRunState::Failed { .. } => Some(TurnOutcome::Failed),
+                _ => None,
+            };
+            ui.model
+                .borrow_mut()
+                .apply_thread_state_updated(&thread_id, state, turn_metrics);
+            if !is_active && let Some(outcome) = terminal_outcome {
+                let key = local_thread_pref_key(&thread_id);
+                let _ = set_thread_unread_preference(key, outcome);
+            }
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+        }
+        CoreEvent::TurnMetricsUpdated {
+            thread_id,
+            turn_metrics,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_turn_metrics_updated(&thread_id, turn_metrics);
+            dirty.composer = true;
+            dirty.usage = true;
+        }
+        CoreEvent::ThreadUsageUpdated { thread_id, usage } => {
+            ui.model
+                .borrow_mut()
+                .apply_thread_usage_updated(&thread_id, usage);
+            dirty.usage = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::AgyQuotaUpdated {
+            quota,
+            refreshing,
+            error,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_agy_quota_updated(quota, refreshing, error);
+            dirty.usage = true;
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ThreadReferenceExcerptReady(_) => {
+            dirty.composer = true;
+        }
+        CoreEvent::BackgroundHostModeChanged { enabled } => {
+            ui.model.borrow_mut().set_background_host_mode(enabled);
+            ui.signals.background_host_mode.set(enabled);
+            let mode = if enabled {
+                LifecycleMode::BackgroundHost
+            } else {
+                LifecycleMode::DesktopCoupled
+            };
+            effects.push(EffectRequest::SyncLifecycleMode(mode));
+            dirty.settings = true;
+        }
+        CoreEvent::LongSessionPolicyUpdated(policy) => {
+            ui.model
+                .borrow_mut()
+                .apply_long_session_policy_updated(policy);
+            dirty.composer = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ThreadLongSessionEnabledUpdated { thread_id, enabled } => {
+            ui.model
+                .borrow_mut()
+                .apply_thread_long_session_enabled(thread_id, enabled);
+            dirty.composer = true;
+        }
+        CoreEvent::LongSessionPhaseUpdated {
+            thread_id, phase, ..
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_long_session_phase_updated(thread_id, phase);
+            dirty.composer = true;
+        }
+        CoreEvent::LocalHostIdentityLoaded(identity) => {
+            ui.model.borrow_mut().set_local_host_identity(identity);
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PairingCodeGenerated(_)
+        | CoreEvent::PermissionedPairingCodeGenerated { .. }
+        | CoreEvent::PeerInviteCancelled { .. }
+        | CoreEvent::PeerGrantUpdated { .. }
+        | CoreEvent::PeerGrantRevoked { .. }
+        | CoreEvent::PeerGrantsLoaded { .. } => {
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PeerPaired { peers, .. } | CoreEvent::PairedPeersLoaded(peers) => {
+            ui.model.borrow_mut().set_paired_peers(peers);
+            dirty.peers = true;
+            dirty.sidebar = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PairedPeerRevocationUpdated { peers, .. } => {
+            ui.model.borrow_mut().set_paired_peers(peers);
+            dirty.peers = true;
+            dirty.sidebar = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PairedPeerRemoved { host_id, peers } => {
+            ui.model
+                .borrow_mut()
+                .apply_paired_peer_removed(&host_id, peers);
+            effects.push(EffectRequest::ClearRemoteStreamScope);
+            dirty.peers = true;
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.settings = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::ProjectWorktreePolicyUpdated { project, projects } => {
+            let mut model = ui.model.borrow_mut();
+            model.workspaces = projects;
+            model.upsert_workspace_project(project);
+            dirty.sidebar = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ThreadWorktreeUpdated {
+            thread_id,
+            worktree,
+        } => {
+            ui.model
+                .borrow_mut()
+                .set_thread_worktree(thread_id, worktree);
+            dirty.workspace = true;
+        }
+        CoreEvent::SharedWorkspaceUpdated { workspaces, .. }
+        | CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+            ui.model.borrow_mut().set_shared_workspaces(workspaces);
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PeerServerStarted { listen_addr, .. } => {
+            ui.model
+                .borrow_mut()
+                .set_peer_server_listen_addr(Some(listen_addr));
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PeerRelayConfigUpdated { relay_url } => {
+            ui.model.borrow_mut().set_peer_relay_url(relay_url);
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PeerRelayStatusUpdated {
+            relay_url,
+            connected,
+            message,
+        } => {
+            let mut model = ui.model.borrow_mut();
+            if relay_url.is_some() {
+                model.peer_relay_url = relay_url;
+            }
+            model.peer_relay_connected = connected;
+            model.peer_relay_status_message = Some(message);
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::PeerTransportUpdated { host_id, transport } => {
+            ui.model
+                .borrow_mut()
+                .set_peer_active_transport(&host_id, transport);
+            dirty.peers = true;
+            dirty.sidebar = true;
+        }
+        CoreEvent::RemoteHostThreadsLoaded(page) => {
+            ui.model.borrow_mut().apply_remote_host_threads_loaded(page);
+            dirty.sidebar = true;
+            dirty.peers = true;
+        }
+        CoreEvent::RemoteThreadOpened {
+            host_id,
+            thread,
+            snapshot,
+            pending_interactions,
+            subscription_id,
+        } => {
+            let tid = thread.thread_id.clone();
+            ui.model
+                .borrow_mut()
+                .apply_remote_thread_opened_with_pending(
+                    host_id.clone(),
+                    thread,
+                    snapshot,
+                    pending_interactions,
+                    subscription_id,
+                );
+            let pref_key = remote_thread_pref_key(&host_id, &tid);
+            clear_thread_unread_preference(&pref_key);
+            effects.push(EffectRequest::RebindRemoteStreamScope {
+                host_id: host_id.clone(),
+                thread_id: tid.clone(),
+            });
+            effects.push(EffectRequest::AdvanceRecoveryActiveThread {
+                local_id: None,
+                remote: Some((host_id.clone(), tid.clone())),
+            });
+            dirty.mark_thread_list_rebuild(Origin::Remote { host: host_id }, tid);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::RemoteThreadUpdated {
+            host_id,
+            thread_id,
+            update,
+            ..
+        } => {
+            let is_delta = matches!(
+                update,
+                RemoteThreadViewUpdate::StreamTextDelta { .. }
+                    | RemoteThreadViewUpdate::ReasoningDelta { .. }
+                    | RemoteThreadViewUpdate::ToolOutputDelta { .. }
+            );
+            let res = if is_delta {
+                ui.model
+                    .borrow_mut()
+                    .apply_remote_thread_stream_delta(&host_id, &thread_id, &update)
+            } else {
+                ui.model
+                    .borrow_mut()
+                    .apply_remote_thread_updated(&host_id, &thread_id, &update)
+            };
+            let origin = Origin::Remote {
+                host: host_id.clone(),
+            };
+            match res {
+                Some(StreamApplyResult::UpdatedExisting { .. }) => {
+                    if let Some(item_id) = remote_update_item_id(&update) {
+                        dirty.mark_row_content(RowKey::remote(
+                            host_id,
+                            thread_id,
+                            item_id.to_owned(),
+                        ));
+                    }
+                }
+                Some(StreamApplyResult::AppendedNew { .. }) => {
+                    dirty.mark_thread_list_rebuild(origin, thread_id);
+                }
+                None => {}
+            }
+            if !is_delta {
+                dirty.sidebar = true;
+                dirty.workspace = true;
+            }
+        }
+        CoreEvent::RemoteThreadResynced {
+            host_id,
+            thread_id,
+            items,
+            thread,
+            pending_interactions,
+            reason,
+            ..
+        } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_remote_thread_resynced_with_meta(
+                    &host_id,
+                    &thread_id,
+                    items,
+                    thread,
+                    Some(pending_interactions),
+                    reason,
+                )
+            {
+                dirty.mark_thread_list_rebuild(Origin::Remote { host: host_id }, thread_id);
+                dirty.sidebar = true;
+                dirty.workspace = true;
+            }
+        }
+        CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_remote_thread_closed(&host_id, &thread_id)
+            {
+                effects.push(EffectRequest::ClearRemoteStreamScope);
+                dirty.sidebar = true;
+                dirty.composer = true;
+                dirty.workspace = true;
+                dirty.active_thread_changed = true;
+            }
+        }
+        CoreEvent::RemotePromptSubmitted { .. } | CoreEvent::RemoteThreadStopped { .. } => {
+            dirty.composer = true;
+            dirty.sidebar = true;
+        }
+        CoreEvent::RemoteCapabilitiesLoaded(caps) => {
+            ui.model.borrow_mut().apply_remote_capabilities_loaded(caps);
+            dirty.composer = true;
+            dirty.peers = true;
+        }
+        CoreEvent::RemoteThreadConfigUpdated {
+            host_id,
+            thread_id,
+            model_id,
+            thinking_level,
+        } => {
+            if ui.model.borrow_mut().apply_remote_thread_config_updated(
+                &host_id,
+                &thread_id,
+                model_id,
+                thinking_level,
+            ) {
+                dirty.composer = true;
+            }
+        }
+        CoreEvent::RemoteWorkspaceDirLoaded { .. }
+        | CoreEvent::RemoteWorkspaceFileLoaded { .. } => {
+            dirty.workspace = true;
+        }
+        CoreEvent::RemoteThreadChangesLoaded {
+            host_id,
+            thread_id,
+            changes,
+        } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_remote_thread_changes_loaded(&host_id, &thread_id, changes)
+            {
+                dirty.workspace = true;
+            }
+        }
+        CoreEvent::RemoteHostPendingInteractionsSynced {
+            host_id,
+            is_append,
+            pending_interactions,
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_remote_host_pending_interactions_synced(
+                    &host_id,
+                    is_append,
+                    pending_interactions,
+                );
+            dirty.sidebar = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::RemoteInteractionResolved {
+            host_id,
+            thread_id,
+            interaction_id,
+            resolution,
+            state,
+            pending_interactions,
+            ..
+        } => {
+            if ui
+                .model
+                .borrow_mut()
+                .apply_remote_interaction_resolved(
+                    &host_id,
+                    &thread_id,
+                    &interaction_id,
+                    resolution,
+                    state,
+                    pending_interactions,
+                )
+                .is_some()
+            {
+                dirty.mark_thread_list_rebuild(Origin::Remote { host: host_id }, thread_id);
+            }
+            dirty.sidebar = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::RemoteDelegationsReconciled { .. } => {
+            dirty.sidebar = true;
+            dirty.peers = true;
+        }
+        CoreEvent::ThreadForked {
+            thread,
+            fork_info,
+            excerpt_draft_text,
+            worktree,
+        } => {
+            let tid = thread.id.clone();
+            ui.model.borrow_mut().apply_thread_forked(
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                worktree,
+            );
+            effects.push(EffectRequest::DispatchCommand(Box::new(
+                UiCommand::SelectThread {
+                    thread_id: tid,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
+            )));
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+        }
+        CoreEvent::ThreadDescendantCount { .. } => {
+            dirty.overlay = true;
+        }
+        CoreEvent::ThreadArchived {
+            archived_thread_ids,
+            archived_threads,
+            ..
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_threads_archived(&archived_thread_ids, archived_threads);
+            dirty.sidebar = true;
+            dirty.session_tabs = true;
+            dirty.settings = true;
+            dirty.active_thread_changed = true;
+        }
+        CoreEvent::ThreadUnarchived {
+            restored_threads,
+            archived_threads,
+            ..
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_threads_unarchived(restored_threads, archived_threads);
+            dirty.sidebar = true;
+            dirty.settings = true;
+        }
+        CoreEvent::ArchivedThreadsLoaded(archived_threads)
+        | CoreEvent::ArchivedThreadsPurged {
+            archived_threads, ..
+        } => {
+            ui.model
+                .borrow_mut()
+                .apply_archived_threads_loaded(archived_threads);
+            dirty.settings = true;
+        }
+        CoreEvent::LocalSessionsScanned(_) => {
+            dirty.overlay = true;
+        }
+        CoreEvent::LocalSessionsImported(outcome) => {
+            ui.model
+                .borrow_mut()
+                .apply_local_sessions_imported(outcome.workspaces, outcome.imported_threads);
+            dirty.sidebar = true;
+            dirty.settings = true;
+            dirty.overlay = true;
+        }
+        CoreEvent::CodexConfigWarning { message } => {
+            effects.push(EffectRequest::ShowToast {
+                tone: ToastTone::Warning,
+                message,
+                dedup_key: Some("codex-config-warning".to_owned()),
+            });
+        }
+        CoreEvent::CodexRateLimitsUpdated(snapshot) => {
+            *ui.codex_rate_limits.borrow_mut() = snapshot;
+            dirty.usage = true;
+            dirty.composer = true;
+        }
+        CoreEvent::BtwExplainDelta {
+            request_id,
+            thread_id,
+            delta,
+        } => {
+            let mut map = ui.btw_streams.borrow_mut();
+            let entry = map
+                .entry(request_id.clone())
+                .or_insert_with(|| BtwStreamState {
+                    request_id,
+                    thread_id,
+                    content: String::new(),
+                    finished: false,
+                    ok: true,
+                    error: None,
+                });
+            entry.content.push_str(&delta);
+            dirty.aux = true;
+        }
+        CoreEvent::BtwExplainFinished {
+            request_id,
+            thread_id,
+            ok,
+            error,
+        } => {
+            let mut map = ui.btw_streams.borrow_mut();
+            let entry = map
+                .entry(request_id.clone())
+                .or_insert_with(|| BtwStreamState {
+                    request_id,
+                    thread_id,
+                    content: String::new(),
+                    finished: true,
+                    ok,
+                    error: error.clone(),
+                });
+            entry.finished = true;
+            entry.ok = ok;
+            entry.error = error;
+            dirty.aux = true;
+        }
+        CoreEvent::McpBridgeStatusUpdated(status) => {
+            ui.model.borrow_mut().apply_mcp_bridge_status(status);
+            dirty.peers = true;
+            dirty.settings = true;
+        }
+        CoreEvent::NextPromptsReady { .. } | CoreEvent::PredictionTailPending { .. } => {
+            dirty.composer = true;
+        }
+        CoreEvent::WatchdogStatusUpdated { alerts } => {
+            *ui.watchdog_alerts.borrow_mut() = alerts;
+            dirty.sidebar = true;
+            dirty.workspace = true;
+        }
+        CoreEvent::Error { operation, message } => {
+            effects.push(EffectRequest::ShowToast {
+                tone: ToastTone::Error,
+                message: format!("{operation}: {message}"),
+                dedup_key: Some(format!("core-error:{operation}")),
+            });
+        }
+        CoreEvent::ShutdownComplete => {
+            effects.push(EffectRequest::StopPump);
+            dirty.app = true;
+        }
+    }
+}
+
+fn remote_update_item_id(update: &RemoteThreadViewUpdate) -> Option<&str> {
+    match update {
+        RemoteThreadViewUpdate::StreamTextDelta { item_id, .. }
+        | RemoteThreadViewUpdate::ReasoningDelta { item_id, .. }
+        | RemoteThreadViewUpdate::ToolOutputDelta { item_id, .. } => Some(item_id.as_str()),
+        RemoteThreadViewUpdate::TranscriptItemAppended { item }
+        | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => Some(item.item.id()),
+        _ => None,
+    }
+}
+
+/// Applies non-pump UI effects (Toast, lifecycle mode sync) after signals have been published.
+pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
+    match effect {
+        EffectRequest::ShowToast {
+            tone,
+            message,
+            dedup_key,
+        } => {
+            let now = std::time::Instant::now();
+            if let Some(key) = dedup_key {
+                let _ = ui.toast.borrow_mut().show_deduped(
+                    key,
+                    tone,
+                    message,
+                    crate::theme::TOAST_DEFAULT_DURATION,
+                    now,
+                );
+            } else {
+                let _ = ui.toast.borrow_mut().show(tone, message);
+            }
+            let next = ui.signals.toast_rev.get_untracked().saturating_add(1);
+            ui.signals.toast_rev.set(next);
+        }
+        EffectRequest::SyncLifecycleMode(mode) => {
+            sync_quit_mode_for_lifecycle(mode);
+        }
+        EffectRequest::DispatchCommand(cmd) => {
+            let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+        }
+        _ => {}
+    }
+}
