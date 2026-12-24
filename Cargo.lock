@@ -4495,7 +4495,6 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.11.0"
-source = "git+https://github.com/longbridge/nsh.git?rev=ab16019f626539bd27e533b70adfb9a36e132335#ab16019f626539bd27e533b70adfb9a36e132335"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -4609,7 +4608,6 @@ dependencies = [
 [[package]]
 name = "nsh-platform-linux"
 version = "0.11.0"
-source = "git+https://github.com/longbridge/nsh.git?rev=ab16019f626539bd27e533b70adfb9a36e132335#ab16019f626539bd27e533b70adfb9a36e132335"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -4628,7 +4626,6 @@ dependencies = [
 [[package]]
 name = "nsh-platform-macos"
 version = "0.11.0"
-source = "git+https://github.com/longbridge/nsh.git?rev=ab16019f626539bd27e533b70adfb9a36e132335#ab16019f626539bd27e533b70adfb9a36e132335"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -8919,12 +8916,15 @@ dependencies = [
 name = "workbench-app-nsh"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "flume",
+ "libc",
  "nsh-base",
  "nsh-core",
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "serde_json",
  "workbench-core",
 ]
 
