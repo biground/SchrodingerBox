@@ -15,6 +15,7 @@ pub(crate) struct ComposerPredictions {
 #[derive(Default)]
 struct PredictionCache {
     round: Option<(i64, String)>,
+    timeline_truncated: bool,
     model_candidates: Vec<String>,
     local_candidates: Vec<String>,
     // Filtered indices are transient. Remember positions in the original ranked lists.
@@ -94,20 +95,35 @@ impl ComposerPredictions {
                 let cache = self.by_thread.entry(thread.id.clone()).or_default();
                 let seq = user_item.item_seq;
                 let id = user_item.item.id();
-                // Agy truncates before resubmission. Only the successful rerun receipt
-                // can replace a round with a reused or lower SQLite sequence number.
-                let rerun = matches!(
-                    origin.user_draft_key_and_version(),
-                    Some(("__edit_rerun__", _))
-                );
+                // If the Agy rerun failed, a normal send can reuse the truncated sequence.
+                let can_rewind = cache.timeline_truncated
+                    || matches!(
+                        origin.user_draft_key_and_version(),
+                        Some(("__edit_rerun__", _))
+                    );
                 if cache
                     .round
                     .as_ref()
-                    .is_none_or(|(last, item)| seq > *last || (rerun && id != item))
+                    .is_none_or(|(last, item)| seq > *last || (can_rewind && id != item))
                 {
                     cache.round = Some((seq, id.into()));
+                    cache.timeline_truncated = false;
                     cache.clear_model();
                     cache.tail_since = None;
+                }
+            }
+            CoreEvent::ThreadTailPageLoaded { thread, tail_page }
+                if thread.id == tail_page.thread_id && !tail_page.has_newer =>
+            {
+                // A paginated tail can omit older messages. Only mark a missing round
+                // if it was in or beyond the loaded range. Keep the user's choice until success.
+                if let Some(cache) = self.by_thread.get_mut(&thread.id)
+                    && let Some((seq, id)) = &cache.round
+                    && (!tail_page.has_more
+                        || tail_page.earliest_seq.is_some_and(|first| first <= *seq))
+                    && !tail_page.items.iter().any(|entry| entry.item.id() == id)
+                {
+                    cache.timeline_truncated = true;
                 }
             }
             CoreEvent::ThreadSelected {
@@ -151,6 +167,7 @@ impl ComposerPredictions {
 
     pub fn ready(&mut self, key: &str, id: &str, seq: i64, candidates: Vec<String>) {
         if let Some(cache) = self.by_thread.get_mut(key)
+            && !cache.timeline_truncated
             && cache
                 .round
                 .as_ref()
@@ -506,7 +523,15 @@ mod tests {
             message: "重新提交失败".into(),
         });
         p.ready("a", "latest", 2, vec!["截断后的旧消息".into()]);
+        p.ready("a", "u1", 10, vec!["旧时间线迟到".into()]);
         assert_eq!(suffix(&mut p, "a", "").as_deref(), Some("先看性能数据"));
+
+        p.observe_lifecycle(&receipt("a", "next", 4, "a"));
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        p.ready("a", "u1", 10, vec!["旧时间线迟到".into()]);
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        p.ready("a", "next", 4, vec!["普通重发后的建议".into()]);
+        assert_eq!(suffix(&mut p, "a", "").as_deref(), Some("普通重发后的建议"));
     }
 
     #[test]
