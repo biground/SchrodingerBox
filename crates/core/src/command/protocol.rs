@@ -402,6 +402,8 @@ pub enum UiCommand {
         native_session_id: Option<String>,
     },
     SubmitPrompt {
+        /// Explicit local Composer opt-in for this submission only.
+        request_next_prompts: bool,
         workspace_id: String,
         thread_id: Option<String>,
         content: String,
@@ -980,6 +982,17 @@ impl UiCommand {
 /// Structured events emitted by the Rust core runtime back to GPUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
+    /// Ephemeral local-only Composer events. Never project into Peer or MCP.
+    NextPromptsReady {
+        thread_id: String,
+        user_item_id: String,
+        user_item_seq: i64,
+        candidates: Vec<String>,
+    },
+    PredictionTailPending {
+        thread_id: String,
+        pending: bool,
+    },
     WatchdogStatusUpdated {
         alerts: Vec<WatchdogAlertEntry>,
     },

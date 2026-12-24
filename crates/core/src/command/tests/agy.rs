@@ -63,6 +63,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "FULL_PROJECTION".into(),
@@ -228,6 +229,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
     // Mid-turn concurrent steering (`WAIT_FOR_STEER` + `STEER:focus-now`).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "WAIT_FOR_STEER".into(),
@@ -256,6 +258,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "STEER:focus-now".into(),
@@ -318,6 +321,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
     let mut guard2 = EventSeqGuard::new();
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "冷续原会话校验".into(),
@@ -450,6 +454,7 @@ fn m3_02_agy_permission_elicitation_single_reply_unknown_32601_and_reused_peer_i
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "PERMISSION_AND_ELICIT_AND_UNKNOWN".into(),
@@ -627,6 +632,7 @@ fn m3_02_agy_permission_elicitation_single_reply_unknown_32601_and_reused_peer_i
     let mut guard2 = EventSeqGuard::new();
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "REUSED_PEER_ID_PERM".into(),
@@ -837,6 +843,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
     // 1. Verify Codex + Pi + agy coexistence in one runtime & store!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "codex ping".into(),
@@ -864,6 +871,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "pi ping".into(),
@@ -907,6 +915,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
     //    zero inbox count, and allow an immediate follow-up turn to complete cleanly.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "HOLD_PENDING_FOR_CANCEL".into(),
@@ -966,6 +975,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
     // Follow-up turn on the same agy thread after StopTurn must succeed cleanly!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(agy_tid.clone()),
             content: "取消后新回合验证".into(),
@@ -1005,6 +1015,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
     //    permission card, zero inbox count, write audit notice, and leave Codex & Pi untouched!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(agy_tid.clone()),
             content: "CRASH_WHILE_PENDING".into(),
@@ -1069,6 +1080,7 @@ fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexis
     // Prove coexisting Codex and Pi threads remain healthy & unaffected after agy crash!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(pi_tid.clone()),
             content: "pi still alive after agy crash".into(),
@@ -1236,6 +1248,7 @@ fn m3_03_agy_detached_tasks_daemon_cron_exclusion_kill_subagents_and_idempotent_
     //    one-shot schedule (task-3), and recurring cron (task-4, excluded).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
@@ -1334,6 +1347,7 @@ fn m3_03_agy_detached_tasks_daemon_cron_exclusion_kill_subagents_and_idempotent_
     // 3. Cancel task-3 via `manage_task(Action=kill)` -> detached count drops 2 -> 1.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: format!("KILL_BG_TASK:{native_sid}/task-3"),
@@ -1374,6 +1388,7 @@ fn m3_03_agy_detached_tasks_daemon_cron_exclusion_kill_subagents_and_idempotent_
     );
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "SPAWN_SUBAGENT:sub-audit-1".into(),
@@ -1623,6 +1638,7 @@ fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_id
     // 1. Start turn 1 with NO `conversation_summaries.db` -> native status is strictly `Unknown`!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "建立原生会话但无状态库".into(),
@@ -1752,6 +1768,7 @@ fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_id
     // 5. Detached task + wake observation window BOTH block reclaim even if DB flips to IDLE prematurely!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
@@ -1778,6 +1795,7 @@ fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_id
     // Kill task-3 so only task-1 remains; flip DB to IDLE -> local detached task-1 STILL blocks!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: format!("KILL_BG_TASK:{orig_sid}/task-3"),
@@ -1914,6 +1932,7 @@ fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_id
     // 7. Send next prompt -> cold-resumes exact `orig_sid` via `session/load` and records `resume_latency_ms`!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "冷续原会话并核对耗时".into(),
@@ -2068,6 +2087,7 @@ fn m3_04_agy_mid_reclaim_prompt_buffers_drains_job_to_zero_session_load_resumes_
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "建立 agy 会话以测回收途中暂存".into(),
@@ -2118,6 +2138,7 @@ fn m3_04_agy_mid_reclaim_prompt_buffers_drains_job_to_zero_session_load_resumes_
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "agy 回收途中暂存消息".into(),
@@ -2232,6 +2253,7 @@ fn r014_agy_stop_turn_flushes_in_flight_thought_and_text_to_sqlite() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "STREAM_HOLD_FOR_STOP".into(),
@@ -2390,6 +2412,7 @@ fn v3_08_agy_cold_resume_session_load_drains_2500_frames_without_deadlock_and_de
     };
     handle1
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "初始会话建连".into(),
@@ -2434,6 +2457,7 @@ fn v3_08_agy_cold_resume_session_load_drains_2500_frames_without_deadlock_and_de
     let mut guard2 = EventSeqGuard::new();
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "校验2500帧冷续无死锁".into(),
@@ -2657,6 +2681,7 @@ fn v3_04_agy_runtime_rejects_invalid_model_and_unsupported_thinking_level() {
     // 1. Unknown model_id MUST error (never silently skip and return Ok).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "invalid model test".into(),
@@ -2682,6 +2707,7 @@ fn v3_04_agy_runtime_rejects_invalid_model_and_unsupported_thinking_level() {
     // 2. Unsupported thinking_level (`Off` is not in fake agy's low/medium/high/xhigh options) MUST error.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "unsupported off thinking test".into(),
@@ -2771,6 +2797,7 @@ fn v3_12_agy_plan_overwrites_without_transcript_spam_and_never_blocks_gate4_recl
     // 1. Trigger two standard ACP `plan` frames in one turn (with unfinished steps remaining).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "PLAN_UPDATES".into(),
@@ -2884,6 +2911,7 @@ fn v3_12_agy_plan_overwrites_without_transcript_spam_and_never_blocks_gate4_recl
     // 3. Cold-resume and run real `agy.EXE v1.5.30` `update_steps` tool_call fallback twice in one turn.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "UPDATE_STEPS_PLAN".into(),
@@ -3031,6 +3059,7 @@ fn v3_13_agy_background_status_projects_task_and_subagent_details_with_tool_item
     // 1. Spawn finite background tasks (`task-1` command + `task-3` timer; daemon/cron excluded).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
@@ -3112,6 +3141,7 @@ fn v3_13_agy_background_status_projects_task_and_subagent_details_with_tool_item
     );
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: format!("SPAWN_SUBAGENT:{sub_id}"),
@@ -3432,6 +3462,7 @@ fn v3_09_cold_resume_session_load_overrides_cached_mode_and_new_session_never_in
     // Thread A: submit initial prompt, then explicitly switch to `auto`.
     handle1
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "Session A initial prompt".into(),
@@ -3512,6 +3543,7 @@ fn v3_09_cold_resume_session_load_overrides_cached_mode_and_new_session_never_in
     // Submit Thread B and verify ACP confirms `default` (NOT `auto`).
     handle1
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "Session B fresh prompt".into(),
@@ -3599,6 +3631,7 @@ fn v3_09_cold_resume_session_load_overrides_cached_mode_and_new_session_never_in
 
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_a.clone()),
             content: "Cold resume Thread A".into(),
@@ -3710,6 +3743,7 @@ fn v3_10_available_commands_update_cold_resume_workspace_cache_and_zero_spawn_bl
     };
     handle1
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "seed agy thread for V3-10".into(),
@@ -3763,6 +3797,7 @@ fn v3_10_available_commands_update_cold_resume_workspace_cache_and_zero_spawn_bl
     let mut guard2 = EventSeqGuard::new();
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "trigger cold resume available_commands_update".into(),
@@ -3991,6 +4026,7 @@ fn v3_10_slash_templates_strict_3_fields_and_freeze_on_send() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: outcome.body.clone(),
@@ -4121,6 +4157,7 @@ fn wo061_agy_two_turns_and_mid_turn_steer_keep_strict_turn_order_and_unique_item
     // 1. Mid-turn steer: Turn 1 streams partial text (not yet flushed to SQLite), then Turn 2 is sent.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws.id.clone(),
             thread_id: None,
             content: "WAIT_FOR_STEER".into(),
@@ -4173,6 +4210,7 @@ fn wo061_agy_two_turns_and_mid_turn_steer_keep_strict_turn_order_and_unique_item
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws.id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "STEER:next-turn".into(),
@@ -4232,6 +4270,7 @@ fn wo061_agy_two_turns_and_mid_turn_steer_keep_strict_turn_order_and_unique_item
     // 2. Back-to-back Turn 3 immediately after Turn 2 Completed.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws.id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "Turn 3 fast follow-up".into(),
@@ -4567,6 +4606,7 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
     for harness in [HarnessKind::Agy, HarnessKind::Pi, HarnessKind::Codex] {
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: parent_proj.id.clone(),
                 thread_id: None,
                 content: "请检查仓库状态".into(),
@@ -4768,6 +4808,7 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
     let mut guard2 = EventSeqGuard::new();
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: parent_proj.id,
             thread_id: None,
             content: "在 codeg-src 创建 worktree".into(),
@@ -4901,6 +4942,7 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
     // Submit prompt for the new thread, then apply the consumed draft mode pref via SetAgySessionMode.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "WO-002 skip-permissions prompt".into(),
@@ -5279,6 +5321,7 @@ fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
     // 1. Cold-resumed thread with `configOptions: []` MUST NOT error and MUST dispatch prompt.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid_empty_opts.clone()),
             content: "空 configOptions 派发".into(),
@@ -5312,6 +5355,7 @@ fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
     // 2. Cold-resumed thread with empty `model.options: []` and missing `thought_level` MUST NOT error.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid_empty_choices.clone()),
             content: "空 options 派发".into(),
@@ -5351,6 +5395,7 @@ fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
     // 3. Non-empty catalog MUST still reject unknown model with available list.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid_non_empty.clone()),
             content: "未知模型拒绝".into(),
@@ -5381,6 +5426,7 @@ fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
     // 4. Non-empty `thought_level` catalog MUST still reject unsupported thinking level.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(tid_non_empty),
             content: "未知思考档位拒绝".into(),
@@ -5472,6 +5518,7 @@ fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_do
         |handle: &CoreHandle, guard: &mut EventSeqGuard, prompt: &str, mode_id: &str| -> String {
             handle
                 .try_send(UiCommand::SubmitPrompt {
+                    request_next_prompts: false,
                     workspace_id: ws_id.clone(),
                     thread_id: None,
                     content: prompt.into(),
@@ -5584,6 +5631,7 @@ fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_do
     // `session/set_mode("auto")`, NEVER emit `"default"`, and emit `"auto"`.
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_auto.clone()),
             content: "Phase 2 cold-resume auto".into(),
@@ -5635,6 +5683,7 @@ fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_do
     // `require_skip_permissions == true`, NEVER emit `"default"`, and confirm `dangerously-skip-permissions`.
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_skip.clone()),
             content: "Phase 2 cold-resume skip-permissions".into(),
@@ -5810,6 +5859,7 @@ fn wo029_edit_and_rerun_rejects_busy_or_non_agy_thread_without_mutating_transcri
     // 2. Busy agy thread (`WAIT_FOR_STEER` keeps turn running) must be rejected without mutation.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "WAIT_FOR_STEER".into(),
@@ -5933,6 +5983,7 @@ fn wo029_edit_and_rerun_agy_truncates_and_reruns_with_cloned_db() {
     // Turn 1
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "Turn 1 原提问".into(),
@@ -5974,6 +6025,7 @@ fn wo029_edit_and_rerun_agy_truncates_and_reruns_with_cloned_db() {
     // Turn 2
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(tid.clone()),
             content: "Turn 2 原提问".into(),
@@ -6196,6 +6248,7 @@ fn wo001_agy_refresh_models_in_new_session_draft_probes_caches_preserves_skip_mo
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "hello from draft".into(),
@@ -6328,6 +6381,7 @@ fn wo001_agy_refresh_models_skips_empty_live_session_and_reports_empty_or_disabl
     // Start a live thread whose session/new returned empty configOptions (spawn #0).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "boot empty catalog session".into(),
@@ -6684,6 +6738,7 @@ echo '{"event":"command_result","command":{"name":"usage","data":{"groups":[{"na
     };
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "check metrics".into(),
@@ -6952,6 +7007,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
             thread.id.clone(),
         )]),
         attached_native_threads: HashSet::new(),
+        prediction_tails: Default::default(),
         active_turns: HashMap::new(),
         cancelled_codex_turns: HashMap::new(),
         codex_cancelled_unconfirmed_launches: HashMap::new(),
@@ -7139,7 +7195,7 @@ fn wo_007_r007_round2_shutdown_cancels_inflight_quota_query_promptly() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
+pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
     use crate::harness::pricing::ModelPriceCatalog;
 
     let mut db = WorkbenchDb::open_in_memory().unwrap();
@@ -7262,6 +7318,7 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
         last_resumed_session_id: None,
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
+        prediction_tails: Default::default(),
         active_turns: HashMap::new(),
         cancelled_codex_turns: HashMap::new(),
         codex_cancelled_unconfirmed_launches: HashMap::new(),
@@ -7326,9 +7383,9 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
             active_text_item_id: None,
             active_text_message_id: None,
             last_persisted_text_item_id: None,
-            in_flight_text: String::new(),
+            prediction: Default::default(),
             active_thought_item_id: None,
-            in_flight_thought: String::new(),
+            in_flight_thought: Default::default(),
             tools_by_wire_id: HashMap::new(),
             confirmed_file_changes: Vec::new(),
             prompt_is_compact: false,
@@ -7338,7 +7395,7 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
     (worker, thread, now)
 }
 
-struct FixedAgyStatus(AgyNativeStatus);
+pub(super) struct FixedAgyStatus(pub(super) AgyNativeStatus);
 
 impl AgyNativeStateReader for FixedAgyStatus {
     fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
@@ -7831,6 +7888,7 @@ fn wo089_agy_toggle_skip_permissions_restarts_client_with_session_load_preservin
     // 1. Initial prompt launches without `--dangerously-skip-permissions`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "Turn 1 default mode".into(),
@@ -7909,6 +7967,7 @@ fn wo089_agy_toggle_skip_permissions_restarts_client_with_session_load_preservin
     // Follow-up prompt runs on the restarted client with the exact same `native_sid`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "Turn 2 after skip restart".into(),
@@ -7984,6 +8043,7 @@ fn wo089_agy_toggle_skip_permissions_restarts_client_with_session_load_preservin
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "Turn 3 after default restart".into(),
@@ -8264,6 +8324,7 @@ rl.on('line', async (line) => {
     // 1. Confirmed full-access (ACP mode = default): prefers first `allow_once` with NO approval card.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "PERM_ALLOW_ONCE".into(),
@@ -8307,6 +8368,7 @@ rl.on('line', async (line) => {
     // 2. Confirmed full-access without `allow_once`: falls back to first `allow_always` with NO card.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "PERM_ALLOW_ALWAYS_ONLY".into(),
@@ -8351,6 +8413,7 @@ rl.on('line', async (line) => {
     // 3. ACP transitions to `plan` mode on the same skip-launched client: MUST NOT auto-answer!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "PERM_IN_PLAN_MODE".into(),
@@ -8428,6 +8491,7 @@ rl.on('line', async (line) => {
     }
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "PERM_ALLOW_ONCE".into(),

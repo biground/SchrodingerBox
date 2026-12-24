@@ -679,6 +679,7 @@ fn wo080_activity_cancels_observation_and_preserves_armed_watch() {
     // 1. Start parent thread and let its initial turn finish so parent is idle.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "PARENT_INIT".into(),
@@ -714,6 +715,7 @@ fn wo080_activity_cancels_observation_and_preserves_armed_watch() {
     // 2. Spawn a delegated child thread whose turn hangs silently.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "CHILD_HANG_SILENT".into(),
@@ -883,6 +885,7 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
 
     handle_pi
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_pi.clone(),
             thread_id: None,
             content: "AUTO_DONE parent".into(),
@@ -915,6 +918,7 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
 
     handle_pi
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_pi.clone(),
             thread_id: None,
             content: "PI_CHILD_WORK".into(),
@@ -1053,6 +1057,7 @@ fn wo080_agy_thought_activity_delays_termination() {
 
     handle_agy
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_agy.clone(),
             thread_id: None,
             content: "AUTO_DONE agy parent".into(),
@@ -1085,6 +1090,7 @@ fn wo080_agy_thought_activity_delays_termination() {
 
     handle_agy
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_agy.clone(),
             thread_id: None,
             content: "AGY_CHILD_HANG".into(),
@@ -1210,6 +1216,7 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
     // 1. Start parent thread and KEEP parent busy (do not complete its turn yet).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "PARENT_BUSY_TURN".into(),
@@ -1236,6 +1243,7 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
     // 2. Spawn delegated child thread that hangs silently while parent is busy.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "CHILD_HANG_WHILE_PARENT_BUSY".into(),
@@ -1392,6 +1400,7 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
     // Create & finish parent thread.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "PARENT_INIT".into(),
@@ -1423,6 +1432,7 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
     // Spawn child_a (will enter listening state via armed watch on grandchild)
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "CHILD_A_LISTENING".into(),
@@ -1481,6 +1491,7 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
     // Spawn child_b (will enter WaitingForInput / pending approval state)
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "CHILD_B_APPROVAL".into(),
@@ -1790,6 +1801,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         last_resumed_session_id: None,
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
+        prediction_tails: Default::default(),
         active_turns: HashMap::from([(
             child.id.clone(),
             ActiveCodexTurn {
@@ -1807,7 +1819,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
                 last_elapsed_secs: 0,
                 last_action_summary: "working".into(),
                 turn_metrics: TurnMetrics::empty(),
-                in_flight_text: HashMap::new(),
+                prediction: Default::default(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),

@@ -321,6 +321,7 @@ impl CoreWorker {
                             Vec::new(),
                             Vec::new(),
                             Vec::new(),
+                            false,
                             now,
                         );
                         McpBridgeActionReply::ok(json!({

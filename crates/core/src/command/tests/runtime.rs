@@ -265,6 +265,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
         // Create thread B via SubmitPrompt from empty state.
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: None,
                 content: "线程 B：验证切线程释放缓存".into(),
@@ -697,6 +698,7 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
     let pi_user_prompt = "出一道高二物理题，然后委派一个子代理去做";
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: pi_user_prompt.to_string(),
@@ -751,6 +753,7 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
     let agy_user_prompt = "请帮我委派一个子会话检查测试结果";
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: agy_user_prompt.to_string(),
@@ -792,6 +795,7 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
     let agy_followup_prompt = "继续汇报子会话进度";
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(agy_tid.clone()),
             content: agy_followup_prompt.to_string(),
@@ -952,6 +956,7 @@ fn wo_032_submit_prompt_persists_and_emits_user_references_with_clean_content() 
     // 1. Submit new thread with two references.
     runtime
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: workspace_id.clone(),
             thread_id: None,
             content: "总结会话".into(),
@@ -1004,6 +1009,7 @@ fn wo_032_submit_prompt_persists_and_emits_user_references_with_clean_content() 
     // 2. Follow-up turn on the same thread carrying one reference.
     runtime
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id,
             thread_id: Some(thread_id.clone()),
             content: "继续展开第二步".into(),

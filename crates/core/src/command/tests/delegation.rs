@@ -402,6 +402,7 @@ fn m4_01_concurrent_codex_dispatch_and_item_tool_call_callback_zero_deadlock() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "trigger concurrent turn/start + item/tool/call".into(),
@@ -557,6 +558,7 @@ fn m4_01_pending_turn_launch_guard_blocks_concurrent_relaunch_and_cancels_late_t
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "first prompt".into(),
@@ -582,6 +584,7 @@ fn m4_01_pending_turn_launch_guard_blocks_concurrent_relaunch_and_cancels_late_t
     // Second concurrent SubmitPrompt on the SAME thread must be blocked by PendingTurnLaunchGuard.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "concurrent duplicate prompt".into(),
@@ -1320,6 +1323,7 @@ fn m4_03_concurrent_dual_threads_dynamic_tools_unforgeable_caller_and_thread_rea
     // Start Thread A and Thread B concurrently on the single shared Codex process.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "run thread A".into(),
@@ -1339,6 +1343,7 @@ fn m4_03_concurrent_dual_threads_dynamic_tools_unforgeable_caller_and_thread_rea
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "run thread B".into(),
@@ -1717,6 +1722,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
     // 1. Submit Turn 1 and wait until `turn/start` is in flight (unconfirmed).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn 1 to be stopped mid-flight".into(),
@@ -1750,6 +1756,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
     }
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id),
             content: "turn 2 immediate resend".into(),
@@ -1908,6 +1915,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         last_resumed_session_id: None,
         native_to_local_thread: HashMap::from([("native-gen-1".into(), thr.id.clone())]),
         attached_native_threads: HashSet::new(),
+        prediction_tails: Default::default(),
         active_turns: HashMap::from([(
             thr.id.clone(),
             ActiveCodexTurn {
@@ -1925,7 +1933,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
                 last_elapsed_secs: 0,
                 last_action_summary: String::new(),
                 turn_metrics: TurnMetrics::empty(),
-                in_flight_text: HashMap::new(),
+                prediction: Default::default(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),
@@ -2204,6 +2212,7 @@ fn m4_03_codex_cold_resume_preserves_dynamic_tools_without_resending_specs() {
     // Turn 1 on Codex process generation 1: registers tools and runs `delegate_start`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn 1".into(),
@@ -2244,6 +2253,7 @@ fn m4_03_codex_cold_resume_preserves_dynamic_tools_without_resending_specs() {
     // and still handles `item/tool/call` (`delegate_status`) cleanly.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid),
             content: "turn 2 after cold resume".into(),
@@ -2372,6 +2382,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
     };
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "委派子会话执行检查".into(),
@@ -2420,6 +2431,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
     };
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(parent_tid.clone()),
             content: "子任务已完成汇报".into(),
@@ -3530,6 +3542,7 @@ fn wo_088_codex_dirty_auto_permission_mode_never_escalates_to_full_access() {
     ] {
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(tid.clone()),
                 content: prompt.into(),

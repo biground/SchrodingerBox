@@ -1193,7 +1193,10 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
     ) {
+        self.cancel_prediction(&thread.id);
+        let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.agy_factory.is_none() {
             return;
         }
@@ -1281,9 +1284,9 @@ impl CoreWorker {
                         turn.active_text_item_id = None;
                         turn.active_text_message_id = None;
                         turn.last_persisted_text_item_id = None;
-                        turn.in_flight_text.clear();
+                        turn.prediction = TurnPrediction::default();
                         turn.active_thought_item_id = None;
-                        turn.in_flight_thought.clear();
+                        turn.in_flight_thought = FilteredText::default();
                         if Self::is_compact_slash_prompt(content) {
                             turn.prompt_is_compact = true;
                         }
@@ -1395,8 +1398,15 @@ impl CoreWorker {
                     .flatten()
                     .and_then(|m| m.model_id)
             });
+            let wire_prompt = prediction
+                .as_ref()
+                .map(|req| req.wire_prompt(&effective_content));
             let req_id = client
-                .session_prompt_with_images_async(&sid, &effective_content, &agy_images)
+                .session_prompt_with_images_async(
+                    &sid,
+                    wire_prompt.as_deref().unwrap_or(&effective_content),
+                    &agy_images,
+                )
                 .map_err(|err| (err, true))?;
             Ok((sid, req_id, executed_model_id))
         })();
@@ -1424,9 +1434,9 @@ impl CoreWorker {
                         active_text_item_id: None,
                         active_text_message_id: None,
                         last_persisted_text_item_id: None,
-                        in_flight_text: String::new(),
+                        prediction: TurnPrediction::new(prediction),
                         active_thought_item_id: None,
-                        in_flight_thought: String::new(),
+                        in_flight_thought: FilteredText::default(),
                         tools_by_wire_id: HashMap::new(),
                         confirmed_file_changes: Vec::new(),
                         prompt_is_compact: Self::is_compact_slash_prompt(content),
@@ -1549,7 +1559,9 @@ impl CoreWorker {
     pub(super) fn flush_agy_thought_block(&mut self, local_tid: &str, now: i64) {
         let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
             let item_id = turn.active_thought_item_id.take()?;
-            let text = std::mem::take(&mut turn.in_flight_thought);
+            let text = std::mem::take(&mut turn.in_flight_thought)
+                .finish(None)
+                .visible_text;
             (!text.trim().is_empty()).then_some((item_id, text))
         });
         if let Some((item_id, text)) = pending {
@@ -1582,9 +1594,12 @@ impl CoreWorker {
         let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
             let item_id = turn.active_text_item_id.take()?;
             let native_message_id = turn.active_text_message_id.take();
-            let text = std::mem::take(&mut turn.in_flight_text);
-            (!text.is_empty()).then_some((item_id, native_message_id, text))
+            // A split, tool, steer, stop or disconnect flushes only the visible body.
+            let settled = turn.in_flight_prompt_ids.is_empty();
+            let text = turn.prediction.complete(&item_id, None, settled);
+            (!text.trim().is_empty()).then_some((item_id, native_message_id, text))
         });
+        self.set_prediction_tail(local_tid, false);
         if let Some((item_id, native_message_id, text)) = pending {
             let has_visible_text = !text.trim().is_empty();
             let ts = crate::store::format_transcript_timestamp_label(now, now);
@@ -1624,6 +1639,7 @@ impl CoreWorker {
         recent_stderr: Vec<String>,
         now: i64,
     ) {
+        let reason = clean_harness_text(&reason);
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
@@ -1683,7 +1699,10 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!("（{}）", recent_stderr.join(" ; "))
+            format!(
+                "（{}）",
+                clean_harness_text(&recent_stderr.join("\n")).replace('\n', " ; ")
+            )
         };
         let settled_note = if settled_ids.is_empty() {
             String::new()
@@ -1956,7 +1975,7 @@ impl CoreWorker {
                     } else {
                         None
                     };
-                    let (item_id, latest_summary) =
+                    let (item_id, latest_summary, text) =
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                             if turn.first_output_at.is_none() && !text.is_empty() {
                                 turn.first_output_at = Some(Instant::now());
@@ -1969,19 +1988,20 @@ impl CoreWorker {
                                     new_id
                                 }
                             };
-                            turn.in_flight_thought.push_str(&text);
+                            let text = turn.in_flight_thought.push(&text);
+                            if text.is_empty() {
+                                return;
+                            }
                             let summary = turn
                                 .in_flight_thought
+                                .visible
                                 .lines()
                                 .rev()
                                 .find(|l| !l.trim().is_empty())
                                 .map(|l| format!("思考：{}", l.trim()));
-                            (id, summary)
+                            (id, summary, text)
                         } else {
-                            let id = fallback_id.unwrap_or_else(|| self.next_notice_id("agy-thought"));
-                            let summary = (!text.trim().is_empty())
-                                .then(|| format!("思考：{}", text.trim()));
-                            (id, summary)
+                            return;
                         };
                     if let Some(summary) = latest_summary {
                         self.update_agy_running_action_summary(&local_tid, summary, now);
@@ -2032,7 +2052,7 @@ impl CoreWorker {
                     } else {
                         None
                     };
-                    let item_id = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                    let (item_id, text, pending) = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                         if turn.first_output_at.is_none() && !text.is_empty() {
                             turn.first_output_at = Some(Instant::now());
                         }
@@ -2047,11 +2067,15 @@ impl CoreWorker {
                         if let Some(msg_id) = message_id {
                             turn.active_text_message_id = Some(msg_id);
                         }
-                        turn.in_flight_text.push_str(&text);
-                        id
+                        let (delta, pending) = turn.prediction.push(&id, &text);
+                        (id, delta, pending)
                     } else {
-                        fallback_id.unwrap_or_else(|| self.next_notice_id("agy-msg"))
+                        return;
                     };
+                    self.set_prediction_tail(&local_tid, pending);
+                    if text.is_empty() {
+                        return;
+                    }
                     self.emit(CoreEvent::StreamTextDelta {
                         thread_id: local_tid,
                         item_id,
@@ -2535,7 +2559,10 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::SessionInfo { title } => {
-                    if let Some(title) = title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    if let Some(title) = title
+                        .map(|s| clean_harness_text(&s))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
                         && self
                             .db
                             .update_thread_title(&local_tid, &title, now)
@@ -2843,7 +2870,15 @@ impl CoreWorker {
                 }
 
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                    turn.in_flight_prompt_ids.remove(&request_id);
+                    if !turn.in_flight_prompt_ids.remove(&request_id) {
+                        return;
+                    }
+                    if !turn.in_flight_prompt_ids.is_empty()
+                        || error.is_some()
+                        || stop_reason != "end_turn"
+                    {
+                        turn.prediction.disable();
+                    }
                     if let Some(ref msg_id) = message_id
                         && turn.active_text_message_id.is_none()
                     {
@@ -3077,12 +3112,21 @@ impl CoreWorker {
                     ThreadRunState::Completed
                 };
 
-                let _ = self.db.update_thread_state_and_metrics(
+                let updated = self.db.update_thread_state_and_metrics(
                     &local_tid,
                     &final_state,
                     &metrics,
                     now,
                 );
+                if matches!(updated, Ok(Some(_)))
+                    && final_state == ThreadRunState::Completed
+                    && stop_reason == "end_turn"
+                    && let Some(turn) = finished_turn
+                    && turn.in_flight_prompt_ids.is_empty()
+                    && turn.emitted_assistant_text
+                {
+                    self.publish_prediction(&local_tid, turn.prediction);
+                }
                 let _ = self.db.append_journal_event(
                     Some(&local_tid),
                     "agy.turn.completed",
@@ -3101,7 +3145,8 @@ impl CoreWorker {
                     turn_metrics: metrics,
                 });
 
-                if let Some(err) = error {
+                if let Some(mut err) = error {
+                    err.message = clean_harness_text(&err.message);
                     self.record_delegation_terminal_for_child(
                         &local_tid,
                         DelegationPhase::Failed,
@@ -3358,7 +3403,12 @@ impl CoreWorker {
             // 4. Persist & emit autonomous wake replies idempotently via deterministic item IDs.
             for reply in outcome.wake_replies {
                 had_meaningful_activity = true;
-                if let Some(ref thought) = reply.thinking {
+                if let Some(thought) = reply
+                    .thinking
+                    .as_deref()
+                    .map(|s| sanitize_complete(s, None).visible_text)
+                    .filter(|s| !s.trim().is_empty())
+                {
                     let thought_id = wake_thought_item_id(&native_sid, reply.step_index);
                     let rec = ToolCallRecord {
                         id: thought_id,
@@ -3369,7 +3419,7 @@ impl CoreWorker {
                         line_count: Some(thought.lines().count()),
                         duration_ms: None,
                         payload: ToolPayload::Text {
-                            detail: thought.clone(),
+                            detail: thought,
                         },
                         expanded: false,
                     };
@@ -3388,7 +3438,11 @@ impl CoreWorker {
                 }
                 let reply_id = wake_reply_item_id(&native_sid, reply.step_index);
                 let ts = crate::store::format_transcript_timestamp_label(now, now);
-                let msg = TranscriptItem::assistant(reply_id, reply.content.clone(), ts, false);
+                let body = sanitize_complete(&reply.content, None).visible_text;
+                if body.trim().is_empty() {
+                    continue;
+                }
+                let msg = TranscriptItem::assistant(reply_id, body, ts, false);
                 if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &msg, now) {
                     self.emit(CoreEvent::TranscriptItemUpserted {
                         thread_id: local_tid.clone(),

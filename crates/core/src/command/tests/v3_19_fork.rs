@@ -671,6 +671,7 @@ fn v3_19_agy_persists_message_id_forks_with_message_id_and_degrades_when_unsuppo
     // 1. Run one full agy prompt turn so `native_message_id` (`agy-acp-msg-42`) is persisted in SQLite.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "先分析重构方案".into(),
@@ -979,6 +980,7 @@ fn r_049_agy_worktree_thread_inherits_worktree_cwd_and_normal_thread_uses_projec
     for (tid, prompt) in [(wt_tid.clone(), "run in worktree"), (normal_tid.clone(), "run in main")] {
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(tid.clone()),
                 content: prompt.into(),

@@ -640,6 +640,7 @@ impl CoreWorker {
     }
 
     pub(super) fn clear_child_turn_activity(&mut self, thread_id: &str) {
+        self.set_prediction_tail(thread_id, false);
         self.child_turn_last_activity_at.remove(thread_id);
         self.watchdog.woken.remove(thread_id);
         self.watchdog.codex_tools.remove(thread_id);

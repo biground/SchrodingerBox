@@ -655,6 +655,7 @@ fn v3_07_forbid_policy_hard_rejects_worktree_across_local_cli_codex_and_peer_rpc
     // Entrypoint 2: Real Codex `dynamicTools` (`item/tool/call` over Codex RPC into CoreWorker).
     host_b
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: project_b.id.clone(),
             thread_id: Some(parent_b.id.clone()),
             content: "trigger codex dynamic tool delegate_start with worktree".into(),

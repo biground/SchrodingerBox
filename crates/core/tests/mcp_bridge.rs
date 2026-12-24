@@ -803,6 +803,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         // triggers webhook with valid Standard Webhooks HMAC-SHA256 signature.
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(thread_a.clone()),
                 content: "ordinary message without mention".into(),
@@ -818,6 +819,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(thread_a.clone()),
                 content: "Hey @Dot please review this patch".into(),
@@ -939,6 +941,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(thread_a.clone()),
                 content: "After unsubscribe @dot should not fire".into(),

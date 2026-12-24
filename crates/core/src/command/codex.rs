@@ -117,7 +117,9 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
     ) {
+        self.cancel_prediction(&thread.id);
         if self.codex_factory.is_none() {
             return;
         }
@@ -255,6 +257,7 @@ impl CoreWorker {
                 self.shared.enqueue_deferred_codex_prompt(
                     thread.id.clone(),
                     QueuedCodexPrompt {
+                        prediction: None,
                         thread: thread.clone(),
                         content: content.to_string(),
                         images,
@@ -410,6 +413,7 @@ impl CoreWorker {
                 effort,
                 cwd,
                 launch,
+                prediction,
             );
             return;
         }
@@ -543,6 +547,7 @@ impl CoreWorker {
                         }),
                 };
                 let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
+                    prediction,
                     thread: thread_owned,
                     content: content_owned,
                     images,
@@ -571,6 +576,7 @@ impl CoreWorker {
         effort: Option<String>,
         cwd: Option<String>,
         launch: PendingTurnLaunch,
+        prediction: Option<PredictionRequest>,
     ) {
         let local_images =
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
@@ -598,6 +604,11 @@ impl CoreWorker {
             };
         let image_sha256s: Vec<String> = images.iter().map(|img| img.sha256.clone()).collect();
 
+        let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
+        let content = match &prediction {
+            Some(request) => request.wire_prompt(&content),
+            None => content,
+        };
         self.codex_hosted_threads.insert(thread.id.clone());
         self.interrupting_turns.remove(&thread.id);
         self.native_to_local_thread
@@ -630,7 +641,7 @@ impl CoreWorker {
                 last_elapsed_secs: 0,
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,
-                in_flight_text: HashMap::new(),
+                prediction: TurnPrediction::new(prediction),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),
@@ -787,7 +798,7 @@ impl CoreWorker {
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: thread.id.clone(),
                 native_session_id: native_tid,
-                prompt_text: content.to_string(),
+                prompt_text: strip_prediction_instruction(content),
                 expected_turn_id: None,
                 reason: err.message,
             });
@@ -846,6 +857,7 @@ impl CoreWorker {
     }
 
     pub(super) fn handle_codex_disconnect(&mut self, reason: String, recent_stderr: Vec<String>, now: i64) {
+        let reason = clean_harness_text(&reason);
         let mut affected_threads: HashSet<String> = self.active_turns.keys().cloned().collect();
         for tid in self.pending_turn_launches.clear() {
             affected_threads.insert(tid);
@@ -874,7 +886,10 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!("（{}）", recent_stderr.join(" ; "))
+            format!(
+                "（{}）",
+                clean_harness_text(&recent_stderr.join("\n")).replace('\n', " ; ")
+            )
         };
 
         let full_reason = format!("{reason}{suffix}");
@@ -965,10 +980,11 @@ impl CoreWorker {
         }
         self.shutdown_codex();
         for check in pending_checks_to_emit {
+            let prompt_text = check.display_prompt();
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: check.thread_id,
                 native_session_id: check.native_session_id,
-                prompt_text: check.prompt_text,
+                prompt_text,
                 expected_turn_id: check.expected_turn_id,
                 reason: check.disconnect_reason,
             });
@@ -1097,7 +1113,7 @@ impl CoreWorker {
             }
             DisconnectReconcileOutcome::NotFound { reason } => {
                 self.pending_disconnect_checks.remove(&thread_id);
-                let prompt_text = check.prompt_text.clone();
+                let prompt_text = check.display_prompt();
                 self.pending_disconnect_retries
                     .insert(thread_id.clone(), check);
                 let _ = self.db.append_journal_event(
@@ -1158,8 +1174,9 @@ impl CoreWorker {
         );
 
         let queued_prompt = QueuedCodexPrompt {
+            prediction: None,
             thread: thread.clone(),
-            content: check.prompt_text,
+            content: check.display_prompt(),
             images: check.images,
             model_id: check.model_id,
             thinking_level: check.thinking_level,
@@ -1174,6 +1191,7 @@ impl CoreWorker {
                     prompt.model_id,
                     prompt.thinking_level,
                     prompt.submitted_at,
+                    prompt.prediction,
                 );
             }
             PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {

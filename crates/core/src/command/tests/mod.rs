@@ -5,6 +5,7 @@ mod codex;
 mod delegation;
 mod peer;
 mod pi;
+mod prediction;
 mod runtime;
 mod stall_check;
 mod v3_19_fork;

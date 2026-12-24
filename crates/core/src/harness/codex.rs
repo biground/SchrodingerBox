@@ -943,6 +943,7 @@ impl CodexThreadItem {
             }
             Self::Reasoning { summary, .. } => summary
                 .last()
+                .map(|s| crate::model::next_prompts::sanitize_complete(s, None).visible_text)
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| format!("思考：{}", s.trim()))
                 .or_else(|| Some("正在思考…".to_string())),
@@ -974,12 +975,11 @@ impl CodexThreadItem {
                 } else {
                     accumulated_text.unwrap_or("")
                 };
-                Some(TranscriptItem::assistant(
-                    id.clone(),
-                    final_text,
-                    "刚刚",
-                    !completed,
-                ))
+                // Includes thread/read reconciliation and standalone item snapshots.
+                let body =
+                    crate::model::next_prompts::sanitize_complete(final_text, None).visible_text;
+                (!body.trim().is_empty())
+                    .then(|| TranscriptItem::assistant(id.clone(), body, "刚刚", !completed))
             }
             Self::Reasoning {
                 id,
@@ -998,8 +998,12 @@ impl CodexThreadItem {
                 } else {
                     accumulated_text.unwrap_or("").to_string()
                 };
+                let detail =
+                    crate::model::next_prompts::sanitize_complete(&detail, None).visible_text;
                 let headline = summary
                     .first()
+                    .map(|s| crate::model::next_prompts::sanitize_complete(s, None).visible_text)
+                    .as_deref()
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("思考：{s}"))

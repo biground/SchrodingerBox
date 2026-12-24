@@ -1848,6 +1848,7 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
     // 1. Trigger Codex `dynamicTools` cross-host `thread_read` via `SubmitPrompt`.
     handle_a
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: proj_a.id.clone(),
             thread_id: Some(parent_a.clone()),
             content: "Read remote thread on Host B".into(),
@@ -2239,6 +2240,7 @@ fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
 
     host_b
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: shared_proj_b.id.clone(),
             thread_id: None,
             content: "执行远端交互验收流程".into(),
@@ -2591,6 +2593,7 @@ fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
     let _ = host_b.receiver().drain_ready();
     host_b
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: shared_proj_b.id.clone(),
             thread_id: Some(remote_tid.clone()),
             content: "触发拒绝审批测试".into(),

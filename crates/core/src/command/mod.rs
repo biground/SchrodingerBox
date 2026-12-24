@@ -90,6 +90,9 @@ use crate::lifecycle::{
     evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
     parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
 };
+use crate::model::next_prompts::{
+    PredictionFilter, PredictionRequest, sanitize_complete, strip_prediction_instruction,
+};
 use crate::model::{
     AgyBackgroundStatus, CodexRateLimitsSnapshot,
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
@@ -193,6 +196,8 @@ pub use long_session::{
 mod mcp_bridge;
 mod peer_rpc;
 mod pi;
+mod prediction;
+use prediction::{FilteredText, TurnPrediction, clean_harness_text};
 mod reclaim;
 mod remote_tools;
 mod remote_views;
@@ -1137,8 +1142,8 @@ struct ActiveCodexTurn {
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
-    in_flight_text: HashMap<String, String>,
-    in_flight_reasoning: HashMap<String, String>,
+    prediction: TurnPrediction,
+    in_flight_reasoning: HashMap<String, FilteredText>,
     in_flight_tool_output: HashMap<String, String>,
     pending_file_previews: HashMap<String, Vec<UnifiedDiffFile>>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
@@ -1146,6 +1151,7 @@ struct ActiveCodexTurn {
 
 struct QueuedCodexPrompt {
     thread: ThreadSummary,
+    prediction: Option<PredictionRequest>,
     content: String,
     images: Vec<ImageAttachment>,
     model_id: Option<String>,
@@ -1184,8 +1190,8 @@ struct ActivePiTurn {
     last_action_summary: String,
     turn_metrics: TurnMetrics,
     active_message_id: Option<String>,
-    in_flight_text: HashMap<String, String>,
-    in_flight_thinking: HashMap<String, String>,
+    prediction: TurnPrediction,
+    in_flight_thinking: HashMap<String, FilteredText>,
     in_flight_tools: HashMap<String, ActivePiToolState>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
     had_error: bool,
@@ -1193,6 +1199,7 @@ struct ActivePiTurn {
 
 struct QueuedPiPrompt {
     thread: ThreadSummary,
+    prediction: Option<PredictionRequest>,
     content: String,
     images: Vec<ImageAttachment>,
     model_id: Option<String>,
@@ -1238,9 +1245,9 @@ struct ActiveAgyTurn {
     active_text_item_id: Option<String>,
     active_text_message_id: Option<String>,
     last_persisted_text_item_id: Option<String>,
-    in_flight_text: String,
+    prediction: TurnPrediction,
     active_thought_item_id: Option<String>,
-    in_flight_thought: String,
+    in_flight_thought: FilteredText,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
     prompt_is_compact: bool,
@@ -1260,6 +1267,7 @@ struct PendingAgyInteraction {
 
 struct QueuedAgyPrompt {
     thread: ThreadSummary,
+    prediction: Option<PredictionRequest>,
     content: String,
     images: Vec<ImageAttachment>,
     model_id: Option<String>,
@@ -1291,6 +1299,7 @@ struct CodexPreparedThread {
 
 enum WorkerAsyncResult {
     CodexThreadPrepared {
+        prediction: Option<PredictionRequest>,
         thread: ThreadSummary,
         content: String,
         images: Vec<ImageAttachment>,
@@ -1625,6 +1634,7 @@ struct CoreWorker {
     last_resumed_session_id: Option<String>,
     native_to_local_thread: HashMap<String, String>,
     attached_native_threads: HashSet<String>,
+    prediction_tails: HashSet<String>,
     active_turns: HashMap<String, ActiveCodexTurn>,
     cancelled_codex_turns: HashMap<String, HashSet<String>>,
     codex_cancelled_unconfirmed_launches: HashMap<String, usize>,

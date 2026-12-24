@@ -43,6 +43,7 @@ impl CoreWorker {
             Vec::new(),
             model_id,
             thinking_level,
+            None,
             now,
         );
     }
@@ -54,6 +55,7 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        prediction: Option<PredictionRequest>,
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
@@ -84,6 +86,7 @@ impl CoreWorker {
             let queued_prompt = QueuedCodexPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                prediction,
                 images,
                 model_id: effective_model_id,
                 thinking_level: effective_thinking_level,
@@ -98,6 +101,7 @@ impl CoreWorker {
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
+                        prompt.prediction,
                     );
                 }
                 PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -129,6 +133,7 @@ impl CoreWorker {
             let queued_prompt = QueuedPiPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                prediction,
                 images,
                 model_id: effective_model_id,
                 thinking_level: effective_thinking_level,
@@ -148,6 +153,7 @@ impl CoreWorker {
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
+                        prompt.prediction,
                     );
                 }
                 PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -181,6 +187,7 @@ impl CoreWorker {
             let queued_prompt = QueuedAgyPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                prediction,
                 images,
                 model_id: effective_model_id,
                 thinking_level: effective_thinking_level,
@@ -200,6 +207,7 @@ impl CoreWorker {
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
+                        prompt.prediction,
                     );
                 }
                 PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -397,6 +405,10 @@ impl CoreWorker {
     }
 
     pub(super) fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
+        let text = clean_harness_text(&text);
+        if text.trim().is_empty() {
+            return;
+        }
         let ts = crate::store::format_transcript_timestamp_label(now, now);
         let notice = TranscriptItem::system_notice(self.next_notice_id(prefix), text, ts);
         if let Ok(item_seq) = self.db.append_transcript_item(local_tid, &notice, now) {
@@ -424,6 +436,7 @@ impl CoreWorker {
         references: Vec<ThreadReference>,
         annotations: Vec<crate::model::DraftAnnotation>,
         images: Vec<ImageAttachment>,
+        request_next_prompts: bool,
         now: i64,
     ) {
         // B2: Drain any staged new-thread Codex permission at entry so pre-flight validation
@@ -561,6 +574,21 @@ impl CoreWorker {
                 &references,
                 &annotations,
             );
+        // Submission changes idle/completed to running, so inspect the prior state first.
+        let request_next_prompts = request_next_prompts
+            && origin.is_user()
+            && thread_id.as_deref().is_none_or(|id| {
+                self.db
+                    .get_thread_metadata(id, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        matches!(
+                            thread.state,
+                            ThreadRunState::Idle | ThreadRunState::Completed
+                        )
+                    })
+            });
         match self.db.submit_prompt_with_attachments(
             &workspace_id,
             thread_id.as_deref(),
@@ -587,6 +615,9 @@ impl CoreWorker {
                     );
                     thread.permission_mode = Some(staged_mode);
                 }
+                // A User origin alone is insufficient (e.g. MCP SendUserTurn).
+                let prediction =
+                    self.prediction_request(request_next_prompts, &thread, &content, &user_item);
                 let submitted_thread = thread.clone();
                 let had_stale_recovery = self
                     .pending_disconnect_checks
@@ -615,6 +646,7 @@ impl CoreWorker {
                     images,
                     model_id,
                     thinking_level,
+                    prediction,
                     now,
                 );
             }
@@ -743,6 +775,7 @@ impl CoreWorker {
 
         match cmd {
             UiCommand::SubmitPrompt {
+                request_next_prompts,
                 workspace_id,
                 thread_id,
                 content,
@@ -764,6 +797,7 @@ impl CoreWorker {
                     references,
                     Vec::new(),
                     Vec::new(),
+                    request_next_prompts,
                     now,
                 );
                 return;
@@ -791,6 +825,7 @@ impl CoreWorker {
                     references,
                     annotations,
                     Vec::new(),
+                    false,
                     now,
                 );
                 return;
@@ -819,6 +854,7 @@ impl CoreWorker {
                     references,
                     annotations,
                     images,
+                    false,
                     now,
                 );
                 return;

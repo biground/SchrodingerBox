@@ -73,6 +73,7 @@ fn pi_core_runtime_4_extension_ui_types_single_reply_inbox_sync_and_cold_resume(
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "ALL_FOUR_UI".into(),
@@ -278,6 +279,7 @@ fn pi_core_runtime_4_extension_ui_types_single_reply_inbox_sync_and_cold_resume(
 
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "冷重启后继续追问".into(),
@@ -444,6 +446,7 @@ fn pi_stop_turn_and_crash_auto_settle_pending_ui_without_affecting_coexisting_co
     // 1. Start a Codex thread in `shared-ws`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "Codex 首轮探测".into(),
@@ -485,6 +488,7 @@ fn pi_stop_turn_and_crash_auto_settle_pending_ui_without_affecting_coexisting_co
     // 2. Start Pi thread #1 in the SAME workspace with WAIT_ABORT_UI, then StopTurn -> auto-settle!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "WAIT_ABORT_UI".into(),
@@ -560,6 +564,7 @@ fn pi_stop_turn_and_crash_auto_settle_pending_ui_without_affecting_coexisting_co
     //    with transcript notice and zero inbox leaks!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "CRASH_ON_UI".into(),
@@ -623,6 +628,7 @@ fn pi_stop_turn_and_crash_auto_settle_pending_ui_without_affecting_coexisting_co
     // 4. Coexisting Codex thread MUST stay completely unaffected after Pi crash!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(codex_tid.clone()),
             content: "Pi 崩溃后校验 Codex 零干扰".into(),
@@ -737,6 +743,7 @@ fn pi_rejects_mismatched_cwd_jsonl_session_file_before_spawning_subprocess() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: thread_id.0,
             thread_id: Some(thread_id.1),
             content: "尝试冷续不一致 cwd 的会话".into(),
@@ -814,6 +821,7 @@ fn r012_pi_cold_restart_missing_message_id_preserves_prior_assistant_and_thinkin
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: None,
                 content: "NO_MSG_ID 第1轮消息".into(),
@@ -853,6 +861,7 @@ fn r012_pi_cold_restart_missing_message_id_preserves_prior_assistant_and_thinkin
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(thread_id.clone()),
                 content: "NO_MSG_ID 第2轮消息".into(),
@@ -976,6 +985,7 @@ fn r012_pi_reused_peer_extension_ui_request_id_survives_multi_turn_and_cold_rest
         {
             handle
                 .try_send(UiCommand::SubmitPrompt {
+                    request_next_prompts: false,
                     workspace_id: ws_id.clone(),
                     thread_id: (!tid.is_empty()).then(|| tid.clone()),
                     content: turn_label.into(),
@@ -1040,6 +1050,7 @@ fn r012_pi_reused_peer_extension_ui_request_id_survives_multi_turn_and_cold_rest
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(thread_id.clone()),
                 content: "REPEAT_UI_ID turn3".into(),
@@ -1170,6 +1181,7 @@ fn m2_03_pi_cold_resume_strictly_asserts_native_session_id_and_rejects_mismatch(
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: None,
                 content: "M2-03 首轮建立原会话".into(),
@@ -1228,6 +1240,7 @@ fn m2_03_pi_cold_resume_strictly_asserts_native_session_id_and_rejects_mismatch(
         let mut guard = EventSeqGuard::new();
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(thread_id.clone()),
                 content: "尝试冷续被篡改文件头的会话".into(),
@@ -1286,6 +1299,7 @@ fn m2_03_pi_cold_resume_strictly_asserts_native_session_id_and_rejects_mismatch(
         let mut guard = EventSeqGuard::new();
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(thread_id.clone()),
                 content: "校验服务端 get_state sessionId 不一致即终止".into(),
@@ -1353,6 +1367,7 @@ fn m2_03_pi_cold_resume_strictly_asserts_native_session_id_and_rejects_mismatch(
         let mut guard = EventSeqGuard::new();
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(thread_id.clone()),
                 content: "M2-03 正常冷续原会话".into(),
@@ -1586,6 +1601,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
         // Now send first prompt without explicit model/thinking override -> must keep custom config!
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(thread_id.clone()),
                 content: "空会话冷续后首条消息".into(),
@@ -1764,6 +1780,7 @@ fn m2_04_pi_auto_idle_reclaim_empty_session_zero_job_survivors_and_cold_resume()
     // preserves custom model & thinking level!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "自动回收后冷续首条消息".into(),
@@ -1871,6 +1888,7 @@ fn m2_04_pi_pending_extension_ui_request_blocks_auto_and_manual_reclaim_until_re
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "WAIT_UI_RECLAIM_BLOCK".into(),
@@ -2075,6 +2093,7 @@ fn m2_04_pi_mid_reclaim_prompt_buffers_drains_job_to_zero_resumes_and_records_la
     // 1. Run turn 1 to establish native Pi session & JSONL v3 file.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "回收前首轮建立会话".into(),
@@ -2157,6 +2176,7 @@ fn m2_04_pi_mid_reclaim_prompt_buffers_drains_job_to_zero_resumes_and_records_la
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "回收途中暂存恢复验证消息".into(),
@@ -2292,6 +2312,7 @@ fn r012_pi_stop_turn_then_immediate_submit_ignores_late_old_agent_end() {
     // 1. Start turn 1 (`SLOW_ABORT_LATE_END`) which emits its aborted `agent_end` 120ms AFTER `abort`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "SLOW_ABORT_LATE_END".into(),
@@ -2328,6 +2349,7 @@ fn r012_pi_stop_turn_then_immediate_submit_ignores_late_old_agent_end() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id.clone()),
             content: "DELAYED_FOLLOWUP 新回合防旧AgentEnd串扰验证".into(),
@@ -2446,6 +2468,7 @@ fn v3_04_pi_runtime_rejects_unknown_model_without_fallback() {
     // Submit with an unknown bare model name -> MUST fail explicitly instead of guessing provider.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "invalid bare pi model".into(),
@@ -2471,6 +2494,7 @@ fn v3_04_pi_runtime_rejects_unknown_model_without_fallback() {
     // Submit with an unknown provider/id model name -> MUST also fail against live catalog.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "invalid provider/id pi model".into(),
@@ -3029,6 +3053,7 @@ fn wo090_p01_oversized_frame_salvage_and_turn_end_dialog_cleanup() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "test oversized and dialog cleanup".into(),
@@ -3368,6 +3393,7 @@ fn wo090_p02_agent_end_waits_for_get_state_idle_retries_compaction_and_revision_
     // Turn 1: get_state initially reports pendingMessageCount=1, then retries 100ms later -> idle -> Completed.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn 1 pending retry".into(),
@@ -3402,6 +3428,7 @@ fn wo090_p02_agent_end_waits_for_get_state_idle_retries_compaction_and_revision_
     // Turn 2: get_state reports isCompacting=true -> must NOT emit Completed before compaction notice!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "turn 2 wait compaction".into(),
@@ -3449,6 +3476,7 @@ fn wo090_p02_agent_end_waits_for_get_state_idle_retries_compaction_and_revision_
     // advances the turn revision, settling only after the steered response arrives.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "turn 3 revision guard".into(),
@@ -3471,6 +3499,7 @@ fn wo090_p02_agent_end_waits_for_get_state_idle_retries_compaction_and_revision_
     );
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id),
             content: "steer during settling".into(),
@@ -3783,6 +3812,7 @@ fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard(
     // Step 1: Turn 1 records 25000 / 200000 via get_session_stats.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "NORMAL_TURN".into(),
@@ -3842,6 +3872,7 @@ fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard(
     stats_mode.store(1, Ordering::SeqCst);
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(thread_id.clone()),
             content: "ZERO_USAGE".into(),
@@ -3880,6 +3911,7 @@ fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard(
     stats_mode.store(2, Ordering::SeqCst);
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id),
             content: "COMPACT_FALLBACK".into(),
@@ -4001,6 +4033,7 @@ fn wo090_p04_unknown_or_empty_provider_emits_pi_not_signed_in_error() {
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: None,
                 content: "hello pi".into(),
@@ -4181,6 +4214,7 @@ fn wo_093_b6_non_codex_approval_strips_session_approval_note_marker() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "trigger confirm dialogs".into(),
@@ -4412,6 +4446,7 @@ fn wo_093_b7_pi_async_session_stats_never_blocks_core_worker_loop() {
     let t0 = Instant::now();
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn-with-hung-stats".into(),
@@ -4473,6 +4508,7 @@ fn wo_093_b7_pi_async_session_stats_never_blocks_core_worker_loop() {
     reply_stats.store(true, Ordering::SeqCst);
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(thread_id),
             content: "turn-with-live-stats".into(),

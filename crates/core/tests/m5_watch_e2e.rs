@@ -736,6 +736,7 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
     // === Part A: Codex `needsInput` MUST NOT consume watch; settles only on terminal completion ===
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "启动 Codex 委派并观察".into(),
@@ -824,6 +825,7 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
     // === Part B: Pi `workbench-cli.exe delegate start --watch` + `thread watches` -> Delivered ===
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "启动 Pi 委派并观察".into(),
@@ -892,6 +894,7 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
     // Prime agy parent first so parent is idx=1 (`agy-m5-parent`) and idle.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(agy_parent_tid.clone()),
             content: "初始化 agy 父会话".into(),
@@ -928,6 +931,7 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
     // Run agy child prompt -> foreground ends with 1 detached background task & native RUNNING.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(agy_child_tid.clone()),
             content: "启动后台任务".into(),
@@ -1272,6 +1276,7 @@ fn m5_02_busy_parent_coalesced_watch_wake_zero_interference_and_unknown_acceptan
     // Start parent busy turn first.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(parent_tid.clone()),
             content: "父会话忙碌执行中".into(),
@@ -1297,6 +1302,7 @@ fn m5_02_busy_parent_coalesced_watch_wake_zero_interference_and_unknown_acceptan
     for (ctid, msg) in [(&child_a_tid, "运行 A"), (&child_b_tid, "运行 B")] {
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(ctid.clone()),
                 content: msg.into(),
@@ -1957,6 +1963,7 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
     // 4. Active `workbench-cli.exe thread watch` -> `thread cancel` immediately cancels watch!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(child_cli_cancel_tid.clone()),
             content: "启动 Pi 会话以签发管道凭据".into(),

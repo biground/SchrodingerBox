@@ -191,6 +191,18 @@ impl CoreWorker {
         self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &response);
     }
 
+    fn stale_codex_item(&self, id: &str, turn_id: &str) -> bool {
+        !turn_id.is_empty()
+            && (self
+                .cancelled_codex_turns
+                .get(id)
+                .is_some_and(|ids| ids.contains(turn_id))
+                || self
+                    .active_turns
+                    .get(id)
+                    .is_some_and(|turn| !turn.turn_id.is_empty() && turn.turn_id != turn_id))
+    }
+
     pub(super) fn handle_codex_event(&mut self, event: CodexEvent) {
         let now = unix_epoch_ms();
         match event {
@@ -283,12 +295,31 @@ impl CoreWorker {
             CodexEvent::ItemStarted {
                 thread_id: native_tid,
                 item,
-                ..
+                turn_id,
             } => {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if self.stale_codex_item(&local_tid, &turn_id) {
+                    return;
+                }
                 self.codex_hosted_threads.insert(local_tid.clone());
+                let started = if let Some(turn) = self.active_turns.get_mut(&local_tid)
+                    && let CodexThreadItem::AgentMessage { id, text, phase } = &item
+                {
+                    turn.prediction
+                        .start(id, phase.as_deref() == Some("final_answer"));
+                    let (body, pending) = turn.prediction.push(id, text);
+                    self.set_prediction_tail(&local_tid, pending);
+                    (!body.trim().is_empty())
+                        .then(|| TranscriptItem::assistant(id.clone(), body, "刚刚", true))
+                } else {
+                    if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                        turn.prediction.invalidate();
+                    }
+                    self.set_prediction_tail(&local_tid, false);
+                    item.to_transcript_item(false, None)
+                };
                 self.record_child_turn_activity(&local_tid);
                 match &item {
                     CodexThreadItem::Other { item_type, .. }
@@ -322,7 +353,7 @@ impl CoreWorker {
                 if let Some(summary) = item.running_action_summary() {
                     self.update_running_action_summary(&local_tid, summary, now);
                 }
-                if let Some(t_item) = item.to_transcript_item(false, None)
+                if let Some(t_item) = started
                     && let Ok((seq_item, blob_meta)) =
                         self.db.upsert_transcript_item(&local_tid, &t_item, now)
                 {
@@ -339,22 +370,23 @@ impl CoreWorker {
                 thread_id: native_tid,
                 item_id,
                 delta,
-                ..
+                turn_id,
             } => {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
-                if !delta.is_empty() {
-                    self.record_child_turn_activity(&local_tid);
+                if delta.is_empty() || self.stale_codex_item(&local_tid, &turn_id) {
+                    return;
                 }
-                if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                    if turn.first_output_at.is_none() && !delta.is_empty() {
-                        turn.first_output_at = Some(Instant::now());
-                    }
-                    turn.in_flight_text
-                        .entry(item_id.clone())
-                        .or_default()
-                        .push_str(&delta);
+                self.record_child_turn_activity(&local_tid);
+                let Some(turn) = self.active_turns.get_mut(&local_tid) else {
+                    return;
+                };
+                turn.first_output_at.get_or_insert_with(Instant::now);
+                let (delta, pending) = turn.prediction.push(&item_id, &delta);
+                self.set_prediction_tail(&local_tid, pending);
+                if delta.is_empty() {
+                    return;
                 }
                 self.emit(CoreEvent::StreamTextDelta {
                     thread_id: local_tid,
@@ -374,16 +406,20 @@ impl CoreWorker {
                 if !delta.is_empty() {
                     self.record_child_turn_activity(&local_tid);
                 }
-                let latest_summary = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                    let buf = turn.in_flight_reasoning.entry(item_id.clone()).or_default();
-                    buf.push_str(&delta);
-                    buf.lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .map(|l| format!("思考：{}", l.trim()))
-                } else {
-                    (!delta.trim().is_empty()).then(|| format!("思考：{}", delta.trim()))
+                let Some(turn) = self.active_turns.get_mut(&local_tid) else {
+                    return;
                 };
+                let buf = turn.in_flight_reasoning.entry(item_id.clone()).or_default();
+                let delta = buf.push(&delta);
+                if delta.is_empty() {
+                    return;
+                }
+                let latest_summary = buf
+                    .visible
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| format!("思考：{}", l.trim()));
                 if let Some(summary) = latest_summary {
                     self.update_running_action_summary(&local_tid, summary, now);
                 }
@@ -406,14 +442,17 @@ impl CoreWorker {
                 if !delta.is_empty() {
                     self.record_child_turn_activity(&local_tid);
                 }
-                if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                    if turn.first_output_at.is_none() && !delta.is_empty() {
-                        turn.first_output_at = Some(Instant::now());
-                    }
-                    turn.in_flight_reasoning
-                        .entry(item_id.clone())
-                        .or_default()
-                        .push_str(&delta);
+                let Some(turn) = self.active_turns.get_mut(&local_tid) else {
+                    return;
+                };
+                turn.first_output_at.get_or_insert_with(Instant::now);
+                let delta = turn
+                    .in_flight_reasoning
+                    .entry(item_id.clone())
+                    .or_default()
+                    .push(&delta);
+                if delta.is_empty() {
+                    return;
                 }
                 self.emit(CoreEvent::ReasoningDelta {
                     thread_id: local_tid,
@@ -516,11 +555,14 @@ impl CoreWorker {
             CodexEvent::ItemCompleted {
                 thread_id: native_tid,
                 item,
-                ..
+                turn_id,
             } => {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if self.stale_codex_item(&local_tid, &turn_id) {
+                    return;
+                }
                 self.record_child_turn_activity(&local_tid);
                 match &item {
                     CodexThreadItem::Other { item_type, .. }
@@ -540,13 +582,35 @@ impl CoreWorker {
                     _ => {}
                 }
                 let item_id = item.id().to_string();
-                let accumulated = self.active_turns.get_mut(&local_tid).and_then(|turn| {
+                let completed = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.pending_file_previews.remove(&item_id);
-                    turn.in_flight_text
-                        .remove(&item_id)
-                        .or_else(|| turn.in_flight_reasoning.remove(&item_id))
-                        .or_else(|| turn.in_flight_tool_output.remove(&item_id))
-                });
+                    if let CodexThreadItem::AgentMessage { text, phase, .. } = &item {
+                        let final_answer = phase.as_deref().map_or_else(
+                            || {
+                                turn.prediction
+                                    .messages
+                                    .get(&item_id)
+                                    .is_some_and(|m| m.final_answer)
+                            },
+                            |p| p == "final_answer",
+                        );
+                        let body = turn.prediction.complete(&item_id, Some(text), final_answer);
+                        (!body.trim().is_empty()).then(|| {
+                            TranscriptItem::assistant(item_id.clone(), body, "刚刚", false)
+                        })
+                    } else {
+                        turn.prediction.invalidate();
+                        let accumulated = turn
+                            .in_flight_reasoning
+                            .remove(&item_id)
+                            .map(|text| text.finish(None).visible_text)
+                            .or_else(|| turn.in_flight_tool_output.remove(&item_id));
+                        item.to_transcript_item(true, accumulated.as_deref())
+                    }
+                } else {
+                    item.to_transcript_item(true, None)
+                };
+                self.set_prediction_tail(&local_tid, false);
                 let confirmed_from_item: Option<Vec<UnifiedDiffFile>> = match &item {
                     CodexThreadItem::FileChange {
                         status, changes, ..
@@ -562,7 +626,7 @@ impl CoreWorker {
                     }
                     _ => None,
                 };
-                if let Some(t_item) = item.to_transcript_item(true, accumulated.as_deref())
+                if let Some(t_item) = completed
                     && let Ok((seq_item, blob_meta)) =
                         self.db.upsert_transcript_item(&local_tid, &t_item, now)
                 {
@@ -982,22 +1046,25 @@ impl CoreWorker {
                 }
 
                 // Flush any partial streamed assistant messages not yet closed by item/completed.
-                if let Some(turn) = finished_turn {
-                    for (item_id, partial_text) in turn.in_flight_text {
-                        if partial_text.is_empty() {
-                            continue;
-                        }
-                        let ts = crate::store::format_transcript_timestamp_label(now, now);
-                        let finalized =
-                            TranscriptItem::assistant(item_id, partial_text, ts, false);
-                        if let Ok((seq_item, _)) =
-                            self.db.upsert_transcript_item(&local_tid, &finalized, now)
-                        {
-                            self.emit(CoreEvent::TranscriptItemUpserted {
-                                thread_id: local_tid.clone(),
-                                item: seq_item,
-                            });
-                        }
+                let mut prediction = finished_turn
+                    .map(|turn| turn.prediction)
+                    .unwrap_or_default();
+                let pending_ids: Vec<_> = prediction.messages.keys().cloned().collect();
+                for item_id in pending_ids {
+                    let accept = prediction.messages[&item_id].final_answer;
+                    let partial_text = prediction.complete(&item_id, None, accept);
+                    if partial_text.trim().is_empty() {
+                        continue;
+                    }
+                    let ts = crate::store::format_transcript_timestamp_label(now, now);
+                    let finalized = TranscriptItem::assistant(item_id, partial_text, ts, false);
+                    if let Ok((seq_item, _)) =
+                        self.db.upsert_transcript_item(&local_tid, &finalized, now)
+                    {
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item: seq_item,
+                        });
                     }
                 }
 
@@ -1062,12 +1129,19 @@ impl CoreWorker {
                         CodexTurnStatus::InProgress => ThreadRunState::Idle,
                     }
                 };
-                let _ = self.db.update_thread_state_and_metrics(
+                let updated = self.db.update_thread_state_and_metrics(
                     &local_tid,
                     &final_state,
                     &metrics,
                     now,
                 );
+                if matches!(updated, Ok(Some(_)))
+                    && final_state == ThreadRunState::Completed
+                    && error_message.is_none()
+                    && !is_cancelled_turn
+                {
+                    self.publish_prediction(&local_tid, prediction);
+                }
                 let _ = self.db.append_journal_event(
                     Some(&local_tid),
                     "codex.turn.completed",
@@ -1086,7 +1160,9 @@ impl CoreWorker {
                 });
 
                 if status == CodexTurnStatus::Failed {
-                    let msg = error_message.unwrap_or_else(|| "回合执行失败".to_string());
+                    let msg = error_message
+                        .map(|s| clean_harness_text(&s))
+                        .unwrap_or_else(|| "回合执行失败".to_string());
                     if !has_pending_interactions {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
@@ -1176,6 +1252,7 @@ impl CoreWorker {
                             deferred.model_id,
                             deferred.thinking_level,
                             deferred.submitted_at,
+                            deferred.prediction,
                         );
                     } else {
                         self.on_long_session_usage_updated(&local_tid, turn_usage_permille, now);
@@ -1192,6 +1269,8 @@ impl CoreWorker {
                 codex_error_info,
                 ..
             } => {
+                let message = clean_harness_text(&message);
+                let codex_error_info = codex_error_info.map(|s| clean_harness_text(&s));
                 let is_usage_limit = is_codex_usage_limit_exceeded(codex_error_info.as_deref());
                 let display_message = if is_usage_limit {
                     let reset_hint = self
@@ -1263,6 +1342,7 @@ impl CoreWorker {
                 thread_id: native_tid,
                 message,
             } => {
+                let message = clean_harness_text(&message);
                 if is_codex_config_warning(&message) {
                     self.emit(CoreEvent::CodexConfigWarning { message });
                 } else if let Some(ref ntid) = native_tid

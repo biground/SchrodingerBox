@@ -578,6 +578,7 @@ fn m4_09_prompt_uri_injection_thread_read_pagination_and_manual_excerpt_e2e() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "请结合引用会话生成检查项".into(),
@@ -1244,6 +1245,7 @@ fn m4_10_codex_pi_agy_three_harness_delegation_and_concurrent_reads_e2e() {
     ] {
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: None,
                 content: label.into(),
@@ -1761,6 +1763,7 @@ fn m4_10_pi_jsonl_v3_cold_resume_empty_config_and_post_resume_delegation() {
     //    restores empty-session model & thinking config, and delegates a Pi child session!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(pi_tid.clone()),
             content: "冷续后首条用户消息".into(),
