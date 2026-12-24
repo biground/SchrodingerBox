@@ -52,6 +52,9 @@ impl CoreWorker {
                 if let Some(obs) = self.agy_wake_observers.get_mut(target_thread_id) {
                     obs.set_last_native_status(native_status);
                 }
+                // Include frames arriving during the native read, both for
+                // newly registered watches and existing local/remote ones.
+                let observing = observing || self.has_queued_agy_events(target_thread_id);
                 (detached, subagents, observing, native_status)
             } else {
                 (0, 0, false, AgyNativeStatus::Idle)
@@ -798,10 +801,7 @@ impl CoreWorker {
                     .pi_clients
                     .get(&id)
                     .is_some_and(|client| !client.event_receiver().is_empty())
-                || self
-                    .agy_clients
-                    .get(&id)
-                    .is_some_and(|client| !client.event_receiver().is_empty())
+                || self.has_queued_agy_events(&id)
             {
                 continue;
             }

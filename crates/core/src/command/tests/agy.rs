@@ -8840,10 +8840,11 @@ fn wo147_idle_reclaim_settles_local_and_remote_target_watches_between_polls() {
         complete_agy_prompt(&mut worker, &id);
         assert_eq!(only_agy_tool(&worker, &id).status, ToolStatus::Running);
         assert!(worker.has_agy_target_watch(&id));
-        worker.agy_clients.insert(
-            id.clone(),
-            AgyClient::from_io(std::io::empty(), std::io::sink()),
-        );
+        // Keep the transport open: EOF would enqueue a real disconnect.
+        let (reader, server) = std::io::pipe().unwrap();
+        worker
+            .agy_clients
+            .insert(id.clone(), AgyClient::from_io(reader, std::io::sink()));
         worker.agy_wake_poll_interval = Duration::from_secs(60);
         worker
             .agy_wake_observers
@@ -8872,6 +8873,7 @@ fn wo147_idle_reclaim_settles_local_and_remote_target_watches_between_polls() {
             worker.on_target_thread_terminal(&id, WatchTerminalOutcome::Succeeded, None, now + 3);
             assert_eq!(get_watch(&worker.db, &watch_id).unwrap().unwrap(), settled);
         }
+        drop(server);
         worker.shutdown_all_agy();
     }
 }
@@ -8953,7 +8955,7 @@ fn wo147_unknown_tools_share_session_file_across_turns_and_merge_late_output() {
 
 #[test]
 fn wo147_broken_agy_snapshot_preserves_card_and_explicit_or_idle_terminal() {
-    for mode in ["completed", "failed", "idle"] {
+    for mode in ["completed", "failed", "idle", "terminal", "text"] {
         let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
         let id = only_agy_tool(&worker, &tid).id;
         let large = "原始输出".repeat(30_000);
@@ -8973,6 +8975,13 @@ fn wo147_broken_agy_snapshot_preserves_card_and_explicit_or_idle_terminal() {
             });
             if mode == "failed" {
                 patch["rawOutput"] = "late error".into();
+            } else if mode == "terminal" || mode == "text" {
+                patch["status"] = "completed".into();
+                patch["content"] = if mode == "terminal" {
+                    serde_json::json!([{"type":"terminal","terminalId":"tty-1"}])
+                } else {
+                    serde_json::json!([{"type":"text","text":"supplemental"}])
+                };
             }
             worker.handle_agy_event(tid.clone(), agy_tool_event(patch));
         }
@@ -8986,11 +8995,17 @@ fn wo147_broken_agy_snapshot_preserves_card_and_explicit_or_idle_terminal() {
                 ToolStatus::Succeeded
             }
         );
-        assert!(
-            matches!(&card.payload, ToolPayload::Command { command, output, .. }
-            if command == "echo hello" && (mode != "failed" || output == "late error"))
-        );
-        if mode != "failed" {
+        let ToolPayload::Command {
+            command, output, ..
+        } = card.payload
+        else {
+            panic!("missing command card")
+        };
+        assert_eq!(command, "echo hello");
+        if mode == "failed" {
+            assert_eq!(output, "late error");
+        } else {
+            assert!(output.contains("原始输出"));
             let range = crate::model::PayloadSliceRange::Bytes {
                 offset: 0,
                 limit: large.len(),
@@ -9053,4 +9068,177 @@ fn wo147_broken_diff_snapshot_restores_full_hunks_before_confirming() {
             vec![UnifiedDiffFile::from_unified_diff("notes.txt", &diff, true)]
         );
     }
+}
+
+fn queue_agy_update(
+    worker: &mut CoreWorker,
+    id: &str,
+    update: serde_json::Value,
+) -> (Receiver<AgyEvent>, std::io::PipeWriter) {
+    use std::io::Write as _;
+    let (reader, mut server) = std::io::pipe().unwrap();
+    let client = AgyClient::from_io(reader, std::io::sink());
+    let events = client.clone_event_receiver();
+    worker.agy_clients.insert(id.to_owned(), client);
+    writeln!(
+        server,
+        "{}",
+        serde_json::json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"native-agy-final","update":update}
+        })
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while events.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "reader did not enqueue the update"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (events, server)
+}
+
+#[test]
+fn wo147_queued_agy_failure_precedes_idle_reclaim_and_watch_settlement() {
+    for queued_before_completion in [false, true] {
+        let (mut worker, thread, now) = agy_worker_with_active_turn();
+        let id = thread.id;
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Unknown));
+        let parent = worker
+            .db
+            .create_thread(
+                &thread.workspace_id,
+                "parent",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let watch = worker
+            .register_watch_and_maybe_drain(
+                &RegisterWatchRequest {
+                    delegation_request_id: None,
+                    target_thread_id: id.clone(),
+                    target_host_id: None,
+                    notify_thread_id: parent.id,
+                    timeout_ms: None,
+                },
+                now,
+            )
+            .unwrap();
+        let watch_id = watch.record().id.clone();
+        worker.handle_agy_event(
+            id.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call","toolCallId":"tc-bg-1","name":"run_command",
+                "kind":"execute","status":"in_progress","rawInput":{"CommandLine":"echo hello"}
+            })),
+        );
+        if !queued_before_completion {
+            complete_agy_prompt(&mut worker, &id);
+        }
+        let original = only_agy_tool(&worker, &id);
+        assert_eq!(original.status, ToolStatus::Running);
+
+        let (events, server) = queue_agy_update(
+            &mut worker,
+            &id,
+            serde_json::json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1",
+                "status":"failed","rawOutput":"actual error"
+            }),
+        );
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        if queued_before_completion {
+            complete_agy_prompt(&mut worker, &id);
+        }
+        assert!(
+            worker
+                .evaluate_initial_terminal_for_watch(&id, now + 1)
+                .is_none()
+        );
+        worker.agy_wake_poll_interval = Duration::ZERO;
+        worker.agy_idle_reclaim_timeout = Some(Duration::from_secs(300));
+        worker.agy_last_activity_at.insert(
+            id.clone(),
+            reclaim::SessionIdleTimer::new(Instant::now() - Duration::from_secs(61), true),
+        );
+        worker.tick_agy_background_and_wake_observers(now + 1);
+        worker.check_agy_auto_idle_reclaim(now + 2);
+        assert!(worker.agy_clients.contains_key(&id));
+        assert!(matches!(
+            worker.try_reclaim_agy_thread(&id, false, now + 3),
+            Ok(false)
+        ));
+        assert!(worker.agy_clients.contains_key(&id));
+        assert_eq!(
+            get_watch(&worker.db, &watch_id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+        assert_eq!(only_agy_tool(&worker, &id).status, ToolStatus::Running);
+
+        worker.handle_agy_event(id.clone(), events.try_recv().unwrap());
+        let card = only_agy_tool(&worker, &id);
+        assert_eq!(card.id, original.id);
+        assert_eq!(card.status, ToolStatus::Failed);
+        assert!(
+            matches!(card.payload, ToolPayload::Command { output, .. } if output == "actual error")
+        );
+        drop(server);
+        worker.shutdown_all_agy();
+    }
+}
+
+#[test]
+fn wo147_broken_content_only_snapshot_accepts_replacement_text() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1",
+            "content":[{"type":"text","text":"旧内容".repeat(40_000)}]
+        })),
+    );
+    let state = &worker.agy_inflight_tools_by_wire_id[&tid]["tc-bg-1"];
+    state.saved_payload.as_ref().unwrap().0.set_len(0).unwrap();
+    for text in ["new", "newer"] {
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1","status":"completed",
+                "content":[{"type":"text","text":text}]
+            })),
+        );
+        assert!(matches!(
+            only_agy_tool(&worker, &tid).payload,
+            ToolPayload::Command { output, .. } if output == text
+        ));
+    }
+}
+
+#[test]
+fn wo147_agy_idle_fallback_retries_after_unrelated_queued_frame() {
+    let (mut worker, id) = start_agy_command(AgyNativeStatus::Idle);
+    let original = only_agy_tool(&worker, &id);
+    let (events, server) = queue_agy_update(
+        &mut worker,
+        &id,
+        serde_json::json!({
+            "sessionUpdate":"session_info_update","title":"updated"
+        }),
+    );
+    complete_agy_prompt(&mut worker, &id);
+    assert_eq!(only_agy_tool(&worker, &id).status, ToolStatus::Running);
+    worker.handle_agy_event(id.clone(), events.try_recv().unwrap());
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.tick_agy_background_and_wake_observers(unix_epoch_ms());
+    let settled = only_agy_tool(&worker, &id);
+    assert_eq!(settled.id, original.id);
+    assert_eq!(settled.status, ToolStatus::Succeeded);
+    drop(server);
+    worker.shutdown_all_agy();
 }

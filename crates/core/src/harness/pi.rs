@@ -1493,6 +1493,7 @@ impl PiRpcCore {
         command: &str,
         mut payload: serde_json::Map<String, Value>,
         timeout: Duration,
+        worker_events: Option<(&Receiver<PiEvent>, &mut Vec<PiEvent>)>,
     ) -> Result<Value, HarnessError> {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("wb-pi-{seq}");
@@ -1517,7 +1518,40 @@ impl PiRpcCore {
             return Err(err);
         }
 
-        match resp_rx.recv_timeout(timeout) {
+        let response = if let Some((events, deferred)) = worker_events {
+            // Only the event consumer may pump the queue. Background RPCs
+            // must never steal frames from the worker. Keep one deadline even
+            // if a busy reader continuously produces events before the reply.
+            let deadline = Instant::now() + timeout;
+            let result = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(flume::RecvTimeoutError::Timeout);
+                }
+                let next = flume::Selector::new()
+                    .recv(&resp_rx, Some)
+                    .recv(events, |result| match result {
+                        Ok(event) => {
+                            deferred.push(event);
+                            None
+                        }
+                        Err(err) => Some(Err(err)),
+                    })
+                    .wait_timeout(remaining);
+                match next {
+                    Ok(Some(res)) => break res.map_err(|_| flume::RecvTimeoutError::Disconnected),
+                    Ok(None) => continue,
+                    Err(_) => break Err(flume::RecvTimeoutError::Timeout),
+                }
+            };
+            // Snapshot the rest of the FIFO, including frames that were
+            // already queued when the selector chose the RPC response.
+            deferred.extend(events.drain());
+            result
+        } else {
+            resp_rx.recv_timeout(timeout)
+        };
+        match response {
             Ok(res) => res,
             Err(err) => {
                 if let Ok(mut map) = self.pending_rpc.lock() {
@@ -1531,7 +1565,7 @@ impl PiRpcCore {
     }
 
     fn get_state_with_timeout(&self, timeout: Duration) -> Result<PiSessionState, HarnessError> {
-        let data = self.request("get_state", serde_json::Map::new(), timeout)?;
+        let data = self.request("get_state", serde_json::Map::new(), timeout, None)?;
         Ok(parse_pi_session_state(data))
     }
 
@@ -1539,7 +1573,7 @@ impl PiRpcCore {
         &self,
         timeout: Duration,
     ) -> Result<PiSessionStats, HarnessError> {
-        let data = self.request("get_session_stats", serde_json::Map::new(), timeout)?;
+        let data = self.request("get_session_stats", serde_json::Map::new(), timeout, None)?;
         let context_usage = data
             .get("contextUsage")
             .or_else(|| data.get("context_usage"))
@@ -1979,7 +2013,7 @@ impl PiClient {
         payload: serde_json::Map<String, Value>,
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
-        self.rpc.request(command, payload, timeout)
+        self.rpc.request(command, payload, timeout, None)
     }
 
     /// Queries the live session state (`get_state`).
@@ -2202,19 +2236,46 @@ impl PiClient {
         provider: &str,
         model_id: &str,
     ) -> Result<Option<PiNativeModel>, HarnessError> {
+        self.set_model_with_events(provider, model_id, None)
+    }
+
+    pub(crate) fn set_model_with_events(
+        &self,
+        provider: &str,
+        model_id: &str,
+        deferred: Option<&mut Vec<PiEvent>>,
+    ) -> Result<Option<PiNativeModel>, HarnessError> {
         let mut payload = serde_json::Map::new();
         payload.insert("provider".to_string(), Value::String(provider.to_string()));
         payload.insert("modelId".to_string(), Value::String(model_id.to_string()));
-        let data = self.request("set_model", payload, DEFAULT_RPC_TIMEOUT)?;
+        let data = self.rpc.request(
+            "set_model",
+            payload,
+            DEFAULT_RPC_TIMEOUT,
+            deferred.map(|events| (&self.event_rx, events)),
+        )?;
         Ok(parse_pi_native_model(&data)
             .or_else(|| data.get("model").and_then(parse_pi_native_model)))
     }
 
     /// Switches the active thinking level (`set_thinking_level`).
     pub fn set_thinking_level(&self, level: &str) -> Result<(), HarnessError> {
+        self.set_thinking_level_with_events(level, None)
+    }
+
+    pub(crate) fn set_thinking_level_with_events(
+        &self,
+        level: &str,
+        deferred: Option<&mut Vec<PiEvent>>,
+    ) -> Result<(), HarnessError> {
         let mut payload = serde_json::Map::new();
         payload.insert("level".to_string(), Value::String(level.to_string()));
-        let _ = self.request("set_thinking_level", payload, DEFAULT_RPC_TIMEOUT)?;
+        self.rpc.request(
+            "set_thinking_level",
+            payload,
+            DEFAULT_RPC_TIMEOUT,
+            deferred.map(|events| (&self.event_rx, events)),
+        )?;
         Ok(())
     }
 

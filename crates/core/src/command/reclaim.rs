@@ -820,6 +820,22 @@ impl CoreWorker {
         (snapshot, native_status)
     }
 
+    fn defer_agy_reclaim_for_events(&self, local_tid: &str, auto_triggered: bool) -> bool {
+        if !self.has_queued_agy_events(local_tid) {
+            return false;
+        }
+        if !auto_triggered {
+            self.emit_agy_reclaim_report(
+                Some(local_tid),
+                ReclaimPhase::Blocked,
+                Vec::new(),
+                "agy 会话仍有待处理事件，请稍后重试回收".to_owned(),
+                false,
+            );
+        }
+        true
+    }
+
     pub(super) fn try_reclaim_agy_thread(
         &mut self,
         local_tid: &str,
@@ -850,6 +866,11 @@ impl CoreWorker {
             return Ok(false);
         }
 
+        // Leave the FIFO to the driver. The next attempt must take a fresh
+        // snapshot after it has applied the queued events.
+        if self.defer_agy_reclaim_for_events(local_tid, auto_triggered) {
+            return Ok(false);
+        }
         let (mut snapshot, mut native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
         if native_status == AgyNativeStatus::Idle
             && self.has_agy_target_watch(local_tid)
@@ -924,7 +945,15 @@ impl CoreWorker {
                 Err(blockers)
             }
             ReclaimDecision::Allowed => {
-                let lifecycle = self.agy_lifecycles.entry(local_tid.to_string()).or_default();
+                // The native status read and forced watch poll can both race
+                // with the reader. Never discard an already queued terminal.
+                if self.defer_agy_reclaim_for_events(local_tid, auto_triggered) {
+                    return Ok(false);
+                }
+                let lifecycle = self
+                    .agy_lifecycles
+                    .entry(local_tid.to_string())
+                    .or_default();
                 lifecycle.mark_active();
                 if lifecycle.begin_reclaim() != ReclaimTransition::BeginReclaim {
                     return Ok(false);

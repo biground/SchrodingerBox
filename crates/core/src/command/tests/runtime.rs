@@ -189,6 +189,7 @@ fn wo147_late_draft_cannot_resurrect_purged_thread() {
     for key in [
         None,
         Some("remote::host::thr-af-1"),
+        Some("remote_new::host::workspace"),
         Some("thr-files-1"),
         Some("thr-AB-01"),
     ] {
@@ -199,6 +200,57 @@ fn wo147_late_draft_cannot_resurrect_purged_thread() {
         });
         assert_eq!(worker.db.load_draft(key).unwrap().unwrap(), other);
     }
+}
+
+#[test]
+fn wo147_purged_custom_thread_ids_reject_late_drafts_until_recreated() {
+    let (mut worker, mut thread, _, _, now) = user_turn(HarnessKind::Codex);
+    for id in ["thr-stress-001", "custom-replay"] {
+        thread.id = id.into();
+        worker.db.upsert_thread(&thread, now).unwrap();
+        worker.handle_command(UiCommand::ArchiveThread {
+            thread_id: id.into(),
+        });
+        let mut draft = DraftPayload::empty_for(Some(id), 1);
+        draft.text = "still archived".into();
+        assert!(worker.db.save_draft(&draft, now).unwrap());
+        worker.handle_command(UiCommand::PurgeAllArchivedThreads);
+        assert!(worker.db.get_thread_metadata(id, now).unwrap().is_none());
+        draft.version = 2;
+        worker.handle_command(UiCommand::SaveDraft {
+            payload: draft.clone(),
+        });
+        assert!(worker.db.load_draft(Some(id)).unwrap().is_none());
+        worker.shared.stash_draft(draft.clone());
+        worker.flush_drafts();
+        assert!(worker.db.load_draft(Some(id)).unwrap().is_none());
+        assert!(
+            !worker
+                .db
+                .save_draft_versioned(Some(id), "late", 3, "[]", now)
+                .unwrap()
+        );
+
+        worker.db.upsert_thread(&thread, now).unwrap();
+        assert!(worker.db.save_draft(&draft, now).unwrap());
+        assert!(worker.db.delete_thread(id).unwrap());
+        assert!(!worker.db.save_draft(&draft, now).unwrap());
+        assert!(worker.db.load_draft(Some(id)).unwrap().is_none());
+    }
+}
+
+fn pi_config_notices(worker: &CoreWorker, id: &str) -> Vec<String> {
+    worker
+        .db
+        .load_transcript_tail(id, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|it| match it.item {
+            TranscriptItem::SystemNotice { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -216,16 +268,40 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
             let model: serde_json::Value =
                 serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             assert_eq!(model["type"], "set_model");
-            // Fill the consumer's own queue immediately before its RPC reply.
-            for _ in 0..capacity {
-                server.write_all(b"{\"type\":\"agent_start\"}\n").unwrap();
-            }
+            // The last frame must get past the bounded queue before the
+            // reader can even see the response. Exercise both configuration RPCs.
+            let burst = |server: &mut std::io::PipeWriter, tag: &str| {
+                for _ in 0..=capacity {
+                    server.write_all(b"{\"type\":\"agent_start\"}\n").unwrap();
+                }
+                writeln!(
+                    server,
+                    "{}",
+                    serde_json::json!({
+                        "type":"extension_ui_request","method":"notify","message":tag
+                    })
+                )
+                .unwrap();
+            };
+            burst(&mut server, "model-ready");
             writeln!(
                 server,
                 "{}",
                 serde_json::json!({
                     "type":"response","id":model["id"],"success":true,
                     "data":{"provider":"test","id":"model","contextWindow":8888}
+                })
+            )
+            .unwrap();
+            let thinking: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(thinking["type"], "set_thinking_level");
+            burst(&mut server, "thinking-ready");
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({
+                    "type":"response","id":thinking["id"],"success":true,"data":{}
                 })
             )
             .unwrap();
@@ -251,31 +327,43 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
             supports_image: None,
         });
         let id = thread.id;
+        let revision = client.current_revision();
         worker.pi_clients.insert(id.clone(), client);
         worker.handle_command(UiCommand::UpdateThreadConfig {
             thread_id: id.clone(),
             model_id: Some("test/model".into()),
-            thinking_level: None,
+            thinking_level: Some(ThinkingLevel::Off),
         });
+        let meta = worker
+            .db
+            .get_thread_metadata(&id, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.model_id.as_deref(), Some("test/model"));
+        assert_eq!(meta.thinking_level, Some(ThinkingLevel::Off));
+        // Each AgentStart advances the revision exactly once. The two markers
+        // also have to reach the transcript in wire order before the refresh.
+        assert_eq!(
+            worker.pi_clients[&id].current_revision() - revision,
+            2 * (capacity + 1) as u64
+        );
+        assert_eq!(
+            pi_config_notices(&worker, &id),
+            ["model-ready", "thinking-ready"]
+        );
         let events = worker.pi_clients[&id].event_receiver();
-        assert!(events.is_full());
-        for _ in 0..capacity {
-            assert!(matches!(events.try_recv(), Ok(PiEvent::AgentStart)));
-        }
         // EOF and the asynchronous stats result can arrive in either order.
-        let mut refreshed = false;
-        for _ in 0..2 {
-            if let PiEvent::SessionStatsResolved {
-                fallback_window_tokens,
-                ..
-            } = events.recv_timeout(Duration::from_secs(2)).unwrap()
-            {
-                assert_eq!(fallback_window_tokens, Some(8888));
-                refreshed = true;
-                break;
-            }
-        }
-        assert!(refreshed);
+        let stats = (0..2)
+            .map(|_| events.recv_timeout(Duration::from_secs(2)).unwrap())
+            .find(|event| matches!(event, PiEvent::SessionStatsResolved { .. }))
+            .expect("missing Pi stats refresh");
+        worker.handle_pi_event(id.clone(), stats);
+        let updated = worker
+            .db
+            .get_thread_metadata(&id, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.turn_metrics.context_window_tokens, Some(8888));
         peer.join().unwrap();
         worker.shutdown_all_pi();
         tx.send(()).unwrap();
@@ -283,6 +371,58 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
     done.recv_timeout(Duration::from_secs(8))
         .expect("Pi model update blocked the consumer");
     worker_thread.join().unwrap();
+}
+
+#[test]
+fn wo147_pi_rejected_config_still_delivers_pending_events_in_order() {
+    use std::io::{BufRead, BufReader, Write, pipe};
+    let (mut worker, thread, _, _, now) = user_turn(HarnessKind::Pi);
+    let id = thread.id;
+    let (requests, writer) = pipe().unwrap();
+    let (reader, mut server) = pipe().unwrap();
+    worker
+        .pi_clients
+        .insert(id.clone(), PiClient::from_io(reader, writer));
+    let peer = thread::spawn(move || {
+        let request: serde_json::Value =
+            serde_json::from_str(&BufReader::new(requests).lines().next().unwrap().unwrap())
+                .unwrap();
+        assert_eq!(request["type"], "set_thinking_level");
+        for tag in ["first", "second"] {
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({
+                    "type":"extension_ui_request","method":"notify","message":tag
+                })
+            )
+            .unwrap();
+        }
+        writeln!(
+            server,
+            "{}",
+            serde_json::json!({
+                "type":"response","id":request["id"],"success":false,"error":"rejected"
+            })
+        )
+        .unwrap();
+        server
+    });
+    let result = worker.apply_thread_config_update(&id, None, Some(ThinkingLevel::Off), now);
+    let server = peer.join().unwrap();
+    assert!(matches!(result, Err(message) if message.contains("rejected")));
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&id, now)
+            .unwrap()
+            .unwrap()
+            .thinking_level,
+        thread.thinking_level
+    );
+    assert_eq!(pi_config_notices(&worker, &id), ["first", "second"]);
+    drop(server);
+    worker.shutdown_all_pi();
 }
 
 #[test]

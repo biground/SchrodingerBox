@@ -523,9 +523,9 @@ fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     format!("{prefix}-{now_ms:x}-{n}")
 }
 
-// Only IDs minted by next_unique_id("thr", ...) require a live local row.
-// Remote, provisional and other namespaced draft keys have separate owners.
-fn is_persisted_thread_key(key: &str) -> bool {
+// Recognize next_unique_id("thr", ...) without retaining every deleted ID.
+// Imported and replayed threads may have arbitrary keys.
+fn is_generated_thread_key(key: &str) -> bool {
     let Some((epoch, seq)) = key.strip_prefix("thr-").and_then(|id| id.split_once('-')) else {
         return false;
     };
@@ -539,6 +539,7 @@ fn is_persisted_thread_key(key: &str) -> bool {
 // The guard and UPSERT are atomic. Archived threads still own their drafts.
 fn upsert_draft_row(
     conn: &Connection,
+    deleted_custom_ids: &BTreeSet<String>,
     key: &str,
     text: &str,
     version: i64,
@@ -561,7 +562,7 @@ fn upsert_draft_row(
             version,
             refs,
             now_ms,
-            is_persisted_thread_key(key)
+            is_generated_thread_key(key) || deleted_custom_ids.contains(key)
         ],
     )
 }
@@ -681,6 +682,9 @@ pub struct WorkbenchDb {
     schema_version: i64,
     attachments_dir: PathBuf,
     prompt_cache: std::cell::RefCell<VecDeque<PromptAnchorCache>>,
+    // Only non-generated keys need deletion history for saves still in
+    // this worker's queues. Never classify arbitrary temporary keys by prefix.
+    deleted_custom_ids: BTreeSet<String>,
 }
 
 /// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
@@ -726,6 +730,7 @@ impl WorkbenchDb {
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
+            deleted_custom_ids: BTreeSet::new(),
             attachments_dir,
         })
     }
@@ -748,6 +753,7 @@ impl WorkbenchDb {
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
+            deleted_custom_ids: BTreeSet::new(),
             attachments_dir,
         })
     }
@@ -774,6 +780,7 @@ impl WorkbenchDb {
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
+            deleted_custom_ids: BTreeSet::new(),
             attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
     }
@@ -1397,6 +1404,7 @@ impl WorkbenchDb {
                 automation_run_id,
             ],
         )?;
+        self.deleted_custom_ids.remove(&thread.id);
         Ok(())
     }
 
@@ -2400,6 +2408,15 @@ impl WorkbenchDb {
         self.purge_archived_thread_ids().map(|ids| ids.len())
     }
 
+    fn retire_thread_key(&mut self, id: &str) {
+        self.prompt_cache
+            .get_mut()
+            .retain(|entry| entry.thread_id != id);
+        if !id.is_empty() && !is_generated_thread_key(id) {
+            self.deleted_custom_ids.insert(id.to_owned());
+        }
+    }
+
     pub(crate) fn purge_archived_thread_ids(&mut self) -> Result<Vec<String>, StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -2414,9 +2431,9 @@ impl WorkbenchDb {
                 .collect::<Result<Vec<_>, _>>()?
         };
         tx.commit()?;
-        self.prompt_cache
-            .get_mut()
-            .retain(|entry| !deleted.contains(&entry.thread_id));
+        for id in &deleted {
+            self.retire_thread_key(id);
+        }
         Ok(deleted)
     }
 
@@ -4762,7 +4779,15 @@ impl WorkbenchDb {
             return Ok(deleted > 0);
         }
 
-        let changed = upsert_draft_row(&tx, key, &payload.text, version, refs, now_ms)?;
+        let changed = upsert_draft_row(
+            &tx,
+            &self.deleted_custom_ids,
+            key,
+            &payload.text,
+            version,
+            refs,
+            now_ms,
+        )?;
         if changed > 0 {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_key = ?1",
@@ -4959,7 +4984,15 @@ impl WorkbenchDb {
             )?;
             return Ok(deleted > 0);
         }
-        let changed = upsert_draft_row(&self.conn, key, text, version, refs, now_ms)?;
+        let changed = upsert_draft_row(
+            &self.conn,
+            &self.deleted_custom_ids,
+            key,
+            text,
+            version,
+            refs,
+            now_ms,
+        )?;
         Ok(changed > 0)
     }
 

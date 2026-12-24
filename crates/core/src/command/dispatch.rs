@@ -666,7 +666,7 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
-        let mut model_change = None;
+        let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
             if !self.active_pi_turns.contains_key(thread_id)
@@ -676,10 +676,9 @@ impl CoreWorker {
                     let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog) else {
                         return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
                     };
-                    model_change = Some(
-                        Self::set_pi_model(client, &provider, &id)
-                            .map_err(|err| err.to_string())?,
-                    );
+                    config_events
+                        .set_model(client, &provider, &id)
+                        .map_err(|err| err.to_string())?;
                     applied_live_pi = true;
                 }
                 if let Some(level) = thinking_level {
@@ -690,8 +689,8 @@ impl CoreWorker {
                         level,
                     )
                     .map_err(|err| err.to_string())?;
-                    client
-                        .set_thinking_level(wire_level)
+                    config_events
+                        .set_thinking_level(client, wire_level)
                         .map_err(|err| err.to_string())?;
                     applied_live_pi = true;
                 }
@@ -713,9 +712,7 @@ impl CoreWorker {
             }
             Ok(())
         })();
-        if let Some(event) = model_change {
-            self.handle_pi_event(thread_id.to_owned(), event);
-        }
+        config_events.replay(self, thread_id);
         match live_result {
             Ok(()) => self
                 .db

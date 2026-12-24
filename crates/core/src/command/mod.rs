@@ -1238,6 +1238,12 @@ struct PiEnsureOutcome {
     resumed_session_id: Option<String>,
     resume_latency_ms: Option<u64>,
     empty_config_restored: bool,
+    config_events: PiConfigEvents,
+}
+
+#[derive(Default)]
+struct PiConfigEvents {
+    deferred: Vec<PiEvent>,
     model_change: Option<PiEvent>,
 }
 
@@ -1250,6 +1256,7 @@ struct ActiveAgyToolState {
     item_id: String,
     update: AgyToolCallUpdate,
     saved_payload: Option<(Arc<std::fs::File>, u64, u64)>,
+    saved_raw_output: bool,
     started_at: Instant,
 }
 

@@ -108,6 +108,7 @@ impl ActiveAgyToolState {
             }
         };
         self.saved_payload = Some((file, start, end - start));
+        self.saved_raw_output = update.raw_output.as_ref().is_some_and(|raw| !raw.is_null());
         update.args = None;
         update.raw_output = None;
         update.content = Vec::new();
@@ -145,7 +146,6 @@ impl ActiveAgyToolState {
         let Ok(Some(card)) = db.recover_tool_card(tid, &self.item_id) else {
             return;
         };
-        let has_output = patch.is_some_and(|p| p.raw_output.is_some() || !p.content.is_empty());
         let output = match card.payload {
             ToolPayload::Command {
                 command,
@@ -172,8 +172,14 @@ impl ActiveAgyToolState {
                 return;
             }
         };
-        if !has_output {
+        // SQLite stores the projected text. Restore its source field so
+        // merge_from can replace content and rawOutput independently.
+        if self.saved_raw_output {
             self.update.raw_output = Some(serde_json::Value::String(output));
+        } else if !output.is_empty() && patch.is_none_or(|p| p.content.is_empty()) {
+            self.update
+                .content
+                .push(serde_json::json!({"type":"text", "text":output}));
         }
     }
 
@@ -2515,6 +2521,7 @@ impl CoreWorker {
                                         item_id: String::new(),
                                         update: incoming,
                                         saved_payload: None,
+                                        saved_raw_output: false,
                                         started_at: Instant::now(),
                                     }
                                 };
@@ -2566,6 +2573,7 @@ impl CoreWorker {
                             item_id: self.next_notice_id("agy-tool"),
                             update: incoming,
                             saved_payload: None,
+                            saved_raw_output: false,
                             started_at: Instant::now(),
                         }
                     };
@@ -3523,7 +3531,16 @@ impl CoreWorker {
                     self.agy_inflight_tools_by_wire_id.remove(&local_tid);
                     self.settle_running_tools_for_thread(&local_tid, now);
                 } else if !has_active_bg_work && native_status == AgyNativeStatus::Idle {
-                    self.settle_idle_agy_tools(&local_tid, now);
+                    if self.has_queued_agy_events(&local_tid) {
+                        // A late tool update may already follow PromptCompleted.
+                        // Retry the Idle fallback once the driver drains the FIFO.
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .set_last_native_status(native_status);
+                    } else {
+                        self.settle_idle_agy_tools(&local_tid, now);
+                    }
                 }
 
                 let has_pending_interactions = self
@@ -3616,7 +3633,9 @@ impl CoreWorker {
                     );
                 } else if !has_active_bg_work && !has_pending_interactions {
                     let has_armed_watch = self.has_agy_target_watch(&local_tid);
-                    let gate_ready = !has_armed_watch || native_status == AgyNativeStatus::Idle;
+                    let gate_ready = !has_armed_watch
+                        || (native_status == AgyNativeStatus::Idle
+                            && !self.has_queued_agy_events(&local_tid));
                     if gate_ready {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
@@ -3655,6 +3674,14 @@ impl CoreWorker {
         }
     }
 
+    // Idle is only a native snapshot. A queued ACP frame can still carry
+    // a tool failure, a permission request or a new background activity.
+    pub(super) fn has_queued_agy_events(&self, id: &str) -> bool {
+        self.agy_clients
+            .get(id)
+            .is_some_and(|client| !client.event_receiver().is_empty())
+    }
+
     pub(super) fn has_agy_target_watch(&self, id: &str) -> bool {
         self.has_remote_watch_for_target(id) || has_armed_watch_for_target(&self.db, id)
     }
@@ -3671,6 +3698,10 @@ impl CoreWorker {
     pub(super) fn poll_agy_observers(&mut self, active_tids: Vec<String>, force: bool, now: i64) {
         let poll_now = Instant::now();
         for local_tid in active_tids {
+            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
+            if !has_active_fg && self.has_queued_agy_events(&local_tid) {
+                continue;
+            }
             let Some(native_sid) = self.agy_session_ids.get(&local_tid).cloned() else {
                 continue;
             };
@@ -3682,10 +3713,13 @@ impl CoreWorker {
                 .agy_wake_observers
                 .get(&local_tid)
                 .is_some_and(AgyWakeObserver::is_observing);
-            let last_native_running = self
+            let last_native = self
                 .agy_wake_observers
                 .get(&local_tid)
-                .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
+                .map(AgyWakeObserver::last_native_status);
+            let retry_idle_tools = !has_active_fg
+                && last_native == Some(AgyNativeStatus::Idle)
+                && self.agy_inflight_tools_by_wire_id.contains_key(&local_tid);
             if !force
                 && self
                     .agy_wake_observers
@@ -3695,7 +3729,12 @@ impl CoreWorker {
                 continue;
             }
             let has_armed_watch = self.has_agy_target_watch(&local_tid);
-            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
+            if !has_local_bg
+                && !is_observing
+                && last_native != Some(AgyNativeStatus::Running)
+                && !retry_idle_tools
+                && !has_armed_watch
+            {
                 self.agy_wake_observers
                     .entry(local_tid.clone())
                     .or_default()
@@ -3703,7 +3742,6 @@ impl CoreWorker {
                 continue;
             }
 
-            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
             let reader = Arc::clone(&self.agy_native_reader);
             let wake_window = self.agy_wake_expect_timeout;
 
@@ -3911,8 +3949,9 @@ impl CoreWorker {
 
             let bg_status = self.emit_agy_background_status(&local_tid, Some(outcome.native_status));
 
-            // 5. Reconcile thread run state between "后台监听中" and Completed once settled.
+            // 5. Recheck after native I/O before publishing completion.
             if !has_active_fg
+                && !self.has_queued_agy_events(&local_tid)
                 && let Ok(Some(meta)) = self.db.get_thread_metadata(&local_tid, now)
                 && !meta.has_pending_interactions()
             {
@@ -3959,6 +3998,12 @@ impl CoreWorker {
                     self.touch_agy_activity(&local_tid);
                 }
                 if !remaining_bg_work && outcome.native_status == AgyNativeStatus::Idle {
+                    if self.has_queued_agy_events(&local_tid) {
+                        continue;
+                    }
+                    if retry_idle_tools {
+                        self.settle_idle_agy_tools(&local_tid, now);
+                    }
                     if has_armed_watch {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
