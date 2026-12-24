@@ -634,6 +634,11 @@ fn agy_anonymous_steer_waits_for_owner_and_preserves_anonymous_reply() {
     exercise_agy_steer(false, None);
 }
 
+#[test]
+fn agy_identified_frame_defers_steer_and_preserves_anonymous_reply() {
+    exercise_agy_steer(true, None);
+}
+
 fn exercise_agy_steer(new_first: bool, reply_id: Option<&str>) {
     use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
     let dir = std::env::temp_dir().join(format!(
@@ -657,13 +662,12 @@ fn exercise_agy_steer(new_first: bool, reply_id: Option<&str>) {
             (Some("old"), Some("old"), false),
             (None, None, false),
             (Some("old"), None, false),
+            (Some("old"), None, true),
             (None, Some("old"), false),
             (None, None, true),
             (None, Some("old"), true),
         ] {
-            if (reply_id.is_none() && first.is_some())
-                || (suffix.is_empty() && (first.is_some() || last.is_some() || cancel_old))
-            {
+            if suffix.is_empty() && (last.is_some() || cancel_old) {
                 continue;
             }
             let (mut worker, thread, user, mut agy, _) = user_turn(HarnessKind::Agy);
@@ -707,7 +711,7 @@ fn exercise_agy_steer(new_first: bool, reply_id: Option<&str>) {
                 references: vec![],
                 request_next_prompts: true,
             });
-            let delayed = first.is_none() && !suffix.is_empty();
+            let delayed = !suffix.is_empty();
             let turn = &worker.active_agy_turns[&id];
             assert!(!worker.prediction_tails.contains(&id));
             if delayed {
@@ -718,7 +722,8 @@ fn exercise_agy_steer(new_first: bool, reply_id: Option<&str>) {
                 assert!(waiting[0].prediction.is_none());
                 assert!(journal(&worker, &id, "agy.turn.steered").is_empty());
             } else {
-                // A known message ID or a closed frame still permits concurrent steering.
+                // A frame already closed before submission permits concurrent steering.
+                assert!(turn.deferred_steers.is_none());
                 assert_eq!(turn.in_flight_prompt_ids.len(), 2);
                 assert_eq!(journal(&worker, &id, "agy.turn.steered").len(), 1);
                 if new_first {

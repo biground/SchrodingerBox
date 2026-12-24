@@ -23,16 +23,12 @@ struct AgyPossibleReply {
 }
 
 impl ActiveAgyTurn {
-    // ACP text chunks have no request ID. While an anonymous frame is open,
-    // two anonymous streams cannot be separated. Once a steer is queued, keep
-    // FIFO order until the owner's RPC settles, even if CLOSE arrives first.
-    fn anonymous_steer_queue(&mut self) -> Option<&mut Vec<QueuedAgyPrompt>> {
+    // ACP may omit the message ID on either the old tail or the new reply.
+    // Defer on any open frame and preserve FIFO order until its owner's RPC
+    // settles, even if CLOSE arrives first.
+    fn deferred_steer_queue(&mut self) -> Option<&mut Vec<QueuedAgyPrompt>> {
         if self.deferred_steers.is_none() {
-            let owner = self
-                .unfinished_frames
-                .iter()
-                .rev()
-                .find(|f| f.message_id.is_none())?;
+            let owner = self.unfinished_frames.last()?;
             self.deferred_steers = Some((owner.request_id, Vec::new()));
         }
         self.deferred_steers.as_mut().map(|(_, prompts)| prompts)
@@ -1321,7 +1317,7 @@ impl CoreWorker {
             if let Some(queue) = self
                 .active_agy_turns
                 .get_mut(&thread.id)
-                .and_then(ActiveAgyTurn::anonymous_steer_queue)
+                .and_then(ActiveAgyTurn::deferred_steer_queue)
             {
                 queue.push(QueuedAgyPrompt {
                     thread: thread.clone(),
@@ -2140,7 +2136,7 @@ impl CoreWorker {
         });
     }
 
-    // Only a matching completion can retire an anonymous probe. A completion
+    // Only a matching completion can retire an unfinished frame. A completion
     // for another request can instead identify one of its buffered replies.
     fn settle_agy_frames(
         &mut self,
