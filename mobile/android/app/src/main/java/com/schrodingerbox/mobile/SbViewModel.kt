@@ -177,8 +177,10 @@ enum class SubSessionFilterMode(val label: String) {
     AUTOMATION("定时与自动"),
 }
 
-fun interface AutomationAnchorSink {
-    fun onVisible(threadId: String?, updatedAtMs: Long?)
+interface AutomationAnchorSink {
+    fun onVisible(threadId: String?, updatedAtMs: Long?, firstVisibleIndex: Int, firstVisibleOffset: Int)
+    fun onUserScrollStateChanged(isDragging: Boolean)
+    fun onClearPendingAnchor()
 }
 
 data class SubSessionsState(
@@ -195,6 +197,8 @@ data class SubSessionsState(
     val automationNextCursor: String? = null,
     val automationHasMore: Boolean = false,
     val automationLoadedPages: Int = 1,
+    val pendingAutomationAnchorThreadId: String? = null,
+    val pendingAutomationAnchorOffset: Int = 0,
     val isLoadingAutomation: Boolean = false,
     val isLoadingMoreAutomation: Boolean = false,
     val automationError: String? = null,
@@ -352,12 +356,47 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     private var homeAnchorPersistJob: Job? = null
     private var legacyScanPollPending = false
     private var automationPollPending = false
-    // P2-R12-05: In-memory visible reading anchor for the open SubSessionsSheet Automation tab
+    // P2-R12-05 / P2-R13-02 / P2-R13-03: In-memory visible reading anchor & drag state for the
+    // open SubSessionsSheet Automation tab (never overwritten during pending scroll restore).
     private var automationAnchorThreadId: String? = null
     private var automationAnchorUpdatedAtMs: Long? = null
-    private val automationAnchorSink = AutomationAnchorSink { tid, ts ->
-        automationAnchorThreadId = tid?.takeIf { it.isNotBlank() }
-        automationAnchorUpdatedAtMs = ts?.takeIf { it > 0L }
+    private var automationAnchorOffset: Int = 0
+    private var automationUserDragging: Boolean = false
+    private val automationAnchorSink = object : AutomationAnchorSink {
+        override fun onVisible(
+            threadId: String?,
+            updatedAtMs: Long?,
+            firstVisibleIndex: Int,
+            firstVisibleOffset: Int,
+        ) {
+            if (_subSessionsState.value.pendingAutomationAnchorThreadId != null) return
+            automationAnchorThreadId = threadId?.takeIf { it.isNotBlank() }
+            automationAnchorUpdatedAtMs = updatedAtMs?.takeIf { it > 0L }
+            automationAnchorOffset = firstVisibleOffset.coerceAtLeast(0)
+        }
+
+        override fun onUserScrollStateChanged(isDragging: Boolean) {
+            automationUserDragging = isDragging
+            if (isDragging && _subSessionsState.value.pendingAutomationAnchorThreadId != null) {
+                _subSessionsState.update {
+                    it.copy(
+                        pendingAutomationAnchorThreadId = null,
+                        pendingAutomationAnchorOffset = 0,
+                    )
+                }
+            }
+        }
+
+        override fun onClearPendingAnchor() {
+            if (_subSessionsState.value.pendingAutomationAnchorThreadId != null) {
+                _subSessionsState.update {
+                    it.copy(
+                        pendingAutomationAnchorThreadId = null,
+                        pendingAutomationAnchorOffset = 0,
+                    )
+                }
+            }
+        }
     }
 
     private val _toast = MutableStateFlow<SbToast?>(null)
@@ -3600,21 +3639,18 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val nextPendingIsBg = emitBgAnchor || keepExistingBgPending
 
-                    // P2-R12-01: At final commit, prefer the latest verified same-epoch cached
-                    // capabilities snapshot for this scope (and never resurrect caps evicted by a
-                    // newer Detail calibration failure!).
-                    val latestScopedCaps = getCachedCapabilitiesForLiveEpoch(
-                        hostId = hostId,
-                        sharedWorkspaceId = bundle.selectedWorkspaceId,
-                        requiredLiveEpoch = bundle.capLiveEpoch,
-                    )
+                    // P2-R12-01 / P2-R13-01: At final commit, ONLY install capabilities verified in
+                    // `capabilityCache` for this exact `(hostId, capEpoch, capGen, selectedWorkspaceId,
+                    // capLiveEpoch)` at or above `scopeHighWater`. NEVER fall back to historical
+                    // `bundle.caps` (even when ForegroundService connection status lags Rust reconnect!).
                     val scopeHighWater = capabilityScopeMinAllowedGen[hostId to bundle.selectedWorkspaceId] ?: 0L
                     val latestCacheEntry = capabilityCache[CapabilityScopeKey(hostId, bundle.capEpoch, bundle.capGen, bundle.selectedWorkspaceId)]
-                    val finalHomeCaps = when {
-                        latestScopedCaps != null -> latestScopedCaps
-                        latestCacheEntry == null && scopeHighWater > 0L -> null
-                        else -> bundle.caps
-                    }
+                    val finalHomeCaps = latestCacheEntry
+                        ?.takeIf { entry ->
+                            entry.scopeReqGen >= scopeHighWater &&
+                                (bundle.capLiveEpoch == 0L || entry.liveEpoch == bundle.capLiveEpoch)
+                        }
+                        ?.caps
 
                     attnUpdate.copy(
                         workspaces = bundle.workspaces,
@@ -6228,7 +6264,13 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
     fun closeSubSessionsSheet() {
         subSessionsGen.incrementAndGet()
         cancelSubSessionsJobs()
-        _subSessionsState.update { it.copy(isOpen = false) }
+        _subSessionsState.update {
+            it.copy(
+                isOpen = false,
+                pendingAutomationAnchorThreadId = null,
+                pendingAutomationAnchorOffset = 0,
+            )
+        }
     }
 
     private fun cancelSubSessionsJobs() {
@@ -6247,6 +6289,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         automationPollPending = false
         automationAnchorThreadId = null
         automationAnchorUpdatedAtMs = null
+        automationAnchorOffset = 0
+        automationUserDragging = false
         subSessionChildReqGens.values.forEach { it.incrementAndGet() }
     }
 
@@ -6270,6 +6314,8 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                 automationNextCursor = null,
                 automationHasMore = false,
                 automationLoadedPages = 1,
+                pendingAutomationAnchorThreadId = null,
+                pendingAutomationAnchorOffset = 0,
                 automationError = null,
                 isLegacyIncomplete = isLegacy,
             )
@@ -6789,10 +6835,7 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
         val minPagesToRefresh = if (cursor == null && preserveDepthOnRefresh) {
             st.automationLoadedPages.coerceAtLeast(1)
         } else 1
-        val targetAnchorTid = if (cursor == null && preserveDepthOnRefresh) automationAnchorThreadId else null
-        val targetAnchorTs = if (cursor == null && preserveDepthOnRefresh) automationAnchorUpdatedAtMs else null
-        val extraAnchorPages = if (targetAnchorTid != null) MAX_ANCHOR_SHIFT_EXTRA_PAGES else 0
-        val maxPagesToRefresh = minPagesToRefresh + extraAnchorPages
+        val maxPagesToRefresh = minPagesToRefresh + MAX_ANCHOR_SHIFT_EXTRA_PAGES
         if (cursor == null) {
             automationSheetJob?.cancel()
             automationSheetLoadMoreJob?.cancel()
@@ -6821,17 +6864,17 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
 
         val job = viewModelScope.launch {
             try {
-                if (cursor == null && (minPagesToRefresh > 1 || targetAnchorTid != null)) {
-                    // P2-R12-05: Cover at least loaded depth + bounded extra pages until the
-                    // visible automation reading anchor is hit or `(updated_at_ms DESC, id ASC)`
-                    // sort boundary proves it is absent (never splicing stale tails!).
+                if (cursor == null && preserveDepthOnRefresh) {
+                    // P2-R12-05 / P2-R13-02: Cover at least loaded depth + bounded extra pages,
+                    // re-reading the LATEST live visible anchor after EVERY page so if the user
+                    // scrolled from A to B mid-refresh and B shifted past `minPagesToRefresh`, we
+                    // continue fetching until B is hit or `(updated_at_ms DESC, id ASC)` boundary
+                    // proves B is absent (never splicing stale tails!).
                     val freshRows = mutableListOf<RemoteThreadIndexRow>()
                     val seenKeys = HashSet<ThreadKey>()
                     var nextCur: String? = null
                     var hasMore = false
                     var fetchedPages = 0
-                    var foundPrimary = targetAnchorTid.isNullOrBlank()
-                    var passedSortBoundary = false
                     for (p in 0 until maxPagesToRefresh) {
                         if (p > 0 && p % MAX_DEEP_REFRESH_PAGES == 0) kotlinx.coroutines.yield()
                         val res = PeerClient.listThreadIndex(
@@ -6846,38 +6889,64 @@ class SbViewModel(application: Application) : AndroidViewModel(application) {
                         for (r in res.rows) {
                             if (seenKeys.add(r.key)) {
                                 freshRows.add(r)
-                                val tid = r.summary.threadId
-                                if (!foundPrimary && tid == targetAnchorTid) {
-                                    foundPrimary = true
-                                }
-                                if (!foundPrimary &&
-                                    !passedSortBoundary &&
-                                    !targetAnchorTid.isNullOrBlank() &&
-                                    targetAnchorTs != null &&
-                                    targetAnchorTs > 0L
-                                ) {
-                                    val ts = r.summary.updatedAtMs
-                                    if (ts < targetAnchorTs ||
-                                        (ts == targetAnchorTs && tid > targetAnchorTid)
-                                    ) {
-                                        passedSortBoundary = true
-                                    }
-                                }
                             }
                         }
                         fetchedPages++
                         nextCur = res.nextCursor?.takeIf { it.isNotBlank() && res.hasMore }
                         hasMore = nextCur != null
                         if (!hasMore) break
-                        if (p + 1 >= minPagesToRefresh && (foundPrimary || passedSortBoundary)) break
+                        if (p + 1 >= minPagesToRefresh) {
+                            val liveTid = automationAnchorThreadId
+                            val liveTs = automationAnchorUpdatedAtMs
+                            val liveFound = liveTid.isNullOrBlank() ||
+                                freshRows.any { it.summary.threadId == liveTid }
+                            val livePassedBoundary = !liveFound &&
+                                !liveTid.isNullOrBlank() &&
+                                liveTs != null &&
+                                liveTs > 0L &&
+                                freshRows.any { r ->
+                                    val ts = r.summary.updatedAtMs
+                                    ts < liveTs || (ts == liveTs && r.summary.threadId > liveTid)
+                                }
+                            if (liveFound || livePassedBoundary) break
+                        }
                     }
                     if (!isCurrentAutomationReq()) return@launch
                     _subSessionsState.update { s ->
+                        // P2-R13-03: Explicitly emit one-shot scroll restore target when the user
+                        // is stationary and their current visible anchor shifted index in the
+                        // refreshed list (handles >190-item shifts outside Compose's key window!).
+                        val liveTid = automationAnchorThreadId
+                        val prevIdx = if (liveTid != null) {
+                            s.automationRows.indexOfFirst { it.summary.threadId == liveTid }
+                        } else -1
+                        val newIdx = if (liveTid != null) {
+                            freshRows.indexOfFirst { it.summary.threadId == liveTid }
+                        } else -1
+                        val shouldRestoreAnchor = !automationUserDragging &&
+                            liveTid != null &&
+                            prevIdx >= 0 &&
+                            newIdx >= 0 &&
+                            newIdx != prevIdx
+                        val keepExistingPending = !automationUserDragging &&
+                            !shouldRestoreAnchor &&
+                            s.pendingAutomationAnchorThreadId != null &&
+                            freshRows.any { it.summary.threadId == s.pendingAutomationAnchorThreadId }
                         s.copy(
                             automationRows = freshRows,
                             automationNextCursor = nextCur,
                             automationHasMore = hasMore,
                             automationLoadedPages = fetchedPages.coerceAtLeast(1),
+                            pendingAutomationAnchorThreadId = when {
+                                shouldRestoreAnchor -> liveTid
+                                keepExistingPending -> s.pendingAutomationAnchorThreadId
+                                else -> null
+                            },
+                            pendingAutomationAnchorOffset = when {
+                                shouldRestoreAnchor -> automationAnchorOffset
+                                keepExistingPending -> s.pendingAutomationAnchorOffset
+                                else -> 0
+                            },
                             isLoadingAutomation = false,
                             isLoadingMoreAutomation = false,
                             automationError = null,

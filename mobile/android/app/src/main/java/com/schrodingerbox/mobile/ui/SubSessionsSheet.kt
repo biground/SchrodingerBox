@@ -246,21 +246,67 @@ internal fun SubSessionsSheet(
             }
         }
 
-        // P2-R1-07 / P2-R12-05: Use weight(1f, fill = false) governed by SbSheet's 78% maxHeight
-        // and track the visible Automation reading anchor so silent refreshes cover cross-page shifts!
+        // P2-R1-07 / P2-R12-05 / P2-R13-02 / P2-R13-03: Use weight(1f, fill = false) governed by
+        // SbSheet's 78% maxHeight; track visible Automation reading anchor + scroll offset + user
+        // drag intent, and explicitly restore index+offset once after silent refresh shifts (even
+        // beyond Compose Foundation 1.8.0's NearestRangeKeyIndexMap 190-item window!).
         val listState = rememberLazyListState()
-        val latestAutomationRows by rememberUpdatedState(state.automationRows)
-        val latestAnchorSink by rememberUpdatedState(state.automationAnchorSink)
+        val latestSubState by rememberUpdatedState(state)
+        val programmaticScrolling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
         LaunchedEffect(listState, state.filterMode) {
             if (state.filterMode != SubSessionFilterMode.AUTOMATION) return@LaunchedEffect
+            var prevDragging: Boolean? = null
             snapshotFlow {
-                latestAutomationRows.getOrNull(listState.firstVisibleItemIndex)?.summary
-                    ?.let { it.threadId to it.updatedAtMs }
-            }.collect { anchor ->
-                if (anchor != null) {
-                    latestAnchorSink?.onVisible(anchor.first, anchor.second)
+                val cur = latestSubState
+                val idx = listState.firstVisibleItemIndex
+                val off = listState.firstVisibleItemScrollOffset
+                val dragging = listState.isScrollInProgress
+                val restoring = cur.pendingAutomationAnchorThreadId != null
+                val row = if (!restoring && cur.automationError == null && !cur.isLoadingAutomation) {
+                    cur.automationRows.getOrNull(idx)?.summary
+                } else null
+                listOf<Any?>(idx, off, dragging, restoring, row?.threadId, row?.updatedAtMs)
+            }.collect { snap ->
+                val idx = snap[0] as Int
+                val off = snap[1] as Int
+                val dragging = snap[2] as Boolean
+                val restoring = snap[3] as Boolean
+                val tid = snap[4] as String?
+                val ts = snap[5] as Long?
+                val sink = latestSubState.automationAnchorSink
+                val userDragging = dragging && !programmaticScrolling.get()
+                if (prevDragging != userDragging) {
+                    prevDragging = userDragging
+                    sink?.onUserScrollStateChanged(userDragging)
+                }
+                if (!restoring && tid != null) {
+                    sink?.onVisible(tid, ts, idx, off)
                 }
             }
+        }
+        LaunchedEffect(
+            state.filterMode,
+            state.pendingAutomationAnchorThreadId,
+            state.pendingAutomationAnchorOffset,
+            state.automationRows,
+        ) {
+            if (state.filterMode != SubSessionFilterMode.AUTOMATION) return@LaunchedEffect
+            val targetTid = state.pendingAutomationAnchorThreadId ?: return@LaunchedEffect
+            val sink = state.automationAnchorSink
+            if (listState.isScrollInProgress && !programmaticScrolling.get()) {
+                sink?.onClearPendingAnchor()
+                return@LaunchedEffect
+            }
+            val targetIdx = state.automationRows.indexOfFirst { it.summary.threadId == targetTid }
+            if (targetIdx >= 0) {
+                programmaticScrolling.set(true)
+                try {
+                    listState.scrollToItem(targetIdx, state.pendingAutomationAnchorOffset.coerceAtLeast(0))
+                } finally {
+                    programmaticScrolling.set(false)
+                }
+            }
+            sink?.onClearPendingAnchor()
         }
         LazyColumn(
             state = listState,
