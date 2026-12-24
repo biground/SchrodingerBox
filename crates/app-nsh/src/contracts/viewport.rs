@@ -293,9 +293,13 @@ pub fn mark_render_latency_presented_for_window(
         let Ok(mut state) = latency_state_cell().lock() else {
             return 0;
         };
+        let state = &mut *state;
+        let samples = &mut state.samples;
+        let summary = &mut state.summary;
+        let has_sink = state.sink.is_some();
         let mut updated = 0usize;
         let mut completed = Vec::new();
-        for sample in state.samples.iter_mut() {
+        for sample in samples.iter_mut() {
             if sample.presented_at.is_none()
                 && sample.window_id == window_id
                 && sample.seq <= through_seq
@@ -304,21 +308,17 @@ pub fn mark_render_latency_presented_for_window(
                 let present_us = presented_at
                     .saturating_duration_since(sample.received_at)
                     .as_micros() as u64;
-                if present_us > state.summary.max_present_us {
-                    state.summary.max_present_us = present_us;
+                if present_us > summary.max_present_us {
+                    summary.max_present_us = present_us;
                 }
-                state.summary.presented_count = state.summary.presented_count.saturating_add(1);
+                summary.presented_count = summary.presented_count.saturating_add(1);
                 updated += 1;
-                if state.sink.is_some() {
+                if has_sink {
                     completed.push(*sample);
                 }
             }
         }
-        state.summary.unpresented_buffered = state
-            .samples
-            .iter()
-            .filter(|s| s.presented_at.is_none())
-            .count();
+        summary.unpresented_buffered = samples.iter().filter(|s| s.presented_at.is_none()).count();
         (updated, completed, state.sink.clone())
     };
     if let Some(cb) = sink {

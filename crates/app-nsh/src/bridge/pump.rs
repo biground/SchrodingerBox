@@ -1241,22 +1241,23 @@ pub fn spawn_tray_pump(
     ui: Rc<UiStore>,
     on_restore_workbench: Rc<dyn Fn()>,
 ) {
+    let ui_for_task = Rc::clone(&ui);
     ui.app_owner.run(|| {
         spawn(async move {
             while let Ok(cmd) = tray_rx.recv_async().await {
                 match cmd {
                     TrayCommand::OpenWorkbench => {
                         batch(|| {
-                            ui.signals.main_window_hidden.set(false);
-                            ui.signals.workbench_open.set(true);
+                            ui_for_task.signals.main_window_hidden.set(false);
+                            ui_for_task.signals.workbench_open.set(true);
                         });
                         on_restore_workbench();
                     }
                     TrayCommand::ToggleBackgroundHostMode => {
-                        handle_intent(&ui, UiIntent::ToggleBackgroundMode);
+                        handle_intent(&ui_for_task, UiIntent::ToggleBackgroundMode);
                     }
                     TrayCommand::QuitCompletely => {
-                        handle_intent(&ui, UiIntent::ExplicitQuit);
+                        handle_intent(&ui_for_task, UiIntent::ExplicitQuit);
                         break;
                     }
                 }
