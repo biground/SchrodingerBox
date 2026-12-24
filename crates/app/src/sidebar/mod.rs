@@ -20,7 +20,7 @@ use workbench_core::delegation::DelegationPhase;
 use workbench_core::model::{
     HarnessKind, PeerConnectionStatus, PeerTransportKind, PendingInteractionKind,
     SearchHighlightSpan, SidebarFilter, ThreadReference, ThreadRunState, ThreadSummary,
-    TurnMetrics, WorkbenchStore, WorkspaceProject,
+    TurnMetrics, WorkbenchStore, WorkspaceProject, compact_single_line,
 };
 use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::store::WorkspaceThreadCounts;
@@ -2207,6 +2207,40 @@ pub(crate) fn render_status_slot(
     }
 }
 
+fn tooltip_title(raw: &str) -> String {
+    compact_single_line(raw, 120)
+}
+
+fn tooltip_summary(raw: &str) -> String {
+    compact_single_line(raw, 96)
+}
+
+fn format_pending_sidebar_status(label: String, thread: Option<&ThreadSummary>) -> String {
+    let summary = thread
+        .and_then(ThreadSummary::first_pending_interaction)
+        .map(|p| tooltip_summary(&p.summary))
+        .filter(|s| !s.is_empty());
+    match summary {
+        Some(summary) => format!("{label} · {summary}"),
+        None => label,
+    }
+}
+
+fn format_running_sidebar_status(state: &ThreadRunState, elapsed: Option<String>) -> String {
+    let mut parts = vec!["运行中".to_string()];
+    if let Some(summary) = state
+        .running_summary()
+        .map(tooltip_summary)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(summary);
+    }
+    if let Some(el) = elapsed {
+        parts.push(format!("已运行 {el}"));
+    }
+    parts.join(" · ")
+}
+
 /// Formats line 2 of the sidebar row hover tooltip carrying relocated elapsed/updated times (`WO-029` §3.1).
 pub(crate) fn format_local_sidebar_status_tooltip(
     thread: &ThreadSummary,
@@ -2214,56 +2248,55 @@ pub(crate) fn format_local_sidebar_status_tooltip(
     last_outcome: Option<TurnOutcome>,
     unread: Option<TurnOutcome>,
 ) -> String {
-    let elapsed = format_compact_elapsed(&thread.turn_metrics);
     if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
-        if let Some(summary) = thread
-            .first_pending_interaction()
-            .map(|p| p.summary.trim())
-            .filter(|s| !s.is_empty())
-        {
-            return format!("待审批 · {summary}");
-        }
-        return "待审批".to_string();
+        return format_pending_sidebar_status("待审批".into(), Some(thread));
     }
+    let elapsed = format_compact_elapsed(&thread.turn_metrics);
     if local_thread_is_running(thread, store) {
-        let mut parts = vec!["运行中".to_string()];
-        if let ThreadRunState::Running { action_summary } = &thread.state {
-            let summary = action_summary.trim();
-            if !summary.is_empty() {
-                parts.push(summary.to_string());
-            }
-        }
-        if let Some(el) = elapsed {
-            parts.push(format!("已运行 {el}"));
-        }
-        return parts.join(" · ");
+        return format_running_sidebar_status(&thread.state, elapsed);
     }
+    let updated = tooltip_summary(&thread.updated_label);
     let is_failed = unread == Some(TurnOutcome::Failed)
         || last_outcome == Some(TurnOutcome::Failed)
         || thread.delegation_phase == Some(DelegationPhase::Failed);
     if is_failed {
-        return format!("已失败 · 最近更新 {}", thread.updated_label);
+        return format!("已失败 · 最近更新 {updated}");
     }
     let is_done = unread == Some(TurnOutcome::Done)
         || thread.state == ThreadRunState::Completed
         || thread.delegation_phase == Some(DelegationPhase::Succeeded);
     if is_done {
         return match elapsed {
-            Some(el) => format!("已完成 · 最近更新 {} · 上轮用时 {el}", thread.updated_label),
-            None => format!("已完成 · 最近更新 {}", thread.updated_label),
+            Some(el) => format!("已完成 · 最近更新 {updated} · 上轮用时 {el}"),
+            None => format!("已完成 · 最近更新 {updated}"),
         };
     }
-    format!("最近更新 {}", thread.updated_label)
+    format!("最近更新 {updated}")
+}
+
+// Match both IDs before borrowing metrics or pending details from the open remote view.
+fn active_remote_row_thread<'a>(
+    store: &'a WorkbenchStore,
+    remote: &RemoteThreadSummary,
+) -> Option<&'a ThreadSummary> {
+    store
+        .active_remote_thread()
+        .filter(|v| v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id)
+        .map(|v| &v.thread)
 }
 
 /// Formats line 2 of the remote sidebar row hover tooltip (`WO-029` §3.1).
 pub(crate) fn format_remote_sidebar_status_tooltip(
     remote: &RemoteThreadSummary,
+    active_thread: Option<&ThreadSummary>,
     last_outcome: Option<TurnOutcome>,
     unread: Option<TurnOutcome>,
 ) -> String {
     if remote.pending_interaction_count > 0 || remote.state == ThreadRunState::NeedsAttention {
-        return format!("待审批（{} 项）", remote.pending_interaction_count.max(1));
+        return format_pending_sidebar_status(
+            format!("待审批（{} 项）", remote.pending_interaction_count.max(1)),
+            active_thread,
+        );
     }
     let active_delegation = matches!(
         remote.delegation_phase,
@@ -2274,27 +2307,23 @@ pub(crate) fn format_remote_sidebar_status_tooltip(
         )
     );
     if remote.state.is_running() || active_delegation {
-        if let ThreadRunState::Running { action_summary } = &remote.state {
-            let summary = action_summary.trim();
-            if !summary.is_empty() {
-                return format!("运行中 · {summary}");
-            }
-        }
-        return "运行中".to_string();
+        let elapsed = active_thread.and_then(|t| format_compact_elapsed(&t.turn_metrics));
+        return format_running_sidebar_status(&remote.state, elapsed);
     }
+    let updated = tooltip_summary(&remote.updated_label);
     let is_failed = unread == Some(TurnOutcome::Failed)
         || last_outcome == Some(TurnOutcome::Failed)
         || remote.delegation_phase == Some(DelegationPhase::Failed);
     if is_failed {
-        return format!("已失败 · 最近更新 {}", remote.updated_label);
+        return format!("已失败 · 最近更新 {updated}");
     }
     let is_done = unread == Some(TurnOutcome::Done)
         || remote.state == ThreadRunState::Completed
         || remote.delegation_phase == Some(DelegationPhase::Succeeded);
     if is_done {
-        return format!("已完成 · 最近更新 {}", remote.updated_label);
+        return format!("已完成 · 最近更新 {updated}");
     }
-    format!("最近更新 {}", remote.updated_label)
+    format!("最近更新 {updated}")
 }
 
 /// Formats compact tabular elapsed duration (`42s` or `1m18s`) matching v7.2 `.timer`, returning
@@ -3894,7 +3923,7 @@ pub(crate) fn render_rail(
             let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
             let title = format!(
                 "{} · {} · {} · {}",
-                remote.title,
+                tooltip_title(&remote.title),
                 harness_icon.label(),
                 host_display,
                 remote.state.label()
@@ -3985,7 +4014,7 @@ pub(crate) fn render_rail(
             );
             let title = format!(
                 "{} · {} · {}",
-                thread.title,
+                tooltip_title(&thread.title),
                 harness_icon.label(),
                 local_sidebar_state(thread).label()
             );
@@ -7090,9 +7119,8 @@ fn render_remote_host_root_row(
     let host_click = host_id.clone();
     let tid_click = thread_id.clone();
     let sw_click = sw_id.clone();
-    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
-        v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id
-    });
+    let active_thread = active_remote_row_thread(store, remote);
+    let is_selected = active_thread.is_some();
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
     let is_pinned = pinned_threads.contains(&pref_key);
     let has_parent = remote
@@ -7136,10 +7164,10 @@ fn render_remote_host_root_row(
         )
     };
     let status_line =
-        format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
+        format_remote_sidebar_status_tooltip(remote, active_thread, own_last_outcome, own_unread);
     let mut tooltip = format!(
         "{} · {}\n{status_line}\n远端主机：{} ({} · {}) · {}",
-        remote.title,
+        tooltip_title(&remote.title),
         harness_icon.label(),
         host_display_name,
         peer_status.label(),
@@ -8316,7 +8344,7 @@ fn render_local_root_row(
         format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
     let mut tooltip = format!(
         "{} · {}\n{status_line}",
-        thread.title,
+        tooltip_title(&thread.title),
         harness_icon.label(),
     );
     if store.workspaces.len() > 1 || in_pinned_section {
@@ -8762,7 +8790,7 @@ fn render_local_child_row(
 
     let mut tooltip = format!(
         "{} · {}\n{status_line}",
-        cleaned_title,
+        tooltip_title(&cleaned_title),
         harness_icon.label(),
     );
     if let Some(hit) = &click_body_hit {
@@ -9077,9 +9105,8 @@ fn render_remote_child_row(
     let host_click = host_id.clone();
     let tid_click = thread_id.clone();
     let sw_click = sw_id.clone();
-    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
-        v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id
-    });
+    let active_thread = active_remote_row_thread(store, remote);
+    let is_selected = active_thread.is_some();
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
     let is_pinned = pinned_threads.contains(&pref_key);
     let own_unread = unread_threads.get(&pref_key).copied();
@@ -9117,11 +9144,11 @@ fn render_remote_child_row(
         theme.text_faint
     };
     let status_line =
-        format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
+        format_remote_sidebar_status_tooltip(remote, active_thread, own_last_outcome, own_unread);
     let cleaned_title = strip_sidebar_markdown_bold(&remote.title);
     let mut tooltip = format!(
         "{} · {}\n{status_line}\n远端主机：{} ({})",
-        cleaned_title,
+        tooltip_title(&cleaned_title),
         harness_icon.label(),
         host_display_name,
         peer_status.label()
@@ -9405,11 +9432,11 @@ fn render_remote_pending_row(
     };
     let tooltip = format!(
         "{}\n远端主机：{} ({} · {})\n{}",
-        entry.thread_title,
+        tooltip_title(&entry.thread_title),
         entry.host_display_name,
         entry.peer_status.label(),
         entry.transport.label(),
-        entry.first_summary
+        tooltip_summary(&entry.first_summary)
     );
     let mut meta_rest_children: Vec<AnyElement> = Vec::new();
     if is_pinned {
@@ -14169,6 +14196,60 @@ mod tests {
         assert!(prod_src.contains("btn-sidebar-add-workspace"));
         assert!(prod_src.contains("btn-sidebar-search"));
         assert!(prod_src.contains("btn-sidebar-pending-toggle"));
+    }
+
+    #[test]
+    fn wo_145_running_tooltips_bound_multiline_commands_and_keep_elapsed() {
+        let store = WorkbenchStore::empty_state();
+        let mut thread = make_thread("run", None, None);
+        let script = (1..=50)
+            .map(|i| format!("\tWrite-Output   '第{i}行中文'"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        thread.state = ThreadRunState::Running {
+            action_summary: format!("执行命令：{script}"),
+        };
+        thread.turn_metrics.elapsed_secs = Some(78);
+        let remote = RemoteThreadSummary::from_local_summary("peer", "ws", &thread);
+        let local_tip = format_local_sidebar_status_tooltip(&thread, &store, None, None);
+        let remote_tip = format_remote_sidebar_status_tooltip(&remote, Some(&thread), None, None);
+        for tip in [&local_tip, &remote_tip] {
+            assert!(!tip.contains(['\r', '\n', '\t']));
+            assert!(tip.starts_with("运行中 · 执行命令： Write-Output '第1行中文' Write-Output"));
+            assert!(tip.ends_with("… · 已运行 1m18s"));
+            assert!(tip.chars().count() <= 96 + "运行中 · … · 已运行 1m18s".chars().count());
+        }
+        assert_eq!(
+            format_remote_sidebar_status_tooltip(&remote, None, None, None),
+            local_tip.strip_suffix(" · 已运行 1m18s").unwrap()
+        );
+    }
+
+    #[test]
+    fn wo_145_pending_tooltips_and_titles_clamp_unicode_without_extra_lines() {
+        let store = WorkbenchStore::empty_state();
+        let mut thread = make_thread("approval", None, None);
+        thread.pending_interactions.push(PendingInteractionRef {
+            id: "approve".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: format!(" \r\n审批\t  {} ", "测".repeat(120)),
+        });
+        let remote = RemoteThreadSummary::from_local_summary("peer", "ws", &thread);
+        let expected = format!("审批 {}…", "测".repeat(93));
+        assert_eq!(
+            format_local_sidebar_status_tooltip(&thread, &store, None, None),
+            format!("待审批 · {expected}")
+        );
+        assert_eq!(
+            format_remote_sidebar_status_tooltip(&remote, Some(&thread), None, None),
+            format!("待审批（1 项） · {expected}")
+        );
+        assert_eq!(tooltip_title("  标题\r\n\t  第二行  "), "标题 第二行");
+        assert_eq!(tooltip_title(&"文".repeat(120)), "文".repeat(120));
+        assert_eq!(
+            tooltip_title(&"文".repeat(121)),
+            format!("{}…", "文".repeat(120))
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::attachments::FilePathAttachment;
+use super::compact_single_line;
 use super::composer::ThreadReference;
 use super::transcript::TranscriptItem;
 
@@ -104,20 +105,6 @@ impl DraftAnnotation {
     /// composer ("添加到会话") without an annotation note (`WO-120A`).
     pub fn is_quote_only(&self) -> bool {
         self.note.trim().is_empty()
-    }
-}
-
-fn compact_single_line(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return String::new();
-    }
-    let mut chars = collapsed.chars();
-    let short: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{short}…")
-    } else {
-        short
     }
 }
 

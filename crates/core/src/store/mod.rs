@@ -6847,10 +6847,7 @@ impl WorkbenchDb {
             .retain(|p| p.id != interaction_id);
         if meta.pending_interactions.is_empty() && meta.state == ThreadRunState::NeedsAttention {
             meta.state = if resolution.is_positive() {
-                ThreadRunState::Running {
-                    action_summary: summary_text
-                        .unwrap_or_else(|| "交互已处理，继续执行…".to_string()),
-                }
+                ThreadRunState::running(summary_text.as_deref().unwrap_or("交互已处理，继续执行…"))
             } else {
                 ThreadRunState::Idle
             };
@@ -7254,9 +7251,7 @@ fn encode_thread_run_state(state: &ThreadRunState) -> (&'static str, Option<&str
 
 fn decode_thread_run_state(kind: &str, summary: Option<String>) -> ThreadRunState {
     match kind {
-        "running" => ThreadRunState::Running {
-            action_summary: summary.unwrap_or_else(|| "执行中…".to_string()),
-        },
+        "running" => ThreadRunState::running(summary.as_deref().unwrap_or("执行中…")),
         "needs_attention" => ThreadRunState::NeedsAttention,
         "completed" => ThreadRunState::Completed,
         _ => ThreadRunState::Idle,
