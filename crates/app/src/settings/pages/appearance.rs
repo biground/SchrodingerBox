@@ -44,6 +44,28 @@ pub fn render_page(
         .gap(px(20.))
         .child(software_update_section(theme, cx))
         .child(
+            render_inspector_section(theme, "输入框", None)
+                .child(render_inspector_row(
+                    theme,
+                    "主模型智能预测（默认关闭）",
+                    None,
+                    boolean_choices(
+                        "settings-prompt-prediction",
+                        prefs.prompt_prediction_enabled,
+                        crate::theme::set_prompt_prediction_enabled,
+                        theme,
+                        cx,
+                    ),
+                    true,
+                ))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .text_color(theme.text_muted)
+                        .child("根据当前对话，预测你可能提出的追问、补充要求和下一步操作。无需额外调用模型。每轮预计增加约 180～230 个输入 Token 和 50～90 个输出 Token，实际消耗因模型和候选长度而异。预测信息可能保留在原生 CLI 会话历史中。"),
+                ),
+        )
+        .child(
             render_inspector_section(
                 theme,
                 "主题与导航",

@@ -1338,6 +1338,7 @@ pub struct WorkbenchShell {
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
+    predictions: crate::composer::prediction::ComposerPredictions,
     annotation_input: Entity<InputState>,
     annotation_popover: Option<PendingAnnotationPopover>,
     next_annotation_seq: u64,
@@ -1721,7 +1722,26 @@ impl WorkbenchShell {
         let shell = cx.weak_entity();
         let table_lightbox = cx.new(|_| TableLightbox::new(shell));
 
+        let mut prediction_enabled = crate::theme::prompt_prediction_enabled(cx);
+        let mut last_caret = None;
         let mut subscriptions = vec![
+            cx.observe_global::<crate::theme::UiPreferencesState>(move |this, cx| {
+                let enabled = crate::theme::prompt_prediction_enabled(cx);
+                if prediction_enabled && !enabled {
+                    this.predictions.clear_model_candidates();
+                    cx.notify();
+                }
+                prediction_enabled = enabled;
+            }),
+            // Cursor movement and IME marked text need not emit InputEvent::Change.
+            cx.observe(&composer_textarea, move |_, editor, cx| {
+                let input = editor.read(cx);
+                let caret = (input.is_composing(), input.selections());
+                if last_caret.as_ref() != Some(&caret) {
+                    last_caret = Some(caret);
+                    cx.notify();
+                }
+            }),
             cx.subscribe(
                 &right_files.tree_state,
                 |this, _, event: &TreeEvent, cx| match event {
@@ -2343,6 +2363,7 @@ impl WorkbenchShell {
             pairing_code_input,
             relay_url_input,
             composer_textarea,
+            predictions: Default::default(),
             annotation_input,
             annotation_popover: None,
             next_annotation_seq: 1,

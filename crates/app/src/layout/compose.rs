@@ -21,7 +21,9 @@ use workbench_core::model::{
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
+use crate::composer::ComposerPredictionView;
 use crate::composer::mention::MentionMenuOverlayState;
+use crate::composer::prediction::PredictionInput;
 use crate::composer::slash::{
     ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState, strip_slash_trigger_for_chip,
 };
@@ -1294,6 +1296,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.predictions.remove(&payload.temp_thread_id);
         let switched_back = apply_optimistic_rollback_scoped(
             &mut self.store,
             &mut self.empty_drafts,
@@ -1341,6 +1344,9 @@ impl WorkbenchShell {
     }
 
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
+            self.predictions.draft_changed(owner, &text);
+        }
         if !self.editor_matches_target() {
             // Windows can commit the outgoing editor's marked range after navigation.
             // Keep the final text with the owner, including an empty workspace draft.
@@ -1402,6 +1408,9 @@ impl WorkbenchShell {
                 cx.notify();
             }
             return;
+        }
+        if !text.is_empty() {
+            self.refresh_local_predictions();
         }
         let payload = self.store.set_draft_text(active_key.as_deref(), text);
         if self.core_handle.is_some() {
@@ -2157,6 +2166,136 @@ impl WorkbenchShell {
             .unwrap_or_else(|| format!("empty::{}", self.store.active_workspace_id))
     }
 
+    pub(super) fn refresh_local_predictions(&mut self) {
+        use workbench_core::model::{ToolPayload, is_watch_wake_prompt_text};
+
+        if self.store.remote_new_thread_draft.is_some()
+            || self.store.viewing_archived_thread.is_some()
+        {
+            return;
+        }
+        let key = self.editor_key();
+        let thread = self.store.active_display_thread();
+        // Bound the scan even for long tool-only turns. Never clone diff hunks or touch Git.
+        let recent = thread
+            .into_iter()
+            .flat_map(|t| t.transcript.iter().rev().take(96));
+        let history = recent.clone().filter_map(|item| match item {
+            TranscriptItem::UserMessage { content, .. }
+                if content.len() <= 256 && !is_watch_wake_prompt_text(content) =>
+            {
+                Some(content.as_str())
+            }
+            _ => None,
+        });
+        let changes = thread.into_iter().flat_map(|t| t.turn_changes.iter());
+        let tools = recent
+            .filter_map(|item| {
+                if let TranscriptItem::ToolCall(tool) = item
+                    && tool.status.is_succeeded()
+                    && let ToolPayload::Diff { files } = &tool.payload
+                {
+                    Some(files.iter())
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        let workspace = self
+            .store
+            .threads
+            .iter()
+            .take(32)
+            .filter(|t| {
+                !self.store.is_remote_composer_target()
+                    && t.workspace_id == self.store.active_workspace_id
+                    && Some(&t.id) != self.store.active_thread_id.as_ref()
+            })
+            .flat_map(|t| t.turn_changes.iter());
+        let paths = changes
+            .chain(tools)
+            .chain(workspace)
+            .take(64)
+            .filter(|file| file.confirmed)
+            .map(|file| file.path.as_str());
+        self.predictions.refresh_local(&key, history, paths);
+    }
+
+    fn prediction_input(
+        &self,
+        draft: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> PredictionInput {
+        let editor = self.composer_textarea.read(cx);
+        let cursor = editor.cursor();
+        PredictionInput {
+            focused: editor.focus_handle(cx).is_focused(window),
+            owner_matches: self.queued_messages.editor_owner.as_deref()
+                == Some(self.editor_key().as_str()),
+            composing: editor.is_composing(),
+            popup: self.has_blocking_modal_overlay(cx)
+                || self.tree_overlay
+                || self.composer_menu.is_some()
+                || self.session_tab_menu.is_some()
+                || self.workspace_quick_menu.is_some()
+                || self.header_more_menu_open
+                || self.new_thread_menu_open
+                || self.add_workspace_menu_open
+                || self.thread_context_menu.is_some()
+                || self.workspace_context_menu.is_some()
+                || self.editing_user_message.is_some()
+                || self.store.viewing_archived_thread.is_some(),
+            mention: self.mention_menu_manual_open
+                || detect_mention_trigger(draft, cursor).is_some(),
+            slash: self.slash_menu_manual_open
+                || self.active_confirmed_slash_command().is_some()
+                || detect_slash_trigger(draft, cursor).is_some(),
+            single_caret: PredictionInput::single_caret(&editor.selections()),
+            at_end: cursor == draft.len(),
+        }
+    }
+
+    // Check the live editor as well as what was actually painted. In particular, a key
+    // delivered before the next render must not accept an old owner or an unseen suffix.
+    fn visible_prediction(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<crate::composer::prediction::Suggestion> {
+        let view = cx.try_global::<ComposerPredictionView>()?;
+        let shown = view.suggestion.as_ref()?;
+        let draft = self.composer_textarea.read(cx).value();
+        if view.key != self.editor_key()
+            || !self
+                .prediction_input(&draft, window, cx)
+                .can_accept(&shown.suffix, view.painted.get())
+        {
+            return None;
+        }
+        let current = self.predictions.suggestion(&view.key, &draft, 0)?;
+        (current.suffix == shown.suffix).then_some(current)
+    }
+
+    pub(crate) fn cycle_prediction(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .visible_prediction(window, cx)
+            .is_some_and(|s| s.total > 1)
+        {
+            return false;
+        }
+        let key = self.editor_key();
+        let draft = self.composer_textarea.read(cx).value();
+        let _ = self.predictions.suggestion(&key, &draft, step);
+        cx.notify();
+        true
+    }
+
     fn editor_matches_target(&self) -> bool {
         self.queued_messages
             .editor_owner
@@ -2581,6 +2720,14 @@ impl WorkbenchShell {
             let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
+            let request_next_prompts = crate::theme::prompt_prediction_enabled(cx)
+                && !self.is_active_thread_running_for_queue()
+                && !self
+                    .store
+                    .active_thread()
+                    .is_some_and(ThreadSummary::is_child_thread)
+                && confirmed_slash.is_none()
+                && !raw_without_files.trim_start().starts_with('/');
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             let references = draft_payload.references;
             let annotations = draft_payload.annotations;
@@ -2655,7 +2802,7 @@ impl WorkbenchShell {
                 }
                 let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
                     UiCommand::SubmitPrompt {
-                        request_next_prompts: false,
+                        request_next_prompts,
                         workspace_id,
                         thread_id: None,
                         content: raw,
@@ -2769,7 +2916,7 @@ impl WorkbenchShell {
                 }
             } else if annotations.is_empty() {
                 UiCommand::SubmitPrompt {
-                    request_next_prompts: false,
+                    request_next_prompts,
                     workspace_id,
                     thread_id,
                     content: raw,
@@ -3073,7 +3220,24 @@ impl WorkbenchShell {
         let queued_count = self
             .active_queue_key()
             .map_or(0, |key| self.queued_messages.len_for(&key));
-        let desired = build_composer_placeholder(is_running, queued_count);
+        let key = self.editor_key();
+        let draft = self.composer_textarea.read(cx).value();
+        let suggestion = if self.prediction_input(&draft, window, cx).can_show() {
+            self.predictions.suggestion(&key, &draft, 0)
+        } else {
+            None
+        };
+        let desired = if suggestion.is_some() && draft.is_empty() {
+            ""
+        } else {
+            build_composer_placeholder(is_running, queued_count)
+        };
+        cx.set_global(ComposerPredictionView {
+            tail: self.predictions.show_tail(&key, Instant::now()),
+            key,
+            suggestion,
+            ..Default::default()
+        });
         if self.last_composer_placeholder != desired {
             self.last_composer_placeholder = desired;
             self.composer_textarea.update(cx, |textarea, cx| {
@@ -3650,6 +3814,7 @@ impl WorkbenchShell {
             .switch_editor(owner, snapshot.selections());
         let key = self.store.active_composer_draft_key();
         let draft = self.store.draft_for(key.as_deref());
+        let refresh_predictions = !draft.is_empty();
         // Even equal strings need an undo boundary when the editor changes owner.
         if restore.is_some() || snapshot.value().as_ref() != draft {
             let sync_rows = if self.last_composer_max_rows >= 2 {
@@ -3668,6 +3833,9 @@ impl WorkbenchShell {
                     input.set_selected_range(draft.len()..draft.len(), cx);
                 }
             });
+        }
+        if refresh_predictions {
+            self.refresh_local_predictions();
         }
     }
 
@@ -4288,7 +4456,20 @@ impl WorkbenchShell {
             }
             return;
         }
+        if self.has_blocking_modal_overlay(cx)
+            || self.composer_menu.is_some()
+            || self.is_any_input_composing(cx)
+        {
+            return;
+        }
         if self.apply_autocomplete_key_action("tab", false, false, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(suggestion) = self.visible_prediction(window, cx) {
+            self.composer_textarea.update(cx, |textarea, cx| {
+                textarea.insert(suggestion.suffix, window, cx);
+            });
             cx.stop_propagation();
         }
     }
@@ -4380,6 +4561,14 @@ impl WorkbenchShell {
             return;
         }
         if self.annotation_popover.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.visible_prediction(window, cx).is_some() {
+            let draft = self.composer_textarea.read(cx).value();
+            let key = self.editor_key();
+            self.predictions.dismiss(&key, &draft);
             cx.stop_propagation();
             cx.notify();
         }
@@ -4666,6 +4855,16 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+            && let Some(step) = crate::composer::prediction::alt_cycle_step(&event.keystroke.key)
+            && self.cycle_prediction(step, window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
         // Local Ctrl+V screenshot / image paste (`V3-14`): intercept only when clipboard holds
         // image content; ordinary text paste falls through untouched to Textarea.

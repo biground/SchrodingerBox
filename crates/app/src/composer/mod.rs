@@ -3,6 +3,7 @@
 //! with the full editing controls in a bounded popover above the editor.
 
 pub mod mention;
+pub(crate) mod prediction;
 pub mod slash;
 pub mod usage_bar;
 
@@ -679,6 +680,17 @@ pub struct ComposerDockStatusState {
 }
 
 impl Global for ComposerDockStatusState {}
+
+/// Only the current frame's projection is shared with the dock, never the cache.
+#[derive(Default)]
+pub(crate) struct ComposerPredictionView {
+    pub key: String,
+    pub suggestion: Option<prediction::Suggestion>,
+    pub tail: bool,
+    pub painted: std::cell::Cell<bool>,
+}
+
+impl Global for ComposerPredictionView {}
 
 /// Visual mode of the Scheme A Unified Dock top cap (`WO-104`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1403,7 +1415,15 @@ fn render_dock_top_cap(
         .then_some(cap.pending_summary.clone())
         .flatten();
     let queued_count = cap.queued_count;
-    let status_text = cap.status_text.clone();
+    let finishing = cap.kind == DockCapKind::Running
+        && cx
+            .try_global::<ComposerPredictionView>()
+            .is_some_and(|view| view.tail);
+    let status_text = if finishing {
+        "正在收尾…".to_string()
+    } else {
+        cap.status_text.clone()
+    };
 
     div()
         .id("composer-dock-top-cap")
@@ -1444,7 +1464,11 @@ fn render_dock_top_cap(
                         .truncate()
                         .font_features(theme.tabular_nums())
                         .text_size(theme.fonts.ui_sm())
-                        .text_color(text_color)
+                        .text_color(if finishing {
+                            theme.text_faint
+                        } else {
+                            text_color
+                        })
                         .child(status_text),
                 )
                 .when_some(pending_summary, |row, cmd| {
@@ -1593,6 +1617,133 @@ fn tray_labels(
         });
     }
     labels
+}
+
+/// Lay out the overlay after Textarea's prepaint, using its current frame's caret.
+fn render_prediction_ghost(
+    editor: Entity<TextareaState>,
+    suggestion: prediction::Suggestion,
+    theme: &GpuiTheme,
+    cx: &Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let color = theme.text_faint.opacity(0.85);
+    let font_size = px(theme.typo.ui_size.max(15.));
+    let mut switch = (suggestion.total > 1).then(|| {
+        div()
+            .id("composer-next-prediction")
+            .whitespace_nowrap()
+            .px(px(6.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.r_chip)
+            .font_features(theme.tabular_nums())
+            .text_size(px(15.))
+            .text_color(theme.text_faint)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+            .tooltip(|window, cx| {
+                Tooltip::new("切换预测 (Alt+[ / Alt+]) · Tab 接受").build(window, cx)
+            })
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.preferred_restore_focus_handle(cx).focus(window, cx);
+                this.cycle_prediction(1, window, cx);
+                cx.stop_propagation();
+            }))
+            .child(format!("{}/{} ›", suggestion.index + 1, suggestion.total))
+            .into_any_element()
+    });
+    gpui::canvas(
+        move |_, window, cx| {
+            let input = editor.read(cx);
+            let geometry = input.prepaint_caret_geometry()?;
+            let bounds = geometry.input_bounds();
+            let caret = geometry.cursor_bounds();
+            if input.is_composing() || !bounds.intersects(&caret) {
+                return None;
+            }
+            let height = geometry.line_height();
+            let mut origin = gpui::point(
+                caret.right(),
+                caret.top() - (height - caret.size.height) / 2.,
+            );
+            let button_size = switch.as_mut().map(|button| {
+                button.layout_as_root(
+                    gpui::size(
+                        gpui::AvailableSpace::MaxContent,
+                        gpui::AvailableSpace::Definite(height),
+                    ),
+                    window,
+                    cx,
+                )
+            });
+            // Only wrap the ghost into already visible rows. Neither the indicator
+            // nor its text changes the width, height or scroll position of the editor.
+            let mut rest = suggestion.suffix.as_str();
+            let mut rows = Vec::new();
+            let shape = |text: &str| {
+                let mut run = window.text_style().to_run(text.len());
+                run.color = color;
+                window
+                    .text_system()
+                    .shape_line(text.to_owned().into(), font_size, &[run], None)
+            };
+            while !rest.is_empty() && origin.y + height / 2. < bounds.bottom() {
+                let mut width = bounds.right() - origin.x;
+                if rows.is_empty()
+                    && let Some(size) = button_size
+                {
+                    width -= size.width + px(6.);
+                }
+                let line = shape(rest);
+                let end = line.index_for_x(width).unwrap_or(rest.len());
+                if end > 0 {
+                    let row = if end == rest.len() {
+                        line
+                    } else {
+                        shape(&rest[..end])
+                    };
+                    rows.push((origin, row));
+                    rest = &rest[end..];
+                }
+                origin = gpui::point(bounds.left(), origin.y + height);
+            }
+            let (start, _) = rows.first()?;
+            if let (Some(button), Some(size)) = (&mut switch, button_size) {
+                let pos = gpui::point(
+                    bounds.right() - size.width,
+                    start.y + (height - size.height) / 2.,
+                );
+                button.prepaint_at(pos, window, cx);
+            }
+            Some((bounds, height, rows, switch))
+        },
+        |_, overlay, window, cx| {
+            let Some((bounds, height, rows, switch)) = overlay else {
+                return;
+            };
+            let mut painted = false;
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                for (origin, line) in rows {
+                    painted |= line
+                        .paint(origin, height, gpui::TextAlign::Left, None, window, cx)
+                        .is_ok();
+                }
+                if let Some(mut button) = switch {
+                    button.paint(window, cx);
+                }
+            });
+            if let Some(view) = cx.try_global::<ComposerPredictionView>() {
+                view.painted.set(painted);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 pub fn render_composer_card(
@@ -1793,6 +1944,9 @@ pub fn render_composer_card(
         .try_global::<ComposerDockStatusState>()
         .cloned()
         .unwrap_or_default();
+    let ghost = cx
+        .try_global::<ComposerPredictionView>()
+        .and_then(|v| v.suggestion.clone());
     let dock_cap = build_dock_cap_presentation(
         props.placement,
         &dock_status_state,
@@ -2702,6 +2856,7 @@ pub fn render_composer_card(
                                 });
                             let scale = window.scale_factor();
                             div()
+                                .relative()
                                 .w_full()
                                 .flex_shrink_0()
                                 .text_size(px(theme.typo.ui_size))
@@ -2728,6 +2883,14 @@ pub fn render_composer_card(
                                                 .unwrap_or(false)
                                         }),
                                 )
+                                .when_some(ghost, |container, suggestion| {
+                                    container.child(render_prediction_ghost(
+                                        props.textarea.clone(),
+                                        suggestion,
+                                        theme,
+                                        cx,
+                                    ))
+                                })
                         })
                         .when_some(actions.blocked_reason.clone(), |col, reason| {
                             let show_remove_imgs = props.is_remote && !props.images.is_empty();
