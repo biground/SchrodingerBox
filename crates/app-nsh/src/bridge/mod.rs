@@ -16,16 +16,23 @@ pub mod reducer;
 pub mod stream;
 
 pub use dispatch::{
-    GRACEFUL_EXIT_DRAFT_WAIT_MS, MAX_IDEMPOTENT_BACKPRESSURE_RETRIES,
-    MAX_MUTATING_BACKPRESSURE_RETRIES, begin_graceful_quit, dispatch_core_command, handle_intent,
-    is_idempotent_command, retry_backpressured_commands,
+    GRACEFUL_EXIT_CORE_JOIN_WAIT_MS, GRACEFUL_EXIT_DRAFT_WAIT_MS,
+    MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, MAX_MUTATING_BACKPRESSURE_RETRIES, apply_draft_mutation,
+    begin_graceful_quit, dispatch_core_command, flush_all_dirty_drafts, handle_intent,
+    is_idempotent_command, retry_backpressured_commands, retry_exhausted_commands,
 };
-pub use ingress::{CoreIngress, build_startup_commands, collect_local_hydration_ids};
+pub use ingress::{
+    CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands, collect_local_hydration_ids,
+};
 pub use pump::{
     BACKPRESSURE_RETRY_DELAY, PUMP_BATCH_BUDGET, PUMP_MAX_BATCH_FRAMES, PUMP_YIELD_DELAY,
-    PumpDriver, PumpStepOutcome, install_core_pump, spawn_event_pump, spawn_tray_pump,
+    PumpDriver, PumpStepOutcome, evaluate_initial_snapshot_watchdog, install_core_pump,
+    spawn_event_pump, spawn_tray_pump,
 };
-pub use recovery::{PumpMetrics, RecoveryCoordinator, RecoveryStage, SeqCheck, SequenceTracker};
+pub use recovery::{
+    PumpMetrics, RecoveryCommand, RecoveryCoordinator, RecoveryStage, RecoveryTarget, SeqCheck,
+    SequenceTracker,
+};
 pub use reducer::{
     EffectRequest, StreamFlushOutcome, apply_local_stream_flush, apply_remote_stream_flush,
     apply_ui_effect_immediate, reduce,
@@ -52,8 +59,10 @@ mod tests {
     use workbench_core::control::SubscriberFrame;
     use workbench_core::layout::WindowChromeMode;
     use workbench_core::model::{
-        DraftPayload, HarnessKind, InitialStoreSnapshot, LocalSessionImportOutcome,
-        LocalSessionScanSummary, SequencedTranscriptItem, StopTurnOutcome, ThreadRunState,
+        ApprovalDetail, ApprovalTargetKind, DraftAnnotation, DraftPayload, FilePathAttachment,
+        HarnessKind, InitialStoreSnapshot, InteractionCard, InteractionPayload,
+        InteractionResolution, LocalSessionImportOutcome, LocalSessionScanSummary,
+        SequencedTranscriptItem, StopTurnOutcome, ThreadReference, ThreadRunState,
         ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
         TranscriptPage, TurnMetrics, WorkbenchStore,
     };
@@ -61,13 +70,21 @@ mod tests {
         IssuedPairingCode, PairingPayload, PeerCapabilities, PeerPermissionGrant, RemoteDirEntry,
         RemoteThreadSummary, RemoteThreadViewUpdate,
     };
+    use workbench_core::process::ProcessTreeTelemetry;
     use workbench_core::theme::{ThemeMode, ToolCategory};
 
-    use crate::contracts::{OverlayDismissTarget, ToastActionIntent, UiIntent};
+    use crate::contracts::{
+        DraftMutation, DraftSubmitSource, LatencyFlushKind, OverlayDismissTarget, PageConsumer,
+        QUEUED_SUBMIT_ORIGIN_PREFIX, ReviewSubTab, RightPanelRoute, SearchConsumer,
+        SendDraftPayload, ToastActionIntent, UiIntent, UiPreferencePatch,
+        reset_render_latency_telemetry, take_render_latency_samples,
+    };
     use crate::store::{BackpressuredCommand, Origin, RowKey, UiStore};
     use crate::theme::{UiPreferences, current_ui_preferences, preferences::update_ui_preferences};
 
-    use super::dispatch::retry_backpressured_with;
+    use super::dispatch::{
+        build_submit_command, dispatch_core_command_with, retry_backpressured_with,
+    };
     use super::*;
 
     static PREFS_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -380,7 +397,7 @@ mod tests {
         assert!(outcome.needs_ack_resync);
         assert_eq!(outcome.post_ack_commands.len(), 1);
         assert!(matches!(
-            outcome.post_ack_commands[0],
+            outcome.post_ack_commands[0].command,
             UiCommand::LoadInitialState { .. }
         ));
         assert_eq!(ui.metrics.borrow().lagged, 1);
@@ -448,9 +465,9 @@ mod tests {
         assert!(!after_init.needs_ack_resync);
         assert!(
             after_init
-                .commands
+                .recovery_commands
                 .iter()
-                .any(|c| matches!(c, UiCommand::HydratePinnedThreads { .. }))
+                .any(|c| matches!(c.command, UiCommand::HydratePinnedThreads { .. }))
         );
 
         // HydratePinnedThreads completes -> next step: SelectThread reload.
@@ -464,8 +481,8 @@ mod tests {
             })],
             30,
         );
-        assert!(after_hydrate.commands.iter().any(|c| matches!(
-            c,
+        assert!(after_hydrate.recovery_commands.iter().any(|c| matches!(
+            &c.command,
             UiCommand::SelectThread { thread_id: t, .. } if t == thread_id
         )));
 
@@ -726,11 +743,40 @@ mod tests {
             RecoveryStage::AwaitingActiveThreadReload { .. }
         ));
 
-        // User switches to a DIFFERENT thread `thr-b` while awaiting `thr-a` -> MUST unblock cleanly!
+        // User switches to a DIFFERENT thread `thr-b` while awaiting `thr-a`:
+        // 1. A stale snapshot for `thr-a` AFTER updating user target to `thr-b` must NOT unblock.
+        driver
+            .recovery
+            .update_user_target(Some("thr-b".to_owned()), None);
         let _ = driver.process_frames(
             &ui,
             vec![SubscriberFrame::Event(SequencedEvent {
                 seq: 12,
+                event: CoreEvent::ThreadSelected {
+                    thread: make_active_thread_store("thr-a").threads.remove(0),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-a".to_owned(),
+                        items: Vec::new(),
+                        total_items: 0,
+                        earliest_seq: None,
+                        latest_seq: None,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+            })],
+            14,
+        );
+        assert!(driver.recovery.is_recovering());
+
+        // 2. Snapshot for the NEW user target `thr-b` lifts isolation cleanly (`F4`).
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 13,
                 event: CoreEvent::ThreadSelected {
                     thread: make_active_thread_store("thr-b").threads.remove(0),
                     tail_page: TranscriptPage {
@@ -1107,10 +1153,11 @@ mod tests {
                 .is_none()
         );
 
-        // RevealAnnotation preserves full payload in `pending_reveal_annotation` (`P1-8`).
+        // RevealAnnotation preserves full payload in `pending_reveal_annotation` (`P1-8`, `F5`).
         handle_intent(
             &ui,
             UiIntent::RevealAnnotation {
+                host_id: Some("peer-1".to_owned()),
                 thread_id: "thr-obs".to_owned(),
                 item_id: "msg-1".to_owned(),
                 annotation_id: "ann-42".to_owned(),
@@ -1121,6 +1168,7 @@ mod tests {
             .pending_reveal_annotation
             .get_untracked()
             .expect("pending reveal annotation must be populated");
+        assert_eq!(req.host_id.as_deref(), Some("peer-1"));
         assert_eq!(req.thread_id, "thr-obs");
         assert_eq!(req.item_id, "msg-1");
         assert_eq!(req.annotation_id, "ann-42");
@@ -1253,7 +1301,7 @@ mod tests {
             driver.recovery.stage,
             RecoveryStage::AwaitingInitialState { generation: 2, .. }
         ));
-        let _ = driver.process_frames(
+        let same_batch_lag = driver.process_frames(
             &ui,
             vec![
                 SubscriberFrame::Event(SequencedEvent {
@@ -1272,6 +1320,17 @@ mod tests {
                 generation: 3,
                 missed_from_seq: Some(21),
             }
+        ));
+        // F4: stale gen-2 hydrate/select recovery commands MUST be discarded on gen-3 Lagged!
+        assert!(
+            same_batch_lag.recovery_commands.is_empty(),
+            "old-generation recovery commands must be cancelled by same-batch Lagged"
+        );
+        assert_eq!(same_batch_lag.post_ack_commands.len(), 1);
+        assert_eq!(same_batch_lag.post_ack_commands[0].generation, 3);
+        assert!(matches!(
+            same_batch_lag.post_ack_commands[0].command,
+            UiCommand::LoadInitialState { .. }
         ));
 
         owner.dispose();
@@ -1378,6 +1437,698 @@ mod tests {
         assert!(*observed_close.borrow());
 
         eff_owner.dispose();
+        owner.dispose();
+    }
+
+    #[test]
+    fn f1_disabling_background_mode_while_hidden_restores_workbench_window() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+        ui.signals.background_host_mode.set(true);
+        ui.signals.workbench_open.set(false);
+        ui.signals.main_window_hidden.set(true);
+
+        let restored = Rc::new(RefCell::new(false));
+        {
+            let restored_c = Rc::clone(&restored);
+            *ui.restore_workbench_hook.borrow_mut() = Some(Rc::new(move || {
+                *restored_c.borrow_mut() = true;
+            }));
+        }
+
+        handle_intent(&ui, UiIntent::ToggleBackgroundMode);
+        assert!(!ui.signals.background_host_mode.get_untracked());
+        assert!(
+            ui.signals.workbench_open.get_untracked(),
+            "disabling BackgroundHost while hidden must reopen main window before removing tray"
+        );
+        assert!(!ui.signals.main_window_hidden.get_untracked());
+        assert!(*restored.borrow());
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f2_single_writer_draft_remote_create_queued_receipt_and_annotation_preflight_block() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(make_active_thread_store("thr-draft"));
+
+        // 1. Typed single-writer mutations: text -> reference -> BTW -> DraftSaved ack.
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-draft".to_owned()),
+                expected_version: Some(0),
+                mutation: DraftMutation::SetText("输入中文草稿".to_owned()),
+            },
+        );
+        assert_eq!(ui.model.borrow().draft_version_for(Some("thr-draft")), 1);
+        assert_eq!(ui.dirty_draft_owners.borrow().get("thr-draft"), Some(&1));
+
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-draft".to_owned()),
+                expected_version: Some(1),
+                mutation: DraftMutation::AttachReference(ThreadReference {
+                    uri: "thread://thr-ref".to_owned(),
+                    thread_id: "thr-ref".to_owned(),
+                    host_id: None,
+                    title: "引用会话".to_owned(),
+                    harness: HarnessKind::Codex,
+                    pinned_item_seq: None,
+                }),
+            },
+        );
+        assert_eq!(ui.model.borrow().draft_version_for(Some("thr-draft")), 2);
+
+        handle_intent(
+            &ui,
+            UiIntent::CiteBtwConclusion {
+                thread_id: Some("thr-draft".to_owned()),
+                conclusion_markdown: "BTW 结论".to_owned(),
+            },
+        );
+        assert_eq!(ui.model.borrow().draft_version_for(Some("thr-draft")), 3);
+        assert!(
+            ui.model
+                .borrow()
+                .draft_payload_for(Some("thr-draft"))
+                .text
+                .contains("BTW 结论")
+        );
+
+        // `DraftSaved { applied: true }` confirms persistence and clears dirty tracking.
+        let mut driver = PumpDriver::new();
+        let waiter = ui.register_draft_save_waiter("thr-draft".to_owned(), 3);
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::DraftSaved {
+                    draft_key: "thr-draft".to_owned(),
+                    version: 3,
+                    saved_len: 32,
+                    applied: true,
+                },
+            })],
+            0,
+        );
+        assert_eq!(waiter.try_recv(), Ok(true));
+        assert!(!ui.dirty_draft_owners.borrow().contains_key("thr-draft"));
+
+        // 2. Remote new-thread creation requires `shared_workspace_id` and routes to `CreateRemoteThread`.
+        let missing_sw = SendDraftPayload {
+            workspace_id: "ws-1".to_owned(),
+            thread_id: None,
+            remote_host_id: Some("peer-1".to_owned()),
+            remote_shared_workspace_id: None,
+            content: "hello".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            request_next_prompts: false,
+            draft_key: "remote_new::peer-1::".to_owned(),
+            draft_version: 1,
+            submit_source: DraftSubmitSource::Direct,
+        };
+        assert!(build_submit_command(missing_sw).is_err());
+
+        let valid_remote_create = SendDraftPayload {
+            workspace_id: "ws-1".to_owned(),
+            thread_id: None,
+            remote_host_id: Some("peer-1".to_owned()),
+            remote_shared_workspace_id: Some("sw-shared".to_owned()),
+            content: "创建远端会话".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+            files: vec![FilePathAttachment {
+                path: r"C:\repo\a.rs".to_owned(),
+                is_dir: false,
+            }],
+            request_next_prompts: false,
+            draft_key: "remote_new::peer-1::sw-shared".to_owned(),
+            draft_version: 1,
+            submit_source: DraftSubmitSource::Direct,
+        };
+        let cmd = build_submit_command(valid_remote_create).expect("valid remote creation");
+        match cmd {
+            UiCommand::CreateRemoteThread {
+                host_id,
+                shared_workspace_id,
+                first_prompt,
+                ..
+            } => {
+                assert_eq!(host_id, "peer-1");
+                assert_eq!(shared_workspace_id, "sw-shared");
+                assert!(first_prompt.contains(r"C:\repo\a.rs"));
+            }
+            other => panic!("expected CreateRemoteThread, got {other:?}"),
+        }
+
+        // 3. Default preflight reviewer blocks annotated drafts while keeping full draft intact.
+        let annotated_payload = SendDraftPayload {
+            workspace_id: "ws-1".to_owned(),
+            thread_id: Some("thr-draft".to_owned()),
+            remote_host_id: None,
+            remote_shared_workspace_id: None,
+            content: "带批注发送".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            references: Vec::new(),
+            annotations: vec![DraftAnnotation::new(
+                "ann-1",
+                "msg-stream-1",
+                0..4,
+                "quote",
+                "note",
+            )],
+            images: Vec::new(),
+            files: Vec::new(),
+            request_next_prompts: false,
+            draft_key: "thr-draft".to_owned(),
+            draft_version: 3,
+            submit_source: DraftSubmitSource::Direct,
+        };
+        handle_intent(&ui, UiIntent::SendDraft(annotated_payload));
+        assert!(ui.transient.borrow().last_submit_rejection.is_some());
+        assert!(
+            ui.model
+                .borrow()
+                .draft_payload_for(Some("thr-draft"))
+                .text
+                .contains("输入中文草稿")
+        );
+
+        // 4. Queued remote submit receipt MUST NOT clear user's newer live draft edits.
+        let remote_key = WorkbenchStore::remote_draft_key("peer-1", "r-1");
+        let _ = ui
+            .model
+            .borrow_mut()
+            .set_draft_text(Some(&remote_key), "用户新草稿".to_owned());
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::RemotePromptSubmitted {
+                    host_id: "peer-1".to_owned(),
+                    thread_id: "r-1".to_owned(),
+                    draft_key: format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}q1:{remote_key}"),
+                    draft_version: 99,
+                },
+            })],
+            5,
+        );
+        assert_eq!(
+            ui.model.borrow().draft_payload_for(Some(&remote_key)).text,
+            "用户新草稿"
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f3_backpressure_preserves_causal_order_and_retains_exhausted_payload() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = make_test_ui_store(WorkbenchStore::empty_state());
+
+        // Write A hits backpressure -> queued in pending_backpressure.
+        let res_a = dispatch_core_command_with(
+            &ui,
+            UiCommand::SetBackgroundHostMode { enabled: true },
+            |cmd| {
+                Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                })
+            },
+        );
+        assert!(matches!(res_a, Err(CommandSendError::Backpressure { .. })));
+
+        // Write B arrives while A is still pending: even if channel just freed up, B MUST NOT
+        // jump ahead of A!
+        let mut jumped = false;
+        let res_b = dispatch_core_command_with(
+            &ui,
+            UiCommand::SetBackgroundHostMode { enabled: false },
+            |_| {
+                jumped = true;
+                Ok(SendDisposition::Queued)
+            },
+        );
+        assert!(matches!(res_b, Err(CommandSendError::Backpressure { .. })));
+        assert!(!jumped, "write B must never overtake pending write A");
+        assert_eq!(ui.pending_backpressure.borrow().len(), 2);
+
+        // Toast carries BOTH text action button and typed `ToastActionIntent`.
+        assert_eq!(
+            ui.toast.borrow().current().and_then(|t| t.action_label()),
+            Some("重试")
+        );
+        assert_eq!(
+            ui.signals.toast_action.get_untracked(),
+            Some(ToastActionIntent::RetryBackpressuredCommands)
+        );
+
+        // Exhausting write A preserves its FULL original UiCommand in `exhausted_backpressure`.
+        ui.pending_backpressure.borrow_mut()[0].attempts = MAX_MUTATING_BACKPRESSURE_RETRIES;
+        let sent = retry_backpressured_with(&ui, |cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        });
+        assert_eq!(sent, 0);
+        assert_eq!(ui.exhausted_backpressure.borrow().len(), 1);
+        assert!(matches!(
+            ui.exhausted_backpressure.borrow()[0].command,
+            UiCommand::SetBackgroundHostMode { enabled: true }
+        ));
+
+        // Cancelling the exhausted command removes it cleanly.
+        handle_intent(&ui, UiIntent::CancelBackpressuredCommand { index: 0 });
+        assert!(ui.exhausted_backpressure.borrow().is_empty());
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f4_search_palette_isolation_and_non_active_tail_page_never_steal_focus() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let mut model = make_active_thread_store("thr-a");
+        model
+            .threads
+            .push(make_active_thread_store("thr-b").threads.remove(0));
+        model.active_thread_id = Some("thr-b".to_owned());
+        let ui = make_test_ui_store(model);
+
+        // Open palette and trigger Palette search B -> must NOT pollute WorkbenchStore sidebar search!
+        handle_intent(
+            &ui,
+            UiIntent::OpenPalette {
+                initial_query: Some("beta".to_owned()),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::SearchThreads {
+                consumer: SearchConsumer::Palette,
+                query: "beta".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: 20,
+            },
+        );
+
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![
+                // Stale search A arrives -> discarded.
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::SearchResults(ThreadSearchPage {
+                        query: "alpha".to_owned(),
+                        inbox_only: false,
+                        threads: Vec::new(),
+                        results: Vec::new(),
+                        total_matches: 1,
+                        page: 0,
+                        page_size: 20,
+                        has_more: false,
+                    }),
+                }),
+                // Active Palette search B arrives -> lands ONLY in transient.palette_search_results.
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::SearchResults(ThreadSearchPage {
+                        query: "beta".to_owned(),
+                        inbox_only: false,
+                        threads: Vec::new(),
+                        results: Vec::new(),
+                        total_matches: 3,
+                        page: 0,
+                        page_size: 20,
+                        has_more: false,
+                    }),
+                }),
+            ],
+            0,
+        );
+        assert_eq!(
+            ui.transient
+                .borrow()
+                .palette_search_results
+                .as_ref()
+                .map(|p| p.total_matches),
+            Some(3)
+        );
+        assert_eq!(ui.model.borrow().search_total_matches, 0);
+
+        // LibraryInspector page request isolates OlderTranscriptPageLoaded from main transcript.
+        handle_intent(
+            &ui,
+            UiIntent::LoadOlderTranscript {
+                consumer: PageConsumer::LibraryInspector,
+                thread_id: "thr-a".to_owned(),
+                before_seq: 10,
+                limit: 20,
+            },
+        );
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                    thread_id: "thr-a".to_owned(),
+                    items: vec![SequencedTranscriptItem {
+                        item_seq: 1,
+                        item: TranscriptItem::assistant("lib-old", "历史", "刚刚", false),
+                    }],
+                    total_items: 1,
+                    earliest_seq: Some(1),
+                    latest_seq: Some(1),
+                    has_more: false,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                }),
+            })],
+            5,
+        );
+        assert!(ui.transient.borrow().library_inspector_page.is_some());
+
+        // Late ThreadTailPageLoaded for non-active thread A MUST NOT steal active_thread_id from B!
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::ThreadTailPageLoaded {
+                    thread: make_active_thread_store("thr-a").threads.remove(0),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-a".to_owned(),
+                        items: Vec::new(),
+                        total_items: 0,
+                        earliest_seq: None,
+                        latest_seq: None,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                },
+            })],
+            10,
+        );
+        assert_eq!(ui.model.borrow().active_thread_id.as_deref(), Some("thr-b"));
+        assert!(
+            ui.needs_page_reload
+                .borrow()
+                .contains(&(Origin::Local, "thr-a".to_owned()))
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f5_interaction_resolved_bumps_real_transcript_item_meta_rev_without_rebuilding_keys() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let mut model = make_active_thread_store("thr-card");
+        let card = InteractionCard {
+            id: "inter-99".to_owned(),
+            related_tool_id: None,
+            title: "执行命令审批".to_owned(),
+            summary: "echo hi".to_owned(),
+            payload: InteractionPayload::Approval(ApprovalDetail {
+                target: ApprovalTargetKind::Command,
+                command: Some("echo hi".to_owned()),
+                cwd: None,
+                diff_files: Vec::new(),
+                reason: None,
+            }),
+            resolution: None,
+        };
+        // Transcript item_id ("item-card-row") intentionally differs from interaction_id ("inter-99")!
+        model.threads[0]
+            .transcript
+            .push(TranscriptItem::interaction("item-card-row", card));
+
+        let ui = make_test_ui_store(model);
+        let card_row_key = RowKey::local("thr-card", "item-card-row");
+        let other_row_key = RowKey::local("thr-card", "msg-stream-1");
+        let card_slot = ui.rows.borrow_mut().ensure_slot(card_row_key);
+        let other_slot = ui.rows.borrow_mut().ensure_slot(other_row_key);
+
+        let updated_thread = ui.model.borrow().threads[0].clone();
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InteractionResolved {
+                    updated_thread,
+                    interaction_id: "inter-99".to_owned(),
+                    resolution: InteractionResolution::Approved { note: None },
+                },
+            })],
+            0,
+        );
+
+        assert_eq!(
+            card_slot.meta_rev.get_untracked(),
+            1,
+            "approval resolution must bump the real transcript item's meta_rev"
+        );
+        assert_eq!(
+            other_slot.meta_rev.get_untracked(),
+            0,
+            "unrelated rows must not refresh"
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f6_tabs_deferred_reconcile_field_level_patch_and_identical_memory_suppression() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let mut prefs = UiPreferences::default();
+        prefs.session_tabs.push("local:thr-offpage".to_owned());
+        prefs.session_tab_active = Some("local:thr-offpage".to_owned());
+        let _prefs_guard = PrefsTestGuard::with_prefs(prefs.clone());
+
+        let ui = UiStore::new(
+            WorkbenchStore::empty_for_persistence(),
+            None,
+            prefs,
+            ThemeMode::Dark,
+            WindowChromeMode::Native,
+            1440.0,
+            900.0,
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(*ui.pending_initial_hydration.borrow());
+
+        // 1. InitialStateLoaded without `thr-offpage` MUST NOT prune `local:thr-offpage` prematurely.
+        let mut driver = PumpDriver::new();
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+            })],
+            0,
+        );
+        assert!(
+            ui.session_tabs
+                .borrow()
+                .tabs
+                .contains(&"local:thr-offpage".to_owned())
+        );
+
+        // 2. PinnedThreadsHydrated delivers `thr-offpage` -> tab survives reconciliation!
+        let offpage_thread = make_active_thread_store("thr-offpage").threads.remove(0);
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: vec![offpage_thread],
+                },
+            })],
+            5,
+        );
+        assert!(!*ui.pending_initial_hydration.borrow());
+        assert!(
+            ui.session_tabs
+                .borrow()
+                .tabs
+                .contains(&"local:thr-offpage".to_owned())
+        );
+
+        // 3. Field-level preference patch preserves concurrent main-window tab additions!
+        handle_intent(
+            &ui,
+            UiIntent::UpdatePreferencePatch(UiPreferencePatch::HumorousProcessCopy(false)),
+        );
+        assert!(!ui.preferences.get_untracked().humorous_process_copy);
+        assert!(
+            ui.preferences
+                .get_untracked()
+                .session_tabs
+                .contains(&"local:thr-offpage".to_owned())
+        );
+
+        // 4. Identical MemoryTelemetryUpdated samples do NOT bump `monitor_rev` redundantly.
+        let sample = ProcessTreeTelemetry {
+            app_pid: 1,
+            app_private_ws_bytes: 128 * 1024 * 1024,
+            codex_pid: None,
+            codex_private_ws_bytes: 0,
+            other_children_private_ws_bytes: 0,
+            total_private_ws_bytes: 128 * 1024 * 1024,
+            peak_total_private_ws_bytes: 128 * 1024 * 1024,
+            alive_child_processes: 0,
+            alive_child_pids: Vec::new(),
+            skipped_pids: 0,
+        };
+        let rev_before = ui.signals.monitor_rev.get_untracked();
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::MemoryTelemetryUpdated(sample.clone()),
+            })],
+            10,
+        );
+        let rev_after_first = ui.signals.monitor_rev.get_untracked();
+        assert_eq!(rev_after_first, rev_before + 1);
+
+        let _ = driver.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::MemoryTelemetryUpdated(sample),
+            })],
+            15,
+        );
+        assert_eq!(
+            ui.signals.monitor_rev.get_untracked(),
+            rev_after_first,
+            "identical memory telemetry must not trigger redundant monitor_rev bumps"
+        );
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn f7_f8_narrow_right_drawer_reachability_and_budget_yield_with_unified_latency() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let ui = UiStore::new(
+            make_active_thread_store("thr-budget"),
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Custom,
+            680.0,
+            600.0,
+            false,
+            None,
+            false,
+            false,
+        );
+        assert!(!ui.signals.right_panel_open.get_untracked());
+
+        // F7: OpenRightRoute in 640-759 DIP MUST open drawer and update signal.
+        handle_intent(
+            &ui,
+            UiIntent::OpenRightRoute(RightPanelRoute::Review(ReviewSubTab::Pending)),
+        );
+        assert!(ui.signals.right_panel_open.get_untracked());
+        handle_intent(&ui, UiIntent::CloseRightPanel);
+        assert!(!ui.signals.right_panel_open.get_untracked());
+
+        // F8: Budget-capped reduction yields remaining frames in order & records boundary/tail samples.
+        reset_render_latency_telemetry();
+        let mut driver = PumpDriver::new();
+        let frames: Vec<SubscriberFrame<SequencedEvent>> = (1..=5u64)
+            .map(|seq| {
+                SubscriberFrame::Event(SequencedEvent {
+                    seq,
+                    event: CoreEvent::StreamTextDelta {
+                        thread_id: "thr-budget".to_owned(),
+                        item_id: "msg-stream-1".to_owned(),
+                        delta: format!("tok{seq}-"),
+                    },
+                })
+            })
+            .collect();
+        let step1 = driver.process_frames_with_budget(
+            &ui,
+            frames,
+            0,
+            2,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(
+            step1.unprocessed_frames.len(),
+            3,
+            "remaining 3 frames must stay queued in FIFO order after 2-frame budget"
+        );
+
+        let step2 = driver.process_frames_with_budget(
+            &ui,
+            step1.unprocessed_frames,
+            5,
+            10,
+            std::time::Duration::from_secs(10),
+        );
+        assert!(step2.unprocessed_frames.is_empty());
+        assert!(driver.poll_tail_flush(&ui, 25));
+
+        let samples = take_render_latency_samples();
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.flush_kind == LatencyFlushKind::TailTimer && s.seq == 5),
+            "tail timer flush must record RenderLatencySample covering seq 5"
+        );
+        let content = match &ui.model.borrow().threads[0].transcript[1] {
+            TranscriptItem::AssistantMessage { content, .. } => content.clone(),
+            other => panic!("expected assistant item, got {other:?}"),
+        };
+        assert_eq!(content, "tok1-tok2-tok3-tok4-tok5-");
+
         owner.dispose();
     }
 }

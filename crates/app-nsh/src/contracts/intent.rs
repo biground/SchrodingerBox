@@ -1,4 +1,4 @@
-//! Strongly typed cross-domain UI intents (`WO-200 §6.5`).
+//! Strongly typed cross-domain UI intents (`WO-200 §6.5`, `F2`, `F4`, `F5`, `F6`, `F7`).
 //!
 //! Feature views never mutate [`crate::store::UiStore`]'s underlying `WorkbenchStore`
 //! directly; they emit a [`UiIntent`] routed exclusively through `205`'s single
@@ -7,16 +7,79 @@
 
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DraftAnnotation, HarnessKind, ImageAttachment, QuestionPromptAnswer, ThinkingLevel,
-    ThreadReference,
+    DraftAnnotation, FilePathAttachment, HarnessKind, ImageAttachment, QuestionPromptAnswer,
+    ThinkingLevel, ThreadReference,
 };
+use workbench_core::theme::ThemeMode;
 
-use crate::theme::UiPreferences;
+use crate::theme::{
+    CodeFontSize, DefaultApprovalMode, MotionPreference, NewSessionModelPolicy, ProseFontSize,
+    SessionNavMode, UiDensity, UiPreferences,
+};
 use crate::window::SettingsSection;
 
 use super::ports::RightPanelRoute;
 
-/// Structured payload for submitting or queueing a composer draft.
+/// Prefix embedded into queued submission `draft_key`s so queue receipts never clear newer user
+/// edits in the live composer draft (`F2`, parity with `crates/app/src/layout/compose.rs`).
+pub const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "__queued__:";
+
+/// Distinguishes direct interactive submits from queued follow-up dequeues and active-turn steers (`F2`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DraftSubmitSource {
+    /// Immediate user send from the live composer; matching receipt clears the draft version.
+    #[default]
+    Direct,
+    /// Dequeued from the composer's local pending-message queue; receipt must NEVER wipe newer edits.
+    Queued { queue_item_id: String },
+    /// Steer sent into an actively running turn.
+    Steer,
+}
+
+impl DraftSubmitSource {
+    /// Returns the effective `draft_key` forwarded to `CoreRuntime` so receipts distinguish queued
+    /// submissions from live interactive submits.
+    pub fn effective_draft_key(&self, base_draft_key: &str) -> String {
+        match self {
+            Self::Direct => base_draft_key.to_owned(),
+            Self::Queued { queue_item_id } => {
+                format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}{queue_item_id}:{base_draft_key}")
+            }
+            Self::Steer => base_draft_key.to_owned(),
+        }
+    }
+
+    pub const fn is_queued(&self) -> bool {
+        matches!(self, Self::Queued { .. })
+    }
+}
+
+/// Typed single-writer composer draft mutations routed exclusively through `205` (`F2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftMutation {
+    SetText(String),
+    AttachReference(ThreadReference),
+    RemoveReference(String),
+    UpsertAnnotation(DraftAnnotation),
+    UpdateAnnotationNote { annotation_id: String, note: String },
+    RemoveAnnotation(String),
+    AttachImage(ImageAttachment),
+    RemoveImage(String),
+    AttachFile(FilePathAttachment),
+    RemoveFile(String),
+    ClearIfVersionMatches { expected_version: u64 },
+}
+
+/// Structured result recorded in `UiStore` after applying a [`DraftMutation`] (`F2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftMutationResult {
+    pub draft_key: String,
+    pub version: u64,
+    pub applied: bool,
+    pub error: Option<String>,
+}
+
+/// Structured payload for submitting, queueing, or steering a composer draft (`F2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendDraftPayload {
     pub workspace_id: String,
@@ -30,9 +93,25 @@ pub struct SendDraftPayload {
     pub references: Vec<ThreadReference>,
     pub annotations: Vec<DraftAnnotation>,
     pub images: Vec<ImageAttachment>,
+    pub files: Vec<FilePathAttachment>,
     pub request_next_prompts: bool,
     pub draft_key: String,
     pub draft_version: u64,
+    pub submit_source: DraftSubmitSource,
+}
+
+/// Identifies which UI surface initiated a `SearchThreads` request (`F4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchConsumer {
+    Sidebar,
+    Palette,
+}
+
+/// Identifies which UI surface initiated a transcript page load (`F4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageConsumer {
+    Transcript,
+    LibraryInspector,
 }
 
 /// User approval action for local or remote pending approval cards.
@@ -68,19 +147,77 @@ pub struct RollbackEditPayload {
     pub new_content: String,
 }
 
-/// Complete reveal-annotation request retained in `UiStore` for `210` to consume (`P1-8`).
+/// Complete reveal-annotation request retained in `UiStore` for `210` to consume (`P1-8`, `F5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevealAnnotationRequest {
     pub request_id: u64,
+    pub host_id: Option<String>,
     pub thread_id: String,
     pub item_id: String,
     pub annotation_id: String,
 }
 
-/// Explicit overlay/menu target closed by the 18-layer `Esc` stack or outside click (`P1-8`).
+/// Field-level UI preference patch merged onto the latest authoritative [`UiPreferences`] (`F6`).
+///
+/// Prevents a stale Settings form snapshot from clobbering concurrent main-window mutations to
+/// open session tabs, unread badges, pinned items, or panel widths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiPreferencePatch {
+    ProseFontSize(ProseFontSize),
+    ProseFontSizePxX10(Option<u16>),
+    CodeFontSize(CodeFontSize),
+    CodeFontSizePxX10(Option<u16>),
+    Density(UiDensity),
+    Motion(MotionPreference),
+    HumorousProcessCopy(bool),
+    PromptPredictionEnabled(bool),
+    AutoCheckUpdates(bool),
+    WatchdogConfig {
+        timeout_secs: Option<u64>,
+        judge_harness: Option<String>,
+        judge_model: Option<String>,
+        auto_wake_parent: bool,
+    },
+    DefaultHarness(HarnessKind),
+    DefaultApprovalMode(DefaultApprovalMode),
+    HarnessBinaryOverride {
+        harness: HarnessKind,
+        path: Option<String>,
+    },
+    NewSessionModelPolicy(NewSessionModelPolicy),
+    ManualDefaultModel {
+        harness: HarnessKind,
+        model_id: Option<String>,
+    },
+    DefaultThinkingLevel {
+        harness: HarnessKind,
+        level: Option<ThinkingLevel>,
+    },
+    SessionNavMode(SessionNavMode),
+    RemoteAccessEnabled(bool),
+    PeerShareChannel(String),
+    CustomPublicAddr(Option<String>),
+    TogglePinnedThread(String),
+    SetPinnedThread {
+        key: String,
+        pinned: bool,
+    },
+    ToggleDetachedThread(String),
+    SetHiddenWorkspace {
+        workspace_id: String,
+        hidden: bool,
+    },
+    SidebarWidth(Option<u32>),
+    MainContentWidth(Option<u32>),
+}
+
+/// Explicit overlay/menu target closed by the Esc stack or outside click (`P1-8`, `F7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverlayDismissTarget {
     CommandPalette,
+    ImportSessionsModal,
+    Lightbox,
+    ScratchpadConflict,
     MentionMenu,
     SlashMenu,
     HeaderMoreMenu,
@@ -132,13 +269,48 @@ pub enum UiIntent {
         workspace_id: Option<String>,
         harness: Option<HarnessKind>,
     },
+    /// Runs a consumer-scoped thread search (`Sidebar` vs `Palette`, `F4`).
+    SearchThreads {
+        consumer: SearchConsumer,
+        query: String,
+        inbox_only: bool,
+        page: usize,
+        page_size: usize,
+    },
+    /// Loads an older transcript page scoped to `Transcript` or `LibraryInspector` (`F4`).
+    LoadOlderTranscript {
+        consumer: PageConsumer,
+        thread_id: String,
+        before_seq: i64,
+        limit: usize,
+    },
+    /// Loads a newer transcript page scoped to `Transcript` or `LibraryInspector` (`F4`).
+    LoadNewerTranscript {
+        consumer: PageConsumer,
+        thread_id: String,
+        after_seq: i64,
+        limit: usize,
+    },
     /// Opens the new-thread harness picker menu (`Ctrl+Shift+N`).
     OpenNewThreadMenu,
     /// Opens the local workspace picker menu / folder chooser (`Ctrl+O`).
     OpenWorkspacePicker,
-    /// Submits a composer draft (plain, annotated, media, or remote).
+    /// Applies a typed single-writer draft mutation to `target_owner` (or active composer owner)
+    /// and dispatches `SaveDraft` (`F2`).
+    MutateDraft {
+        target_owner: Option<String>,
+        expected_version: Option<u64>,
+        mutation: DraftMutation,
+    },
+    /// Flushes `SaveDraft` for every currently dirty draft owner (local and remote, `F2`).
+    FlushDirtyDrafts,
+    /// Submits a composer draft immediately (plain, annotated, media, or remote, `F2`).
     SendDraft(SendDraftPayload),
-    /// Steers an active turn or queues a follow-up prompt when busy.
+    /// Enqueues a follow-up draft in `208` or dispatches a queued submission with queued origin (`F2`).
+    QueueDraft(SendDraftPayload),
+    /// Steers an actively running turn without conflating with plain `SendDraft` (`F2`).
+    SteerDraft(SendDraftPayload),
+    /// Compatibility alias forwarding to `SteerDraft` / `QueueDraft` (`F2`).
     SteerOrQueue(SendDraftPayload),
     /// Attaches a deduplicated [`ThreadReference`] chip to the active writable draft owner.
     AttachReference {
@@ -163,9 +335,9 @@ pub enum UiIntent {
     OpenImportModal,
     /// Closes the local external session import modal.
     CloseImportModal,
-    /// Dismisses a specific menu, popover, modal, or drawer layer from the 18-layer Esc stack.
+    /// Dismisses a specific menu, popover, modal, or drawer layer from the Esc stack.
     DismissOverlay(OverlayDismissTarget),
-    /// Clears any active clearable transcript text selection (Esc layer 18).
+    /// Clears any active clearable transcript text selection (bottom Esc layer).
     ClearSelection,
     /// Switches the active top session tab to `tab_key`.
     SwitchSessionTab { tab_key: String },
@@ -194,23 +366,32 @@ pub enum UiIntent {
         fork_from_item_id: Option<String>,
         remote_host_id: Option<String>,
     },
-    /// Scrolls to and highlights an annotation anchor inside the active transcript (`210`).
+    /// Scrolls to and highlights an annotation anchor inside the active transcript (`210`, `F5`).
     RevealAnnotation {
+        host_id: Option<String>,
         thread_id: String,
         item_id: String,
         annotation_id: String,
     },
-    /// Inserts a `/btw` side-explanation conclusion into the main composer draft.
+    /// Inserts a `/btw` side-explanation conclusion into the target/active composer draft.
     CiteBtwConclusion {
         thread_id: Option<String>,
         conclusion_markdown: String,
     },
-    /// Persists and applies an updated [`UiPreferences`] snapshot atomically to disk & store.
+    /// Persists and applies a field-level preference patch onto the latest authoritative snapshot (`F6`).
+    UpdatePreferencePatch(UiPreferencePatch),
+    /// Switches and persists global light/dark [`ThemeMode`], syncing both `tokens.rs` and `UiStore` (`F6`).
+    SetThemeMode(ThemeMode),
+    /// Persists and applies a full [`UiPreferences`] snapshot (prefer `UpdatePreferencePatch` in `214`).
     UpdatePreferences(Box<UiPreferences>),
     /// Toggles close-to-tray background host mode (`1002` / Settings -> Background).
     ToggleBackgroundMode,
-    /// Requests an explicit, full application exit (flushes streams/drafts, removes tray, stops core).
+    /// Requests an explicit, full application exit (flushes streams/drafts, waits ack, removes tray, stops core).
     ExplicitQuit,
+    /// Manually retries commands preserved in `exhausted_backpressure` (`F3`).
+    RetryExhaustedCommands,
+    /// Cancels and removes one preserved command from `exhausted_backpressure` by index (`F3`).
+    CancelBackpressuredCommand { index: usize },
     /// Dismisses the active non-blocking Toast pill.
     DismissToast,
     /// Executes the active Toast's attached [`ToastActionIntent`].

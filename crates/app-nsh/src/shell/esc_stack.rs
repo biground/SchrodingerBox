@@ -1,10 +1,13 @@
-//! Strict 18-layer `Esc` priority stack and 11-layer blocking modal overlay resolver
-//! (`A/layout/view.rs:308-412,574-586`, `DEEPSEEK-50FILE-AUDIT.md §2`).
+//! Strict unified `Esc` priority stack and 11-layer blocking modal overlay resolver
+//! (`A/layout/view.rs:308-412,574-586`, `F7`).
 
-/// Strict Apple HIG `Esc` priority layers in the main workbench window (`V4-07`).
+/// Strict Apple HIG `Esc` priority layers in the main workbench window (`V4-07`, `F7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainWindowEscAction {
     PassThroughIme,
+    CloseLightbox,
+    CloseScratchpadConflict,
+    CloseImportSessionsModal,
     CloseCommandPalette,
     DismissMentionMenu,
     DismissSlashMenu,
@@ -25,10 +28,14 @@ pub enum MainWindowEscAction {
     None,
 }
 
-/// Consolidated 18 boolean flags governing [`decide_main_window_esc_action`].
+/// Consolidated boolean flags governing [`decide_main_window_esc_from_state`] (`F7`: includes
+/// `lightbox_open`, `scratchpad_conflict_open`, and `import_sessions_open` in unified priority).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EscStackState {
     pub is_composing: bool,
+    pub lightbox_open: bool,
+    pub scratchpad_conflict_open: bool,
+    pub import_sessions_open: bool,
     pub palette_open: bool,
     pub mention_menu_open: bool,
     pub slash_menu_open: bool,
@@ -48,10 +55,23 @@ pub struct EscStackState {
     pub has_clearable_selection: bool,
 }
 
-/// Evaluates the 18-layer `Esc` priority stack from an [`EscStackState`].
+/// Evaluates the unified `Esc` priority stack from an [`EscStackState`] (`F7`: closes strictly
+/// the topmost active overlay layer per Esc press).
 pub const fn decide_main_window_esc_from_state(state: EscStackState) -> MainWindowEscAction {
+    if state.is_composing {
+        return MainWindowEscAction::PassThroughIme;
+    }
+    if state.lightbox_open {
+        return MainWindowEscAction::CloseLightbox;
+    }
+    if state.scratchpad_conflict_open {
+        return MainWindowEscAction::CloseScratchpadConflict;
+    }
+    if state.import_sessions_open {
+        return MainWindowEscAction::CloseImportSessionsModal;
+    }
     decide_main_window_esc_action(
-        state.is_composing,
+        false,
         state.palette_open,
         state.mention_menu_open,
         state.slash_menu_open,
@@ -187,9 +207,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eighteen_layer_esc_stack_honors_strict_priority_order() {
+    fn unified_esc_stack_honors_strict_priority_order_including_lightbox_and_modals() {
         let mut s = EscStackState {
             is_composing: true,
+            lightbox_open: true,
+            scratchpad_conflict_open: true,
+            import_sessions_open: true,
             palette_open: true,
             mention_menu_open: true,
             slash_menu_open: true,
@@ -211,6 +234,9 @@ mod tests {
 
         let expected = [
             MainWindowEscAction::PassThroughIme,
+            MainWindowEscAction::CloseLightbox,
+            MainWindowEscAction::CloseScratchpadConflict,
+            MainWindowEscAction::CloseImportSessionsModal,
             MainWindowEscAction::CloseCommandPalette,
             MainWindowEscAction::DismissMentionMenu,
             MainWindowEscAction::DismissSlashMenu,
@@ -238,23 +264,26 @@ mod tests {
             );
             match layer {
                 0 => s.is_composing = false,
-                1 => s.palette_open = false,
-                2 => s.mention_menu_open = false,
-                3 => s.slash_menu_open = false,
-                4 => s.header_more_menu_open = false,
-                5 => s.workspace_quick_menu_open = false,
-                6 => s.new_thread_menu_open = false,
-                7 => s.add_workspace_menu_open = false,
-                8 => s.workspace_context_menu_open = false,
-                9 => s.thread_context_menu_open = false,
-                10 => s.composer_menu_open = false,
-                11 => s.dangerous_confirm_open = false,
-                12 => s.slash_template_modal_open = false,
-                13 => s.peer_manager_open = false,
-                14 => s.annotation_popover_open = false,
-                15 => s.drawer_open = false,
-                16 => s.toast_visible = false,
-                17 => s.has_clearable_selection = false,
+                1 => s.lightbox_open = false,
+                2 => s.scratchpad_conflict_open = false,
+                3 => s.import_sessions_open = false,
+                4 => s.palette_open = false,
+                5 => s.mention_menu_open = false,
+                6 => s.slash_menu_open = false,
+                7 => s.header_more_menu_open = false,
+                8 => s.workspace_quick_menu_open = false,
+                9 => s.new_thread_menu_open = false,
+                10 => s.add_workspace_menu_open = false,
+                11 => s.workspace_context_menu_open = false,
+                12 => s.thread_context_menu_open = false,
+                13 => s.composer_menu_open = false,
+                14 => s.dangerous_confirm_open = false,
+                15 => s.slash_template_modal_open = false,
+                16 => s.peer_manager_open = false,
+                17 => s.annotation_popover_open = false,
+                18 => s.drawer_open = false,
+                19 => s.toast_visible = false,
+                20 => s.has_clearable_selection = false,
                 _ => unreachable!(),
             }
         }

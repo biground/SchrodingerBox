@@ -1,4 +1,4 @@
-//! Centralized fine-grained NSH Signal Store (`WO-200 §6.4`).
+//! Centralized fine-grained NSH Signal Store (`WO-200 §6.4`, `F1`–`F7`).
 //!
 //! Shared across both visible windows (`workbench` and `settings`) via `provide_context(Rc<UiStore>)`.
 //! Only `bridge::reducer` and `bridge::dispatch` write to `model`; views read fine-grained
@@ -9,23 +9,30 @@ pub mod selectors;
 pub mod signals;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
+use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreHandle, UiCommand};
 use workbench_core::delegation::DelegationRecord;
-use workbench_core::layout::{LayoutState, WindowChromeMode};
+use workbench_core::layout::{LayoutState, RightPanelTab, WindowChromeMode};
 use workbench_core::model::{
-    CodexRateLimitsSnapshot, LocalSessionScanSummary, ThreadReferenceExcerpt, WorkbenchStore,
+    CodexRateLimitsSnapshot, LocalSessionScanSummary, ThreadReferenceExcerpt, ThreadRunState,
+    ThreadSearchPage, TranscriptPage, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntry};
 use workbench_core::theme::ThemeMode;
 use workbench_core::watch::WatchdogAlertEntry;
 
 use crate::bridge::recovery::PumpMetrics;
-use crate::contracts::{EventObserverRegistry, IntentHandlerRegistry};
+use crate::contracts::{
+    DefaultPreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
+    FocusRegionConsumerRegistry, IntentHandlerRegistry, PageConsumer, PreflightReviewPort,
+    ReviewSubTab, RightPanelRoute, SearchConsumer, SessionSubTab, SettingsCloseInterceptorRegistry,
+};
 use crate::shell::esc_stack::{BlockingModalState, EscStackState};
 use crate::shell::session_tabs::SessionTabsState;
 use crate::shell::shortcuts::ShellShortcutGuard;
@@ -107,8 +114,64 @@ pub struct RemoteDelegationsReconciledSnapshot {
     pub updated: Vec<DelegationRecord>,
 }
 
-/// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`) so
-/// `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
+/// Records the pre/post state of a thread run-state transition for `208` queue auto-dequeue (`F2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTransitionRecord {
+    pub thread_id: String,
+    pub prev_running: bool,
+    pub next_state: ThreadRunState,
+    pub was_user_stop: bool,
+}
+
+/// Ownership metadata for the latest in-flight `SearchThreads` request (`F4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSearchRequest {
+    pub consumer: SearchConsumer,
+    pub query: String,
+    pub inbox_only: bool,
+    pub page: usize,
+    pub generation: u64,
+}
+
+/// Ownership metadata for the latest in-flight transcript page request (`F4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePageRequest {
+    pub consumer: PageConsumer,
+    pub thread_id: String,
+    pub generation: u64,
+}
+
+/// Latest user selection intent across local threads, remote threads, and jump-to-seq (`F4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestSelectionTarget {
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub generation: u64,
+}
+
+/// Async waiter woken when `CoreEvent::DraftSaved` confirms `(draft_key, target_version)` (`F3`).
+#[derive(Debug, Clone)]
+pub struct DraftSaveWaiter {
+    pub draft_key: String,
+    pub target_version: u64,
+    pub tx: flume::Sender<bool>,
+}
+
+/// Display digest used to suppress redundant `monitor_rev` / `settings_rev` bumps on identical
+/// memory telemetry samples (`F6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorDisplayDigest {
+    pub tree_current_kib: Option<u64>,
+    pub app_private_ws_kib: Option<u64>,
+    pub summary_label: Option<String>,
+    pub reclaim_running: bool,
+    pub reclaim_alive_children: usize,
+    pub reclaim_message: String,
+}
+
+/// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`, `F2`, `F4`)
+/// so `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
 pub struct TransientPayloads {
     pub last_pairing_code: Option<IssuedPairingCode>,
@@ -124,6 +187,18 @@ pub struct TransientPayloads {
     pub next_prompts: Option<NextPromptsSnapshot>,
     pub prediction_tail_pending: BTreeMap<String, bool>,
     pub last_reference_excerpt: Option<ThreadReferenceExcerpt>,
+    /// Isolated command-palette search results (`F4`: never pollutes `WorkbenchStore` sidebar results).
+    pub palette_search_results: Option<ThreadSearchPage>,
+    /// Isolated Library Inspector transcript page (`F4`: never mutates active main transcript).
+    pub library_inspector_page: Option<TranscriptPage>,
+    /// Last typed draft mutation outcome (`F2`).
+    pub last_draft_mutation: Option<DraftMutationResult>,
+    /// Visible reason when preflight review or remote parameter validation blocked a send (`F2`).
+    pub last_submit_rejection: Option<String>,
+    /// Latest thread run-state transition with `prev_running` & `was_user_stop` (`F2`).
+    pub last_thread_transition: Option<ThreadTransitionRecord>,
+    /// Explicit startup failure / initial-snapshot timeout reason (`F4`).
+    pub startup_error: Option<String>,
 }
 
 /// Queued command retained after [`workbench_core::command::CommandSendError::Backpressure`].
@@ -135,7 +210,7 @@ pub struct BackpressuredCommand {
 }
 
 /// Overlay / modal / menu visibility flags consolidated in one place so `ShellShortcutGuard`,
-/// 18-layer `EscStackState`, and 11-layer `BlockingModalState` stay strictly consistent.
+/// `EscStackState`, and `BlockingModalState` stay strictly consistent (`F7`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverlayFlags {
     pub is_composing: bool,
@@ -181,6 +256,8 @@ impl OverlayFlags {
             import_sessions_open: self.import_sessions_open,
             editing_user_message: self.editing_user_message,
             diff_editor_open: self.diff_editor_open,
+            scratchpad_conflict_open: self.scratchpad_conflict_open,
+            lightbox_open: self.lightbox_open,
         }
     }
 
@@ -203,6 +280,9 @@ impl OverlayFlags {
     pub fn to_esc_stack_state(&self, drawer_open: bool, toast_visible: bool) -> EscStackState {
         EscStackState {
             is_composing: self.is_composing,
+            lightbox_open: self.lightbox_open,
+            scratchpad_conflict_open: self.scratchpad_conflict_open,
+            import_sessions_open: self.import_sessions_open,
             palette_open: self.palette_open,
             mention_menu_open: self.mention_menu_open,
             slash_menu_open: self.slash_menu_open,
@@ -224,8 +304,12 @@ impl OverlayFlags {
     }
 }
 
+/// Type alias for the recovery target update hook invoked when the user switches threads mid-recovery.
+pub type RecoveryTargetHook = Rc<dyn Fn(Option<String>, Option<(String, String, Option<String>)>)>;
+
 /// Root NSH reactive store shared across `workbench` and `settings` windows.
 pub struct UiStore {
+    pub app_owner: Owner,
     pub model: RefCell<WorkbenchStore>,
     pub signals: DomainSignals,
     pub rows: RefCell<RowStore>,
@@ -236,26 +320,55 @@ pub struct UiStore {
     pub metrics: RefCell<PumpMetrics>,
     pub layout: RefCell<LayoutState>,
     pub chrome_mode: WindowChromeMode,
+    pub initial_tab: RightPanelTab,
     pub overlays: RefCell<OverlayFlags>,
     pub session_tabs: RefCell<SessionTabsState>,
     pub settings_coordinator: RefCell<SettingsOpenCoordinator>,
+    pub settings_window_ref: RefCell<Option<WindowRef>>,
     pub pending_backpressure: RefCell<Vec<BackpressuredCommand>>,
+    /// Commands whose automatic retries exhausted: preserved verbatim for manual retry or cancel (`F3`).
+    pub exhausted_backpressure: RefCell<Vec<BackpressuredCommand>>,
     pub codex_rate_limits: RefCell<Option<CodexRateLimitsSnapshot>>,
     pub watchdog_alerts: RefCell<Vec<WatchdogAlertEntry>>,
     pub btw_streams: RefCell<BTreeMap<String, BtwStreamState>>,
     pub transient: RefCell<TransientPayloads>,
     pub needs_page_reload: RefCell<BTreeSet<(Origin, String)>>,
+    /// Draft keys modified locally and not yet confirmed persisted by `CoreEvent::DraftSaved` (`F2`/`F3`).
+    pub dirty_draft_owners: RefCell<BTreeMap<String, u64>>,
+    /// Highest `(version, applied)` confirmed by `CoreEvent::DraftSaved` per `draft_key` (`F2`/`F3`).
+    pub confirmed_draft_versions: RefCell<BTreeMap<String, (u64, bool)>>,
+    /// Active exit waiters awaiting matching `CoreEvent::DraftSaved` receipts (`F3`).
+    pub draft_save_waiters: RefCell<Vec<DraftSaveWaiter>>,
+    /// Ownership of the latest in-flight search request (`F4`).
+    pub active_search: RefCell<Option<ActiveSearchRequest>>,
+    /// Ownership of the latest in-flight transcript page request (`F4`).
+    pub active_page_request: RefCell<Option<ActivePageRequest>>,
+    /// Latest user thread selection intent (`F4`).
+    pub latest_selection: RefCell<Option<LatestSelectionTarget>>,
+    /// True while persisted pinned/tab local IDs are still awaiting `PinnedThreadsHydrated` (`F6`).
+    pub pending_initial_hydration: RefCell<bool>,
+    /// True in automation / replay / benchmark CLI runs where background telemetry polling must stay off (`F6`).
+    pub automation_disable_polling: RefCell<bool>,
+    /// Last displayed memory telemetry digest used to suppress redundant `monitor_rev` bumps (`F6`).
+    pub last_monitor_digest: RefCell<Option<MonitorDisplayDigest>>,
     pub event_observers: Rc<EventObserverRegistry>,
     pub intent_handlers: Rc<IntentHandlerRegistry>,
+    pub preflight_review: RefCell<Rc<dyn PreflightReviewPort>>,
+    pub settings_close_interceptors: Rc<SettingsCloseInterceptorRegistry>,
+    pub focus_consumers: Rc<FocusRegionConsumerRegistry>,
     pub tray_tx: RefCell<Option<flume::Sender<TrayCommand>>>,
     pub pump_flush_hook: RefCell<Option<Rc<dyn Fn()>>>,
     pub backpressure_retry_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    pub restore_workbench_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    pub recovery_target_hook: RefCell<Option<RecoveryTargetHook>>,
+    pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
     pub shutdown_closing: RefCell<bool>,
     pub explicit_exit_requested: RefCell<bool>,
     pub lifecycle_mode_explicit: RefCell<bool>,
     pub initial_state_loaded: RefCell<bool>,
     pub cold_start_auto_open_checked: RefCell<bool>,
     reveal_request_seq: RefCell<u64>,
+    request_generation_seq: RefCell<u64>,
 }
 
 impl UiStore {
@@ -274,19 +387,68 @@ impl UiStore {
         background_host_mode: bool,
         lifecycle_mode_explicit: bool,
     ) -> Self {
+        Self::new_with_options(
+            model,
+            core,
+            preferences,
+            theme_mode,
+            chrome_mode,
+            RightPanelTab::Session,
+            initial_width,
+            initial_height,
+            sidebar_collapsed,
+            right_panel_override,
+            background_host_mode,
+            lifecycle_mode_explicit,
+            false,
+        )
+    }
+
+    /// Constructs a new [`UiStore`] with explicit CLI `initial_tab` and `automation_disable_polling`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        mut model: WorkbenchStore,
+        core: Option<Arc<CoreHandle>>,
+        preferences: UiPreferences,
+        theme_mode: ThemeMode,
+        chrome_mode: WindowChromeMode,
+        initial_tab: RightPanelTab,
+        initial_width: f32,
+        initial_height: f32,
+        sidebar_collapsed: bool,
+        right_panel_override: Option<bool>,
+        background_host_mode: bool,
+        lifecycle_mode_explicit: bool,
+        automation_disable_polling: bool,
+    ) -> Self {
         let app_owner = Owner::current();
+        sync_model_retention_sets(&mut model, &preferences);
+
         let mut layout = LayoutState::new(chrome_mode);
         layout.sidebar_user_open = !sidebar_collapsed;
+        layout.right_panel_tab = initial_tab;
         if let Some(w) = preferences.sidebar_width {
             layout.sidebar_desired_width = Some(w as f32);
         }
         if let Some(w) = preferences.main_content_width {
             layout.main_content_desired_width = Some(w as f32);
         }
-        if let Some(open) = right_panel_override {
-            layout.right_panel_user_open = Some(open);
+        match right_panel_override {
+            Some(true) => layout.ensure_right_panel_visible(initial_width),
+            Some(false) => layout.close_right_panel(initial_width),
+            // F7: without explicit override, start closed and defer the one-shot
+            // `vw >= 1560 && has_pending` cold-start check until initial data is ready.
+            None => layout.close_right_panel(initial_width),
         }
-        let right_open = layout.right_panel_user_open.unwrap_or(false);
+        let right_open = layout
+            .metrics(initial_width, initial_height)
+            .right_panel_visible;
+        let initial_route = RightPanelRoute::from_tab(
+            initial_tab,
+            ReviewSubTab::Pending,
+            FilesSubTab::Library,
+            SessionSubTab::Context,
+        );
 
         let active_thread = if let Some(remote) = model.active_remote_thread.as_ref() {
             ActiveThreadSignal::remote(remote.host_id.clone(), remote.summary.thread_id.clone())
@@ -305,6 +467,7 @@ impl UiStore {
             background_host_mode,
         );
         signals.active_thread.set(active_thread);
+        signals.right_panel_route.set(initial_route);
 
         let mut rows = RowStore::new(app_owner);
         if let Some(active) = model.active_thread() {
@@ -319,7 +482,11 @@ impl UiStore {
         let mut session_tabs = SessionTabsState::default();
         session_tabs.sync_from_preferences(&preferences);
 
+        let needs_hydration =
+            !crate::bridge::ingress::collect_local_hydration_ids(&preferences).is_empty();
+
         Self {
+            app_owner,
             model: RefCell::new(model),
             signals,
             rows: RefCell::new(rows),
@@ -330,32 +497,59 @@ impl UiStore {
             metrics: RefCell::new(PumpMetrics::default()),
             layout: RefCell::new(layout),
             chrome_mode,
+            initial_tab,
             overlays: RefCell::new(OverlayFlags::default()),
             session_tabs: RefCell::new(session_tabs),
             settings_coordinator: RefCell::new(SettingsOpenCoordinator::default()),
+            settings_window_ref: RefCell::new(None),
             pending_backpressure: RefCell::new(Vec::new()),
+            exhausted_backpressure: RefCell::new(Vec::new()),
             codex_rate_limits: RefCell::new(None),
             watchdog_alerts: RefCell::new(Vec::new()),
             btw_streams: RefCell::new(BTreeMap::new()),
             transient: RefCell::new(TransientPayloads::default()),
             needs_page_reload: RefCell::new(BTreeSet::new()),
+            dirty_draft_owners: RefCell::new(BTreeMap::new()),
+            confirmed_draft_versions: RefCell::new(BTreeMap::new()),
+            draft_save_waiters: RefCell::new(Vec::new()),
+            active_search: RefCell::new(None),
+            active_page_request: RefCell::new(None),
+            latest_selection: RefCell::new(None),
+            pending_initial_hydration: RefCell::new(needs_hydration),
+            automation_disable_polling: RefCell::new(automation_disable_polling),
+            last_monitor_digest: RefCell::new(None),
             event_observers: Rc::new(EventObserverRegistry::new()),
             intent_handlers: Rc::new(IntentHandlerRegistry::new()),
+            preflight_review: RefCell::new(Rc::new(DefaultPreflightReviewPort)),
+            settings_close_interceptors: Rc::new(SettingsCloseInterceptorRegistry::new()),
+            focus_consumers: Rc::new(FocusRegionConsumerRegistry::new()),
             tray_tx: RefCell::new(None),
             pump_flush_hook: RefCell::new(None),
             backpressure_retry_hook: RefCell::new(None),
+            restore_workbench_hook: RefCell::new(None),
+            recovery_target_hook: RefCell::new(None),
+            toast_expiry_hook: RefCell::new(None),
             shutdown_closing: RefCell::new(false),
             explicit_exit_requested: RefCell::new(false),
             lifecycle_mode_explicit: RefCell::new(lifecycle_mode_explicit),
             initial_state_loaded: RefCell::new(false),
             cold_start_auto_open_checked: RefCell::new(false),
             reveal_request_seq: RefCell::new(0),
+            request_generation_seq: RefCell::new(0),
         }
     }
 
-    /// Generates the next monotonic request ID for [`crate::contracts::RevealAnnotationRequest`].
+    /// Generates the next monotonic request ID for [`crate::contracts::RevealAnnotationRequest`]
+    /// or [`crate::contracts::PreflightReviewRequest`].
     pub fn next_reveal_request_id(&self) -> u64 {
         let mut seq = self.reveal_request_seq.borrow_mut();
+        *seq = seq.saturating_add(1);
+        *seq
+    }
+
+    /// Generates the next monotonic request generation for search/page/selection ownership (`F4`).
+    pub fn next_request_generation(&self) -> u64 {
+        let mut seq = self.request_generation_seq.borrow_mut();
         *seq = seq.saturating_add(1);
         *seq
     }
@@ -365,7 +559,71 @@ impl UiStore {
     pub fn sync_preferences_from_authoritative(&self) -> UiPreferences {
         let authoritative = current_ui_preferences();
         self.preferences.set(authoritative.clone());
+        sync_model_retention_sets(&mut self.model.borrow_mut(), &authoritative);
         authoritative
+    }
+
+    /// Marks `draft_key` as having unsaved/unconfirmed edits at `version` (`F2`/`F3`).
+    pub fn mark_draft_dirty(&self, draft_key: String, version: u64) {
+        let mut map = self.dirty_draft_owners.borrow_mut();
+        let entry = map.entry(draft_key).or_insert(0);
+        if version > *entry {
+            *entry = version;
+        }
+    }
+
+    /// Records a `CoreEvent::DraftSaved` acknowledgement and wakes matching exit waiters (`F2`/`F3`).
+    pub fn record_draft_saved(&self, draft_key: &str, version: u64, applied: bool) {
+        {
+            let mut confirmed = self.confirmed_draft_versions.borrow_mut();
+            let should_update = confirmed
+                .get(draft_key)
+                .is_none_or(|(prev_v, _)| version >= *prev_v);
+            if should_update {
+                confirmed.insert(draft_key.to_owned(), (version, applied));
+            }
+        }
+        if applied {
+            let mut dirty = self.dirty_draft_owners.borrow_mut();
+            if dirty.get(draft_key).is_some_and(|v| *v <= version) {
+                dirty.remove(draft_key);
+            }
+        }
+        let mut waiters = self.draft_save_waiters.borrow_mut();
+        let mut remaining = Vec::with_capacity(waiters.len());
+        for waiter in waiters.drain(..) {
+            if waiter.draft_key == draft_key && version >= waiter.target_version {
+                let _ = waiter.tx.try_send(applied);
+            } else {
+                remaining.push(waiter);
+            }
+        }
+        *waiters = remaining;
+    }
+
+    /// Registers a waiter notified when `CoreEvent::DraftSaved` arrives for `(draft_key, target_version)`.
+    pub fn register_draft_save_waiter(
+        &self,
+        draft_key: String,
+        target_version: u64,
+    ) -> flume::Receiver<bool> {
+        let (tx, rx) = flume::bounded(1);
+        if let Some((confirmed_v, applied)) = self
+            .confirmed_draft_versions
+            .borrow()
+            .get(&draft_key)
+            .copied()
+            && confirmed_v >= target_version
+        {
+            let _ = tx.try_send(applied);
+            return rx;
+        }
+        self.draft_save_waiters.borrow_mut().push(DraftSaveWaiter {
+            draft_key,
+            target_version,
+            tx,
+        });
+        rx
     }
 
     /// Marks `(origin, thread_id)` as requiring a transcript page reload because a streaming
@@ -383,56 +641,97 @@ impl UiStore {
             .remove(&(origin.clone(), thread_id.to_owned()))
     }
 
+    /// Schedules the one-shot Toast auto-expiry timer if registered (`F3`).
+    pub fn schedule_toast_expiry(&self, id: u64, duration: Duration) {
+        if let Some(hook) = self.toast_expiry_hook.borrow().clone() {
+            hook(id, duration);
+        }
+    }
+
     /// Publishes row-level and domain-level dirty updates inside a single reactive `batch`.
     pub fn commit_dirty(&self, dirty: &DirtyFlags) {
         if dirty.is_empty() {
             return;
         }
-        // Snapshot row keys for any rebuilt thread before entering reactive batch.
-        let rebuilt: Vec<(Origin, String, Vec<RowKey>)> = if dirty.thread_list_rebuilds.is_empty() {
-            Vec::new()
-        } else {
+        // Snapshot row keys for any rebuilt thread (including `viewing_archived_thread`, `F5`)
+        // and resident thread set for eviction before entering the reactive batch.
+        let (rebuilt, resident_set) = {
             let model = self.model.borrow();
-            dirty
+            let rebuilt: Vec<(Origin, String, Vec<RowKey>)> = if dirty
                 .thread_list_rebuilds
-                .iter()
-                .map(|(origin, thread_id)| {
-                    let keys = match origin {
-                        Origin::Local => model
-                            .threads
-                            .iter()
-                            .find(|t| t.id == *thread_id)
-                            .map(|t| {
-                                t.transcript
-                                    .iter()
-                                    .map(|item| {
-                                        RowKey::local(thread_id.clone(), item.id().to_string())
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        Origin::Remote { host } => model
-                            .active_remote_thread
-                            .as_ref()
-                            .filter(|v| v.host_id == *host && v.summary.thread_id == *thread_id)
-                            .map(|v| {
-                                v.thread
-                                    .transcript
-                                    .iter()
-                                    .map(|item| {
-                                        RowKey::remote(
-                                            host.clone(),
-                                            thread_id.clone(),
-                                            item.id().to_string(),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    };
-                    (origin.clone(), thread_id.clone(), keys)
-                })
-                .collect()
+                .is_empty()
+            {
+                Vec::new()
+            } else {
+                dirty
+                    .thread_list_rebuilds
+                    .iter()
+                    .map(|(origin, thread_id)| {
+                        let keys = match origin {
+                            Origin::Local => model
+                                .threads
+                                .iter()
+                                .find(|t| t.id == *thread_id)
+                                .or_else(|| {
+                                    model
+                                        .viewing_archived_thread
+                                        .as_ref()
+                                        .filter(|t| t.id == *thread_id)
+                                })
+                                .map(|t| {
+                                    t.transcript
+                                        .iter()
+                                        .map(|item| {
+                                            RowKey::local(thread_id.clone(), item.id().to_string())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            Origin::Remote { host } => model
+                                .active_remote_thread
+                                .as_ref()
+                                .filter(|v| v.host_id == *host && v.summary.thread_id == *thread_id)
+                                .map(|v| {
+                                    v.thread
+                                        .transcript
+                                        .iter()
+                                        .map(|item| {
+                                            RowKey::remote(
+                                                host.clone(),
+                                                thread_id.clone(),
+                                                item.id().to_string(),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        };
+                        (origin.clone(), thread_id.clone(), keys)
+                    })
+                    .collect()
+            };
+
+            let resident_set = dirty.evict_non_resident_rows.then(|| {
+                let mut set = HashSet::new();
+                for t in &model.threads {
+                    if t.transcript_loaded || !t.transcript.is_empty() {
+                        set.insert((Origin::Local, t.id.clone()));
+                    }
+                }
+                if let Some(archived) = model.viewing_archived_thread.as_ref() {
+                    set.insert((Origin::Local, archived.id.clone()));
+                }
+                if let Some(remote) = model.active_remote_thread.as_ref() {
+                    set.insert((
+                        Origin::Remote {
+                            host: remote.host_id.clone(),
+                        },
+                        remote.summary.thread_id.clone(),
+                    ));
+                }
+                set
+            });
+            (rebuilt, resident_set)
         };
 
         let active_next = if dirty.active_thread_changed {
@@ -454,14 +753,20 @@ impl UiStore {
                 for (origin, thread_id) in &dirty.disposed_threads {
                     let _ = rows.dispose_thread(origin, thread_id);
                 }
+                if let Some(resident) = resident_set.as_ref() {
+                    let _ = rows.evict_threads_not_in(resident);
+                }
                 for (origin, thread_id, keys) in rebuilt {
                     rows.sync_thread_keys(origin, thread_id, keys);
                 }
+                for (origin, thread_id) in &dirty.refresh_mounted_threads {
+                    let _ = rows.bump_mounted_thread_rows(origin, thread_id);
+                }
                 for key in &dirty.row_content_bumps {
-                    let _ = rows.bump_content(key.clone());
+                    let _ = rows.bump_content(key);
                 }
                 for key in &dirty.row_meta_bumps {
-                    let _ = rows.bump_meta(key.clone());
+                    let _ = rows.bump_meta(key);
                 }
             }
             if let Some(next) = active_next {
@@ -471,8 +776,52 @@ impl UiStore {
         });
     }
 
+    /// Explicitly drops runtime hook closures, window refs, and tray senders to guarantee zero
+    /// reference cycles on teardown (`F3`).
+    pub fn clear_runtime_hooks(&self) {
+        *self.pump_flush_hook.borrow_mut() = None;
+        *self.backpressure_retry_hook.borrow_mut() = None;
+        *self.restore_workbench_hook.borrow_mut() = None;
+        *self.recovery_target_hook.borrow_mut() = None;
+        *self.toast_expiry_hook.borrow_mut() = None;
+        *self.tray_tx.borrow_mut() = None;
+        *self.settings_window_ref.borrow_mut() = None;
+        self.draft_save_waiters.borrow_mut().clear();
+    }
+
     /// Releases all dynamic per-row owners on application root teardown.
     pub fn dispose_dynamic_rows(&self) {
         self.rows.borrow_mut().dispose_all();
     }
+}
+
+/// Synchronizes pinned local/remote sets and open local session tabs into `WorkbenchStore` so
+/// page-0 refreshes never evict hydrated cross-page roots (`F6`).
+pub fn sync_model_retention_sets(model: &mut WorkbenchStore, prefs: &UiPreferences) {
+    let mut pinned_local = BTreeSet::new();
+    let mut pinned_remote = BTreeSet::new();
+    for key in &prefs.pinned_threads {
+        if let Some(local_id) = key.strip_prefix("local:") {
+            if !local_id.is_empty() {
+                pinned_local.insert(local_id.to_owned());
+            }
+        } else if let Some(rest) = key.strip_prefix("remote:")
+            && let Some((host_id, thread_id)) = rest.split_once(':')
+            && !host_id.is_empty()
+            && !thread_id.is_empty()
+        {
+            pinned_remote.insert((host_id.to_owned(), thread_id.to_owned()));
+        }
+    }
+    let mut tab_local = BTreeSet::new();
+    for key in &prefs.session_tabs {
+        if let Some(local_id) = key.strip_prefix("local:")
+            && !local_id.is_empty()
+        {
+            tab_local.insert(local_id.to_owned());
+        }
+    }
+    model.set_pinned_sidebar_thread_ids(pinned_local);
+    model.set_pinned_remote_thread_keys(pinned_remote);
+    model.set_session_tab_local_thread_ids(tab_local);
 }

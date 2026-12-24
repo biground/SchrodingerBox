@@ -53,6 +53,15 @@ pub struct DomainSignals {
     pub app_rev: Signal<u64>,
     /// Controls whether the primary `workbench` window is open (`P1-1`, tray reopenable).
     pub workbench_open: Signal<bool>,
+    /// Whether the main workbench window is currently focused/active (`F6` / topbar chrome).
+    pub workbench_window_active: Signal<bool>,
+    /// Whether the main workbench window is currently maximized (`F7` / topbar chrome).
+    pub workbench_window_maximized: Signal<bool>,
+    /// Reactive flag mirrored with `UiStore::shutdown_closing` so the root tray effect removes
+    /// the tray icon deterministically upon graceful shutdown (`F1`).
+    pub shutdown_closing: Signal<bool>,
+    /// Whether Settings -> Monitor live telemetry polling currently owns memory sampling (`F6`).
+    pub monitor_live_enabled: Signal<bool>,
     /// Active light/dark theme polarity.
     pub theme_mode: Signal<ThemeMode>,
     /// Controls whether the independent secondary `settings` window is open.
@@ -79,13 +88,15 @@ pub struct DomainSignals {
     pub sidebar_rev: Signal<u64>,
     /// Composer dock / draft / model / queue revision.
     pub composer_rev: Signal<u64>,
+    /// Draft persistence acknowledgement revision bumped on `CoreEvent::DraftSaved` (`F2`).
+    pub draft_save_ack_rev: Signal<u64>,
     /// Right workspace/files/review/context revision.
     pub workspace_rev: Signal<u64>,
     /// Cross-host peers / relay / MCP bridge revision.
     pub peers_rev: Signal<u64>,
     /// Usage / quota / Codex rate limits revision.
     pub usage_rev: Signal<u64>,
-    /// Memory / process reclaim monitor revision.
+    /// Memory / process reclaim monitor revision (bumped only when display digest changes, `F6`).
     pub monitor_rev: Signal<u64>,
     /// Topbar update availability pill label (`None` when hidden).
     pub update_pill_label: Signal<Option<String>>,
@@ -95,6 +106,10 @@ pub struct DomainSignals {
     pub toast_rev: Signal<u64>,
     /// Typed action attached to the active Toast pill (`P2`).
     pub toast_action: Signal<Option<ToastActionIntent>>,
+    /// Revision bumped whenever `exhausted_backpressure` changes (`F3`).
+    pub exhausted_commands_rev: Signal<u64>,
+    /// Visible recovery / startup error banner message (`None` when healthy, `F4`).
+    pub recovery_error: Signal<Option<String>>,
     /// Static/runtime rendering pipeline diagnostic label (`render_pipeline_label()`).
     pub pipeline_label: Signal<SharedString>,
     /// Topbar compact memory monitor summary label (updated only on visible change).
@@ -136,6 +151,10 @@ impl DomainSignals {
         Self {
             app_rev: signal(0),
             workbench_open: signal(true),
+            workbench_window_active: signal(true),
+            workbench_window_maximized: signal(false),
+            shutdown_closing: signal(false),
+            monitor_live_enabled: signal(false),
             theme_mode: signal(theme_mode),
             settings_open: signal(false),
             settings_section: signal(SettingsSection::Appearance),
@@ -149,6 +168,7 @@ impl DomainSignals {
             session_tabs_rev: signal(0),
             sidebar_rev: signal(0),
             composer_rev: signal(0),
+            draft_save_ack_rev: signal(0),
             workspace_rev: signal(0),
             peers_rev: signal(0),
             usage_rev: signal(0),
@@ -157,6 +177,8 @@ impl DomainSignals {
             overlay_rev: signal(0),
             toast_rev: signal(0),
             toast_action: signal(None),
+            exhausted_commands_rev: signal(0),
+            recovery_error: signal(None),
             pipeline_label: signal(SharedString::from(render_pipeline_label())),
             memory_summary_label: signal(None),
             viewport_width: signal(initial_width),
@@ -191,6 +213,9 @@ impl DomainSignals {
             if dirty.composer {
                 bump(self.composer_rev);
             }
+            if dirty.draft_save_ack {
+                bump(self.draft_save_ack_rev);
+            }
             if dirty.workspace {
                 bump(self.workspace_rev);
             }
@@ -208,6 +233,9 @@ impl DomainSignals {
             }
             if dirty.toast {
                 bump(self.toast_rev);
+            }
+            if dirty.exhausted_commands {
+                bump(self.exhausted_commands_rev);
             }
             if dirty.prompt_rail {
                 bump(self.prompt_rail_rev);
@@ -240,24 +268,30 @@ pub struct DirtyFlags {
     pub sidebar: bool,
     pub session_tabs: bool,
     pub composer: bool,
+    pub draft_save_ack: bool,
     pub workspace: bool,
     pub peers: bool,
     pub usage: bool,
     pub monitor: bool,
     pub overlay: bool,
     pub toast: bool,
+    pub exhausted_commands: bool,
     pub prompt_rail: bool,
     pub aux: bool,
     pub settings: bool,
     pub transient: bool,
     pub needs_page_reload: bool,
     pub active_thread_changed: bool,
-    /// Specific rows whose text content updated (only bumps that row's `content_rev`).
+    /// When true, `commit_dirty` sweeps non-resident thread `RowSlot`s after eviction (`F5`).
+    pub evict_non_resident_rows: bool,
+    /// Specific rows whose text content updated (only bumps that row's mounted `content_rev`).
     pub row_content_bumps: Vec<RowKey>,
-    /// Specific rows whose metadata/status changed (only bumps that row's `meta_rev`).
+    /// Specific rows whose metadata/status changed (only bumps that row's mounted `meta_rev`).
     pub row_meta_bumps: Vec<RowKey>,
     /// Threads whose ordered row key list changed (append/prepend/truncate/replace).
     pub thread_list_rebuilds: Vec<(Origin, String)>,
+    /// Threads whose already-mounted rows need in-place refresh after same-key page replacement (`F5`).
+    pub refresh_mounted_threads: Vec<(Origin, String)>,
     /// Archived or closed threads whose `RowSlot` owners must be disposed (`P2`).
     pub disposed_threads: Vec<(Origin, String)>,
 }
@@ -268,21 +302,25 @@ impl DirtyFlags {
             || self.sidebar
             || self.session_tabs
             || self.composer
+            || self.draft_save_ack
             || self.workspace
             || self.peers
             || self.usage
             || self.monitor
             || self.overlay
             || self.toast
+            || self.exhausted_commands
             || self.prompt_rail
             || self.aux
             || self.settings
             || self.transient
             || self.needs_page_reload
             || self.active_thread_changed
+            || self.evict_non_resident_rows
             || !self.row_content_bumps.is_empty()
             || !self.row_meta_bumps.is_empty()
             || !self.thread_list_rebuilds.is_empty()
+            || !self.refresh_mounted_threads.is_empty()
             || !self.disposed_threads.is_empty())
     }
 
@@ -302,6 +340,13 @@ impl DirtyFlags {
         let target = (origin, thread);
         if !self.thread_list_rebuilds.contains(&target) {
             self.thread_list_rebuilds.push(target);
+        }
+    }
+
+    pub fn mark_refresh_mounted_thread(&mut self, origin: Origin, thread: String) {
+        let target = (origin, thread);
+        if !self.refresh_mounted_threads.contains(&target) {
+            self.refresh_mounted_threads.push(target);
         }
     }
 

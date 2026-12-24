@@ -35,7 +35,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
                 "工作区 {} · 会话 {} · 节点 {}",
                 summary.workspace_count, summary.local_thread_count, summary.paired_peer_count
             )))
-            .text_size(px(13.))
+            .text_size(px(15.))
             .text_color(theme.text_muted),
         )
         .into_element()

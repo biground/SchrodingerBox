@@ -133,7 +133,7 @@ pub fn render_pipeline_label() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         if mica_enabled() {
-            "GTK4 · Backdrop"
+            "GTK4 · Translucent Tint"
         } else {
             "GTK4 · Opaque"
         }
@@ -651,7 +651,7 @@ fn caption_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .window_control(control)
-        .child(text(glyph).text_size(px(14.)).text_color(fg))
+        .child(text(glyph).text_size(px(15.)).text_color(fg))
 }
 
 /// Renders a full-width client-side titlebar for secondary windows (such as Settings) when the

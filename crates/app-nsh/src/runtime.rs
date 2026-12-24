@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig};
-use workbench_core::layout::WindowChromeMode;
+use workbench_core::layout::{RightPanelTab, WindowChromeMode};
 use workbench_core::process::{
     LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
 };
@@ -34,10 +34,12 @@ pub struct BootstrapSnapshot {
     pub width: f32,
     pub height: f32,
     pub chrome_mode: WindowChromeMode,
+    pub initial_tab: RightPanelTab,
     pub sidebar_collapsed: bool,
     pub right_panel_override: Option<bool>,
     pub db_path: Option<PathBuf>,
     pub scenario: ReplayScenario,
+    pub automation_disable_polling: bool,
     pub lifecycle_mode_explicit: bool,
     pub core_connected: bool,
     pub control_pipe_name: Option<String>,
@@ -53,10 +55,12 @@ impl BootstrapSnapshot {
             width: launch.width,
             height: launch.height,
             chrome_mode: launch.chrome_mode,
+            initial_tab: launch.initial_tab,
             sidebar_collapsed: launch.sidebar_collapsed,
             right_panel_override: launch.right_panel_override,
             db_path: None,
             scenario: automation.scenario,
+            automation_disable_polling: false,
             lifecycle_mode_explicit: launch.lifecycle_mode_explicit,
             core_connected: false,
             control_pipe_name: None,
@@ -241,10 +245,16 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
         width: ctx.launch.width,
         height: ctx.launch.height,
         chrome_mode: ctx.launch.chrome_mode,
+        initial_tab: ctx.launch.initial_tab,
         sidebar_collapsed: ctx.launch.sidebar_collapsed,
         right_panel_override: ctx.launch.right_panel_override,
         db_path: ctx.db_path.clone(),
         scenario: ctx.automation.scenario,
+        automation_disable_polling: ctx.automation.scenario_explicit
+            || ctx.automation.replay_stream
+            || ctx.automation.sample_memory_out.is_some()
+            || ctx.automation.replay_bench_out.is_some()
+            || ctx.automation.stress_m1_out.is_some(),
         lifecycle_mode_explicit: ctx.launch.lifecycle_mode_explicit,
         core_connected,
         control_pipe_name,
@@ -253,10 +263,13 @@ pub fn bootstrap_snapshot() -> Option<BootstrapSnapshot> {
 
 /// Synchronously shuts down the installed `CoreRuntime` (if any) and clears bootstrap state.
 ///
-/// Idempotent (`R-201` P2-1): returns `true` **only** when this call claims an installed active
-/// [`CoreHandle`] and executes [`CoreHandle::shutdown_sync`]; returns `false` when no
-/// [`CoreHandle`] was installed (e.g. offline M0 replay mode) or when `shutdown_core()` has
-/// already been called.
+/// Idempotent (`R-201` P2-1 / F-Stage1 §5):
+/// - Returns `true` **only** when this call claims an installed active [`CoreHandle`] and
+///   completes [`CoreHandle::shutdown_sync`] (stopping the background CoreRuntime worker thread);
+/// - Returns `false` when **no** [`CoreHandle`] was installed (for example, offline M0 replay
+///   mode without a SQLite DB) **or** when a prior call has already drained and shut down the
+///   installed CoreRuntime. Callers verifying worker teardown should distinguish offline/no-DB
+///   runs from live DB runs rather than treating `false` as a shutdown failure.
 pub fn shutdown_core() -> bool {
     let _ = INITIAL_CORE_HANDOFF
         .lock()
