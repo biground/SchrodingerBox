@@ -4177,6 +4177,8 @@ fn wo149_stop_then_listener_completion_preserves_fifo_until_next_real_submission
             .unwrap();
     }
     let before = queue.previews_for(&tid);
+    let mut mailbox = workbench_core::command::ThreadMailbox::new();
+    mailbox.enqueue(&tid, "parent", "M before stop", 1);
     let completed = ThreadRunState::Completed;
     // StopTurn is pending, then TurnStopped clears the transient button guard.
     assert!(
@@ -4184,6 +4186,7 @@ fn wo149_stop_then_listener_completion_preserves_fifo_until_next_real_submission
             .try_auto_dequeue_next_local(&store, &tid, &completed, true)
             .is_none()
     );
+    mailbox.pause_pending(&tid);
     store
         .apply_turn_stopped(
             stopped,
@@ -4210,6 +4213,16 @@ fn wo149_stop_then_listener_completion_preserves_fifo_until_next_real_submission
             .is_none()
     );
     store.apply_thread_state_updated(&tid, completed.clone(), TurnMetrics::empty());
+    assert!(
+        mailbox
+            .drain_next_batch(
+                &tid,
+                workbench_core::command::MAX_THREAD_MAILBOX_BATCH_BYTES
+            )
+            .is_none()
+    );
+    assert_eq!(mailbox.pending_len(&tid), 1);
+    assert_eq!(queue.previews_for(&tid), before);
     for (seq, origin, text) in [
         (
             11,

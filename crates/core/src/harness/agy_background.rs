@@ -1239,6 +1239,10 @@ pub struct TrackedSubagent {
 #[derive(Debug, Default)]
 pub struct AgyBackgroundTracker {
     active_tasks: BTreeMap<String, TrackedBackgroundTask>,
+    // ACP tool IDs outlive individual prompts. These session-local associations
+    // carry no running work and are discarded with the native session.
+    pub(crate) plan_prompt_seqs: BTreeMap<String, Option<i64>>,
+    task_ids_by_wire: BTreeMap<String, String>,
     settled_task_ids: HashSet<String>,
     // A plain task message proves completion only for a one-shot schedule.
     baseline_task_messages: HashSet<String>,
@@ -1255,6 +1259,23 @@ impl AgyBackgroundTracker {
         !self.active_tasks.contains_key(task_id)
             && !self.settled_task_ids.contains(task_id)
             && !(one_shot && self.baseline_task_messages.contains(task_id))
+    }
+
+    pub(crate) fn forget_tool_wire(&mut self, wire_id: &str) {
+        self.plan_prompt_seqs.remove(wire_id);
+        self.task_ids_by_wire.remove(wire_id);
+    }
+
+    pub(crate) fn is_settled_task_wire(&self, wire_id: &str) -> bool {
+        self.task_ids_by_wire
+            .get(wire_id)
+            .is_some_and(|id| self.settled_task_ids.contains(id))
+    }
+
+    pub(crate) fn track_wire_task(&mut self, wire_id: &str, task: TrackedBackgroundTask) -> bool {
+        self.task_ids_by_wire
+            .insert(wire_id.to_owned(), task.task_id.clone());
+        self.track_task(task)
     }
 
     /// Registers a newly detected finite detached background task unless already active or settled.
@@ -1782,10 +1803,9 @@ impl AgyWakeObserver {
             }
         }
 
-        // Cancellation or a foreign subagent can drain the tracker without
-        // expecting a wake reply. Hold Gate-4 and poll until explicit Idle.
+        // A cancellation can drain the tracker on either side of PromptCompleted.
+        // Keep the idle check alive across that boundary, even without a wake reply.
         if had_work
-            && !has_active_foreground_turn
             && !tracker.has_active_work()
             && !self.observing
             && native_status != AgyNativeStatus::Idle

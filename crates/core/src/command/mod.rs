@@ -1241,7 +1241,6 @@ struct PendingPiInteraction {
 struct ActiveAgyToolState {
     item_id: String,
     update: AgyToolCallUpdate,
-    plan_turn_seq: Option<i64>,
     started_at: Instant,
 }
 

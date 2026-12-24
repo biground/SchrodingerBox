@@ -634,6 +634,8 @@ impl CoreWorker {
                         message: "已发起新回合，旧断连核对已清除".to_string(),
                     });
                 }
+                self.thread_mailbox
+                    .resume_after_submission(&thread.id, &origin, &user_item.item);
                 self.emit(CoreEvent::PromptSubmitted {
                     thread,
                     user_item,
@@ -860,6 +862,7 @@ impl CoreWorker {
                 return;
             }
             UiCommand::StopTurn { thread_id } => {
+                self.thread_mailbox.pause_pending(&thread_id);
                 self.record_delegation_terminal_for_child(
                     &thread_id,
                     DelegationPhase::Cancelled,

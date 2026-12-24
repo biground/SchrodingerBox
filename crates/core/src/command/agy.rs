@@ -2302,8 +2302,15 @@ impl CoreWorker {
 
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
         let now = unix_epoch_ms();
+        let starts_tool = matches!(
+            &event,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ToolCall(_),
+                ..
+            }
+        );
         match event {
-            AgyEvent::SessionUpdate { update, .. } => match update {
+            AgyEvent::SessionUpdate { session_id, update } => match update {
                 AgySessionUpdate::UserText { .. } => {}
                 AgySessionUpdate::AgentThought { text, .. } => {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
@@ -2400,48 +2407,74 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
-                    if self.is_stale_agy_stream_event(&local_tid) {
+                    if self.is_stale_agy_stream_event(&local_tid)
+                        || (!session_id.is_empty()
+                            && self
+                                .agy_session_ids
+                                .get(&local_tid)
+                                .is_some_and(|sid| sid != &session_id))
+                    {
                         return;
                     }
+                    let has_turn = self.active_agy_turns.contains_key(&local_tid);
+                    // A fresh foreground tool_call may reuse a previous wire ID.
+                    // A tool_call_update must keep the original association.
+                    if has_turn
+                        && starts_tool
+                        && let Some(tracker) = self.agy_background_trackers.get_mut(&local_tid)
+                    {
+                        tracker.forget_tool_wire(&incoming.tool_call_id);
+                    }
+                    let tracker = self.agy_background_trackers.get(&local_tid);
+                    // A replay's first in_progress frame has no task ID yet. Ignore
+                    // both frames before they can reopen observation or a running card.
+                    if !has_turn
+                        && tracker.is_some_and(|t| t.is_settled_task_wire(&incoming.tool_call_id))
+                    {
+                        return;
+                    }
+                    let owner = tracker
+                        .and_then(|t| t.plan_prompt_seqs.get(&incoming.tool_call_id))
+                        .copied();
                     self.touch_agy_activity(&local_tid);
-                    if self.active_agy_turns.contains_key(&local_tid) {
+                    if has_turn {
                         self.record_child_turn_activity(&local_tid);
                     }
 
-                    // V3-12: Real `agy.EXE v1.5.30` emits `update_steps` as `tool_call`/`tool_call_update`.
-                    // Project it as a single overwritten plan snapshot without spawning transcript
-                    // tool bubbles or arming background/wake Gate-4 blockers.
-                    let is_plan_tool = is_agy_plan_tool_call(&incoming)
-                        || self
-                            .active_agy_turns
-                            .get(&local_tid)
-                            .and_then(|t| t.tools_by_wire_id.get(&incoming.tool_call_id))
-                            .is_some_and(|st| is_agy_plan_tool_call(&st.update));
-                    if is_plan_tool {
-                        // A steer can persist a new prompt between tool_call and
-                        // its status-only tool_call_update. Keep the original owner.
-                        let (merged_plan_tool, turn_seq) = if let Some(existing) = self
-                            .active_agy_turns
-                            .get_mut(&local_tid)
-                            .and_then(|turn| turn.tools_by_wire_id.get_mut(&incoming.tool_call_id))
-                        {
-                            existing.update.merge_from(incoming);
-                            (existing.update.clone(), existing.plan_turn_seq)
-                        } else {
-                            let turn_seq = self.latest_agy_prompt_seq(&local_tid);
+                    // V3-12: only the owner survives the turn. Keep the full tool
+                    // payload turn-local and never project plan frames as tool cards.
+                    if is_agy_plan_tool_call(&incoming) || owner.is_some() {
+                        let turn_seq = owner.unwrap_or_else(|| {
+                            let seq = self.latest_agy_prompt_seq(&local_tid);
+                            self.agy_background_trackers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .plan_prompt_seqs
+                                .insert(incoming.tool_call_id.clone(), seq);
+                            seq
+                        });
+                        let merged_plan_tool =
                             if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                                turn.tools_by_wire_id.insert(
-                                    incoming.tool_call_id.clone(),
-                                    ActiveAgyToolState {
-                                        item_id: String::new(),
-                                        update: incoming.clone(),
-                                        started_at: Instant::now(),
-                                        plan_turn_seq: turn_seq,
-                                    },
-                                );
-                            }
-                            (incoming, turn_seq)
-                        };
+                                if !starts_tool
+                                    && let Some(existing) =
+                                        turn.tools_by_wire_id.get_mut(&incoming.tool_call_id)
+                                {
+                                    existing.update.merge_from(incoming);
+                                    existing.update.clone()
+                                } else {
+                                    turn.tools_by_wire_id.insert(
+                                        incoming.tool_call_id.clone(),
+                                        ActiveAgyToolState {
+                                            item_id: String::new(),
+                                            update: incoming.clone(),
+                                            started_at: Instant::now(),
+                                        },
+                                    );
+                                    incoming
+                                }
+                            } else {
+                                incoming
+                            };
                         if let Some(entries) = extract_agy_plan_from_tool_call(&merged_plan_tool) {
                             self.emit_agy_plan(local_tid, entries, turn_seq, now);
                         }
@@ -2471,7 +2504,6 @@ impl CoreWorker {
                             item_id: self.next_notice_id("agy-tool"),
                             update: incoming,
                             started_at: Instant::now(),
-                            plan_turn_seq: None,
                         }
                     };
                     let merged_update = &state.update;
@@ -2569,7 +2601,7 @@ impl CoreWorker {
                             .agy_background_trackers
                             .entry(local_tid.clone())
                             .or_default()
-                            .track_task(tracked)
+                            .track_wire_task(&wire_id, tracked)
                         {
                             let _ = self.db.append_journal_event(
                                 Some(&local_tid),
@@ -3590,7 +3622,7 @@ impl CoreWorker {
                 && !is_observing
                 && !last_native_running
                 && !has_armed_watch
-                && !self.thread_mailbox.has_pending(&local_tid)
+                && !self.thread_mailbox.has_ready_batch(&local_tid)
             {
                 continue;
             }
@@ -4274,6 +4306,8 @@ impl CoreWorker {
             Ok((submitted_thread, user_item, created_new_thread)) => {
                 let model_id = thread.model_id.clone();
                 let thinking_level = thread.thinking_level;
+                self.thread_mailbox
+                    .resume_after_submission(tid, &origin, &user_item.item);
                 self.emit(CoreEvent::PromptSubmitted {
                     thread: submitted_thread.clone(),
                     user_item,
