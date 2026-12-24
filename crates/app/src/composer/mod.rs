@@ -1701,18 +1701,31 @@ fn render_prediction_ghost(
                 }
                 let line = shape(rest);
                 let end = line.index_for_x(width).unwrap_or(rest.len());
+                let last_row = origin.y + height + height / 2. >= bounds.bottom();
+                if last_row && end < rest.len() {
+                    // Reserve the marker's measured width inside the same row budget.
+                    // The marker is display-only and cannot make a blank prefix actionable.
+                    let available = width - shape("…").width;
+                    if available < px(0.) {
+                        return None;
+                    }
+                    let cut = line.index_for_x(available).unwrap_or(end);
+                    let prefix = rest[..cut].trim_end();
+                    rows.push((origin, shape(&format!("{prefix}…")), !prefix.is_empty()));
+                    break;
+                }
                 if end > 0 {
-                    let row = if end == rest.len() {
-                        line
-                    } else {
-                        shape(&rest[..end])
-                    };
-                    rows.push((origin, row));
+                    let part = &rest[..end];
+                    let row = if end == rest.len() { line } else { shape(part) };
+                    rows.push((origin, row, !part.trim().is_empty()));
                     rest = &rest[end..];
                 }
                 origin = gpui::point(bounds.left(), origin.y + height);
             }
-            let (start, _) = rows.first()?;
+            if !rows.iter().any(|(_, _, readable)| *readable) {
+                return None;
+            }
+            let (start, _, _) = rows.first()?;
             if let (Some(button), Some(size)) = (&mut switch, button_size) {
                 let pos = gpui::point(
                     bounds.right() - size.width,
@@ -1728,10 +1741,11 @@ fn render_prediction_ghost(
             };
             let mut painted = false;
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                for (origin, line) in rows {
+                for (origin, line, readable) in rows {
                     painted |= line
                         .paint(origin, height, gpui::TextAlign::Left, None, window, cx)
-                        .is_ok();
+                        .is_ok()
+                        && readable;
                 }
                 if let Some(mut button) = switch {
                     button.paint(window, cx);

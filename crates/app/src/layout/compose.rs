@@ -2720,14 +2720,14 @@ impl WorkbenchShell {
             let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
+            // Core distinguishes raw slash commands from absolute paths.
             let request_next_prompts = crate::theme::prompt_prediction_enabled(cx)
                 && !self.is_active_thread_running_for_queue()
                 && !self
                     .store
                     .active_thread()
                     .is_some_and(ThreadSummary::is_child_thread)
-                && confirmed_slash.is_none()
-                && !raw_without_files.trim_start().starts_with('/');
+                && confirmed_slash.is_none();
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             let references = draft_payload.references;
             let annotations = draft_payload.annotations;
