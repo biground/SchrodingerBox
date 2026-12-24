@@ -288,13 +288,21 @@ pub fn detect_agy_background_task(
     }
     let id = id.trim();
     let (task_id, session_id, task_number, consumed) = parse_task_id_prefix(id)?;
-    if consumed != id.len()
-        || lines.next().is_some_and(|line| {
-            !line.starts_with("Task Description:")
-                && !line.starts_with("Task logs are available at:")
-                && line != "Wait for notification."
-        })
-    {
+    if consumed != id.len() {
+        return None;
+    }
+    // Native notices have optional, ordered fields. A valid prefix in a longer
+    // command result (or a second pasted notice) is not a spawn.
+    let mut lines = lines.peekable();
+    for field in ["Task Description:", "Task logs are available at:"] {
+        if let Some(line) = lines.next_if(|line| line.starts_with(field))
+            && line.to_ascii_lowercase().contains(SPAWN_MARKER_LOWER)
+        {
+            return None;
+        }
+    }
+    let _ = lines.next_if(|line| *line == "Wait for notification.");
+    if lines.next().is_some() {
         return None;
     }
 
@@ -1210,6 +1218,8 @@ pub struct TrackedBackgroundTask {
     pub cwd: Option<String>,
     pub is_command: bool,
     pub timer_duration: Option<Duration>,
+    /// Native spawn confirmation, independent of time spent awaiting tool approval.
+    pub spawned_at: Instant,
     pub log_offset: u64,
     pub accumulated_output: String,
     pub started_at: Instant,
@@ -1230,6 +1240,8 @@ pub struct TrackedSubagent {
 pub struct AgyBackgroundTracker {
     active_tasks: BTreeMap<String, TrackedBackgroundTask>,
     settled_task_ids: HashSet<String>,
+    // A plain task message proves completion only for a one-shot schedule.
+    baseline_task_messages: HashSet<String>,
     running_subagents: BTreeMap<String, TrackedSubagent>,
     settled_subagent_ids: HashSet<String>,
 }
@@ -1239,11 +1251,15 @@ impl AgyBackgroundTracker {
         Self::default()
     }
 
+    pub(crate) fn can_track_task(&self, task_id: &str, one_shot: bool) -> bool {
+        !self.active_tasks.contains_key(task_id)
+            && !self.settled_task_ids.contains(task_id)
+            && !(one_shot && self.baseline_task_messages.contains(task_id))
+    }
+
     /// Registers a newly detected finite detached background task unless already active or settled.
     pub fn track_task(&mut self, task: TrackedBackgroundTask) -> bool {
-        if self.active_tasks.contains_key(&task.task_id)
-            || self.settled_task_ids.contains(&task.task_id)
-        {
+        if !self.can_track_task(&task.task_id, task.timer_duration.is_some()) {
             return false;
         }
         self.active_tasks.insert(task.task_id.clone(), task);
@@ -1388,7 +1404,8 @@ pub struct AgyWakeObserver {
     deadline: Option<Instant>,
     saw_native_running: bool,
     expect_wake_after_step: Option<u64>,
-    last_fingerprint: Option<String>,
+    observed_fingerprint: Option<String>,
+    parsed_fingerprint: Option<String>,
     last_poll_at: Option<Instant>,
     published_settlement_keys: HashSet<String>,
     published_wake_steps: HashSet<u64>,
@@ -1410,7 +1427,8 @@ impl AgyWakeObserver {
             deadline: None,
             saw_native_running: false,
             expect_wake_after_step: None,
-            last_fingerprint: None,
+            observed_fingerprint: None,
+            parsed_fingerprint: None,
             last_poll_at: None,
             published_settlement_keys: HashSet::new(),
             published_wake_steps: HashSet::new(),
@@ -1428,15 +1446,25 @@ impl AgyWakeObserver {
         native_session_id: &str,
         tracker: &mut AgyBackgroundTracker,
     ) {
-        self.last_fingerprint = reader.read_session_fingerprint(native_session_id);
+        self.observed_fingerprint = reader.read_session_fingerprint(native_session_id);
         self.last_native_status = reader.read_conversation_status(native_session_id);
+        self.parsed_fingerprint = None;
         if let Some(snap) = reader.read_transcript_snapshot(native_session_id) {
+            self.parsed_fingerprint = self.observed_fingerprint.clone().or(snap.fingerprint);
             for settlement in snap.settlements {
                 tracker.settle_task(&settlement.task_id);
                 self.published_settlement_keys
                     .insert(settlement_dedup_key(&settlement.task_id, settlement.step_index));
             }
             for msg in snap.task_messages {
+                if tracker
+                    .active_tasks
+                    .get(&msg.task_id)
+                    .is_some_and(|task| task.timer_duration.is_some())
+                {
+                    tracker.settle_task(&msg.task_id);
+                }
+                tracker.baseline_task_messages.insert(msg.task_id.clone());
                 self.published_settlement_keys
                     .insert(settlement_dedup_key(&msg.task_id, msg.step_index));
             }
@@ -1482,7 +1510,7 @@ impl AgyWakeObserver {
                     .map_or(step, |prev| prev.max(step)),
             );
         }
-        self.last_fingerprint = None;
+        self.parsed_fingerprint = None;
     }
 
     /// Arms or extends observation when idle ACP notifications arrive after a foreground turn ended.
@@ -1493,7 +1521,7 @@ impl AgyWakeObserver {
             Some(existing) if existing > next_deadline => existing,
             _ => next_deadline,
         });
-        self.last_fingerprint = None;
+        self.parsed_fingerprint = None;
     }
 
     /// Clears pending wake expectations when a new foreground user prompt takes over.
@@ -1516,6 +1544,7 @@ impl AgyWakeObserver {
         wake_window: Duration,
         now: Instant,
     ) -> AgyWakePollOutcome {
+        let had_work = tracker.has_active_work();
         self.last_poll_at = Some(now);
         let native_status = reader.read_conversation_status(native_session_id);
         self.last_native_status = native_status;
@@ -1595,20 +1624,23 @@ impl AgyWakeObserver {
 
         // 3. Fingerprint-gated native transcript check for settlements and autonomous wake replies.
         let fingerprint = reader.read_session_fingerprint(native_session_id);
-        // A missing transcript has no cached baseline. Retrying that read is not activity.
-        let fingerprint_changed =
-            self.last_fingerprint.is_some() && fingerprint != self.last_fingerprint;
+        // DB / WAL activity resets the quiet window even when the transcript
+        // cannot be opened. Only successful parses suppress the next retry.
+        if fingerprint != self.observed_fingerprint {
+            self.fully_idle_since = None;
+            self.observed_fingerprint.clone_from(&fingerprint);
+        }
         let should_read_transcript =
-            transitioned_to_idle || fingerprint.is_none() || fingerprint != self.last_fingerprint;
+            transitioned_to_idle || fingerprint.is_none() || fingerprint != self.parsed_fingerprint;
         let mut published_max_wake_step: Option<u64> = None;
 
         if should_read_transcript
             && let Some(snapshot) = reader.read_transcript_snapshot(native_session_id)
         {
             if fingerprint.is_some() {
-                self.last_fingerprint = fingerprint;
+                self.parsed_fingerprint = fingerprint;
             } else if snapshot.fingerprint.is_some() {
-                self.last_fingerprint = snapshot.fingerprint;
+                self.parsed_fingerprint = snapshot.fingerprint;
             }
 
             for settlement in snapshot.settlements {
@@ -1632,14 +1664,13 @@ impl AgyWakeObserver {
 
             // One-shot `schedule(DurationSeconds)` timers fire with a plain `[Message]`
             // (`sender=<sid>/task-<N> ... content=<Prompt>`) rather than `finished with result:`.
-            // Only settle tasks that are actively tracked as non-command (`!is_command`) so
-            // `run_command` progress reminders and untracked recurring cron schedules are never
-            // misclassified.
+            // Match the same positive timer evidence as on cold resume. A command
+            // can have a generic card without a Command payload.
             for msg in snapshot.task_messages {
                 let is_tracked_oneshot = tracker
                     .active_tasks()
                     .get(&msg.task_id)
-                    .is_some_and(|tracked| !tracked.is_command);
+                    .is_some_and(|tracked| tracked.timer_duration.is_some());
                 if !is_tracked_oneshot {
                     continue;
                 }
@@ -1699,7 +1730,7 @@ impl AgyWakeObserver {
                 {
                     self.expect_wake_after_step = None;
                 }
-                if native_status != AgyNativeStatus::Running && !tracker.has_active_work() {
+                if native_status == AgyNativeStatus::Idle && !tracker.has_active_work() {
                     self.observing = false;
                     self.deadline = None;
                     self.saw_native_running = false;
@@ -1742,7 +1773,7 @@ impl AgyWakeObserver {
                 self.observing = false;
                 self.deadline = None;
             } else if self.deadline.is_some_and(|d| now >= d)
-                && native_status != AgyNativeStatus::Running
+                && native_status == AgyNativeStatus::Idle
             {
                 self.observing = false;
                 self.deadline = None;
@@ -1751,13 +1782,23 @@ impl AgyWakeObserver {
             }
         }
 
+        // Cancellation or a foreign subagent can drain the tracker without
+        // expecting a wake reply. Hold Gate-4 and poll until explicit Idle.
+        if had_work
+            && !has_active_foreground_turn
+            && !tracker.has_active_work()
+            && !self.observing
+            && native_status != AgyNativeStatus::Idle
+        {
+            self.observe_activity(Duration::ZERO, now);
+        }
+
         // Idle can coexist with real commands and timers. Require the stronger native
         // signal for a full quiet window. Never infer success from age or a missing DB.
         if tracker.active_task_count() == 0
             || has_active_foreground_turn
             || self.observing
             || native_status != AgyNativeStatus::Idle
-            || fingerprint_changed
             || !outcome.settled_tasks.is_empty()
             || !outcome.wake_replies.is_empty()
             || log_activity
@@ -1770,7 +1811,7 @@ impl AgyWakeObserver {
                     .active_tasks()
                     .values()
                     .filter(|task| {
-                        now.saturating_duration_since(task.started_at)
+                        now.saturating_duration_since(task.spawned_at)
                             >= task
                                 .timer_duration
                                 .unwrap_or_default()
@@ -1923,12 +1964,16 @@ mod tests {
             format!("{marker}\\nTask Description: historical output"),
             format!("{marker}.log"),
             format!("{marker}\n{marker}"),
+            format!("{marker}\nTask Description: {marker}"),
             format!("{marker}\nCommand exited with code 0"),
             "Tool is running as a background task with task id: sess/日志".to_string(),
         ] {
             assert!(detect(&output).is_none(), "registered stdout: {output}");
         }
         assert!(detect(&format!("{marker}\r\nTask Description: build\r\n")).is_some());
+        assert!(detect(&format!(
+            "{marker}\nTask Description: build\nTask logs are available at: task-2986.log\nWait for notification."
+        )).is_some());
         assert!(!is_manage_task_list_empty(
             "manage_task",
             Some(&json!({"Action": "list"})),
@@ -2412,6 +2457,7 @@ mod tests {
             cwd: None,
             is_command: true,
             timer_duration: None,
+            spawned_at: Instant::now(),
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2576,7 +2622,7 @@ mod tests {
         }
 
         // Also inject a generic non-still-running message for command `task-101` to prove
-        // the `!tracked.is_command` guard prevents settling `run_command` via plain `[Message]`.
+        // the one-shot timer guard prevents settling `run_command` via plain `[Message]`.
         let mut snap_with_cmd_msg = snap;
         snap_with_cmd_msg.task_messages.push(AgyBackgroundTaskMessage {
             task_id: "sess-1/task-101".into(),
@@ -2600,7 +2646,8 @@ mod tests {
             command: None,
             cwd: None,
             is_command: false,
-            timer_duration: None,
+            timer_duration: Some(Duration::from_secs(60)),
+            spawned_at: Instant::now(),
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2615,6 +2662,7 @@ mod tests {
             cwd: None,
             is_command: true,
             timer_duration: None,
+            spawned_at: Instant::now(),
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2712,7 +2760,8 @@ mod tests {
             command: None,
             cwd: None,
             is_command: false,
-            timer_duration: None,
+            timer_duration: Some(Duration::from_secs(60)),
+            spawned_at: Instant::now(),
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2761,6 +2810,7 @@ mod tests {
             cwd: None,
             is_command: true,
             timer_duration: None,
+            spawned_at: Instant::now(),
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),

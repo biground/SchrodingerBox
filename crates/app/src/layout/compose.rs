@@ -159,27 +159,29 @@ pub(super) fn should_auto_dequeue_local(
     has_queued: bool,
     was_user_stop: bool,
 ) -> bool {
-    if !has_queued || was_user_stop {
+    if !has_queued || was_user_stop || store.stopped_thread_ids.contains(thread_id) {
         return false;
     }
     let Some(thread) = store.threads.iter().find(|t| t.id == thread_id) else {
         return false;
     };
-    let settled_listener = *next == ThreadRunState::Idle
-        && thread.state.is_running()
-        && !is_thread_running_for_queue(thread)
-        && store
+    let listener = thread.state.is_running() && !is_thread_running_for_queue(thread);
+    let next = if listener && matches!(next, ThreadRunState::Idle | ThreadRunState::Completed) {
+        if !store
             .agy_background_status_for(thread_id)
             .is_some_and(|status| {
                 status.native_status == "idle" && !status.keepalive_active && !status.is_listening()
-            });
+            })
+        {
+            return false;
+        }
+        &ThreadRunState::Completed
+    } else {
+        next
+    };
     should_auto_dequeue_after_state_transition(
         thread.state.is_running(),
-        if settled_listener {
-            &ThreadRunState::Completed
-        } else {
-            next
-        },
+        next,
         has_queued,
         store.is_thread_archived(thread_id),
         thread.has_pending_interactions(),
@@ -445,6 +447,26 @@ impl ThreadMessageQueueState {
             .or_default()
             .push_back(msg.clone());
         Some(msg)
+    }
+
+    /// Evaluate against the previous state before the store applies the transition.
+    pub(super) fn try_auto_dequeue_next_local(
+        &mut self,
+        store: &WorkbenchStore,
+        thread_id: &str,
+        next: &ThreadRunState,
+        stop_pending: bool,
+    ) -> Option<QueuedMessage> {
+        if !should_auto_dequeue_local(
+            store,
+            thread_id,
+            next,
+            !self.is_empty_for(thread_id),
+            stop_pending,
+        ) {
+            return None;
+        }
+        self.pop_front(thread_id)
     }
 
     pub(super) fn pop_front(&mut self, thread_key: &str) -> Option<QueuedMessage> {
@@ -3593,41 +3615,29 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Pops and dispatches the front queued message for local `thread_id` after its turn completes
-    /// normally (`WO-014`).
-    pub(super) fn try_auto_dequeue_next_local(
+    /// Dispatch after the store has applied the transition. Keep the head on failure.
+    pub(super) fn dispatch_dequeued_local(
         &mut self,
         thread_id: &str,
+        item: QueuedMessage,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(harness) = self
+    ) {
+        let resolved = self
             .store
             .threads
             .iter()
             .find(|t| t.id == thread_id)
-            .map(|t| t.harness)
-        else {
-            return false;
-        };
-        let Some(item) = self.queued_messages.pop_front(thread_id) else {
-            return false;
-        };
-        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(&item), harness)
-        else {
-            self.sync_composer_placeholder(window, cx);
-            return false;
-        };
-        if self
-            .dispatch_resolved_to_local_thread(thread_id, resolved, cx)
-            .is_err()
-        {
+            .and_then(|thread| {
+                merge_queued_messages_for_steer(std::slice::from_ref(&item), thread.harness)
+            });
+        if resolved.is_none_or(|msg| {
+            self.dispatch_resolved_to_local_thread(thread_id, msg, cx)
+                .is_err()
+        }) {
             self.queued_messages.push_front(thread_id, item);
-            self.sync_composer_placeholder(window, cx);
-            return false;
         }
         self.sync_composer_placeholder(window, cx);
-        true
     }
 
     /// Pops and dispatches the front queued message for the currently open remote thread after its

@@ -4158,6 +4158,151 @@ fn wo_014_running_submit_enqueues_instead_of_direct_steer_and_preserves_rich_dra
 }
 
 #[test]
+fn wo149_stop_then_listener_completion_preserves_fifo_until_next_real_submission() {
+    use workbench_core::model::{AgyBackgroundStatus, ThreadRunState, TurnMetrics};
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().unwrap();
+    let thread = store.threads.iter_mut().find(|t| t.id == tid).unwrap();
+    thread.harness = HarnessKind::Agy;
+    thread.pending_interactions.clear();
+    thread.state = ThreadRunState::Running {
+        action_summary: "command".into(),
+    };
+    let mut stopped = thread.clone();
+    stopped.state = ThreadRunState::Idle;
+    let mut queue = ThreadMessageQueueState::default();
+    for text in ["B", "C"] {
+        queue
+            .enqueue(&tid, text.into(), vec![], vec![], vec![], None)
+            .unwrap();
+    }
+    let before = queue.previews_for(&tid);
+    let completed = ThreadRunState::Completed;
+    // StopTurn is pending, then TurnStopped clears the transient button guard.
+    assert!(
+        queue
+            .try_auto_dequeue_next_local(&store, &tid, &completed, true)
+            .is_none()
+    );
+    store
+        .apply_turn_stopped(
+            stopped,
+            SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::system_notice("stop", "已停止", "刚刚"),
+            },
+        )
+        .unwrap();
+    let listening = ThreadRunState::Running {
+        action_summary: "后台监听中：1 个后台任务".into(),
+    };
+    store.apply_thread_state_updated(&tid, listening.clone(), TurnMetrics::empty());
+    store.apply_agy_background_status_updated(
+        tid.clone(),
+        AgyBackgroundStatus {
+            native_status: "idle".into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        queue
+            .try_auto_dequeue_next_local(&store, &tid, &completed, false)
+            .is_none()
+    );
+    store.apply_thread_state_updated(&tid, completed.clone(), TurnMetrics::empty());
+    for (seq, origin, text) in [
+        (
+            11,
+            SubmitOrigin::WatchWake {
+                watch_ids: vec!["w".into()],
+            },
+            "[workbench thread watch] wake",
+        ),
+        (12, SubmitOrigin::user(Some(&tid), 0), "resume"),
+    ] {
+        let mut next = store.active_thread().unwrap().clone();
+        next.state = listening.clone();
+        store.apply_prompt_submitted(
+            next,
+            SequencedTranscriptItem {
+                item_seq: seq,
+                item: TranscriptItem::user(format!("prompt-{seq}"), text, "刚刚"),
+            },
+            false,
+            &origin,
+        );
+        let sent = queue.try_auto_dequeue_next_local(&store, &tid, &completed, false);
+        if origin.is_user() {
+            assert_eq!(sent.unwrap().text, "B");
+        } else {
+            assert!(sent.is_none());
+            assert_eq!(queue.len_for(&tid), 2);
+            assert_eq!(queue.previews_for(&tid), before);
+        }
+    }
+    assert_eq!(queue.pop_front(&tid).unwrap().text, "C");
+}
+
+#[test]
+fn wo149_delegated_listener_only_pops_fifo_head_on_confirmed_idle_before_hydration() {
+    use workbench_core::model::{AgyBackgroundStatus, ThreadRunState, TurnMetrics};
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().unwrap();
+    let thread = store.threads.iter_mut().find(|t| t.id == tid).unwrap();
+    thread.harness = HarnessKind::Agy;
+    thread.delegation_phase = Some(DelegationPhase::Accepted);
+    thread.pending_interactions.clear();
+    thread.state = ThreadRunState::Running {
+        action_summary: "后台监听中：等待自主唤醒回复".into(),
+    };
+    let mut queue = ThreadMessageQueueState::default();
+    for text in ["first", "second"] {
+        queue
+            .enqueue(&tid, text.into(), vec![], vec![], vec![], None)
+            .unwrap();
+    }
+    let completed = ThreadRunState::Completed;
+    for (status, keepalive) in [("running", true), ("unknown", false), ("idle", true)] {
+        store.apply_agy_background_status_updated(
+            tid.clone(),
+            AgyBackgroundStatus {
+                native_status: status.into(),
+                keepalive_active: keepalive,
+                ..Default::default()
+            },
+        );
+        assert!(
+            queue
+                .try_auto_dequeue_next_local(&store, &tid, &completed, false)
+                .is_none()
+        );
+    }
+    // The worker emits idle telemetry, ThreadStateUpdated, then PinnedThreadsHydrated.
+    store.apply_agy_background_status_updated(
+        tid.clone(),
+        AgyBackgroundStatus {
+            native_status: "idle".into(),
+            ..Default::default()
+        },
+    );
+    let sent = queue
+        .try_auto_dequeue_next_local(&store, &tid, &completed, false)
+        .unwrap();
+    assert_eq!(sent.text, "first");
+    store.apply_thread_state_updated(&tid, completed.clone(), TurnMetrics::empty());
+    let mut hydrated = store.active_thread().unwrap().clone();
+    hydrated.delegation_phase = Some(DelegationPhase::Succeeded);
+    store.apply_hydrated_pinned_threads(vec![hydrated]);
+    assert!(
+        queue
+            .try_auto_dequeue_next_local(&store, &tid, &completed, false)
+            .is_none()
+    );
+    assert_eq!(queue.len_for(&tid), 1);
+    assert_eq!(queue.pop_front(&tid).unwrap().text, "second");
+}
+
+#[test]
 fn wo149_agy_listening_completion_auto_dequeues_once_without_changing_enter_routing() {
     use workbench_core::model::{AgyBackgroundStatus, ThreadRunState, TurnMetrics};
     let mut store = WorkbenchStore::with_demo_data();

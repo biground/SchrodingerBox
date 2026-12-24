@@ -1011,11 +1011,10 @@ impl WorkbenchShell {
                     .find(|t| t.id == thread_id)
                     .is_some_and(super::compose::is_thread_running_for_queue);
                 let was_user_stop = self.stop_pending_for.as_deref() == Some(thread_id.as_str());
-                let auto_dequeue = super::compose::should_auto_dequeue_local(
+                let auto_dequeue = self.queued_messages.try_auto_dequeue_next_local(
                     &self.store,
                     &thread_id,
                     &state,
-                    !self.queued_messages.is_empty_for(&thread_id),
                     was_user_stop,
                 );
                 if !state.is_running() {
@@ -1044,8 +1043,8 @@ impl WorkbenchShell {
                         cx,
                     );
                 }
-                if auto_dequeue {
-                    self.try_auto_dequeue_next_local(&thread_id, window, cx);
+                if let Some(item) = auto_dequeue {
+                    self.dispatch_dequeued_local(&thread_id, item, window, cx);
                 } else {
                     self.sync_composer_placeholder(window, cx);
                 }
