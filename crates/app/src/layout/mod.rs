@@ -59,6 +59,7 @@ use workbench_core::layout::{LayoutState, MainContentResizeSide};
 use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 #[cfg(test)]
 use workbench_core::model::SubmitOrigin;
+use workbench_core::model::files::LocalFileLink;
 use workbench_core::model::{
     AGY_MODE_DEFAULT, AgyModeOption, CodexRateLimitsSnapshot, ComposerEnterAction,
     DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
@@ -517,6 +518,7 @@ enum TranscriptLink<'a> {
     Remote(String, String),
     InvalidThread,
     Anchor(&'a str, usize),
+    RevealFile(LocalFileLink),
     External,
 }
 
@@ -537,7 +539,7 @@ fn parse_transcript_link(url: &str, allow_anchor_links: bool) -> TranscriptLink<
     {
         return TranscriptLink::Anchor(item_id, index);
     }
-    TranscriptLink::External
+    LocalFileLink::parse(url).map_or(TranscriptLink::External, TranscriptLink::RevealFile)
 }
 
 /// Cross-window global bridge connecting secondary `SettingsWindow` actions to the active
@@ -2851,7 +2853,10 @@ impl WorkbenchShell {
         let link = parse_transcript_link(url, allow_anchor_links);
         if matches!(
             link,
-            TranscriptLink::Local(_) | TranscriptLink::Remote(..) | TranscriptLink::InvalidThread
+            TranscriptLink::Local(_)
+                | TranscriptLink::Remote(..)
+                | TranscriptLink::InvalidThread
+                | TranscriptLink::RevealFile(_)
         ) && self.is_table_lightbox_open(cx)
         {
             self.close_lightbox_with_focus_restore(window, cx);
@@ -2877,6 +2882,7 @@ impl WorkbenchShell {
             TranscriptLink::Anchor(item_id, index) => {
                 self.jump_to_message_annotation_anchor(item_id, index, cx);
             }
+            TranscriptLink::RevealFile(file) => self.reveal_transcript_file(file, window, cx),
             TranscriptLink::External => cx.open_url(url),
         }
     }

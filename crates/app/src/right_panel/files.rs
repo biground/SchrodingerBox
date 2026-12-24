@@ -13,7 +13,7 @@
 //!   fields/methods for zero-breaking compatibility with `layout/*` and `thread/annotations.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +30,7 @@ use gpui_component::text::{CaretAffinity, RangeHighlight, TextView, TextViewStat
 use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::{TreeItem, TreeState};
 use gpui_kit_assets::IconName;
+use workbench_core::model::files::LocalFileLink;
 use workbench_core::model::{
     DraftAnnotation, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind, ImageAttachment,
     MAX_IMAGE_ATTACHMENT_BYTES, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, ThreadSummary, ToolPayload,
@@ -518,6 +519,29 @@ pub struct SessionAsset {
 }
 
 impl SessionAsset {
+    fn referenced(raw: &str, root: Option<&str>, is_remote: bool) -> Option<Self> {
+        let (key, display_path, resolved_path) =
+            normalize_asset_path_and_resolve(raw, root, is_remote)?;
+        let name = Path::new(&display_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&display_path)
+            .to_owned();
+        Some(Self {
+            key,
+            name,
+            kind: AssetKind::from_path(&display_path),
+            display_path,
+            resolved_path,
+            origin: AssetOrigin::Referenced,
+            was_referenced: true,
+            inline_excerpt: None,
+            image_attachment: None,
+            diff_stats: None,
+            source: None,
+        })
+    }
+
     pub fn is_media(&self) -> bool {
         self.kind.is_media() || self.image_attachment.is_some()
     }
@@ -540,8 +564,43 @@ impl SessionAsset {
 
     pub fn is_workspace_relative(&self) -> bool {
         !self.display_path.is_empty()
-            && !Path::new(&self.display_path).is_absolute()
+            && !is_absolute_asset_path(&self.display_path)
             && !self.display_path.starts_with("attachments/")
+    }
+}
+
+/// A clicked file stays available even when it was outside the loaded transcript page.
+pub(crate) struct FileReveal {
+    pub asset: SessionAsset,
+    pub lines: Option<RangeInclusive<usize>>,
+}
+
+impl FileReveal {
+    pub fn from_link(link: LocalFileLink, root: Option<&str>) -> Option<Self> {
+        let asset = SessionAsset::referenced(&link.path, root, false)?;
+        asset.resolved_path.as_ref()?;
+        Some(Self {
+            asset,
+            lines: link.lines,
+        })
+    }
+
+    pub fn sub_tab(&self) -> super::FilesSubTab {
+        if is_absolute_asset_path(&self.asset.display_path) {
+            super::FilesSubTab::Library
+        } else {
+            super::FilesSubTab::WorkspaceTree
+        }
+    }
+
+    pub fn needs_ignored_dirs(&self) -> bool {
+        self.sub_tab() == super::FilesSubTab::WorkspaceTree
+            && self
+                .asset
+                .display_path
+                .rsplit('/')
+                .skip(1)
+                .any(workbench_core::model::is_ignored_workspace_dir)
     }
 }
 
@@ -553,7 +612,18 @@ pub struct LibrarySectionLayout<'a> {
     pub show_section_headers: bool,
 }
 
-impl LibrarySectionLayout<'_> {
+impl<'a> LibrarySectionLayout<'a> {
+    fn take_selected(&mut self, key: &str) -> Option<&'a SessionAsset> {
+        let selected = [&mut self.file_list, &mut self.media_grid]
+            .into_iter()
+            .find_map(|section| {
+                let ix = section.iter().position(|asset| asset.key == key)?;
+                Some(section.remove(ix))
+            });
+        self.show_section_headers = !self.media_grid.is_empty() && !self.file_list.is_empty();
+        selected
+    }
+
     pub fn total_len(&self) -> usize {
         self.media_grid.len() + self.file_list.len()
     }
@@ -1323,48 +1393,55 @@ pub fn extract_at_file_mentions(text: &str) -> Vec<String> {
     out
 }
 
-/// Extracts explicit `file:///...` or backticked file paths with known extensions from text.
+/// Extracts explicit local links, backticked paths and bare build output paths.
 fn extract_explicit_file_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    // 1. file:/// links
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find("file:///") {
-        let start = from + rel + "file:///".len();
-        let rest = &text[start..];
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | '#' | '?')
-            })
-            .unwrap_or(rest.len());
-        let candidate = rest[..end].replace("%20", " ");
-        if looks_like_file_path(&candidate) && !out.iter().any(|p| p == &candidate) {
-            out.push(candidate);
+    let mut seen = BTreeSet::new();
+    let mut add = |path: String| {
+        if !path.is_empty() && !path.contains('\0') && seen.insert(path.clone()) {
+            out.push(path);
         }
-        from = start + end;
-    }
-    // 2. Backticked path tokens (`path/to/file.ext`)
-    let mut in_tick = false;
-    let mut tick_start = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if ch == '`' {
-            if in_tick {
-                let token = text[tick_start..idx].trim();
-                if token.len() <= 220
-                    && !token.contains(' ')
-                    && looks_like_file_path(token)
-                    && (token.contains('/') || token.contains('\\'))
-                    && !out.iter().any(|p| p == token)
-                {
-                    out.push(token.to_string());
-                }
-                in_tick = false;
-            } else {
-                in_tick = true;
-                tick_start = idx + 1;
+    };
+    for (index, span) in text.split('`').enumerate() {
+        let quoted = index % 2 == 1;
+        for token in span.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')' | '"' | '\'' | '<' | '>' | '，' | '。' | '、' | '：' | '；'
+                )
+        }) {
+            let token = token.trim_end_matches([',', ';', '.']);
+            let file_uri = token
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+            if !token.starts_with(['@', '['])
+                && (file_uri || quoted || token.contains(['/', '\\']) || is_apk_path(token))
+                && let Some(link) = LocalFileLink::parse(token)
+                && (file_uri || looks_like_file_path(&link.path))
+            {
+                add(link.path);
             }
         }
     }
+    // Markdown also permits a bare filename, or a destination containing spaces inside <...>.
+    for destination in text.split("](").skip(1) {
+        let Some((raw, _)) = destination.split_once(')') else {
+            continue;
+        };
+        let raw = raw.trim().trim_matches(['<', '>']);
+        if let Some(link) = LocalFileLink::parse(raw)
+            && looks_like_file_path(&link.path)
+        {
+            add(link.path);
+        }
+    }
     out
+}
+
+fn is_apk_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("apk"))
 }
 
 fn looks_like_file_path(raw: &str) -> bool {
@@ -1404,6 +1481,12 @@ fn strip_workspace_prefix<'a>(
     abs_norm[root_trim.len()..].strip_prefix('/')
 }
 
+fn is_absolute_asset_path(path: &str) -> bool {
+    Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
 fn normalize_asset_path_and_resolve(
     raw: &str,
     workspace_root: Option<&str>,
@@ -1413,13 +1496,14 @@ fn normalize_asset_path_and_resolve(
         .trim()
         .trim_matches(['"', '\'', '`'])
         .trim_start_matches("./");
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let path_obj = Path::new(trimmed);
+    let absolute = is_absolute_asset_path(trimmed);
     let resolved = if is_remote {
         None
-    } else if path_obj.is_absolute() {
+    } else if absolute {
         Some(path_obj.to_path_buf())
     } else {
         workspace_root
@@ -1438,14 +1522,14 @@ fn normalize_asset_path_and_resolve(
         let abs_clean = strip_windows_verbatim_prefix(abs.clone());
         let abs_norm = abs_clean.to_string_lossy().replace('\\', "/");
         if let Some(rel) = strip_workspace_prefix(&abs_norm, root_trim, cfg!(windows)) {
-            normalize_workspace_relative_path(Path::new(rel)).unwrap_or_else(|| rel.to_string())
-        } else if !path_obj.is_absolute() {
+            normalize_workspace_relative_path(Path::new(rel)).unwrap_or(abs_norm)
+        } else if !absolute {
             normalize_workspace_relative_path(Path::new(trimmed))
                 .unwrap_or_else(|| trimmed.replace('\\', "/"))
         } else {
             abs_norm
         }
-    } else if !path_obj.is_absolute() {
+    } else if !absolute {
         normalize_workspace_relative_path(Path::new(trimmed))
             .unwrap_or_else(|| trimmed.replace('\\', "/"))
     } else {
@@ -1552,7 +1636,7 @@ pub fn collect_session_assets(
     store: &workbench_core::model::WorkbenchStore,
     workspace_root: Option<&str>,
 ) -> Vec<SessionAsset> {
-    let is_remote = store.active_remote_thread.is_some();
+    let is_remote = store.is_remote_composer_target();
     let remote_meta = store.active_remote_thread.as_ref().map(|r| {
         (
             r.host_id.clone(),
@@ -1572,33 +1656,21 @@ pub fn collect_session_assets(
                       diff_stats: Option<(usize, usize)>,
                       image_attachment: Option<ImageAttachment>,
                       source: Option<(AssetSourcePriority, AssetSourceLocation)>| {
-        let Some((key, display_path, resolved_path)) =
-            normalize_asset_path_and_resolve(raw_path, workspace_root, is_remote)
-        else {
+        let Some(asset) = SessionAsset::referenced(raw_path, workspace_root, is_remote) else {
             return;
         };
+        let key = &asset.key;
         if let Some((priority, src)) = source
             && src.is_valid()
         {
-            match best_sources.get(&key) {
+            match best_sources.get(key) {
                 Some((existing_prio, _)) if *existing_prio > priority => {}
                 _ => {
                     best_sources.insert(key.clone(), (priority, src));
                 }
             }
         }
-        let name = Path::new(&display_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| display_path.clone());
-        let kind = if image_attachment.is_some() {
-            AssetKind::Image
-        } else {
-            AssetKind::from_path(&display_path)
-        };
-
-        if let Some(existing) = map.get_mut(&key) {
+        if let Some(existing) = map.get_mut(key) {
             if origin > existing.origin {
                 existing.origin = origin;
             }
@@ -1618,17 +1690,13 @@ pub fn collect_session_assets(
             map.insert(
                 key.clone(),
                 SessionAsset {
-                    key,
-                    name,
-                    display_path,
-                    resolved_path,
                     origin,
                     was_referenced,
-                    kind,
+                    kind: if image_attachment.is_some() { AssetKind::Image } else { asset.kind },
                     inline_excerpt: excerpt,
                     image_attachment,
                     diff_stats,
-                    source: None,
+                    ..asset
                 },
             );
         }
@@ -1721,7 +1789,18 @@ pub fn collect_session_assets(
                     TranscriptItem::UserMessage {
                         content, images, ..
                     } => {
-                        for mention in extract_at_file_mentions(content) {
+                        let (body, paths) =
+                            workbench_core::model::split_trailing_file_paths(content);
+                        for mention in extract_at_file_mentions(body)
+                            .into_iter()
+                            .chain(extract_explicit_file_paths(body))
+                            .chain(
+                                paths
+                                    .into_iter()
+                                    .filter(|file| !file.is_dir)
+                                    .map(|file| file.path),
+                            )
+                        {
                             upsert(
                                 &mention,
                                 AssetOrigin::Referenced,
@@ -1830,7 +1909,8 @@ pub fn collect_session_assets(
                         ToolPayload::Command { output, .. } if rec.status.is_succeeded() => {
                             for cand in extract_explicit_file_paths(output) {
                                 let kind = AssetKind::from_path(&cand);
-                                if kind == AssetKind::Html || kind.is_media() {
+                                if kind == AssetKind::Html || kind.is_media() || is_apk_path(&cand)
+                                {
                                     upsert(
                                         &cand,
                                         AssetOrigin::Generated,
@@ -1846,34 +1926,33 @@ pub fn collect_session_assets(
                         _ => {}
                     },
                     TranscriptItem::AssistantMessage { content, .. } => {
-                        for cand in extract_explicit_file_paths(content) {
+                        for cand in extract_explicit_file_paths(content)
+                            .into_iter()
+                            .chain(extract_at_file_mentions(content))
+                        {
                             let kind = AssetKind::from_path(&cand);
-                            let exists_locally = !is_remote
-                                && normalize_asset_path_and_resolve(&cand, workspace_root, false)
-                                    .and_then(|(_, _, p)| p)
-                                    .is_some_and(|p| p.is_file());
-                            if exists_locally || kind == AssetKind::Html || kind.is_media() {
-                                let (origin, prio) = if kind == AssetKind::Html || kind.is_media() {
-                                    (
-                                        AssetOrigin::Generated,
-                                        AssetSourcePriority::TextOrCommandMention,
-                                    )
-                                } else {
-                                    (
-                                        AssetOrigin::Referenced,
-                                        AssetSourcePriority::ReferencedMention,
-                                    )
-                                };
-                                upsert(
-                                    &cand,
-                                    origin,
-                                    origin == AssetOrigin::Referenced,
-                                    None,
-                                    None,
-                                    None,
-                                    with_prio(prio),
-                                );
-                            }
+                            // A reference survives even if a build is still running. Do not
+                            // stat every link on the UI thread during each Library render.
+                            let (origin, prio) = if kind == AssetKind::Html || kind.is_media() {
+                                (
+                                    AssetOrigin::Generated,
+                                    AssetSourcePriority::TextOrCommandMention,
+                                )
+                            } else {
+                                (
+                                    AssetOrigin::Referenced,
+                                    AssetSourcePriority::ReferencedMention,
+                                )
+                            };
+                            upsert(
+                                &cand,
+                                origin,
+                                origin == AssetOrigin::Referenced,
+                                None,
+                                None,
+                                None,
+                                with_prio(prio),
+                            );
                         }
                     }
                     _ => {}
@@ -2926,6 +3005,9 @@ pub struct RightPanelFilesState {
     pub library: Entity<LibraryPanelState>,
     pub lightbox: Entity<LibraryLightbox>,
     pub tree_state: Entity<TreeState>,
+    pub tree_scroll: gpui::ScrollHandle,
+    pub show_ignored: bool,
+    pub(crate) revealed_file: Option<FileReveal>,
     pub workspace_root: Option<String>,
     pub loaded_dirs: BTreeMap<String, WorkspaceDirListing>,
     pub expanded_dirs: BTreeSet<String>,
@@ -2950,6 +3032,9 @@ impl RightPanelFilesState {
         let lightbox = cx.new(|_| LibraryLightbox::default());
         Self {
             tree_state,
+            tree_scroll: gpui::ScrollHandle::default(),
+            show_ignored: false,
+            revealed_file: None,
             library,
             lightbox,
             panel: Default::default(),
@@ -3059,6 +3144,7 @@ impl RightPanelFilesState {
 
     /// Releases preview `Entity<TextViewState>` cache when switching active thread (`V3-17`).
     pub fn evict_preview_on_thread_switch(&mut self) {
+        self.revealed_file = None;
         self.clear_preview();
         self.clear_remote_preview();
     }
@@ -3073,6 +3159,8 @@ impl RightPanelFilesState {
             return;
         }
         self.workspace_root = normalized;
+        self.revealed_file = None;
+        self.show_ignored = false;
         self.loaded_dirs.clear();
         self.expanded_dirs.clear();
         self.loading_dirs.clear();
@@ -3100,6 +3188,17 @@ impl RightPanelFilesState {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string)
+    }
+
+    pub(crate) fn scroll_to_selected_file(&self) {
+        let mut rows = Vec::new();
+        collect_visible_local_tree_rows(self, "", 0, &mut rows);
+        if let Some(ix) = rows
+            .iter()
+            .position(|row| Some(&row.1) == self.selected_path.as_ref())
+        {
+            self.tree_scroll.scroll_to_item(ix);
+        }
     }
 
     /// Rebuilds the `gpui_component::tree::TreeState` item hierarchy from already-loaded single-level
@@ -3267,8 +3366,10 @@ pub fn render_workspace_tree_tab(
     let mut rows: Vec<(usize, String, String, bool, bool)> = Vec::new();
     collect_visible_local_tree_rows(props.files, "", 0, &mut rows);
 
+    let show_ignored = props.files.show_ignored;
     let mut scroll = div()
         .id("workspace-tree-scroll")
+        .track_scroll(&props.files.tree_scroll)
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
@@ -3278,7 +3379,7 @@ pub fn render_workspace_tree_tab(
         .flex_col()
         .gap(px(2.));
 
-    scroll = scroll.child(
+    let toolbar = div().px(px(12.)).pt(px(10.)).flex_shrink_0().child(
         div()
             .pb(px(8.))
             .mb(px(4.))
@@ -3302,6 +3403,45 @@ pub fn render_workspace_tree_tab(
                             .unwrap_or(ws_path)
                             .to_string(),
                     ),
+            )
+            .child(
+                div()
+                    .id("btn-workspace-tree-show-ignored")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_control)
+                    .border_1()
+                    .border_color(if show_ignored {
+                        theme.brand
+                    } else {
+                        theme.line
+                    })
+                    .bg(if show_ignored {
+                        theme.brand.opacity(0.14)
+                    } else {
+                        theme.raised
+                    })
+                    .text_color(if show_ignored {
+                        theme.brand
+                    } else {
+                        theme.text_muted
+                    })
+                    .text_size(px(theme.typo.prose_size))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("显示或隐藏 dist、build、target 等忽略目录，仅展开时加载")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_show_ignored_files(cx)))
+                    .child(if show_ignored {
+                        "✓ 显示忽略目录"
+                    } else {
+                        "显示忽略目录"
+                    }),
             )
             .child(
                 div()
@@ -3366,12 +3506,13 @@ pub fn render_workspace_tree_tab(
             scroll = scroll.child(
                 div()
                     .id(("workspace-tree-row", ix))
+                    .flex_shrink_0()
                     .h(px(32.))
                     .pl(px(8.0 + indent))
                     .pr(px(6.))
                     .rounded(theme.r_control)
                     .bg(if is_selected {
-                        theme.raised
+                        theme.brand.opacity(0.18)
                     } else {
                         theme.panel.opacity(0.0)
                     })
@@ -3464,7 +3605,30 @@ pub fn render_workspace_tree_tab(
         }
     }
 
-    scroll.into_any_element()
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(toolbar)
+        .when_some(
+            props
+                .files
+                .revealed_file
+                .as_ref()
+                .filter(|file| file.sub_tab() == super::FilesSubTab::WorkspaceTree),
+            |panel, file| {
+                panel.child(div().p(px(12.)).flex_shrink_0().child(render_revealed_file(
+                    theme,
+                    file,
+                    &file.asset,
+                    props.files,
+                    (None, None),
+                    cx,
+                )))
+            },
+        )
+        .child(scroll)
+        .into_any_element()
 }
 
 fn collect_visible_local_tree_rows(
@@ -3753,7 +3917,17 @@ pub fn render_library_tab(
         }
     }
 
-    let all_assets = collect_session_assets(props.store, props.workspace_path);
+    let mut all_assets = collect_session_assets(props.store, props.workspace_path);
+    let revealed = props
+        .files
+        .revealed_file
+        .as_ref()
+        .filter(|_| !props.is_remote);
+    if let Some(file) = revealed
+        && !all_assets.iter().any(|a| a.key == file.asset.key)
+    {
+        all_assets.push(file.asset.clone());
+    }
 
     // Snapshot state from LibraryPanelState without mutating during render.
     let (
@@ -3823,7 +3997,16 @@ pub fn render_library_tab(
         .into_any_element();
     }
 
-    let layout = partition_library_assets(&all_assets, active_filter, &query);
+    let mut layout = partition_library_assets(&all_assets, active_filter, &query);
+    // Keep a chat selection visible above both sections, without duplicating it.
+    let total_shown = layout.total_len();
+    let pinned = revealed
+        .filter(|file| selected_asset_key.as_ref() == Some(&file.asset.key))
+        .and_then(|file| {
+            layout
+                .take_selected(&file.asset.key)
+                .map(|asset| (file, asset))
+        });
 
     // Schedule lazy non-blocking thumbnail loads ONLY for visible media assets (max 24/batch).
     // Non-media files (code/docs/HTML/other) never trigger background thumbnail or snippet reads.
@@ -3923,7 +4106,7 @@ pub fn render_library_tab(
                         .font_features(theme.tabular_nums())
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_faint)
-                        .child(format!("{} / {}", layout.total_len(), all_assets.len())),
+                        .child(format!("{} / {}", total_shown, all_assets.len())),
                 ),
         )
         .child(
@@ -4067,7 +4250,7 @@ pub fn render_library_tab(
             .map(|r| r.host_id.as_str()),
     );
 
-    let body_content: gpui::AnyElement = if layout.is_empty() {
+    let body_content: gpui::AnyElement = if total_shown == 0 {
         render_library_empty_state(
             theme,
             all_assets.is_empty(),
@@ -4078,6 +4261,13 @@ pub fn render_library_tab(
         .into_any_element()
     } else {
         let mut sections: Vec<gpui::AnyElement> = Vec::new();
+
+        if let Some((file, asset)) = pinned {
+            sections.push(
+                render_revealed_file(theme, file, asset, props.files, active_jump_scope, cx)
+                    .into_any_element(),
+            );
+        }
 
         // Section 1: Media assets -> 2-column thumbnail grid.
         if !layout.media_grid.is_empty() {
@@ -4203,6 +4393,7 @@ pub fn render_library_tab(
                                     ix,
                                     active_filter,
                                     is_selected,
+                                    None,
                                     &library_entity,
                                     &lightbox_entity,
                                     props.is_remote,
@@ -4426,6 +4617,42 @@ fn render_media_grid_card(
         )
 }
 
+fn render_revealed_file(
+    theme: &GpuiTheme,
+    file: &FileReveal,
+    asset: &SessionAsset,
+    files: &RightPanelFilesState,
+    active_jump_scope: (Option<&str>, Option<&str>),
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let mut path = file
+        .asset
+        .resolved_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&file.asset.display_path))
+        .display()
+        .to_string();
+    if let Some(lines) = &file.lines {
+        path.push_str(&format!("#L{}", lines.start()));
+        if lines.start() != lines.end() {
+            path.push_str(&format!("-L{}", lines.end()));
+        }
+    }
+    render_file_list_row(
+        theme,
+        asset,
+        usize::MAX,
+        LibraryFilter::All,
+        true,
+        Some(path),
+        &files.library,
+        &files.lightbox,
+        false,
+        active_jump_scope,
+        cx,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_file_list_row(
     theme: &GpuiTheme,
@@ -4433,6 +4660,7 @@ fn render_file_list_row(
     ix: usize,
     active_filter: LibraryFilter,
     is_selected: bool,
+    full_path: Option<String>,
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
@@ -4446,7 +4674,10 @@ fn render_file_list_row(
         AssetKind::Code => theme.signal(SignalPriority::Running).ink,
         AssetKind::Document | AssetKind::Other => theme.text_muted,
     };
-    let meta_line = format_file_list_meta(asset);
+    let show_path = full_path.is_some();
+    let meta_line = full_path
+        .clone()
+        .unwrap_or_else(|| format_file_list_meta(asset));
     let diff_stats = asset.diff_stats;
     let click_asset = asset.clone();
     let click_lib = library_entity.clone();
@@ -4456,6 +4687,7 @@ fn render_file_list_row(
     div()
         .id(("library-list-row", ix))
         .w_full()
+        .flex_shrink_0()
         .px(px(6.))
         .py(px(5.))
         .rounded(theme.r_control)
@@ -4477,6 +4709,9 @@ fn render_file_list_row(
         .child(
             div()
                 .id(("library-list-open", ix))
+                .when_some(full_path, |row, path| {
+                    row.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                })
                 .flex_1()
                 .min_w(px(0.))
                 .cursor_pointer()
@@ -4489,6 +4724,13 @@ fn render_file_list_row(
                         lib.selected_asset_key = Some(sel_key);
                         cx.notify();
                     });
+                    if show_path
+                        && click_asset.kind == AssetKind::Html
+                        && click_asset.is_workspace_relative()
+                    {
+                        this.open_workspace_file_preview(click_asset.display_path.clone(), cx);
+                        return;
+                    }
                     open_library_asset_preview(
                         this,
                         &click_asset,
@@ -4556,10 +4798,20 @@ fn render_file_list_row(
                         )
                         .child(
                             div()
+                                .id(("library-list-meta", ix))
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(theme.fonts.micro_label())
-                                .text_color(theme.text_faint)
-                                .truncate()
+                                .when(show_path, |line| {
+                                    line.text_size(px(theme.typo.prose_size))
+                                        .text_color(theme.text_muted)
+                                        .whitespace_normal()
+                                        .max_h(px(112.))
+                                        .overflow_y_scroll()
+                                })
+                                .when(!show_path, |line| {
+                                    line.text_size(theme.fonts.micro_label())
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                })
                                 .child(meta_line),
                         ),
                 ),
@@ -4747,10 +4999,45 @@ fn render_asset_quick_actions(
                     ),
             )
         })
+        .when_some(
+            asset
+                .resolved_path
+                .clone()
+                .filter(|_| !is_remote && scope == "list"),
+            |row, path| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("btn-asset-copy-{scope}-{ix}")))
+                        .w(btn_w)
+                        .h(px(22.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(|window, cx| Tooltip::new("复制完整路径").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ));
+                            this.show_toast(ToastTone::Success, "已复制文件路径", cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Copy.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+            },
+        )
         // Action 1: Direct open file (OS default app, fallback to inline preview)
         .child(
             div()
                 .id(SharedString::from(format!("btn-asset-open-{scope}-{ix}")))
+                .tooltip(|window, cx| Tooltip::new("使用系统默认应用打开").build(window, cx))
                 .w(btn_w)
                 .h(px(22.))
                 .rounded(px(5.))
@@ -4806,6 +5093,7 @@ fn render_asset_quick_actions(
         .child(
             div()
                 .id(SharedString::from(format!("btn-asset-reveal-{scope}-{ix}")))
+                .tooltip(|window, cx| Tooltip::new("在文件管理器中显示").build(window, cx))
                 .w(btn_w)
                 .h(px(22.))
                 .rounded(px(5.))
@@ -6515,6 +6803,133 @@ mod tests {
             build_reveal_command_spec(Path::new("/home/dev/reports/preview.html"), RevealPlatform::Xdg);
         assert_eq!(lin_bin, "xdg-open");
         assert_eq!(lin_args, vec!["/home/dev/reports"]);
+    }
+
+    #[test]
+    fn wo_143_explicit_links_keep_absolute_paths_and_decode_apk_names() {
+        assert_eq!(
+            extract_explicit_file_paths(
+                "[包](file:///C:/dist/%E6%B5%8B%E8%AF%95%20app.apk#L10) \
+                 <file:///tmp/app%23debug.apk> [APK](dist/android/debug.apk) \
+                 [web](https://example.org/other.apk) `debug.apk`"
+            ),
+            [
+                "C:/dist/测试 app.apk",
+                "/tmp/app#debug.apk",
+                "dist/android/debug.apk",
+                "debug.apk"
+            ]
+        );
+        assert_eq!(
+            extract_explicit_file_paths("构建完成`dist/android/中文.apk`，或复制 app-release.APK"),
+            ["dist/android/中文.apk", "app-release.APK"]
+        );
+    }
+
+    #[test]
+    fn wo_143_file_reveal_selects_workspace_chain_or_external_library_entry() {
+        use crate::right_panel::FilesSubTab;
+        let root = "C:/work/repo";
+        let apk = "dist/android/sb-android-arm64-debug.apk";
+        let local = LocalFileLink::parse(&format!("file:///{root}/{apk}#L10-L20")).unwrap();
+        let selected = FileReveal::from_link(local, Some(root)).unwrap();
+        assert_eq!(selected.sub_tab(), FilesSubTab::WorkspaceTree);
+        assert!(selected.needs_ignored_dirs());
+        assert_eq!(selected.asset.display_path, apk);
+        assert_eq!(
+            selected.asset.resolved_path,
+            Some(Path::new(root).join(apk))
+        );
+        assert_eq!(selected.lines, Some(10..=20));
+
+        for workspace in [Some(root), None] {
+            let outside = LocalFileLink::parse("file:///C:/work/repo2/app%20debug.apk").unwrap();
+            let reveal = FileReveal::from_link(outside, workspace).unwrap();
+            assert_eq!(reveal.sub_tab(), FilesSubTab::Library);
+            assert_eq!(reveal.asset.name, "app debug.apk");
+            assert_eq!(
+                reveal.asset.resolved_path,
+                Some(PathBuf::from("C:/work/repo2/app debug.apk"))
+            );
+            assert!(!reveal.asset.is_workspace_relative());
+        }
+        assert!(
+            FileReveal::from_link(LocalFileLink::parse("file:///C:/bad%00name").unwrap(), None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wo_143_revealed_asset_moves_out_of_its_section_without_losing_metadata() {
+        let assets = vec![
+            make_test_asset("photos/file.jpg", AssetOrigin::Generated, false),
+            make_test_asset("dist/debug.apk", AssetOrigin::Modified, true),
+        ];
+        let mut layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        let apk = layout.take_selected(&assets[1].key).unwrap();
+        assert_eq!(apk.origin, AssetOrigin::Modified);
+        assert!(layout.file_list.is_empty());
+        assert!(!layout.show_section_headers);
+        assert_eq!(layout.take_selected(&assets[0].key), Some(&assets[0]));
+        assert!(layout.is_empty());
+        let mut filtered = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert!(filtered.take_selected(&assets[1].key).is_none());
+        assert_eq!(filtered.total_len(), 1);
+    }
+
+    #[test]
+    fn wo_143_session_collects_ignored_apk_from_user_and_assistant() {
+        let root = std::env::temp_dir().join(format!(
+            "sb-wo143-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rel = "dist/android/sb-android-arm64-debug.apk";
+        let apk = root.join(rel);
+        std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(&apk, b"PK\0").unwrap();
+        let root = strip_windows_verbatim_prefix(root.canonicalize().unwrap());
+        let apk = root.join(rel);
+        let mut store = WorkbenchStore::with_demo_data();
+        let thread = store.active_thread_mut().unwrap();
+        thread.transcript = vec![
+            TranscriptItem::user(
+                "user-apk",
+                format!("查看 [APK]({rel}) 和 build/user.apk"),
+                "10:00",
+            ),
+            TranscriptItem::AssistantMessage {
+                id: "reply-apk".into(),
+                content: format!("下载 [APK]({}#L10)", file_path_to_file_url(&apk)),
+                timestamp: "10:01".into(),
+                blocks: Vec::new(),
+                is_streaming: false,
+            },
+        ];
+        let assets = collect_session_assets(&store, root.to_str());
+        assert!(
+            assets
+                .iter()
+                .any(|a| a.display_path == "build/user.apk" && a.was_referenced)
+        );
+        let matches: Vec<_> = assets.iter().filter(|a| a.display_path == rel).collect();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].was_referenced);
+        assert_eq!(matches[0].resolved_path.as_deref(), Some(apk.as_path()));
+        assert_eq!(
+            matches[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .target_item_id
+                .as_deref(),
+            Some("reply-apk")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

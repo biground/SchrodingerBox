@@ -13,6 +13,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
 use crate::theme::ToolCategory;
@@ -33,10 +34,89 @@ pub const REMOTE_FILE_BROWSE_BLOCKED_MESSAGE: &str = "v3 仅支持本机工作�
 const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "avif", "psd", "pdf",
     "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "exe", "dll", "pdb", "so",
-    "dylib", "a", "lib", "obj", "o", "class", "jar", "wasm", "bin", "dat", "sqlite", "sqlite3",
+    "dylib", "a", "lib", "obj", "o", "class", "jar", "apk", "wasm", "bin", "dat", "sqlite", "sqlite3",
     "db", "mp3", "wav", "ogg", "flac", "mp4", "mkv", "mov", "avi", "webm", "ttf", "otf", "woff",
     "woff2", "eot", "pyc", "pyo", "rlib", "rmeta",
 ];
+
+/// A local Markdown destination. Line numbers are one-based and inclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFileLink {
+    pub path: String,
+    pub lines: Option<RangeInclusive<usize>>,
+}
+
+impl LocalFileLink {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let file_uri = raw
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+        if !file_uri {
+            let drive = matches!(raw.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+            if raw.is_empty()
+                || raw.starts_with(['#', '?'])
+                || raw.starts_with("//")
+                || (!drive && raw.split(['/', '\\']).next()?.contains(':'))
+            {
+                return None;
+            }
+        }
+
+        // Split before decoding so e.g. %23 in a filename never becomes a fragment.
+        let (mut path, fragment) = raw.rsplit_once('#').unwrap_or((raw, ""));
+        let lines = fragment.strip_prefix('L').and_then(|s| {
+            let (a, b) = s.split_once("-L").unwrap_or((s, s));
+            let (start, end) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
+            (start > 0 && start <= end).then_some(start..=end)
+        });
+        if file_uri {
+            path = path[5..].split('?').next()?;
+            if let Some(rest) = path.strip_prefix("//") {
+                if rest.starts_with("localhost/") {
+                    path = &rest["localhost".len()..];
+                } else if rest.starts_with('/') || rest.as_bytes().get(1) == Some(&b':') {
+                    path = rest;
+                }
+            }
+        } else if lines.is_none() {
+            path = raw;
+        }
+        let mut path = percent_decode_utf8(path).replace('\\', "/");
+        if matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+            path.remove(0);
+        }
+        Some(Self { path, lines })
+    }
+}
+
+pub(crate) fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// Errors produced by bounded read-only workspace browsing and preview loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +177,22 @@ pub struct WorkspaceDirListing {
     pub truncated: bool,
 }
 
+impl WorkspaceDirListing {
+    /// Advance through a real entry only. A file cannot stand in for a parent directory.
+    pub fn reveal_child(&self, target: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.relative_path == target
+                    || (entry.kind == FileTreeNodeKind::Directory
+                        && target
+                            .strip_prefix(&entry.relative_path)
+                            .is_some_and(|s| s.starts_with('/')))
+            })
+            .map(|entry| entry.relative_path.as_str())
+    }
+}
+
 /// Classified read-only preview payload for a single file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilePreviewContent {
@@ -150,6 +246,29 @@ impl FilePreviewDocument {
             } => Some(fenced_markdown.as_str()),
             FilePreviewContent::Binary { .. } => None,
         }
+    }
+
+    /// Map one-based file lines to the Markdown source used by the preview text view.
+    pub fn source_range_for_lines(
+        &self,
+        lines: &RangeInclusive<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        let md = self.text_view_markdown()?;
+        let (offset, body) = if self.is_markdown() {
+            (0, md)
+        } else {
+            let (_, fenced) = md.split_once('\n')?;
+            (md.len() - fenced.len(), fenced.rsplit_once('\n')?.0)
+        };
+        let mut iter = body.split_inclusive('\n');
+        let first = lines.start().checked_sub(1)?;
+        let start = iter.by_ref().take(first).map(str::len).sum::<usize>();
+        let len = iter
+            .take(lines.end().checked_sub(first)?)
+            .map(str::len)
+            .sum::<usize>();
+        let selected = body[start..start + len].trim_end_matches(['\n', '\r']);
+        (len > 0).then_some(offset + start..offset + start + selected.len())
     }
 
     pub fn is_markdown(&self) -> bool {
@@ -430,6 +549,17 @@ pub fn list_workspace_dir_children(
     root: &Path,
     dir_relative_path: &str,
 ) -> Result<WorkspaceDirListing, FileBrowseError> {
+    list_workspace_dir_for_tree(root, dir_relative_path, false, None)
+}
+
+/// The interactive tree may opt into ignored directories. Read only one bounded page,
+/// reserving a slot for the requested child even if it falls outside that page.
+pub fn list_workspace_dir_for_tree(
+    root: &Path,
+    dir_relative_path: &str,
+    show_ignored: bool,
+    reveal_path: Option<&str>,
+) -> Result<WorkspaceDirListing, FileBrowseError> {
     let (target_dir, norm_dir) = resolve_workspace_path(root, dir_relative_path, true)?;
     if !target_dir.is_dir() {
         return Err(FileBrowseError::NotADirectory(norm_dir));
@@ -441,7 +571,23 @@ pub fn list_workspace_dir_children(
     let mut entries = Vec::new();
     let mut skipped_ignored_dirs = 0usize;
 
-    for item in read_dir {
+    let target_name = reveal_path
+        .and_then(|path| path.strip_prefix(&norm_dir))
+        .and_then(|tail| {
+            if norm_dir.is_empty() {
+                Some(tail)
+            } else {
+                tail.strip_prefix('/')
+            }
+        })
+        .and_then(|tail| tail.split('/').next())
+        .filter(|name| Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name));
+    let mut truncated = false;
+    for (index, item) in read_dir.enumerate() {
+        if index == DEFAULT_MAX_DIR_CHILDREN {
+            truncated = true;
+            break;
+        }
         let Ok(entry) = item else {
             continue;
         };
@@ -456,14 +602,18 @@ pub fn list_workspace_dir_children(
         if name.trim().is_empty() {
             continue;
         }
+        // Keep the link's spelling for the selection key on case-insensitive Windows paths.
+        let key = target_name
+            .filter(|target| cfg!(windows) && target.eq_ignore_ascii_case(&name))
+            .unwrap_or(&name);
         let child_rel = if norm_dir.is_empty() {
-            name.clone()
+            key.to_owned()
         } else {
-            format!("{norm_dir}/{name}")
+            format!("{norm_dir}/{key}")
         };
 
         if ft.is_dir() {
-            if is_ignored_workspace_dir(&name) {
+            if !show_ignored && is_ignored_workspace_dir(&name) {
                 skipped_ignored_dirs += 1;
                 continue;
             }
@@ -484,6 +634,33 @@ pub fn list_workspace_dir_children(
         }
     }
 
+    if truncated
+        && let Some(name) = target_name
+        && !entries
+            .iter()
+            .any(|e| e.relative_path.rsplit('/').next() == Some(name))
+        && let Ok(meta) = std::fs::symlink_metadata(target_dir.join(name))
+        && (meta.is_file() || (meta.is_dir() && (show_ignored || !is_ignored_workspace_dir(name))))
+    {
+        if entries.len() == DEFAULT_MAX_DIR_CHILDREN {
+            entries.pop();
+        }
+        entries.push(FileTreeEntry {
+            relative_path: if norm_dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{norm_dir}/{name}")
+            },
+            name: name.to_owned(),
+            kind: if meta.is_dir() {
+                FileTreeNodeKind::Directory
+            } else {
+                FileTreeNodeKind::File
+            },
+            size_bytes: meta.is_file().then(|| meta.len()),
+        });
+    }
+
     entries.sort_by(|a, b| {
         let rank_a = matches!(a.kind, FileTreeNodeKind::File);
         let rank_b = matches!(b.kind, FileTreeNodeKind::File);
@@ -492,11 +669,6 @@ pub fn list_workspace_dir_children(
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
-
-    let truncated = entries.len() > DEFAULT_MAX_DIR_CHILDREN;
-    if truncated {
-        entries.truncate(DEFAULT_MAX_DIR_CHILDREN);
-    }
 
     Ok(WorkspaceDirListing {
         dir_relative_path: norm_dir,
@@ -845,6 +1017,83 @@ mod tests {
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    #[test]
+    fn wo_143_local_file_links_decode_before_display_and_separate_line_anchors() {
+        for (raw, path, lines) in [
+            (
+                "file:///C:/My%20App/%E6%B5%8B%E8%AF%95.rs#L10",
+                "C:/My App/测试.rs",
+                Some(10..=10),
+            ),
+            (
+                "file:///tmp/a%23b%25.txt#L10-L20",
+                "/tmp/a#b%.txt",
+                Some(10..=20),
+            ),
+            ("file://localhost/C:/a+1.apk", "C:/a+1.apk", None),
+            ("FILE:///C:/debug.apk?download#L0", "C:/debug.apk", None),
+            ("src/main.rs#L123-L145", "src/main.rs", Some(123..=145)),
+            (r"C:\My App\file.apk", "C:/My App/file.apk", None),
+        ] {
+            let link = LocalFileLink::parse(raw).unwrap();
+            assert_eq!(link.path, path, "{raw}");
+            assert_eq!(link.lines, lines, "{raw}");
+        }
+        for url in [
+            "https://example.com/a.apk#L10",
+            "mailto:help@app.test",
+            "sb://local/threads/1",
+        ] {
+            assert_eq!(LocalFileLink::parse(url), None);
+        }
+    }
+
+    #[test]
+    fn wo_143_preview_lines_use_utf8_offsets_inside_the_code_fence() {
+        let root = temp_workspace("file-link-lines");
+        for path in ["notes.md", "src.rs"] {
+            std::fs::write(root.join(path), "第一行\nalpha\n乙\nlast").unwrap();
+            let doc =
+                read_workspace_file_preview(&root, path, DEFAULT_MAX_FILE_PREVIEW_BYTES).unwrap();
+            let range = doc.source_range_for_lines(&(2..=3)).unwrap();
+            assert_eq!(&doc.text_view_markdown().unwrap()[range], "alpha\n乙");
+            assert_eq!(doc.source_range_for_lines(&(99..=99)), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wo_143_reveal_ignored_apk_is_lazy_and_keeps_the_target_past_the_cap() {
+        let root = temp_workspace("ignored-apk");
+        let rel = "dist/android/sb-android-arm64-debug.apk";
+        let dir = root.join("dist/android");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(root.join(rel), b"PK\0").unwrap();
+        for i in 0..=DEFAULT_MAX_DIR_CHILDREN {
+            std::fs::write(dir.join(format!("{i:04}.txt")), "").unwrap();
+        }
+        let top = list_workspace_dir_children(&root, "").unwrap();
+        assert!(!top.entries.iter().any(|e| e.name == "dist"));
+        let top = list_workspace_dir_for_tree(&root, "", true, Some(rel)).unwrap();
+        assert_eq!(top.reveal_child(rel), Some("dist"));
+        assert_eq!(top.reveal_child("dist2/android/file.apk"), None);
+        assert!(top.entries.iter().all(|e| !e.relative_path.contains('/')));
+        let dist = list_workspace_dir_for_tree(&root, "dist", true, Some(rel)).unwrap();
+        assert_eq!(dist.reveal_child(rel), Some("dist/android"));
+        let children = list_workspace_dir_for_tree(&root, "dist/android", true, Some(rel)).unwrap();
+        assert!(children.truncated);
+        assert_eq!(children.entries.len(), DEFAULT_MAX_DIR_CHILDREN);
+        assert_eq!(children.reveal_child(rel), Some(rel));
+        assert_eq!(children.reveal_child(&format!("{rel}/bad")), None);
+        let doc = read_workspace_file_preview(&root, rel, DEFAULT_MAX_FILE_PREVIEW_BYTES).unwrap();
+        assert!(doc.is_binary());
+        assert_eq!(doc.source_range_for_lines(&(1..=1)), None);
+        assert!(list_workspace_dir_for_tree(&root, "../", true, Some(rel)).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

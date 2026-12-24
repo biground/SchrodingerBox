@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::harness::pi::parse_and_validate_pi_session_header;
 use crate::harness::thinking_level_from_pi;
+use crate::model::files::percent_decode_utf8;
 use crate::model::{
     DiscoveredLocalSession, HarnessKind, LocalSessionImportItem, LocalSessionScanRoots,
     LocalSessionScanSummary, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus,
@@ -1370,34 +1371,6 @@ fn decode_file_uri_to_local_path(uri: &str) -> String {
         decoded[1..].to_string()
     } else {
         decoded
-    }
-}
-
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
