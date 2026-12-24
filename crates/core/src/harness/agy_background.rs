@@ -91,6 +91,7 @@ pub struct DetectedAgyBackgroundTask {
     pub task_id: String,
     pub session_id: String,
     pub task_number: String,
+    pub timer_duration: Option<Duration>,
 }
 
 /// Detected subagent spawned by `invoke_subagent`.
@@ -219,15 +220,13 @@ fn has_non_empty_str(val: Option<&Value>) -> bool {
     matches!(val, Some(Value::String(s)) if !s.trim().is_empty())
 }
 
-fn has_finite_duration(val: Option<&Value>) -> bool {
-    match val {
-        Some(Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
-        }
-        _ => false,
-    }
+fn timer_duration(val: Option<&Value>) -> Option<Duration> {
+    let seconds = match val? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// Extracts `<sessionId>/task-<N>` from the start of `s`, returning `(task_id, session_id, task_number, consumed_len)`.
@@ -247,7 +246,7 @@ fn parse_task_id_prefix(s: &str) -> Option<(String, String, String, usize)> {
         return None;
     }
     let rest = &s[idx..];
-    if rest.len() < 6 || !rest[..6].eq_ignore_ascii_case("/task-") {
+    if !rest.get(..6)?.eq_ignore_ascii_case("/task-") {
         return None;
     }
     let digits_start = idx + 6;
@@ -279,13 +278,25 @@ pub fn detect_agy_background_task(
     output: &str,
     native_session_id: Option<&str>,
 ) -> Option<DetectedAgyBackgroundTask> {
-    if output.is_empty() {
+    // The notice is the result itself. A match inside stdout (including escaped
+    // transcript JSON or a command's output/exit_code object) is never a spawn.
+    let mut lines = output.trim().lines();
+    let header = lines.next()?;
+    let (marker, id) = header.split_at_checked(SPAWN_MARKER_LOWER.len())?;
+    if !marker.eq_ignore_ascii_case(SPAWN_MARKER_LOWER) {
         return None;
     }
-    let lower = output.to_ascii_lowercase();
-    let marker_pos = lower.find(SPAWN_MARKER_LOWER)?;
-    let after_marker = output[marker_pos + SPAWN_MARKER_LOWER.len()..].trim_start();
-    let (task_id, session_id, task_number, _) = parse_task_id_prefix(after_marker)?;
+    let id = id.trim();
+    let (task_id, session_id, task_number, consumed) = parse_task_id_prefix(id)?;
+    if consumed != id.len()
+        || lines.next().is_some_and(|line| {
+            !line.starts_with("Task Description:")
+                && !line.starts_with("Task logs are available at:")
+                && line != "Wait for notification."
+        })
+    {
+        return None;
+    }
 
     if let Some(expected_sid) = native_session_id
         && !expected_sid.trim().is_empty()
@@ -300,36 +311,28 @@ pub fn detect_agy_background_task(
     }
 
     let compact = compact_tool_name(tool_name);
-    if compact == "schedule" {
+    let timer_duration = if compact == "schedule" {
         if has_non_empty_str(read_arg(
             &unwrapped,
             &["CronExpression", "cronExpression", "cron_expression"],
         )) {
             return None;
         }
-        if !has_finite_duration(read_arg(
+        Some(timer_duration(read_arg(
             &unwrapped,
             &["DurationSeconds", "durationSeconds", "duration_seconds"],
-        )) {
-            return None;
-        }
-        return Some(DetectedAgyBackgroundTask {
-            task_id,
-            session_id,
-            task_number,
-        });
-    }
-
-    let is_command_tool = compact == "runcommand" || kind == Some("execute");
-    if is_command_tool {
-        return Some(DetectedAgyBackgroundTask {
-            task_id,
-            session_id,
-            task_number,
-        });
-    }
-
-    None
+        ))?)
+    } else if compact == "runcommand" || kind == Some("execute") {
+        None
+    } else {
+        return None;
+    };
+    Some(DetectedAgyBackgroundTask {
+        task_id,
+        session_id,
+        task_number,
+        timer_duration,
+    })
 }
 
 /// Extracts the cancelled background `TaskId` from a completed `manage_task(Action="kill")` call.
@@ -369,6 +372,9 @@ pub fn is_manage_task_list_empty(
         return false;
     }
     let lower = output.to_ascii_lowercase();
+    if lower.contains("/task-") {
+        return false;
+    }
     lower.contains("no background tasks")
         || lower.contains("no active background tasks")
         || lower.contains("no running background tasks")
@@ -932,6 +938,11 @@ pub trait AgyNativeStateReader: Send + Sync {
     /// missing the row, or holds an unrecognized status value.
     fn read_conversation_status(&self, native_session_id: &str) -> AgyNativeStatus;
 
+    /// Foreground Idle alone does not rule out detached work. Older schemas lack this signal.
+    fn confirms_fully_idle(&self, _native_session_id: &str) -> bool {
+        false
+    }
+
     /// Reads subagent status and verifies `parent_conversation_id == parent_session_id`.
     fn read_subagent_status(
         &self,
@@ -1073,6 +1084,19 @@ impl AgyNativeStateReader for FsAgyNativeStateReader {
         }
     }
 
+    fn confirms_fully_idle(&self, native_session_id: &str) -> bool {
+        let Some(conn) = open_readonly_sqlite(&self.conversation_summaries_db_path()) else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT status = 'CASCADE_RUN_STATUS_IDLE' AND not_fully_idle = 0
+             FROM conversation_summaries WHERE conversation_id = ?1",
+            [native_session_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
     fn read_subagent_status(
         &self,
         parent_session_id: &str,
@@ -1185,6 +1209,7 @@ pub struct TrackedBackgroundTask {
     pub command: Option<String>,
     pub cwd: Option<String>,
     pub is_command: bool,
+    pub timer_duration: Option<Duration>,
     pub log_offset: u64,
     pub accumulated_output: String,
     pub started_at: Instant,
@@ -1349,6 +1374,8 @@ pub struct AgyWakePollOutcome {
     pub native_status: AgyNativeStatus,
     pub task_log_deltas: Vec<AgyTaskLogDelta>,
     pub settled_tasks: Vec<AgySettledTaskEvent>,
+    /// No terminal result was reported. Close local cards without inventing a wake or exit code.
+    pub reconciled_tasks: Vec<TrackedBackgroundTask>,
     pub settled_subagents: Vec<AgySettledSubagentEvent>,
     pub wake_replies: Vec<AgyWakeReply>,
     pub observing_after: bool,
@@ -1367,6 +1394,7 @@ pub struct AgyWakeObserver {
     published_wake_steps: HashSet<u64>,
     last_handled_restart_step: Option<u64>,
     last_native_status: AgyNativeStatus,
+    fully_idle_since: Option<Instant>,
 }
 
 impl Default for AgyWakeObserver {
@@ -1388,16 +1416,23 @@ impl AgyWakeObserver {
             published_wake_steps: HashSet::new(),
             last_handled_restart_step: None,
             last_native_status: AgyNativeStatus::Unknown,
+            fully_idle_since: None,
         }
     }
 
     /// Seeds the baseline fingerprint (and existing transcript steps) on cold resume so historical
     /// settled items from before reclaim are not redundantly re-published on the first poll.
-    pub fn seed_baseline(&mut self, reader: &dyn AgyNativeStateReader, native_session_id: &str) {
+    pub fn seed_baseline(
+        &mut self,
+        reader: &dyn AgyNativeStateReader,
+        native_session_id: &str,
+        tracker: &mut AgyBackgroundTracker,
+    ) {
         self.last_fingerprint = reader.read_session_fingerprint(native_session_id);
         self.last_native_status = reader.read_conversation_status(native_session_id);
         if let Some(snap) = reader.read_transcript_snapshot(native_session_id) {
             for settlement in snap.settlements {
+                tracker.settle_task(&settlement.task_id);
                 self.published_settlement_keys
                     .insert(settlement_dedup_key(&settlement.task_id, settlement.step_index));
             }
@@ -1422,6 +1457,9 @@ impl AgyWakeObserver {
 
     pub fn set_last_native_status(&mut self, status: AgyNativeStatus) {
         self.last_native_status = status;
+        if status != AgyNativeStatus::Idle {
+            self.fully_idle_since = None;
+        }
     }
 
     pub fn should_poll(&self, interval: Duration, now: Instant) -> bool {
@@ -1460,6 +1498,7 @@ impl AgyWakeObserver {
 
     /// Clears pending wake expectations when a new foreground user prompt takes over.
     pub fn cancel_expected_wake(&mut self) {
+        self.fully_idle_since = None;
         self.expect_wake_after_step = None;
         self.observing = false;
         self.deadline = None;
@@ -1532,15 +1571,14 @@ impl AgyWakeObserver {
         }
 
         // 2. Stream incremental task logs for still-active detached background tasks.
+        let mut log_activity = false;
         for tracked in tracker.active_tasks_mut().values_mut() {
-            if tracked.accumulated_output.len() >= TASK_OUTPUT_LIMIT_BYTES {
-                continue;
-            }
             if let Some((delta, new_offset)) =
                 reader.read_task_log_delta(native_session_id, &tracked.task_number, tracked.log_offset)
             {
                 tracked.log_offset = new_offset;
                 if !delta.is_empty() {
+                    log_activity = true;
                     let room = TASK_OUTPUT_LIMIT_BYTES.saturating_sub(tracked.accumulated_output.len());
                     let accepted: String = delta.chars().take(room).collect();
                     if !accepted.is_empty() {
@@ -1557,9 +1595,11 @@ impl AgyWakeObserver {
 
         // 3. Fingerprint-gated native transcript check for settlements and autonomous wake replies.
         let fingerprint = reader.read_session_fingerprint(native_session_id);
-        let should_read_transcript = transitioned_to_idle
-            || fingerprint.is_none()
-            || fingerprint != self.last_fingerprint;
+        // A missing transcript has no cached baseline. Retrying that read is not activity.
+        let fingerprint_changed =
+            self.last_fingerprint.is_some() && fingerprint != self.last_fingerprint;
+        let should_read_transcript =
+            transitioned_to_idle || fingerprint.is_none() || fingerprint != self.last_fingerprint;
         let mut published_max_wake_step: Option<u64> = None;
 
         if should_read_transcript
@@ -1711,6 +1751,41 @@ impl AgyWakeObserver {
             }
         }
 
+        // Idle can coexist with real commands and timers. Require the stronger native
+        // signal for a full quiet window. Never infer success from age or a missing DB.
+        if tracker.active_task_count() == 0
+            || has_active_foreground_turn
+            || self.observing
+            || native_status != AgyNativeStatus::Idle
+            || fingerprint_changed
+            || !outcome.settled_tasks.is_empty()
+            || !outcome.wake_replies.is_empty()
+            || log_activity
+            || !reader.confirms_fully_idle(native_session_id)
+        {
+            self.fully_idle_since = None;
+        } else if let Some(since) = self.fully_idle_since {
+            if now.saturating_duration_since(since) >= wake_window {
+                let stale: Vec<_> = tracker
+                    .active_tasks()
+                    .values()
+                    .filter(|task| {
+                        now.saturating_duration_since(task.started_at)
+                            >= task
+                                .timer_duration
+                                .unwrap_or_default()
+                                .saturating_add(wake_window)
+                    })
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                outcome.reconciled_tasks = stale
+                    .iter()
+                    .filter_map(|id| tracker.settle_task(id))
+                    .collect();
+            }
+        } else {
+            self.fully_idle_since = Some(now);
+        }
         outcome.observing_after = self.observing;
         outcome
     }
@@ -1827,6 +1902,39 @@ pub fn format_agy_background_summary(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wo149_only_a_standalone_spawn_notice_can_register_a_task() {
+        let marker = "Tool is running as a background task with task id: sess/task-2986";
+        let detect = |output: &str| {
+            detect_agy_background_task(
+                "run_command",
+                Some("execute"),
+                Some(&json!({"CommandLine": "rg task- history.jsonl"})),
+                output,
+                Some("sess"),
+            )
+        };
+        for output in [
+            "task-2986 and sess/task-2974".to_string(),
+            format!("Command exited with code 0\n{marker}"),
+            format!("history.jsonl:2986:{marker}"),
+            json!({"output": marker, "exit_code": 0}).to_string(),
+            format!("{marker}\\nTask Description: historical output"),
+            format!("{marker}.log"),
+            format!("{marker}\n{marker}"),
+            format!("{marker}\nCommand exited with code 0"),
+            "Tool is running as a background task with task id: sess/日志".to_string(),
+        ] {
+            assert!(detect(&output).is_none(), "registered stdout: {output}");
+        }
+        assert!(detect(&format!("{marker}\r\nTask Description: build\r\n")).is_some());
+        assert!(!is_manage_task_list_empty(
+            "manage_task",
+            Some(&json!({"Action": "list"})),
+            "sess/task-1 (running) rg 'No background tasks' history.jsonl"
+        ));
+    }
 
     #[test]
     fn detects_finite_run_command_and_oneshot_schedule_and_excludes_daemon_and_cron() {
@@ -2303,6 +2411,7 @@ mod tests {
             command: Some("cargo test".into()),
             cwd: None,
             is_command: true,
+            timer_duration: None,
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2491,6 +2600,7 @@ mod tests {
             command: None,
             cwd: None,
             is_command: false,
+            timer_duration: None,
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2504,6 +2614,7 @@ mod tests {
             command: Some("cargo test".into()),
             cwd: None,
             is_command: true,
+            timer_duration: None,
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2601,6 +2712,7 @@ mod tests {
             command: None,
             cwd: None,
             is_command: false,
+            timer_duration: None,
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),
@@ -2637,8 +2749,8 @@ mod tests {
         // 2. Cold-resume `seed_baseline` remembers historical restart step 20 and does NOT clear
         // a newly spawned task on the subsequent poll.
         let mut resumed_observer = AgyWakeObserver::new();
-        resumed_observer.seed_baseline(&reader, "sess-r");
         let mut resumed_tracker = AgyBackgroundTracker::new();
+        resumed_observer.seed_baseline(&reader, "sess-r", &mut resumed_tracker);
         resumed_tracker.track_task(TrackedBackgroundTask {
             task_id: "sess-r/task-2".into(),
             task_number: "2".into(),
@@ -2648,6 +2760,7 @@ mod tests {
             command: Some("build".into()),
             cwd: None,
             is_command: true,
+            timer_duration: None,
             log_offset: 0,
             accumulated_output: String::new(),
             started_at: Instant::now(),

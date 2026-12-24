@@ -150,6 +150,43 @@ pub(super) fn is_thread_running_for_queue(thread: &ThreadSummary) -> bool {
     thread.state.is_running() && !is_agy_bg_listening_only
 }
 
+/// Background listening permits a fresh direct send, but still owns the preceding
+/// turn's FIFO. Only an explicitly settled Agy listener may treat Idle as completion.
+pub(super) fn should_auto_dequeue_local(
+    store: &WorkbenchStore,
+    thread_id: &str,
+    next: &ThreadRunState,
+    has_queued: bool,
+    was_user_stop: bool,
+) -> bool {
+    if !has_queued || was_user_stop {
+        return false;
+    }
+    let Some(thread) = store.threads.iter().find(|t| t.id == thread_id) else {
+        return false;
+    };
+    let settled_listener = *next == ThreadRunState::Idle
+        && thread.state.is_running()
+        && !is_thread_running_for_queue(thread)
+        && store
+            .agy_background_status_for(thread_id)
+            .is_some_and(|status| {
+                status.native_status == "idle" && !status.keepalive_active && !status.is_listening()
+            });
+    should_auto_dequeue_after_state_transition(
+        thread.state.is_running(),
+        if settled_listener {
+            &ThreadRunState::Completed
+        } else {
+            next
+        },
+        has_queued,
+        store.is_thread_archived(thread_id),
+        thread.has_pending_interactions(),
+        store.disconnect_banner_for(thread_id).is_some(),
+    )
+}
+
 /// Pure gate deciding whether a thread state transition should automatically pop and send the next
 /// FIFO queued message (`WO-014`).
 ///

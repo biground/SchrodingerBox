@@ -1765,6 +1765,11 @@ pub struct AgyPlanEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgyPlanSnapshot {
     pub entries: Vec<AgyPlanEntry>,
+    /// Sequence of the prompt owning this update, if available.
+    #[serde(default)]
+    pub turn_seq: Option<i64>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 impl AgyPlanSnapshot {
@@ -6925,6 +6930,17 @@ impl WorkbenchStore {
         origin: &SubmitOrigin,
     ) -> PromptSubmittedOutcome {
         let thread_id = thread_meta.id.clone();
+        // Keep a plan through completion and autonomous wakeups. A new user or
+        // parent task retires it in both the header and the composer, even at 1/4.
+        if !matches!(origin, SubmitOrigin::WatchWake { .. })
+            && is_user_or_parent_prompt_item(&user_item.item)
+            && self
+                .agy_plans
+                .get(&thread_id)
+                .is_some_and(|plan| plan.turn_seq.is_none_or(|seq| seq < user_item.item_seq))
+        {
+            self.agy_plans.remove(&thread_id);
+        }
         let target_workspace_id = thread_meta.workspace_id.clone();
         // R-010: promote the submitted thread's workspace to the top of `workspaces` to stay
         // synchronized with SQLite `ORDER BY last_active_at_ms DESC`.
@@ -7810,7 +7826,11 @@ impl WorkbenchStore {
         if plan.is_empty() {
             return self.agy_plans.remove(&thread_id).is_some();
         }
-        if self.agy_plans.get(&thread_id) == Some(&plan) {
+        if let Some(previous) = self.agy_plans.get_mut(&thread_id)
+            && previous.turn_seq == plan.turn_seq
+            && previous.entries == plan.entries
+        {
+            previous.updated_at_ms = previous.updated_at_ms.max(plan.updated_at_ms);
             return false;
         }
         self.agy_plans.insert(thread_id, plan);

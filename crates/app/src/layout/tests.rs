@@ -1227,6 +1227,8 @@ fn v3_12_and_v3_13_store_plan_snapshot_and_background_tool_jump_index_resolution
     // --- V3-12: plan snapshot overwrite, deduplication, and clear ---
     assert!(store.agy_plan_for(&active_tid).is_none());
     let snap_v1 = AgyPlanSnapshot {
+        turn_seq: None,
+        updated_at_ms: 0,
         entries: vec![
             AgyPlanEntry {
                 content: "检查协议".into(),
@@ -1254,6 +1256,8 @@ fn v3_12_and_v3_13_store_plan_snapshot_and_background_tool_jump_index_resolution
     );
 
     let snap_v2 = AgyPlanSnapshot {
+        turn_seq: None,
+        updated_at_ms: 0,
         entries: vec![
             AgyPlanEntry {
                 content: "检查协议".into(),
@@ -4151,6 +4155,48 @@ fn wo_014_running_submit_enqueues_instead_of_direct_steer_and_preserves_rich_dra
     assert_eq!(previews[0].image_count, 1);
     assert_eq!(previews[0].reference_count, 1);
     assert_eq!(previews[0].annotation_count, 1);
+}
+
+#[test]
+fn wo149_agy_listening_completion_auto_dequeues_once_without_changing_enter_routing() {
+    use workbench_core::model::{AgyBackgroundStatus, ThreadRunState, TurnMetrics};
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().unwrap();
+    let thread = store.threads.iter_mut().find(|t| t.id == tid).unwrap();
+    thread.harness = HarnessKind::Agy;
+    thread.pending_interactions.clear();
+    let listening = ThreadRunState::Running {
+        action_summary: "后台监听中：1 个后台任务".into(),
+    };
+    thread.state = listening.clone();
+    assert!(!is_thread_running_for_queue(thread));
+    let mut queue = ThreadMessageQueueState::default();
+    for message in ["first", "second"] {
+        queue
+            .enqueue(&tid, message.into(), vec![], vec![], vec![], None)
+            .unwrap();
+    }
+    let should_send = |store: &WorkbenchStore, next: &ThreadRunState, stopped| {
+        super::compose::should_auto_dequeue_local(store, &tid, next, true, stopped)
+    };
+    assert!(!should_send(&store, &listening, false));
+    assert!(!should_send(&store, &ThreadRunState::Idle, false));
+    store.apply_agy_background_status_updated(
+        tid.clone(),
+        AgyBackgroundStatus {
+            native_status: "idle".into(),
+            ..Default::default()
+        },
+    );
+    assert!(!should_send(&store, &ThreadRunState::Idle, true));
+    assert!(should_send(&store, &ThreadRunState::Idle, false));
+    for _ in 0..2 {
+        if should_send(&store, &ThreadRunState::Completed, false) {
+            assert_eq!(queue.pop_front(&tid).unwrap().text, "first");
+        }
+        store.apply_thread_state_updated(&tid, ThreadRunState::Completed, TurnMetrics::empty());
+    }
+    assert_eq!(queue.pop_front(&tid).unwrap().text, "second");
 }
 
 #[test]
