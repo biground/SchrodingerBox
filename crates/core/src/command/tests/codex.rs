@@ -307,6 +307,7 @@ fn core_runtime_lazily_starts_codex_persists_native_session_streams_and_resumes_
         // First SubmitPrompt lazily spawns Codex, runs thread/start + turn/start, and streams deltas.
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: None,
                 content: "first prompt to trigger codex".into(),
@@ -451,6 +452,7 @@ fn core_runtime_lazily_starts_codex_persists_native_session_streams_and_resumes_
         // Sending follow-up prompt lazily spawns session 2 Codex and invokes thread/resume!
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(thread_id.clone()),
                 content: "follow-up prompt to interrupt".into(),
@@ -846,6 +848,7 @@ fn core_runtime_m1_05_bidirectional_requests_single_reply_auto_settle_and_r008_g
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "run turn-1 bidirectional flow".into(),
@@ -1061,6 +1064,7 @@ fn core_runtime_m1_05_bidirectional_requests_single_reply_auto_settle_and_r008_g
     // Finally start a turn whose Codex subprocess abruptly disconnects while 209 is pending.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid.clone()),
             content: "disconnect-turn crash test".into(),
@@ -1313,6 +1317,7 @@ fn core_runtime_m1_06_projects_confirmed_file_changes_and_persists_unread_flag()
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: None,
                 content: "apply confirmed edits".into(),
@@ -1599,6 +1604,7 @@ fn core_runtime_m1_07_recent_project_ordering_and_live_action_summary_updates() 
         // Submit prompt and collect live action_summary transitions pushed for the sidebar tree.
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: alpha_id.clone(),
                 thread_id: None,
                 content: "inspect sidebar summary updates".into(),
@@ -1966,6 +1972,7 @@ fn core_runtime_m1_08_reclaim_gate_job_zero_survivors_and_mid_reclaim_prompt_buf
     // 1. Start turn -> enters active turn + compaction + background subagent + pending approval.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "run active turn with compaction and approval".into(),
@@ -2103,6 +2110,7 @@ fn core_runtime_m1_08_reclaim_gate_job_zero_survivors_and_mid_reclaim_prompt_buf
     // 6. Mid-reclaim prompt arrival! Must be buffered without error and without spawning a 2nd process yet.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid.clone()),
             content: "mid-reclaim keepalive prompt".into(),
@@ -2352,6 +2360,7 @@ fn core_runtime_r009_duplicate_and_empty_turn_diff_updated_does_not_rearm_unread
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "test duplicate diff unread guard".into(),
@@ -2610,6 +2619,7 @@ fn core_runtime_m109_disconnect_thread_read_skips_resend_when_native_accepted() 
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "验证断连后原生已受理防重发".into(),
@@ -2889,6 +2899,7 @@ fn core_runtime_m109_disconnect_not_found_prompts_retry_confirm_and_dismiss() {
     // 1. Prompt disconnects while `turn/start` is in flight -> DisconnectCheckPending (expected_turn_id = None).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "第一轮断连待重试消息".into(),
@@ -2959,6 +2970,7 @@ fn core_runtime_m109_disconnect_not_found_prompts_retry_confirm_and_dismiss() {
     // 4. Trigger second disconnect and exercise explicit `DismissDisconnectRetry` (zero resend).
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid.clone()),
             content: "第二轮断连后用户选择放弃".into(),
@@ -3205,6 +3217,7 @@ fn core_runtime_m109_rejecting_command_and_file_approvals_allows_subsequent_turn
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "第一轮触发命令和文件审批".into(),
@@ -3268,6 +3281,7 @@ fn core_runtime_m109_rejecting_command_and_file_approvals_allows_subsequent_turn
     // Now send Turn 2 on the same thread -> must dispatch `turn/start` cleanly!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid.clone()),
             content: "拒绝后继续发出下一轮".into(),
@@ -3461,6 +3475,7 @@ fn core_runtime_m109_stop_turn_interrupt_allows_subsequent_turn_start() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "第一轮将被手动停止".into(),
@@ -3502,6 +3517,7 @@ fn core_runtime_m109_stop_turn_interrupt_allows_subsequent_turn_start() {
     // Send Turn 2 immediately after StopTurn -> must work cleanly!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid),
             content: "停止后再发第二轮".into(),
@@ -3647,6 +3663,7 @@ fn core_runtime_m109_restart_same_sqlite_resumes_original_native_session_id() {
     };
     handle1
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "重启前第一轮提问".into(),
@@ -3813,6 +3830,7 @@ fn core_runtime_m109_restart_same_sqlite_resumes_original_native_session_id() {
 
     handle2
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(local_tid),
             content: "重启后继续聊原会话".into(),
@@ -3991,6 +4009,7 @@ fn core_runtime_r010_reclaim_guards_refresh_models_stop_turn_queued_failed_start
     // Step A: Submit prompt on thread 1 whose `thread/start` fails.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "首次建线程失败测试".into(),
@@ -4012,6 +4031,7 @@ fn core_runtime_r010_reclaim_guards_refresh_models_stop_turn_queued_failed_start
     // Step B: Submit prompt on thread 2 which succeeds & completes cleanly.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "第二个线程正常完成".into(),
@@ -4075,6 +4095,7 @@ fn core_runtime_r010_reclaim_guards_refresh_models_stop_turn_queued_failed_start
     //         MUST drop the queued prompt so completing reclaim does NOT spawn a 2nd Codex!
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(ok_tid.clone()),
             content: "回收途中发送但随即被停止".into(),
@@ -4281,6 +4302,7 @@ fn v3_04_codex_runtime_enforces_strict_model_and_effort_and_propagates_delegate_
     // 1. Explicit ThinkingLevel::Off on gpt-5.3-codex (supports only low/high) MUST fail with Error.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "should fail off".into(),
@@ -4307,6 +4329,7 @@ fn v3_04_codex_runtime_enforces_strict_model_and_effort_and_propagates_delegate_
     // 2. Unknown model MUST fail with Error.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "should fail unknown model".into(),
@@ -4332,6 +4355,7 @@ fn v3_04_codex_runtime_enforces_strict_model_and_effort_and_propagates_delegate_
     // 3. Unspecified thinking_level (`None`) succeeds and omits `effort`.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "unspecified effort ok".into(),
@@ -4572,6 +4596,7 @@ fn wo061_codex_command_approval_rejects_git_worktree_add_on_forbid_directory() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: parent_proj.id,
             thread_id: None,
             content: "在 codeg-src 创建 worktree".into(),
@@ -4768,6 +4793,7 @@ fn wo_057_codex_config_warning_emits_non_persisted_event_while_runtime_warning_p
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: proj.id,
             thread_id: None,
             content: "hello".into(),
@@ -4987,6 +5013,7 @@ fn wo_088_codex_stage_permission_switch_turn_override_and_resume_preserves_polic
             .unwrap();
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: None,
                 content: "first full-access turn".into(),
@@ -5040,6 +5067,7 @@ fn wo_088_codex_stage_permission_switch_turn_override_and_resume_preserves_polic
 
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(tid.clone()),
                 content: "second ask turn".into(),
@@ -5076,6 +5104,7 @@ fn wo_088_codex_stage_permission_switch_turn_override_and_resume_preserves_polic
         let mut guard = EventSeqGuard::new();
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id,
                 thread_id: Some(local_tid),
                 content: "third resumed ask turn".into(),
@@ -5397,6 +5426,7 @@ fn wo_088_codex_turn_steer_fallback_archived_resume_rate_limits_and_context_usag
     // Submit turn-one -> triggers archived resume -> auto unarchive -> retry resume -> turn-1 active.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "turn-one".into(),
@@ -5436,6 +5466,7 @@ fn wo_088_codex_turn_steer_fallback_archived_resume_rate_limits_and_context_usag
     // First in-turn submit succeeds via turn/steer.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "steer-in-flight".into(),
@@ -5461,6 +5492,7 @@ fn wo_088_codex_turn_steer_fallback_archived_resume_rate_limits_and_context_usag
     // Second in-turn submit hits activeTurnNotSteerable (compact) -> falls back to queue -> runs as turn-2.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(tid.clone()),
             content: "queued-after-compact".into(),
@@ -5633,6 +5665,7 @@ fn wo_093_b1_codex_auto_switch_overrides_turn_sandbox_policy_both_directions() {
         .unwrap();
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn-full".into(),
@@ -5684,6 +5717,7 @@ fn wo_093_b1_codex_auto_switch_overrides_turn_sandbox_policy_both_directions() {
         }
         handle
             .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
                 workspace_id: ws_id.clone(),
                 thread_id: Some(tid.clone()),
                 content: prompt.into(),
@@ -5779,6 +5813,7 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
         .unwrap();
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: "ws-does-not-exist".into(),
             thread_id: None,
             content: "will fail db insert".into(),
@@ -5804,6 +5839,7 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
     // Subsequent normal user submit WITHOUT staging MUST NOT inherit leaked full-access.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "clean user thread after failure".into(),
@@ -5846,6 +5882,7 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
         .unwrap();
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "non-user origin submit".into(),
@@ -5880,6 +5917,7 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: None,
             content: "user thread after non-user submit".into(),
@@ -6094,6 +6132,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
     // Part A: Start turn-1, wait for Running, send non-fallback steer error.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "turn-1".into(),
@@ -6120,6 +6159,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "steer-non-fallback".into(),
@@ -6160,6 +6200,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
     // Part B: Start turn-2, send steer, immediately StopTurn -> delayed fallback MUST NOT ghost-restart.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "turn-2".into(),
@@ -6185,6 +6226,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
 
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "steer-before-stop".into(),
@@ -6227,6 +6269,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
     // Part C: Start turn-3, trigger deferred steer prompt, then fail turn-3 -> deferred prompt cleared.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: Some(tid.clone()),
             content: "turn-3".into(),
@@ -6251,6 +6294,7 @@ fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive
     }
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id,
             thread_id: Some(tid),
             content: "steer-deferred-should-clear".into(),

@@ -2899,7 +2899,9 @@ fn handle_inbound_frame(
                 } else {
                     let err_msg = str_field(&value, "error")
                         .unwrap_or_else(|| "Pi RPC command failed".to_string());
-                    let _ = tx.send(Err(HarnessError::new(err_msg)));
+                    let _ = tx.send(Err(HarnessError::new(
+                        crate::model::next_prompts::clean_diagnostic(&err_msg),
+                    )));
                 }
             }
         }
@@ -3484,7 +3486,7 @@ fn extract_thinking_delta(evt: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_assistant_message_blocks(msg: &Value) -> (Option<String>, Option<String>) {
+pub(super) fn extract_assistant_message_blocks(msg: &Value) -> (Option<String>, Option<String>) {
     let mut text_parts = Vec::new();
     let mut thinking_parts = Vec::new();
     match msg.get("content") {
@@ -4164,6 +4166,10 @@ rl.on('line', (raw) => {
   const id = frame.id || '';
   switch (frame.type) {
     case 'get_state':
+      if (process.env.FAKE_PI_FAIL_GET_STATE === '1') {
+        respond(id, 'get_state', false, 'idle check failed');
+        break;
+      }
       respond(id, 'get_state', true, {
         sessionId: overrideSessionId || sessionId,
         sessionFile,
@@ -4225,6 +4231,10 @@ rl.on('line', (raw) => {
       respond(id, 'set_thinking_level', true, { level: currentThinking });
       break;
     case 'prompt':
+      if (process.env.FAKE_PI_ECHO_PROMPT_ERROR === '1') {
+        respond(id, 'prompt', false, 'prompt failed: ' + frame.message);
+        break;
+      }
       respond(id, 'prompt', true, {});
       runScenario(String(frame.message || ''));
       break;

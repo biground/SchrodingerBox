@@ -1838,7 +1838,10 @@ impl AgyClient {
                 let suffix = if stderr.is_empty() {
                     String::new()
                 } else {
-                    format!(" | stderr: {}", stderr.join(" ; "))
+                    format!(
+                        " | stderr: {}",
+                        crate::model::next_prompts::clean_stderr(&stderr)
+                    )
                 };
                 Err(HarnessError::new(format!(
                     "agy ACP 连接在等待 '{method}' 响应时断开{suffix}"
@@ -2159,7 +2162,10 @@ impl AgyClient {
             let suffix = if stderr.is_empty() {
                 String::new()
             } else {
-                format!(" | stderr: {}", stderr.join(" ; "))
+                format!(
+                    " | stderr: {}",
+                    crate::model::next_prompts::clean_stderr(&stderr)
+                )
             };
             HarnessError::new(format!(
                 "agy ACP 连接在等待 'session/load' 响应时断开{suffix}"
@@ -2825,7 +2831,10 @@ fn parse_rpc_response_result(obj: &serde_json::Map<String, Value>) -> Result<Val
     if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
         let message = str_field(err, "message").unwrap_or_else(|| err.to_string());
-        return Err(HarnessError::rpc(code, message));
+        return Err(HarnessError::rpc(
+            code,
+            crate::model::next_prompts::clean_diagnostic(&message),
+        ));
     }
     Ok(obj.get("result").cloned().unwrap_or(Value::Null))
 }

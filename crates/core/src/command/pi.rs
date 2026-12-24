@@ -545,7 +545,7 @@ impl CoreWorker {
                     if let Some(err) = config_err {
                         self.emit(CoreEvent::Error {
                             operation: "PreparePiSession".into(),
-                            message: err.message,
+                            message: clean_diagnostic(&err.message),
                         });
                     } else {
                         self.touch_pi_activity(&thread.id);
@@ -556,12 +556,12 @@ impl CoreWorker {
                 self.persist_and_emit_notice(
                     &thread.id,
                     "pi-prepare-err",
-                    format!("Pi 会话冷续/准备失败：{}", err.message),
+                    format!("Pi 会话冷续/准备失败：{}", clean_diagnostic(&err.message)),
                     now,
                 );
                 self.emit(CoreEvent::Error {
                     operation: "PreparePiSession".into(),
-                    message: err.message,
+                    message: clean_diagnostic(&err.message),
                 });
             }
         }
@@ -596,7 +596,10 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
     ) {
+        self.cancel_prediction(&thread.id);
+        let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.pi_factory.is_none() {
             return;
         }
@@ -642,12 +645,12 @@ impl CoreWorker {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-err",
-                        format!("Pi 图像引导被拒绝：{}", err.message),
+                        format!("Pi 图像引导被拒绝：{}", clean_diagnostic(&err.message)),
                         now,
                     );
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                     return;
                 }
@@ -671,7 +674,7 @@ impl CoreWorker {
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: err.message,
+                        message: clean_diagnostic(&err.message),
                     });
                 }
             }
@@ -756,8 +759,14 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
+            let wire_prompt = prediction
+                .as_ref()
+                .map(|req| req.wire_prompt(&effective_content));
             client
-                .prompt_with_images(&effective_content, &pi_images)
+                .prompt_with_images(
+                    wire_prompt.as_deref().unwrap_or(&effective_content),
+                    &pi_images,
+                )
                 .map_err(|err| (err, true))?;
             Ok(())
         })();
@@ -784,7 +793,7 @@ impl CoreWorker {
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
                         active_message_id: None,
-                        in_flight_text: HashMap::new(),
+                        prediction: TurnPrediction::new(prediction),
                         in_flight_thinking: HashMap::new(),
                         in_flight_tools: HashMap::new(),
                         confirmed_file_changes: Vec::new(),
@@ -814,6 +823,7 @@ impl CoreWorker {
                 });
             }
             Err((err, attempted)) => {
+                let message = clean_diagnostic(&err.message);
                 self.clear_child_turn_activity(&thread.id);
                 self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
@@ -823,12 +833,13 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                let watch_failure_action = if attempted && is_unknown_acceptance_transport_error(&err) {
-                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
-                    WatchWakeFailureAction::NotAWatchWake
-                } else {
-                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
-                };
+                let watch_failure_action =
+                    if attempted && is_unknown_acceptance_transport_error(&err) {
+                        self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
+                        WatchWakeFailureAction::NotAWatchWake
+                    } else {
+                        self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+                    };
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: idle,
@@ -837,26 +848,26 @@ impl CoreWorker {
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 self.on_target_thread_terminal(
                     &thread.id,
                     WatchTerminalOutcome::Failed,
-                    Some(&err.message),
+                    Some(&message),
                     now,
                 );
                 if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-err",
-                        format!("Pi 启动/派发失败：{}", err.message),
+                        format!("Pi 启动/派发失败：{}", message),
                         now,
                     );
                 }
                 self.emit(CoreEvent::Error {
                     operation: "PiSubmitPrompt".into(),
-                    message: err.message,
+                    message,
                 });
             }
         }
@@ -906,6 +917,7 @@ impl CoreWorker {
         recent_stderr: Vec<String>,
         now: i64,
     ) {
+        let reason = clean_diagnostic(&reason);
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Pi));
         if let Some(mut client) = self.pi_clients.remove(&local_tid) {
@@ -956,7 +968,7 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!("（{}）", recent_stderr.join(" ; "))
+            format!("（{}）", clean_stderr(&recent_stderr))
         };
         let settled_note = if settled_ids.is_empty() {
             String::new()
@@ -1060,7 +1072,7 @@ impl CoreWorker {
                                 ..metrics
                             },
                             active_message_id: None,
-                            in_flight_text: HashMap::new(),
+                            prediction: TurnPrediction::default(),
                             in_flight_thinking: HashMap::new(),
                             in_flight_tools: HashMap::new(),
                             confirmed_file_changes: Vec::new(),
@@ -1086,7 +1098,9 @@ impl CoreWorker {
                 }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
+                self.set_prediction_tail(&local_tid, false);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.prediction.start(&message_id, true);
                     turn.active_message_id = Some(message_id);
                 }
             }
@@ -1101,15 +1115,15 @@ impl CoreWorker {
                 }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
-                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
-                    if turn.first_output_at.is_none() && !delta.is_empty() {
-                        turn.first_output_at = Some(Instant::now());
-                    }
-                    turn.active_message_id = Some(message_id.clone());
-                    turn.in_flight_text
-                        .entry(message_id.clone())
-                        .or_default()
-                        .push_str(&delta);
+                let Some(turn) = self.active_pi_turns.get_mut(&local_tid) else {
+                    return;
+                };
+                turn.first_output_at.get_or_insert_with(Instant::now);
+                turn.active_message_id = Some(message_id.clone());
+                let (delta, pending) = turn.prediction.push(&message_id, &delta);
+                self.set_prediction_tail(&local_tid, pending);
+                if delta.is_empty() {
+                    return;
                 }
                 self.emit(CoreEvent::StreamTextDelta {
                     thread_id: local_tid,
@@ -1128,7 +1142,9 @@ impl CoreWorker {
                 if let Some(text) = content.filter(|s| !s.is_empty())
                     && let Some(turn) = self.active_pi_turns.get_mut(&local_tid)
                 {
-                    turn.in_flight_text.insert(message_id, text);
+                    turn.active_message_id = Some(message_id.clone());
+                    let pending = turn.prediction.replace(&message_id, &text);
+                    self.set_prediction_tail(&local_tid, pending);
                 }
             }
             PiEvent::ThinkingDelta { message_id, delta } => {
@@ -1138,14 +1154,17 @@ impl CoreWorker {
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
-                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
-                    if turn.first_output_at.is_none() && !delta.is_empty() {
-                        turn.first_output_at = Some(Instant::now());
-                    }
-                    turn.in_flight_thinking
-                        .entry(reasoning_id.clone())
-                        .or_default()
-                        .push_str(&delta);
+                let Some(turn) = self.active_pi_turns.get_mut(&local_tid) else {
+                    return;
+                };
+                turn.first_output_at.get_or_insert_with(Instant::now);
+                let delta = turn
+                    .in_flight_thinking
+                    .entry(reasoning_id.clone())
+                    .or_default()
+                    .push(&delta);
+                if delta.is_empty() {
+                    return;
                 }
                 self.emit(CoreEvent::ReasoningDelta {
                     thread_id: local_tid,
@@ -1163,13 +1182,14 @@ impl CoreWorker {
                 }
                 self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
+                let streamed = self
+                    .active_pi_turns
+                    .get_mut(&local_tid)
+                    .and_then(|t| t.in_flight_thinking.remove(&reasoning_id));
                 let text = content
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        self.active_pi_turns
-                            .get_mut(&local_tid)
-                            .and_then(|t| t.in_flight_thinking.remove(&reasoning_id))
-                    })
+                    .map(|s| sanitize_complete(&s, None).visible_text)
+                    .or_else(|| streamed.map(|s| s.finish(None).visible_text))
                     .unwrap_or_default();
                 if !text.trim().is_empty() {
                     let rec = ToolCallRecord {
@@ -1210,14 +1230,15 @@ impl CoreWorker {
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
+                let streamed = self
+                    .active_pi_turns
+                    .get_mut(&local_tid)
+                    .and_then(|t| t.in_flight_thinking.remove(&reasoning_id));
                 let final_thinking = thinking
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        self.active_pi_turns
-                            .get_mut(&local_tid)
-                            .and_then(|t| t.in_flight_thinking.remove(&reasoning_id))
-                    });
-                if let Some(think_text) = final_thinking {
+                    .map(|s| sanitize_complete(&s, None).visible_text)
+                    .or_else(|| streamed.map(|s| s.finish(None).visible_text));
+                if let Some(think_text) = final_thinking.filter(|s| !s.trim().is_empty()) {
                     let rec = ToolCallRecord {
                         id: reasoning_id,
                         category: ToolCategory::Agent,
@@ -1243,15 +1264,16 @@ impl CoreWorker {
                     }
                 }
 
-                let streamed = self
-                    .active_pi_turns
-                    .get_mut(&local_tid)
-                    .and_then(|t| t.in_flight_text.remove(&message_id));
-                let final_text = text
-                    .filter(|s| !s.is_empty())
-                    .or(streamed)
-                    .unwrap_or_default();
-                if !final_text.is_empty() {
+                let final_text = if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.active_message_id = Some(message_id.clone());
+                    let accept = matches!(stop_reason.as_deref(), None | Some("stop"));
+                    turn.prediction
+                        .complete(&message_id, text.as_deref(), accept)
+                } else {
+                    sanitize_complete(text.as_deref().unwrap_or_default(), None).visible_text
+                };
+                self.set_prediction_tail(&local_tid, false);
+                if !final_text.trim().is_empty() {
                     let ts = crate::store::format_transcript_timestamp_label(now, now);
                     let item = TranscriptItem::assistant(message_id, final_text, ts, false);
                     if let Ok((seq_item, _)) =
@@ -1268,7 +1290,9 @@ impl CoreWorker {
                     if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                         turn.had_error = true;
                     }
-                    let msg = error_message.unwrap_or_else(|| "Pi 消息以错误终止".to_string());
+                    let msg = error_message
+                        .map(|s| clean_diagnostic(&s))
+                        .unwrap_or_else(|| "Pi 消息以错误终止".to_string());
                     self.persist_and_emit_notice(
                         &local_tid,
                         "pi-msg-err",
@@ -1289,7 +1313,10 @@ impl CoreWorker {
                 }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
+                self.set_prediction_tail(&local_tid, false);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.prediction.invalidate();
+                    turn.active_message_id = None;
                     turn.in_flight_tools.insert(
                         tool_call_id.clone(),
                         ActivePiToolState {
@@ -1443,6 +1470,8 @@ impl CoreWorker {
                 }
             }
             PiEvent::CompactionStarted { reason } => {
+                let reason = reason.as_deref().map(clean_diagnostic);
+                self.cancel_prediction(&local_tid);
                 self.pi_compacting_threads.insert(local_tid.clone());
                 if let Some(client) = self.pi_clients.get(&local_tid) {
                     client.set_compacted_tokens_after(None);
@@ -1471,6 +1500,8 @@ impl CoreWorker {
                 tokens_before,
                 estimated_tokens_after,
             } => {
+                let summary = summary.as_deref().map(clean_diagnostic);
+                let error_message = error_message.as_deref().map(clean_diagnostic);
                 self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
                 if self.active_pi_turns.contains_key(&local_tid) {
@@ -1673,6 +1704,7 @@ impl CoreWorker {
                 self.persist_and_emit_notice(&local_tid, "pi-notify", message, now);
             }
             PiEvent::Error { message } => {
+                let message = clean_diagnostic(&message);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     turn.had_error = true;
                 }
@@ -1702,6 +1734,19 @@ impl CoreWorker {
                 self.touch_pi_activity(&local_tid);
                 let turn_token = self.active_pi_turns.get(&local_tid).map(|t| t.turn_token);
                 let waiting_compaction = self.pi_compacting_threads.contains(&local_tid);
+                // Keep raw native snapshots out of the settling state. The matching
+                // turn token is still required before publication in finalize_pi_turn.
+                let authoritative_text = authoritative_text.filter(|s| !s.is_empty()).map(|text| {
+                    if let Some(turn) = self.active_pi_turns.get_mut(&local_tid)
+                        && let Some(id) = turn.active_message_id.as_deref()
+                    {
+                        turn.prediction.complete(id, Some(&text), true)
+                    } else {
+                        sanitize_complete(&text, None).visible_text
+                    }
+                });
+                let authoritative_thinking =
+                    authoritative_thinking.map(|s| sanitize_complete(&s, None).visible_text);
                 let settling = PiSettlingTurn {
                     revision: 0,
                     turn_token,
@@ -1788,12 +1833,21 @@ impl CoreWorker {
                             );
                         }
                     }
-                    PiIdleCheckOutcome::Failed(_err) => {
-                        if let Some(taken) = self
+                    PiIdleCheckOutcome::Failed(err) => {
+                        if let Some(mut taken) = self
                             .pi_clients
                             .get(&local_tid)
                             .and_then(|c| c.take_settling_if_revision(revision))
                         {
+                            // Exhausted get_state retries are not evidence of a successful turn.
+                            taken.stop_reason = Some("error".into());
+                            let reason = format!("空闲核验失败：{}", clean_diagnostic(&err));
+                            taken.error_message = Some(match taken.error_message {
+                                Some(previous) => {
+                                    format!("{}，{reason}", clean_diagnostic(&previous))
+                                }
+                                None => reason,
+                            });
                             self.finalize_pi_turn(&local_tid, taken, None, now);
                         }
                     }
@@ -2000,7 +2054,9 @@ impl CoreWorker {
             .map(|m| m.turn_metrics)
             .unwrap_or_else(TurnMetrics::empty);
 
+        let mut prediction = TurnPrediction::default();
         if let Some(turn) = turn_opt {
+            prediction = turn.prediction;
             had_error = turn.had_error;
             metrics = turn.turn_metrics;
             turn_duration_ms = Some(turn.started_at.elapsed().as_millis() as u64);
@@ -2010,6 +2066,7 @@ impl CoreWorker {
             metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
 
             for (think_id, think_text) in turn.in_flight_thinking {
+                let think_text = think_text.finish(None).visible_text;
                 if !think_text.trim().is_empty() {
                     let rec = ToolCallRecord {
                         id: think_id,
@@ -2033,10 +2090,10 @@ impl CoreWorker {
                 }
             }
 
-            let mut flushed_any_text = false;
-            for (msg_id, text) in turn.in_flight_text {
-                if !text.is_empty() {
-                    flushed_any_text = true;
+            let pending_ids: Vec<_> = prediction.messages.keys().cloned().collect();
+            for msg_id in pending_ids {
+                let text = prediction.complete(&msg_id, None, true);
+                if !text.trim().is_empty() {
                     let ts = crate::store::format_transcript_timestamp_label(now, now);
                     let item = TranscriptItem::assistant(msg_id, text, ts, false);
                     if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now)
@@ -2048,8 +2105,7 @@ impl CoreWorker {
                     }
                 }
             }
-            if !flushed_any_text
-                && let Some(auth_text) = settling.authoritative_text.filter(|s| !s.is_empty())
+            if let Some(auth_text) = settling.authoritative_text.filter(|s| !s.trim().is_empty())
                 && let Some(msg_id) = turn.active_message_id
             {
                 let ts = crate::store::format_transcript_timestamp_label(now, now);
@@ -2124,7 +2180,10 @@ impl CoreWorker {
 
         self.settle_running_tools_for_thread(local_tid, now);
 
-        let pi_err_notice = settling.error_message.filter(|s| !s.trim().is_empty());
+        let pi_err_notice = settling
+            .error_message
+            .map(|s| clean_diagnostic(&s))
+            .filter(|s| !s.trim().is_empty());
         if let Some(ref err_msg) = pi_err_notice {
             had_error = true;
             self.persist_and_emit_notice(
@@ -2153,9 +2212,16 @@ impl CoreWorker {
         } else {
             ThreadRunState::Completed
         };
-        let _ = self
+        let updated = self
             .db
             .update_thread_state_and_metrics(local_tid, &final_state, &metrics, now);
+        if matches!(updated, Ok(Some(_))) && final_state == ThreadRunState::Completed
+            && matches!(settling.stop_reason.as_deref(), None | Some("stop"))
+            && stale_interaction_ids.is_empty()
+            && cancelled_wire_ids.is_empty()
+        {
+            self.publish_prediction(local_tid, prediction);
+        }
         let mut turn_usage_permille: Option<u16> = None;
         if turn_duration_ms.is_some()
             || turn_ttft_ms.is_some()

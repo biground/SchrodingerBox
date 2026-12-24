@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::codex::{CodexThreadItem, CodexTurnStatus, parse_thread_item};
+use crate::model::next_prompts::clean_diagnostic;
 use crate::model::{ImageAttachment, ThinkingLevel, TranscriptItem, sha256_hex_file};
 
 /// Unconfirmed in-flight turn recorded when Codex disconnects abnormally.
@@ -45,6 +46,16 @@ pub struct PendingDisconnectCheck {
 }
 
 impl PendingDisconnectCheck {
+    /// Native acceptance must compare exactly what was sent, including the nonce.
+    pub fn wire_prompt(&self) -> &str {
+        &self.prompt_text
+    }
+
+    /// Banners and manual retries must never reuse the one-shot instruction.
+    pub fn display_prompt(&self) -> String {
+        crate::model::next_prompts::strip_prediction_instruction(self.wire_prompt())
+    }
+
     pub fn new(
         thread_id: impl Into<String>,
         native_session_id: impl Into<String>,
@@ -217,7 +228,7 @@ pub fn parse_codex_thread_read_turns(raw: &Value) -> Vec<NativeTurnRecord> {
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(clean_diagnostic);
 
         let mut user_prompt_texts = Vec::new();
         let mut user_messages = Vec::new();
@@ -293,7 +304,7 @@ pub fn reconcile_disconnect_against_native_turns(
                 .as_deref()
                 .is_some_and(|prior| prior == tail.turn_id);
             !is_prior_turn
-                && tail.matches_user_prompt_and_images(&check.prompt_text, &check.image_sha256s)
+                && tail.matches_user_prompt_and_images(check.wire_prompt(), &check.image_sha256s)
         })
     });
 
@@ -303,7 +314,7 @@ pub fn reconcile_disconnect_against_native_turns(
             turn_status: turn.status,
             missing_items: turn.syncable_transcript_items(),
             duration_ms: turn.duration_ms,
-            error_message: turn.error_message.clone(),
+            error_message: turn.error_message.as_deref().map(clean_diagnostic),
         };
     }
 
@@ -312,7 +323,7 @@ pub fn reconcile_disconnect_against_native_turns(
     } else {
         format!(
             "原生记录未包含本次回合（断连原因：{}）",
-            check.disconnect_reason.trim()
+            clean_diagnostic(check.disconnect_reason.trim())
         )
     };
     DisconnectReconcileOutcome::NotFound { reason }
@@ -323,6 +334,36 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn prediction_recovery_matches_wire_but_displays_and_syncs_clean_text() {
+        let wire = format!(
+            "问题{}",
+            crate::model::next_prompts::build_prediction_instruction("17d4f30ac8ab0123")
+        );
+        let check = PendingDisconnectCheck::new("local", "native", &wire, None);
+        assert_eq!(check.display_prompt(), "问题");
+        let turns = parse_codex_thread_read_turns(&json!({"thread": {"id": "native", "turns": [{
+            "id": "t", "status": "completed", "error":{"message":format!("原生异常 {wire} (rpc)")}, "items": [
+                {"id":"u", "type":"userMessage", "content":[{"type":"text", "text":wire}]},
+                {"id":"a", "type":"agentMessage", "text":"正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏候选\"]⟦/SB1⟧"},
+                {"id":"b", "type":"agentMessage", "text":"⟦SB1:17d4f30ac8ab0123⟧[]⟦/SB1⟧"}
+            ]
+        }]}}));
+        let DisconnectReconcileOutcome::AlreadyAccepted {
+            missing_items,
+            error_message,
+            ..
+        } = reconcile_disconnect_against_native_turns(&check, &turns)
+        else {
+            panic!("wire prompt did not match")
+        };
+        assert_eq!(error_message.as_deref(), Some("原生异常 问题"));
+        assert_eq!(
+            missing_items,
+            [TranscriptItem::assistant("a", "正文", "刚刚", false)]
+        );
+    }
 
     #[test]
     fn thread_read_parser_extracts_turns_user_text_and_agent_items() {

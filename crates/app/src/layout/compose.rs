@@ -2655,6 +2655,7 @@ impl WorkbenchShell {
                 }
                 let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
                     UiCommand::SubmitPrompt {
+                        request_next_prompts: false,
                         workspace_id,
                         thread_id: None,
                         content: raw,
@@ -2768,6 +2769,7 @@ impl WorkbenchShell {
                 }
             } else if annotations.is_empty() {
                 UiCommand::SubmitPrompt {
+                    request_next_prompts: false,
                     workspace_id,
                     thread_id,
                     content: raw,
@@ -3533,6 +3535,7 @@ impl WorkbenchShell {
                 }
             } else if resolved.annotations.is_empty() {
                 UiCommand::SubmitPrompt {
+                    request_next_prompts: false,
                     workspace_id: thread.workspace_id,
                     thread_id: Some(thread_id.to_string()),
                     content: resolved.content,

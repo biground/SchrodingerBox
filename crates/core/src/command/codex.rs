@@ -117,7 +117,9 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
     ) {
+        self.cancel_prediction(&thread.id);
         if self.codex_factory.is_none() {
             return;
         }
@@ -255,6 +257,7 @@ impl CoreWorker {
                 self.shared.enqueue_deferred_codex_prompt(
                     thread.id.clone(),
                     QueuedCodexPrompt {
+                        prediction: None,
                         thread: thread.clone(),
                         content: content.to_string(),
                         images,
@@ -410,6 +413,7 @@ impl CoreWorker {
                 effort,
                 cwd,
                 launch,
+                prediction,
             );
             return;
         }
@@ -543,6 +547,7 @@ impl CoreWorker {
                         }),
                 };
                 let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
+                    prediction,
                     thread: thread_owned,
                     content: content_owned,
                     images,
@@ -571,6 +576,7 @@ impl CoreWorker {
         effort: Option<String>,
         cwd: Option<String>,
         launch: PendingTurnLaunch,
+        prediction: Option<PredictionRequest>,
     ) {
         let local_images =
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
@@ -598,6 +604,11 @@ impl CoreWorker {
             };
         let image_sha256s: Vec<String> = images.iter().map(|img| img.sha256.clone()).collect();
 
+        let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
+        let content = match &prediction {
+            Some(request) => request.wire_prompt(&content),
+            None => content,
+        };
         self.codex_hosted_threads.insert(thread.id.clone());
         self.interrupting_turns.remove(&thread.id);
         self.native_to_local_thread
@@ -630,7 +641,8 @@ impl CoreWorker {
                 last_elapsed_secs: 0,
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,
-                in_flight_text: HashMap::new(),
+                prediction: TurnPrediction::new(prediction),
+                early_events: Vec::new(),
                 in_flight_reasoning: HashMap::new(),
                 in_flight_tool_output: HashMap::new(),
                 pending_file_previews: HashMap::new(),
@@ -684,21 +696,22 @@ impl CoreWorker {
         err: HarnessError,
         now: i64,
     ) {
+        let message = clean_diagnostic(&err.message);
         let _ = self.db.append_journal_event(
             Some(&thread.id),
             "codex.turn.steer_error",
-            &serde_json::json!({ "message": err.message }).to_string(),
+            &serde_json::json!({ "message": message }).to_string(),
             now,
         );
         self.persist_and_emit_notice(
             &thread.id,
             "codex-steer-err",
-            format!("Codex 插话失败（当前回合继续执行）：{}", err.message),
+            format!("Codex 插话失败（当前回合继续执行）：{}", message),
             now,
         );
         self.emit(CoreEvent::Error {
             operation: "CodexTurnSteer".into(),
-            message: err.message,
+            message,
         });
     }
 
@@ -715,6 +728,7 @@ impl CoreWorker {
         err: HarnessError,
         now: i64,
     ) {
+        let message = clean_diagnostic(&err.message);
         self.clear_child_turn_activity(&thread.id);
         self.on_long_session_compaction_finished(&thread.id, false, now);
         let idle = ThreadRunState::Idle;
@@ -737,13 +751,13 @@ impl CoreWorker {
                     &thread.id,
                     &format!(
                         "Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}",
-                        err.message
+                        message
                     ),
                     now,
                 );
                 WatchWakeFailureAction::NotAWatchWake
             } else {
-                self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
+                self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
             };
         if turn_start_attempted
             && is_transport_disconnect_error(&err)
@@ -759,9 +773,9 @@ impl CoreWorker {
                 prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
                 model_id: effective_model,
                 thinking_level: effective_thinking,
-                disconnect_reason: err.message.clone(),
+                disconnect_reason: message.clone(),
             };
-            self.record_delegation_unknown_dispatch_for_child(&thread.id, &err.message, now);
+            self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
             self.pending_disconnect_checks
                 .insert(thread.id.clone(), check);
             let _ = self.db.append_journal_event(
@@ -770,7 +784,7 @@ impl CoreWorker {
                 &serde_json::json!({
                     "native_session_id": native_tid,
                     "expected_turn_id": serde_json::Value::Null,
-                    "reason": err.message,
+                    "reason": message,
                 })
                 .to_string(),
                 now,
@@ -780,16 +794,16 @@ impl CoreWorker {
                 "codex-disconnect-check",
                 format!(
                     "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
-                    err.message
+                    message
                 ),
                 now,
             );
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: thread.id.clone(),
                 native_session_id: native_tid,
-                prompt_text: content.to_string(),
+                prompt_text: strip_prediction_instruction(content),
                 expected_turn_id: None,
-                reason: err.message,
+                reason: message,
             });
             self.shutdown_codex();
             self.sample_and_emit_memory();
@@ -798,20 +812,20 @@ impl CoreWorker {
         self.record_delegation_terminal_for_child(
             &thread.id,
             DelegationPhase::Failed,
-            Some(&err.message),
+            Some(&message),
             now,
         );
         self.on_target_thread_terminal(
             &thread.id,
             WatchTerminalOutcome::Failed,
-            Some(&err.message),
+            Some(&message),
             now,
         );
         if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
             let ts = crate::store::format_transcript_timestamp_label(now, now);
             let notice = TranscriptItem::system_notice(
                 self.next_notice_id("codex-err"),
-                format!("Codex 启动/派发失败：{}", err.message),
+                format!("Codex 启动/派发失败：{}", message),
                 ts,
             );
             if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
@@ -826,7 +840,7 @@ impl CoreWorker {
         }
         self.emit(CoreEvent::Error {
             operation: "CodexSubmitPrompt".into(),
-            message: err.message,
+            message,
         });
     }
 
@@ -846,6 +860,7 @@ impl CoreWorker {
     }
 
     pub(super) fn handle_codex_disconnect(&mut self, reason: String, recent_stderr: Vec<String>, now: i64) {
+        let reason = clean_diagnostic(&reason);
         let mut affected_threads: HashSet<String> = self.active_turns.keys().cloned().collect();
         for tid in self.pending_turn_launches.clear() {
             affected_threads.insert(tid);
@@ -874,7 +889,7 @@ impl CoreWorker {
         let suffix = if recent_stderr.is_empty() {
             String::new()
         } else {
-            format!("（{}）", recent_stderr.join(" ; "))
+            format!("（{}）", clean_stderr(&recent_stderr))
         };
 
         let full_reason = format!("{reason}{suffix}");
@@ -965,10 +980,11 @@ impl CoreWorker {
         }
         self.shutdown_codex();
         for check in pending_checks_to_emit {
+            let prompt_text = check.display_prompt();
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: check.thread_id,
                 native_session_id: check.native_session_id,
-                prompt_text: check.prompt_text,
+                prompt_text,
                 expected_turn_id: check.expected_turn_id,
                 reason: check.disconnect_reason,
             });
@@ -1003,7 +1019,10 @@ impl CoreWorker {
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: "CheckDisconnectRecovery".into(),
-                    message: format!("查询 Codex 原生记录失败：{}", err.message),
+                    message: format!(
+                        "查询 Codex 原生记录失败：{}",
+                        clean_diagnostic(&err.message)
+                    ),
                 });
                 return;
             }
@@ -1097,7 +1116,7 @@ impl CoreWorker {
             }
             DisconnectReconcileOutcome::NotFound { reason } => {
                 self.pending_disconnect_checks.remove(&thread_id);
-                let prompt_text = check.prompt_text.clone();
+                let prompt_text = check.display_prompt();
                 self.pending_disconnect_retries
                     .insert(thread_id.clone(), check);
                 let _ = self.db.append_journal_event(
@@ -1158,8 +1177,9 @@ impl CoreWorker {
         );
 
         let queued_prompt = QueuedCodexPrompt {
+            prediction: None,
             thread: thread.clone(),
-            content: check.prompt_text,
+            content: check.display_prompt(),
             images: check.images,
             model_id: check.model_id,
             thinking_level: check.thinking_level,
@@ -1174,6 +1194,7 @@ impl CoreWorker {
                     prompt.model_id,
                     prompt.thinking_level,
                     prompt.submitted_at,
+                    prompt.prediction,
                 );
             }
             PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -1308,7 +1329,7 @@ impl CoreWorker {
                     &serde_json::json!({
                         "native_session_id": sid,
                         "synced": false,
-                        "error": err.message,
+                        "error": clean_diagnostic(&err.message),
                     })
                     .to_string(),
                     now,

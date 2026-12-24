@@ -659,6 +659,7 @@ impl CoreWorker {
                     Vec::new(),
                     Some(effective_model_id),
                     response_thinking,
+                    None,
                     now,
                 );
 
@@ -1983,6 +1984,7 @@ impl CoreWorker {
                 };
                 if req.annotations.is_empty() {
                     self.handle_command(UiCommand::SubmitPrompt {
+                        request_next_prompts: false,
                         workspace_id: meta.workspace_id.clone(),
                         thread_id: Some(meta.id.clone()),
                         content: req.message.clone(),

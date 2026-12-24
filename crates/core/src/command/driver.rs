@@ -170,6 +170,7 @@ impl CoreWorker {
 
         match result {
             WorkerAsyncResult::CodexThreadPrepared {
+                prediction,
                 thread,
                 content,
                 images,
@@ -263,6 +264,7 @@ impl CoreWorker {
                             effort,
                             cwd,
                             launch,
+                            prediction,
                         );
                     }
                     Err(err) => {
@@ -399,6 +401,7 @@ impl CoreWorker {
                                 turn_metrics: metrics,
                             });
                         }
+                        self.replay_codex_launch_events(&thread.id, launch);
                     }
                     Err(err) => {
                         if self.active_turns.get(&thread.id).is_some_and(|active| {
@@ -471,7 +474,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": native_tid,
                                     "expected_turn_id": expected_turn_id,
-                                    "reason": err.message,
+                                    "reason": clean_diagnostic(&err.message),
                                 })
                                 .to_string(),
                                 now,
@@ -484,7 +487,7 @@ impl CoreWorker {
                             &serde_json::json!({
                                 "native_session_id": native_tid,
                                 "expected_turn_id": expected_turn_id,
-                                "reason": err.message,
+                                "reason": clean_diagnostic(&err.message),
                             })
                             .to_string(),
                             now,
@@ -493,6 +496,7 @@ impl CoreWorker {
                             self.shared.enqueue_deferred_codex_prompt(
                                 thread.id.clone(),
                                 QueuedCodexPrompt {
+                                    prediction: None,
                                     thread,
                                     content,
                                     images,
@@ -515,6 +519,7 @@ impl CoreWorker {
                                 effective_model,
                                 effective_thinking,
                                 submitted_at,
+                                None,
                             );
                         }
                     }
@@ -1255,6 +1260,7 @@ pub(super) fn run_worker_loop(
         last_resumed_session_id: None,
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
+        prediction_tails: Default::default(),
         active_turns: HashMap::new(),
         cancelled_codex_turns: HashMap::new(),
         codex_cancelled_unconfirmed_launches: HashMap::new(),

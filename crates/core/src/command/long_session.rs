@@ -847,6 +847,7 @@ impl CoreWorker {
                 .unwrap_or_else(|| thread_id.to_string()),
         };
         self.handle_command(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: meta.workspace_id,
             thread_id: Some(meta.id),
             content: batch,
@@ -1530,6 +1531,7 @@ mod tests {
             last_resumed_session_id: None,
             native_to_local_thread: HashMap::new(),
             attached_native_threads: HashSet::new(),
+            prediction_tails: Default::default(),
             active_turns: HashMap::new(),
             cancelled_codex_turns: HashMap::new(),
             codex_cancelled_unconfirmed_launches: HashMap::new(),

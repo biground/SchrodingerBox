@@ -3060,6 +3060,25 @@ impl WorkbenchDb {
         Ok(res.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
     }
 
+    /// A queued launch or delayed native completion can outlive its original user turn.
+    pub(crate) fn is_latest_user_message(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        item_seq: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT item_id = ?2 AND item_seq = ?3 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'user' ORDER BY item_seq DESC LIMIT 1",
+                params![thread_id, item_id, item_seq],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Returns the largest persisted `item_seq` for `thread_id`, if any (`V3-19`).
     pub fn get_latest_transcript_seq(&self, thread_id: &str) -> Result<Option<i64>, StoreError> {
         let seq: Option<i64> = self.conn.query_row(

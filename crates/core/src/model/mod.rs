@@ -10,6 +10,7 @@ pub mod files;
 pub mod fork;
 pub mod import;
 pub mod mention;
+pub mod next_prompts;
 pub mod search;
 pub mod slash;
 pub mod transcript;

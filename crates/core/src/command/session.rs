@@ -1305,6 +1305,7 @@ impl CoreWorker {
                     }))
                 } else {
                     self.handle_command(UiCommand::SubmitPrompt {
+                        request_next_prompts: false,
                         workspace_id: target_meta.workspace_id.clone(),
                         thread_id: Some(target_meta.id.clone()),
                         content: message.to_string(),

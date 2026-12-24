@@ -602,6 +602,7 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
     // Submit Pi prompt -> triggers Pi spawn with injected control env.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "hello pi".into(),
@@ -636,6 +637,7 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
     // Submit agy prompt -> triggers agy spawn with injected control env.
     handle
         .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
             workspace_id: ws_id.clone(),
             thread_id: None,
             content: "hello agy".into(),

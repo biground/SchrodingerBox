@@ -943,6 +943,7 @@ impl CodexThreadItem {
             }
             Self::Reasoning { summary, .. } => summary
                 .last()
+                .map(|s| crate::model::next_prompts::sanitize_complete(s, None).visible_text)
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| format!("思考：{}", s.trim()))
                 .or_else(|| Some("正在思考…".to_string())),
@@ -974,12 +975,11 @@ impl CodexThreadItem {
                 } else {
                     accumulated_text.unwrap_or("")
                 };
-                Some(TranscriptItem::assistant(
-                    id.clone(),
-                    final_text,
-                    "刚刚",
-                    !completed,
-                ))
+                // Includes thread/read reconciliation and standalone item snapshots.
+                let body =
+                    crate::model::next_prompts::sanitize_complete(final_text, None).visible_text;
+                (!body.trim().is_empty())
+                    .then(|| TranscriptItem::assistant(id.clone(), body, "刚刚", !completed))
             }
             Self::Reasoning {
                 id,
@@ -987,11 +987,18 @@ impl CodexThreadItem {
                 content,
             } => {
                 let mut detail_parts = Vec::new();
-                if !summary.is_empty() {
-                    detail_parts.push(summary.join("\n"));
-                }
-                if !content.is_empty() {
-                    detail_parts.push(content.join("\n"));
+                for blocks in [summary, content] {
+                    let text = blocks
+                        .iter()
+                        .map(|s| {
+                            crate::model::next_prompts::sanitize_complete(s, None).visible_text
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        detail_parts.push(text);
+                    }
                 }
                 let detail = if !detail_parts.is_empty() {
                     detail_parts.join("\n\n")
@@ -1000,6 +1007,8 @@ impl CodexThreadItem {
                 };
                 let headline = summary
                     .first()
+                    .map(|s| crate::model::next_prompts::sanitize_complete(s, None).visible_text)
+                    .as_deref()
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("思考：{s}"))
@@ -2583,7 +2592,10 @@ impl CodexRpcHandle {
                 let suffix = if stderr.is_empty() {
                     String::new()
                 } else {
-                    format!(" | stderr: {}", stderr.join(" ; "))
+                    format!(
+                        " | stderr: {}",
+                        crate::model::next_prompts::clean_stderr(&stderr)
+                    )
                 };
                 Err(HarnessError::new(format!(
                     "codex transport closed while awaiting '{method}'{suffix}"
@@ -3160,7 +3172,10 @@ impl CodexClient {
                 let suffix = if stderr.is_empty() {
                     String::new()
                 } else {
-                    format!(" | stderr: {}", stderr.join(" ; "))
+                    format!(
+                        " | stderr: {}",
+                        crate::model::next_prompts::clean_stderr(&stderr)
+                    )
                 };
                 Err(HarnessError::new(format!(
                     "codex transport closed while awaiting '{method}'{suffix}"
@@ -3817,12 +3832,16 @@ fn run_reader_loop<R: Read>(
                 && let Some(waiter) = map.remove(&id_num)
             {
                 let res = if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
-                    let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                    let mut msg = err_val
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown JSON-RPC error")
-                        .to_string();
+                    let code = err_val
+                        .get("code")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-32000);
+                    let mut msg = crate::model::next_prompts::clean_diagnostic(
+                        err_val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown JSON-RPC error"),
+                    );
                     if let Some(info) = err_val
                         .get("data")
                         .and_then(|d| d.get("codexErrorInfo"))
@@ -3832,6 +3851,7 @@ fn run_reader_loop<R: Read>(
                             .as_str()
                             .map(str::to_string)
                             .unwrap_or_else(|| info.to_string());
+                        let info_text = crate::model::next_prompts::clean_diagnostic(&info_text);
                         if !info_text.trim().is_empty() && !msg.contains(&info_text) {
                             msg.push_str(&format!(" (codexErrorInfo: {info_text})"));
                         }

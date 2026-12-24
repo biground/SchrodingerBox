@@ -1134,6 +1134,7 @@ impl WorkbenchShell {
                 }
                 true
             }
+            CoreEvent::NextPromptsReady { .. } | CoreEvent::PredictionTailPending { .. } => false,
             CoreEvent::StreamTextDelta {
                 thread_id,
                 item_id,

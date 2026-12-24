@@ -568,6 +568,7 @@ impl CoreWorker {
                     pending.model_id,
                     pending.thinking_level,
                     pending.submitted_at,
+                    pending.prediction,
                 );
             }
             self.drain_pending_watches_for_parent(&tid, now);
@@ -1005,6 +1006,7 @@ impl CoreWorker {
                     pending.model_id,
                     pending.thinking_level,
                     pending.submitted_at,
+                    pending.prediction,
                 );
             }
             self.drain_pending_watches_for_parent(&tid, now);
@@ -1288,6 +1290,7 @@ impl CoreWorker {
                 pending.model_id,
                 pending.thinking_level,
                 pending.submitted_at,
+                pending.prediction,
             );
         }
         self.drain_all_pending_watches(now);

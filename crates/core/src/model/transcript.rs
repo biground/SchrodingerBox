@@ -526,7 +526,7 @@ fn strip_cr(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+pub(super) fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
     let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
     if leading_spaces > 3 {
         return None;
@@ -553,7 +553,7 @@ fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
     Some((first, count, language))
 }
 
-fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
+pub(super) fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
     let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
     if leading_spaces > 3 {
         return false;
