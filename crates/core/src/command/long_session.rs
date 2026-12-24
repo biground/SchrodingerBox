@@ -122,6 +122,7 @@ pub struct MailboxEnqueueOutcome {
 #[derive(Debug, Default)]
 pub struct ThreadMailbox {
     queues: HashMap<String, VecDeque<QueuedMailboxMessage>>,
+    paused: HashSet<String>,
 }
 
 impl ThreadMailbox {
@@ -156,9 +157,36 @@ impl ThreadMailbox {
         }
     }
 
+    /// A stopped turn cannot authorize its own queued follow-up via a later idle event.
+    pub fn pause_pending(&mut self, thread_id: &str) {
+        if self.has_pending(thread_id) {
+            self.paused.insert(thread_id.to_owned());
+        }
+    }
+
+    pub(super) fn resume_after_submission(
+        &mut self,
+        thread_id: &str,
+        origin: &SubmitOrigin,
+        item: &TranscriptItem,
+    ) {
+        if !matches!(origin, SubmitOrigin::WatchWake { .. })
+            && crate::model::is_user_or_parent_prompt_item(item)
+        {
+            self.paused.remove(thread_id);
+        }
+    }
+
+    pub(super) fn has_ready_batch(&self, thread_id: &str) -> bool {
+        self.has_pending(thread_id) && !self.paused.contains(thread_id)
+    }
+
     /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
     /// leaving any overflow queued for subsequent idle turns.
     pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+        if self.paused.contains(thread_id) {
+            return None;
+        }
         let queue = self.queues.get_mut(thread_id)?;
         if queue.is_empty() {
             self.queues.remove(thread_id);
@@ -208,10 +236,12 @@ impl ThreadMailbox {
     }
 
     pub fn remove_thread(&mut self, thread_id: &str) {
+        self.paused.remove(thread_id);
         self.queues.remove(thread_id);
     }
 
     pub fn clear(&mut self) {
+        self.paused.clear();
         self.queues.clear();
     }
 }
@@ -806,7 +836,7 @@ impl CoreWorker {
     /// or the queue is empty.
     pub(super) fn drain_thread_mailbox_on_idle(&mut self, thread_id: &str, now: i64) -> bool {
         if !self.is_long_session_enabled_for_thread(thread_id)
-            || !self.thread_mailbox.has_pending(thread_id)
+            || !self.thread_mailbox.has_ready_batch(thread_id)
         {
             return false;
         }

@@ -1020,6 +1020,12 @@ impl WorkbenchShell {
                     .find(|t| t.id == thread_id)
                     .is_some_and(super::compose::is_thread_running_for_queue);
                 let was_user_stop = self.stop_pending_for.as_deref() == Some(thread_id.as_str());
+                let auto_dequeue = self.queued_messages.try_auto_dequeue_next_local(
+                    &self.store,
+                    &thread_id,
+                    &state,
+                    was_user_stop,
+                );
                 if !state.is_running() {
                     self.clear_stop_pending_for(&thread_id);
                 }
@@ -1046,24 +1052,8 @@ impl WorkbenchShell {
                         cx,
                     );
                 }
-                let has_queued = !self.queued_messages.is_empty_for(&thread_id);
-                let is_archived = self.store.is_thread_archived(&thread_id);
-                let has_pending_interactions = self
-                    .store
-                    .threads
-                    .iter()
-                    .find(|t| t.id == thread_id)
-                    .is_some_and(|t| t.has_pending_interactions());
-                let has_disconnect_banner = self.store.disconnect_banner_for(&thread_id).is_some();
-                if super::compose::should_auto_dequeue_after_state_transition(
-                    prev_was_running,
-                    &state,
-                    has_queued,
-                    is_archived,
-                    has_pending_interactions,
-                    has_disconnect_banner,
-                ) {
-                    self.try_auto_dequeue_next_local(&thread_id, window, cx);
+                if let Some(item) = auto_dequeue {
+                    self.dispatch_dequeued_local(&thread_id, item, window, cx);
                 } else {
                     self.sync_composer_placeholder(window, cx);
                 }

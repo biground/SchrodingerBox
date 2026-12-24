@@ -2927,6 +2927,15 @@ fn v3_12_agy_plan_overwrites_without_transcript_spam_and_never_blocks_gate4_recl
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !saw_second_completed {
         match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } if thread.id == thread_id => {
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+                assert!(store.agy_plan_for(&thread_id).is_none());
+            }
             CoreEvent::AgyPlanUpdated { thread_id: t, plan } if t == thread_id => {
                 store.apply_agy_plan_updated(t, plan);
             }
@@ -7476,6 +7485,1589 @@ fn only_agy_tool(worker: &CoreWorker, tid: &str) -> ToolCallRecord {
     let tool = tools.next().expect("missing tool card");
     assert!(tools.next().is_none(), "duplicate tool card");
     tool
+}
+
+fn wo149_attach_client(worker: &mut CoreWorker, tid: &str) -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    worker
+        .agy_clients
+        .insert(tid.into(), AgyClient::from_io(reader, std::io::sink()));
+    writer
+}
+
+fn wo149_spawn_task(worker: &mut CoreWorker, tid: &str, n: u64, timer: bool) {
+    worker.handle_agy_event(
+        tid.into(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": format!("spawn-{n}"),
+            "name": if timer { "schedule" } else { "run_command" },
+            "kind": "execute", "status": "completed",
+            "rawInput": {"DurationSeconds": 600},
+            "rawOutput": format!("Tool is running as a background task with task id: native-agy-final/task-{n}")
+        })),
+    );
+}
+
+#[test]
+fn wo149_rejects_log_tails_after_valid_spawn_description_in_both_acp_formats() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let marker = "Tool is running as a background task with task id: native-agy-final/task-2986";
+    for (n, tail) in [
+        "Command exited with code 0\nhistory.jsonl: another historical record",
+        marker,
+        "Task Description: duplicate",
+        "Wait for notification.\nTask logs are available at: history.jsonl",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!("{marker}\nTask Description: historical output\n{tail}");
+        for (i, raw) in [serde_json::json!(text), serde_json::json!({"output": text})]
+            .into_iter()
+            .enumerate()
+        {
+            worker.handle_agy_event(
+                thread.id.clone(),
+                agy_tool_event(serde_json::json!({
+                    "sessionUpdate":"tool_call", "toolCallId":format!("history-{n}-{i}"),
+                    "name":"run_command", "kind":"execute", "status":"completed", "rawOutput":raw
+                })),
+            );
+            assert!(
+                worker
+                    .agy_background_trackers
+                    .get(&thread.id)
+                    .is_none_or(|t| !t.has_active_work())
+            );
+        }
+    }
+}
+
+#[test]
+fn wo149_cold_timer_fire_before_journal_blocks_replay_but_command_progress_does_not() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let sid = "native-agy-final";
+    let home = std::env::temp_dir().join(format!(
+        "wo149-fired-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    for (id, text) in [(42, "timer fired"), (43, "progress")] {
+        append_native_agy_transcript_line(
+            &home,
+            sid,
+            &serde_json::json!({
+                "type":"SYSTEM_MESSAGE", "status":"DONE", "step_index":id,
+                "content":format!("[Message] sender={sid}/task-{id} content={text}")
+            }),
+        );
+    }
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.init_agy_background(&tid, sid, true);
+    wo149_spawn_task(&mut worker, &tid, 42, true);
+    wo149_spawn_task(&mut worker, &tid, 43, false);
+    let tasks = worker.agy_background_trackers[&tid].active_tasks();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks.contains_key("native-agy-final/task-43"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_killed_spawn_replay_after_turn_does_not_rearm_or_block_mailbox() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+    worker.init_agy_background(&tid, "native-agy-final", false);
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    worker.handle_agy_event(tid.clone(), agy_tool_event(serde_json::json!({
+        "sessionUpdate":"tool_call", "toolCallId":"kill", "name":"manage_task", "status":"completed",
+        "rawInput":{"Action":"kill", "TaskId":"native-agy-final/task-1"}
+    })));
+    complete_agy_prompt(&mut worker, &tid);
+    for _ in 0..2 {
+        wo149_spawn_task(&mut worker, &tid, 1, false);
+        assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+        assert!(!worker.agy_wake_observers[&tid].is_observing());
+        assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    }
+    worker.long_session_enabled_threads.insert(tid.clone());
+    worker.thread_mailbox.enqueue(&tid, "parent", "ready", now);
+    assert!(worker.drain_thread_mailbox_on_idle(&tid, now));
+    assert!(!worker.thread_mailbox.has_pending(&tid));
+}
+
+fn wo149_idle_reader(tag: &str) -> (PathBuf, FsAgyNativeStateReader) {
+    let home = std::env::temp_dir().join(format!(
+        "wo149-{tag}-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let reader = FsAgyNativeStateReader::with_home(&home);
+    write_native_agy_summary_status(&home, "native-agy-final", "CASCADE_RUN_STATUS_IDLE", "");
+    rusqlite::Connection::open(reader.conversation_summaries_db_path())
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 0",
+        )
+        .unwrap();
+    (home, reader)
+}
+
+#[test]
+fn wo149_timer_protection_starts_after_authorization_and_confirmed_spawn() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let sid = "native-agy-final";
+    let (home, reader) = wo149_idle_reader("authorization");
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"spawn-42", "name":"schedule",
+            "status":"in_progress", "rawInput":{"DurationSeconds":600}
+        })),
+    );
+    worker
+        .agy_inflight_tools_by_wire_id
+        .get_mut(&tid)
+        .unwrap()
+        .get_mut("spawn-42")
+        .unwrap()
+        .started_at = Instant::now() - Duration::from_secs(120);
+    wo149_spawn_task(&mut worker, &tid, 42, true);
+    let mut observer = AgyWakeObserver::new();
+    let tracker = worker.agy_background_trackers.get_mut(&tid).unwrap();
+    let timer = &tracker.active_tasks()["native-agy-final/task-42"];
+    let start = timer.spawned_at;
+    assert!(start.duration_since(timer.started_at) >= Duration::from_secs(120));
+    for secs in [0, 575, 600, 689] {
+        let out = observer.poll(
+            sid,
+            &reader,
+            tracker,
+            false,
+            Duration::from_secs(90),
+            start + Duration::from_secs(secs),
+        );
+        assert!(out.reconciled_tasks.is_empty());
+        assert_eq!(tracker.active_task_count(), 1);
+    }
+    assert_eq!(
+        observer
+            .poll(
+                sid,
+                &reader,
+                tracker,
+                false,
+                Duration::from_secs(90),
+                start + Duration::from_secs(691)
+            )
+            .reconciled_tasks
+            .len(),
+        1
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_db_and_wal_activity_reset_quiet_window_without_transcript() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let sid = "native-agy-final";
+    let (home, reader) = wo149_idle_reader("fingerprints");
+    let db = reader.conversation_db_path(sid);
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    wo149_spawn_task(&mut worker, &thread.id, 1, false);
+    let tracker = worker.agy_background_trackers.get_mut(&thread.id).unwrap();
+    let mut observer = AgyWakeObserver::new();
+    let start = Instant::now();
+    let mut poll = |secs| {
+        observer.poll(
+            sid,
+            &reader,
+            tracker,
+            false,
+            Duration::from_secs(90),
+            start + Duration::from_secs(secs),
+        )
+    };
+    assert!(poll(0).reconciled_tasks.is_empty());
+    std::fs::write(&db, [1u8; 40]).unwrap();
+    assert!(poll(89).reconciled_tasks.is_empty());
+    assert!(poll(91).reconciled_tasks.is_empty());
+    std::fs::write(format!("{}-wal", db.display()), [2u8; 32]).unwrap();
+    assert!(poll(179).reconciled_tasks.is_empty());
+    assert!(poll(181).reconciled_tasks.is_empty());
+    assert!(poll(268).reconciled_tasks.is_empty());
+    assert_eq!(poll(272).reconciled_tasks.len(), 1);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_cancelled_last_task_waits_for_idle_and_completes_before_delegation_refresh() {
+    let (mut worker, child, now) = agy_worker_with_active_turn();
+    let tid = child.id;
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let parent = worker
+        .db
+        .create_thread(
+            &child.workspace_id,
+            "parent",
+            HarnessKind::Codex,
+            None,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    let delegation_id = register_delegation(
+        &mut worker.db,
+        &RegisterDelegationRequest {
+            caller_principal: format!("codex:{}", parent.id),
+            request_id: "wo-149".into(),
+            payload_hash: crate::delegation::compute_payload_hash("background task"),
+            parent_thread_id: Some(parent.id),
+            target_host_id: None,
+            workspace_id: child.workspace_id,
+            harness: HarnessKind::Agy,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        now,
+    )
+    .unwrap()
+    .record()
+    .id
+    .clone();
+    mark_dispatching(&mut worker.db, &delegation_id, Some(&tid), now).unwrap();
+    mark_accepted(
+        &mut worker.db,
+        &delegation_id,
+        Some(&tid),
+        &NativeAcceptanceEvidence::Agy {
+            session_id: sid.into(),
+            prompt_rpc_id: 1,
+        },
+        now,
+    )
+    .unwrap();
+    let home = std::env::temp_dir().join(format!(
+        "wo149-cancel-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    complete_agy_prompt(&mut worker, &tid);
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "type":"SYSTEM_MESSAGE", "status":"DONE", "step_index":2,
+            "content":"[Message] sender=native-agy-final/task-1\nTask id \"native-agy-final/task-1\" was cancelled with result: Cancelled by user"
+        }),
+    );
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    for status in ["CASCADE_RUN_STATUS_RUNNING", "UNKNOWN", "UNKNOWN"] {
+        write_native_agy_summary_status(&home, sid, status, "");
+        worker.tick_agy_background_and_wake_observers(now);
+        assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+        assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+        assert!(
+            worker
+                .db
+                .get_thread_metadata(&tid, now)
+                .unwrap()
+                .unwrap()
+                .state
+                .is_running()
+        );
+        assert_eq!(
+            get_delegation(&worker.db, &delegation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            DelegationPhase::Accepted
+        );
+        assert!(!events.drain_ready().into_iter().any(|e| matches!(
+            e.event,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            }
+        )));
+    }
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    worker.tick_agy_background_and_wake_observers(now);
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    let order: Vec<_> = events
+        .drain_ready()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            CoreEvent::AgyBackgroundStatusUpdated { thread_id, status }
+                if thread_id == tid
+                    && status.native_status == "idle"
+                    && !status.keepalive_active =>
+            {
+                Some("idle")
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid => Some("completed"),
+            CoreEvent::PinnedThreadsHydrated { threads }
+                if threads.iter().any(|t| {
+                    t.id == tid && t.delegation_phase == Some(DelegationPhase::Succeeded)
+                }) =>
+            {
+                Some("summary")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["idle", "completed", "summary"]);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_stop_turn_keeps_detached_tracking_until_native_settlement() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let (home, reader) = wo149_idle_reader("stop");
+    worker.agy_native_reader = Arc::new(reader);
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: tid.clone(),
+    });
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(worker.agy_background_trackers[&tid].has_active_work());
+    worker.tick_agy_background_and_wake_observers(now);
+    let order: Vec<_> = events
+        .drain_ready()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            CoreEvent::TurnStopped { .. } => Some("stop"),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Running { action_summary },
+                ..
+            } if action_summary.starts_with("后台监听中") => Some("listening"),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => Some("completed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["stop", "listening", "completed"]);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_stop_blocks_pending_mailbox_through_cancel_ack_and_listener_completion() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let (home, reader) = wo149_idle_reader("stop-mailbox");
+    worker.agy_native_reader = Arc::new(reader);
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    worker.long_session_enabled_threads.insert(tid.clone());
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    worker
+        .thread_mailbox
+        .enqueue(&tid, "parent", "M before stop", now);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: tid.clone(),
+    });
+    assert!(worker.agy_aborted_prompt_ids[&tid].contains(&1));
+    worker.handle_agy_event(
+        tid.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: 1,
+            session_id: "native-agy-final".into(),
+            stop_reason: "cancelled".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    assert!(!worker.agy_aborted_prompt_ids.contains_key(&tid));
+    for _ in 0..3 {
+        worker.tick_agy_background_and_wake_observers(now);
+    }
+    assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&tid, now)
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadRunState::Completed
+    );
+    assert!(!worker.drain_thread_mailbox_on_idle(&tid, now));
+    assert_eq!(worker.thread_mailbox.pending_len(&tid), 1);
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.threads.push(thread.clone());
+    for ev in events.drain_ready() {
+        match ev.event {
+            CoreEvent::TurnStopped {
+                updated_thread,
+                notice_item,
+                ..
+            } => {
+                store
+                    .apply_turn_stopped(updated_thread, notice_item)
+                    .unwrap();
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state,
+                turn_metrics,
+            } => {
+                store.apply_thread_state_updated(&thread_id, state, turn_metrics);
+            }
+            CoreEvent::PromptSubmitted { .. } => {
+                panic!("stopped mailbox must not unlock the desktop FIFO")
+            }
+            _ => {}
+        }
+    }
+    assert!(store.stopped_thread_ids.contains(&tid));
+
+    // Only a new deliberate submission re-enables the old batch.
+    for (origin, text) in [
+        (
+            SubmitOrigin::WatchWake {
+                watch_ids: vec!["w".into()],
+            },
+            "[workbench thread watch] wake",
+        ),
+        (SubmitOrigin::user(Some(&tid), 0), "resume"),
+    ] {
+        let resume = origin.is_user();
+        worker.handle_command(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: thread.workspace_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: text.into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin,
+            references: Vec::new(),
+        });
+        worker
+            .db
+            .update_thread_state_and_metrics(
+                &tid,
+                &ThreadRunState::Completed,
+                &TurnMetrics::empty(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(worker.drain_thread_mailbox_on_idle(&tid, now), resume);
+    }
+    assert_eq!(worker.thread_mailbox.pending_len(&tid), 0);
+    let delivered = events
+        .drain_ready()
+        .into_iter()
+        .filter(|ev| {
+            matches!(&ev.event, CoreEvent::PromptSubmitted { user_item, .. }
+            if matches!(&user_item.item, TranscriptItem::UserMessage { content, .. }
+                if content.contains("M before stop")))
+        })
+        .count();
+    assert_eq!(delivered, 1);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_last_cancel_and_prompt_completion_in_either_order_wait_for_native_idle() {
+    for (prompt_first, initial_status) in [
+        (false, "CASCADE_RUN_STATUS_RUNNING"),
+        (false, "UNKNOWN"),
+        (true, "CASCADE_RUN_STATUS_RUNNING"),
+        (true, "UNKNOWN"),
+    ] {
+        let (mut worker, thread, now) = agy_worker_with_active_turn();
+        let tid = thread.id;
+        let sid = "native-agy-final";
+        let _writer = wo149_attach_client(&mut worker, &tid);
+        let (home, reader) = wo149_idle_reader("cancel-order");
+        write_native_agy_summary_status(&home, sid, initial_status, "");
+        worker.agy_native_reader = Arc::new(reader);
+        worker.agy_wake_poll_interval = Duration::ZERO;
+        worker.agy_wake_expect_timeout = Duration::ZERO;
+        worker.long_session_enabled_threads.insert(tid.clone());
+        wo149_spawn_task(&mut worker, &tid, 1, false);
+        worker
+            .thread_mailbox
+            .enqueue(&tid, "parent", "M after idle", now);
+        let events = CoreEventReceiver {
+            subscription: worker.subscriptions.subscribe(64),
+        };
+        if prompt_first {
+            complete_agy_prompt(&mut worker, &tid);
+        }
+        append_native_agy_transcript_line(
+            &home,
+            sid,
+            &serde_json::json!({
+                "type":"SYSTEM_MESSAGE","status":"DONE","step_index":2,
+                "content":"[Message] sender=native-agy-final/task-1\nTask id \"native-agy-final/task-1\" was cancelled with result: Cancelled by user"
+            }),
+        );
+        worker.tick_agy_background_and_wake_observers(now);
+        assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+        if !prompt_first {
+            complete_agy_prompt(&mut worker, &tid);
+        }
+        for status in ["CASCADE_RUN_STATUS_RUNNING", "UNKNOWN"] {
+            write_native_agy_summary_status(&home, sid, status, "");
+            worker.tick_agy_background_and_wake_observers(now);
+            assert!(worker.thread_mailbox.has_pending(&tid));
+            assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+            assert!(!events.drain_ready().into_iter().any(|ev| matches!(
+                ev.event,
+                CoreEvent::PromptSubmitted { .. }
+                    | CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    }
+            )));
+        }
+        write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+        worker.tick_agy_background_and_wake_observers(now);
+        worker.tick_agy_background_and_wake_observers(now);
+        let order: Vec<_> = events
+            .drain_ready()
+            .into_iter()
+            .filter_map(|ev| match ev.event {
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => Some("completed"),
+                CoreEvent::PromptSubmitted { .. } => Some("submitted"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["completed", "submitted"]);
+        assert!(!worker.thread_mailbox.has_pending(&tid));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn wo149_event_driven_clear_before_prompt_completion_waits_for_native_idle() {
+    #[derive(Clone, Copy)]
+    enum ClearKind {
+        KillTask,
+        EmptyTaskList,
+        KillSubagent,
+        KillAllSubagents,
+    }
+
+    let cases = [
+        (ClearKind::KillTask, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::KillTask, "UNKNOWN", false),
+        (ClearKind::KillTask, "CASCADE_RUN_STATUS_RUNNING", true),
+        (ClearKind::EmptyTaskList, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::EmptyTaskList, "UNKNOWN", true),
+        (ClearKind::KillSubagent, "CASCADE_RUN_STATUS_RUNNING", false),
+        (ClearKind::KillSubagent, "UNKNOWN", false),
+        (ClearKind::KillAllSubagents, "UNKNOWN", true),
+    ];
+
+    for (idx, (clear_kind, initial_status, interleaved_poll)) in cases.into_iter().enumerate() {
+        let (mut worker, child, now) = agy_worker_with_active_turn();
+        let tid = child.id.clone();
+        let sid = "native-agy-final";
+        let _writer = wo149_attach_client(&mut worker, &tid);
+        let parent = worker
+            .db
+            .create_thread(
+                &child.workspace_id,
+                "parent",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let delegation_id = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent.id),
+                request_id: format!("wo-149-ev-{idx}"),
+                payload_hash: crate::delegation::compute_payload_hash("event clear"),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: child.workspace_id.clone(),
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+        mark_dispatching(&mut worker.db, &delegation_id, Some(&tid), now).unwrap();
+        mark_accepted(
+            &mut worker.db,
+            &delegation_id,
+            Some(&tid),
+            &NativeAcceptanceEvidence::Agy {
+                session_id: sid.into(),
+                prompt_rpc_id: 1,
+            },
+            now,
+        )
+        .unwrap();
+        let watch = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                target_thread_id: tid.clone(),
+                notify_thread_id: parent.id,
+                target_host_id: None,
+                delegation_request_id: Some(delegation_id.clone()),
+                timeout_ms: None,
+            },
+            None,
+            now,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        let (home, reader) = wo149_idle_reader(&format!("event-clear-{idx}"));
+        write_native_agy_summary_status(&home, sid, initial_status, "");
+        worker.agy_native_reader = Arc::new(reader);
+        worker.agy_wake_poll_interval = Duration::ZERO;
+        worker.long_session_enabled_threads.insert(tid.clone());
+        worker
+            .thread_mailbox
+            .enqueue(&tid, "parent", "M after event clear", now);
+
+        match clear_kind {
+            ClearKind::KillTask | ClearKind::EmptyTaskList => {
+                wo149_spawn_task(&mut worker, &tid, 1, false);
+                assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 1);
+            }
+            ClearKind::KillSubagent | ClearKind::KillAllSubagents => {
+                worker.handle_agy_event(
+                    tid.clone(),
+                    agy_tool_event(serde_json::json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-sub-1",
+                        "name": "invoke_subagent", "status": "completed",
+                        "rawOutput": {"conversationId": "sub-ev-1"}
+                    })),
+                );
+                assert_eq!(
+                    worker.agy_background_trackers[&tid].running_subagent_count(),
+                    1
+                );
+            }
+        }
+
+        let events = CoreEventReceiver {
+            subscription: worker.subscriptions.subscribe(64),
+        };
+
+        let clear_event = match clear_kind {
+            ClearKind::KillTask => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_task", "status": "completed",
+                "rawInput": {"Action": "kill", "TaskId": format!("{sid}/task-1")}
+            }),
+            ClearKind::EmptyTaskList => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_task", "status": "completed",
+                "rawInput": {"Action": "list"},
+                "rawOutput": "No background tasks are currently running."
+            }),
+            ClearKind::KillSubagent => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_subagents", "status": "completed",
+                "rawInput": {"Action": "kill", "ConversationIds": ["sub-ev-1"]}
+            }),
+            ClearKind::KillAllSubagents => serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "clear-1",
+                "name": "manage_subagents", "status": "completed",
+                "rawInput": {"Action": "kill_all"}
+            }),
+        };
+        worker.handle_agy_event(tid.clone(), agy_tool_event(clear_event));
+        assert!(!worker.agy_background_trackers[&tid].has_active_work());
+        assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+
+        if interleaved_poll {
+            worker.tick_agy_background_and_wake_observers(now);
+            assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+        }
+
+        complete_agy_prompt(&mut worker, &tid);
+        assert!(worker.agy_wake_observers[&tid].is_observing());
+        assert!(
+            worker
+                .db
+                .get_thread_metadata(&tid, now)
+                .unwrap()
+                .unwrap()
+                .state
+                .is_running()
+        );
+        assert!(worker.thread_mailbox.has_pending(&tid));
+        assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+        assert_eq!(
+            get_delegation(&worker.db, &delegation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            DelegationPhase::Accepted
+        );
+        assert_eq!(
+            get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+        assert!(!events.drain_ready().into_iter().any(|ev| match ev.event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread.id == tid,
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } => thread_id == tid,
+            _ => false,
+        }));
+
+        let non_idle_polls = if initial_status == "UNKNOWN" {
+            ["UNKNOWN", "UNKNOWN"]
+        } else {
+            ["CASCADE_RUN_STATUS_RUNNING", "UNKNOWN"]
+        };
+        for status in non_idle_polls {
+            write_native_agy_summary_status(&home, sid, status, "");
+            worker.tick_agy_background_and_wake_observers(now);
+            assert!(worker.thread_mailbox.has_pending(&tid));
+            assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+            assert_eq!(
+                get_delegation(&worker.db, &delegation_id)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                DelegationPhase::Accepted
+            );
+            assert_eq!(
+                get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+                WatchState::Armed
+            );
+            assert!(!events.drain_ready().into_iter().any(|ev| match ev.event {
+                CoreEvent::PromptSubmitted { thread, .. } => thread.id == tid,
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } => thread_id == tid,
+                _ => false,
+            }));
+        }
+
+        write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+        worker.tick_agy_background_and_wake_observers(now);
+        worker.tick_agy_background_and_wake_observers(now);
+        let order: Vec<_> = events
+            .drain_ready()
+            .into_iter()
+            .filter_map(|ev| match ev.event {
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == tid => Some("completed"),
+                CoreEvent::PromptSubmitted { thread, .. } if thread.id == tid => Some("submitted"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["completed", "submitted"]);
+        assert!(!worker.thread_mailbox.has_pending(&tid));
+        assert!(!worker.agy_wake_observers[&tid].is_observing());
+        assert_eq!(
+            get_delegation(&worker.db, &delegation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            DelegationPhase::Succeeded
+        );
+        let settled_watch = get_watch(&worker.db, &watch.id).unwrap().unwrap();
+        assert_eq!(settled_watch.state, WatchState::PendingDelivery);
+        assert_eq!(
+            settled_watch.terminal_outcome,
+            Some(WatchTerminalOutcome::Succeeded)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn wo149_stop_after_event_clear_stays_idle_without_reentering_listener() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let (home, reader) = wo149_idle_reader("stop-after-event-clear");
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    worker.agy_native_reader = Arc::new(reader);
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.init_agy_background(&tid, sid, false);
+
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "kill-1",
+            "name": "manage_task", "status": "completed",
+            "rawInput": {"Action": "kill", "TaskId": format!("{sid}/task-1")}
+        })),
+    );
+    assert!(worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: tid.clone(),
+    });
+    assert!(!worker.agy_background_trackers[&tid].has_pending_idle_confirm());
+    worker.handle_agy_event(
+        tid.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: 1,
+            session_id: sid.into(),
+            stop_reason: "cancelled".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.agy_wake_observers[&tid].is_observing());
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&tid, now)
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadRunState::Idle
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_complete_plan_update_keeps_owner_across_turns_and_autonomous_wake() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = &thread.id;
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+    let mut store = WorkbenchStore::empty_for_persistence();
+    let origin = SubmitOrigin::user(Some(tid), 0);
+    let (meta, item, created) = worker
+        .db
+        .submit_prompt(
+            &thread.workspace_id,
+            Some(tid),
+            "task A",
+            HarnessKind::Agy,
+            None,
+            None,
+            &origin,
+            now,
+        )
+        .unwrap();
+    let seq_a = item.item_seq;
+    store.apply_prompt_submitted(meta, item, created, &origin);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    let plan_frame = |worker: &mut CoreWorker, wire: &str, title: &str, update: bool| {
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":if update {"tool_call_update"} else {"tool_call"},
+                "toolCallId":wire, "name":"update_steps","kind":"other",
+                "status":if update {"completed"} else {"in_progress"},
+                "args":{"steps":[{"title":title,"status":"in_progress"}]}
+            })),
+        );
+        events
+            .drain_ready()
+            .into_iter()
+            .find_map(|ev| match ev.event {
+                CoreEvent::AgyPlanUpdated { plan, .. } => Some(plan),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let a = plan_frame(&mut worker, "call-plan-1", "A", false);
+    assert_eq!(a.turn_seq, Some(seq_a));
+    assert!(store.apply_agy_plan_updated(tid.clone(), a));
+    complete_agy_prompt(&mut worker, tid);
+    assert!(!worker.active_agy_turns.contains_key(tid));
+    let wake = plan_frame(&mut worker, "wake-plan", "A wake", false);
+    assert_eq!(wake.turn_seq, Some(seq_a));
+
+    let writer = wo149_attach_client(&mut worker, tid);
+    worker.agy_factory = Some(Arc::new(|_| panic!("reuse the ACP session")));
+    worker.handle_command(UiCommand::SubmitPrompt {
+        request_next_prompts: false,
+        workspace_id: thread.workspace_id.clone(),
+        thread_id: Some(tid.clone()),
+        content: "task B".into(),
+        harness: HarnessKind::Agy,
+        model_id: None,
+        thinking_level: None,
+        origin,
+        references: Vec::new(),
+    });
+    assert!(worker.active_agy_turns.contains_key(tid));
+    let seq_b = events
+        .drain_ready()
+        .into_iter()
+        .find_map(|ev| match ev.event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                let seq = user_item.item_seq;
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+                Some(seq)
+            }
+            _ => None,
+        })
+        .unwrap();
+    for wire in ["call-plan-1", "wake-plan"] {
+        let late = plan_frame(&mut worker, wire, "old A", true);
+        assert_eq!(late.turn_seq, Some(seq_a));
+        assert!(!store.apply_agy_plan_updated(tid.clone(), late));
+        assert!(store.agy_plan_for(tid).is_none());
+    }
+    let b = plan_frame(&mut worker, "call-plan-2", "B", false);
+    assert_eq!(b.turn_seq, Some(seq_b));
+    assert!(store.apply_agy_plan_updated(tid.clone(), b.clone()));
+    let late = plan_frame(&mut worker, "call-plan-1", "old A again", true);
+    assert_eq!(late.turn_seq, Some(seq_a));
+    assert!(!store.apply_agy_plan_updated(tid.clone(), late));
+    assert_eq!(store.agy_plan_for(tid), Some(&b));
+    let fresh = plan_frame(&mut worker, "call-plan-1", "new B invocation", false);
+    assert_eq!(fresh.turn_seq, Some(seq_b));
+    assert!(store.apply_agy_plan_updated(tid.clone(), fresh));
+    // Native session replacement tears down the wire index together with the tracker.
+    drop(writer);
+    drop(worker.agy_clients.remove(tid));
+    worker.shutdown_agy_session_for_thread(tid);
+    assert!(!worker.agy_background_trackers.contains_key(tid));
+}
+
+#[test]
+fn wo149_two_frame_killed_spawn_replay_does_not_arm_or_cancel_other_observation() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+    worker.init_agy_background(&tid, "native-agy-final", false);
+    let spawn = |worker: &mut CoreWorker| {
+        for frame in [
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"tc-bg-1","name":"run_command",
+                "kind":"execute","status":"in_progress","rawInput":{"CommandLine":"echo hello"}}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1",
+                "status":"completed","rawOutput":{"output":"Tool is running as a background task with task id: native-agy-final/task-1\n"}}),
+        ] {
+            worker.handle_agy_event(tid.clone(), agy_tool_event(frame));
+        }
+    };
+    spawn(&mut worker);
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 1);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"kill", "name":"manage_task",
+            "status":"completed", "rawInput":{"Action":"kill","TaskId":"native-agy-final/task-1"}
+        })),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    spawn(&mut worker);
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+    assert!(!worker.agy_wake_observers[&tid].is_observing());
+    assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&tid, now)
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadRunState::Completed
+    );
+    let started = Instant::now();
+    worker
+        .agy_wake_observers
+        .get_mut(&tid)
+        .unwrap()
+        .expect_wake(Some(7), Duration::from_secs(30), started);
+    spawn(&mut worker);
+    assert!(worker.agy_wake_observers[&tid].is_observing());
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+    let after = worker.agy_wake_observers.get_mut(&tid).unwrap().poll(
+        "native-agy-final",
+        worker.agy_native_reader.as_ref(),
+        worker.agy_background_trackers.get_mut(&tid).unwrap(),
+        false,
+        Duration::from_secs(90),
+        started + Duration::from_secs(31),
+    );
+    assert!(
+        !after.observing_after,
+        "replay must not extend another wake deadline"
+    );
+}
+
+#[test]
+fn wo149_history_search_completes_without_registering_detached_work() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bg-1",
+            "status": "completed",
+            "rawOutput": {
+                "exit_code": 0,
+                "output": "Command exited with code 0\nhistory.jsonl: Tool is running as a background task with task id: native-agy-final/task-2986\\nTask Description: old"
+            }
+        })),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    assert_eq!(only_agy_tool(&worker, &tid).status, ToolStatus::Succeeded);
+    assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    assert_eq!(
+        worker
+            .db
+            .get_thread_metadata(&tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap()
+            .state,
+        ThreadRunState::Completed
+    );
+}
+
+#[test]
+fn wo149_cold_resume_rejects_native_settlements_kills_and_empty_list_replays() {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let sid = "native-agy-final";
+    let home = std::env::temp_dir().join(format!(
+        "wo149-resume-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "type":"SYSTEM_MESSAGE", "status":"DONE", "step_index":2988,
+            "content":"[Message] sender=native-agy-final/task-2986 finished with result: done"
+        }),
+    );
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    for (n, action) in [(1, "kill"), (2, "list")] {
+        wo149_spawn_task(&mut worker, &tid, n, false);
+        worker.handle_agy_event(
+            tid.clone(),
+            agy_tool_event(serde_json::json!({
+                "sessionUpdate":"tool_call", "toolCallId": action, "name":"manage_task",
+                "status":"completed", "rawInput":{"Action":action, "TaskId":format!("{sid}/task-{n}")},
+                "rawOutput":"No active background tasks."
+            })),
+        );
+        wo149_spawn_task(&mut worker, &tid, n, false);
+        assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+    }
+    worker.agy_background_trackers.remove(&tid);
+    worker.init_agy_background(&tid, sid, true);
+    for n in [1, 2, 2986, 3000] {
+        wo149_spawn_task(&mut worker, &tid, n, false);
+    }
+    let tasks = worker.agy_background_trackers[&tid].active_tasks();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks.contains_key("native-agy-final/task-3000"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_only_confirmed_quiet_idle_reconciles_and_releases_watch_and_mailbox() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let sid = "native-agy-final";
+    let home = std::env::temp_dir().join(format!(
+        "wo149-idle-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let reader = FsAgyNativeStateReader::with_home(&home);
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    let conn = rusqlite::Connection::open(reader.conversation_summaries_db_path()).unwrap();
+    worker.agy_native_reader = Arc::new(reader.clone());
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    complete_agy_prompt(&mut worker, &tid);
+    worker.long_session_enabled_threads.insert(tid.clone());
+    worker
+        .thread_mailbox
+        .enqueue(&tid, "parent", "next message", now);
+    for sql in [
+        "SELECT 1",
+        "ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 1",
+        "UPDATE conversation_summaries SET not_fully_idle=0, status='CASCADE_RUN_STATUS_RUNNING'",
+        "UPDATE conversation_summaries SET status='UNKNOWN'",
+    ] {
+        conn.execute_batch(sql).unwrap();
+        worker.tick_agy_background_and_wake_observers(now);
+        worker.tick_agy_background_and_wake_observers(now);
+        assert!(worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+        assert!(worker.thread_mailbox.has_pending(&tid));
+    }
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    let path = reader.task_log_path(sid, "1");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "still running").unwrap();
+    worker.tick_agy_background_and_wake_observers(now);
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(worker.agy_background_trackers[&tid].has_active_work());
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.tick_agy_background_and_wake_observers(now);
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.agy_background_trackers[&tid].has_active_work());
+    assert!(!worker.is_thread_busy_for_watch_wake(&tid, HarnessKind::Agy));
+    assert!(!worker.thread_mailbox.has_pending(&tid));
+    assert!(events.drain_ready().into_iter().any(|ev| matches!(
+        ev.event, CoreEvent::ThreadStateUpdated { thread_id, state: ThreadRunState::Completed, .. }
+            if thread_id == tid
+    )));
+    let page = worker.db.load_transcript_tail(&tid, 20).unwrap();
+    assert_eq!(page.items.iter().filter(|row| matches!(
+        &row.item, TranscriptItem::UserMessage { content, .. } if content.contains("next message")
+    )).count(), 1);
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+    drop(conn);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_idle_does_not_retire_a_future_timer_or_miss_its_trigger_with_execute_kind() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id;
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let sid = "native-agy-final";
+    let home = std::env::temp_dir().join(format!(
+        "wo149-timer-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let reader = FsAgyNativeStateReader::with_home(&home);
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    rusqlite::Connection::open(reader.conversation_summaries_db_path())
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 0",
+        )
+        .unwrap();
+    worker.agy_native_reader = Arc::new(reader);
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    wo149_spawn_task(&mut worker, &tid, 42, true);
+    complete_agy_prompt(&mut worker, &tid);
+    for _ in 0..3 {
+        worker.tick_agy_background_and_wake_observers(now);
+    }
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 1);
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "type":"SYSTEM_MESSAGE", "status":"DONE", "step_index":43,
+            "content":"[Message] sender=native-agy-final/task-42 content=timer fired"
+        }),
+    );
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.agy_background_trackers[&tid].has_active_work());
+    wo149_spawn_task(&mut worker, &tid, 42, true);
+    assert!(!worker.agy_background_trackers[&tid].has_active_work());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn wo149_plan_tracks_prompt_and_expires_on_next_task_but_not_watch_wake() {
+    use crate::model::AgyPlanSnapshot;
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let mut store = WorkbenchStore::empty_for_persistence();
+    let user = SubmitOrigin::user(Some(&thread.id), 0);
+    let submit =
+        |worker: &mut CoreWorker, store: &mut WorkbenchStore, text: &str, origin: &SubmitOrigin| {
+            let (meta, item, created) = worker
+                .db
+                .submit_prompt(
+                    &thread.workspace_id,
+                    Some(&thread.id),
+                    text,
+                    HarnessKind::Agy,
+                    None,
+                    None,
+                    origin,
+                    now,
+                )
+                .unwrap();
+            let seq = item.item_seq;
+            store.apply_prompt_submitted(meta, item, created, origin);
+            seq
+        };
+    let seq = submit(&mut worker, &mut store, "task A", &user);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(32),
+    };
+    worker.handle_agy_event(
+        thread.id.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"plan", "name":"update_steps",
+            "args":{"steps":[{"content":"old", "status":"in_progress"}]}
+        })),
+    );
+    worker.handle_agy_event(
+        thread.id.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"plan", "entries":[{"content":"updated", "status":"in_progress"}]
+        })),
+    );
+    let mut count = 0;
+    for event in events.drain_ready() {
+        if let CoreEvent::AgyPlanUpdated { thread_id, plan } = event.event {
+            assert_eq!(plan.turn_seq, Some(seq));
+            assert!(plan.updated_at_ms > 0);
+            store.apply_agy_plan_updated(thread_id, plan);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+    let mut refresh = store.agy_plan_for(&thread.id).unwrap().clone();
+    refresh.updated_at_ms += 1;
+    assert!(!store.apply_agy_plan_updated(thread.id.clone(), refresh.clone()));
+    assert_eq!(store.agy_plan_for(&thread.id), Some(&refresh));
+    submit(
+        &mut worker,
+        &mut store,
+        "[workbench thread watch] notice",
+        &SubmitOrigin::WatchWake {
+            watch_ids: vec!["w".into()],
+        },
+    );
+    assert_eq!(
+        store.agy_plan_for(&thread.id).unwrap().entries[0].content,
+        "updated"
+    );
+    submit(&mut worker, &mut store, "task B", &user);
+    assert!(store.agy_plan_for(&thread.id).is_none());
+    let legacy: AgyPlanSnapshot = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
+    assert_eq!(legacy, AgyPlanSnapshot::default());
+}
+
+#[test]
+fn wo149_late_update_steps_after_steer_cannot_replace_or_clear_new_plan() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = &thread.id;
+    let mut store = WorkbenchStore::empty_for_persistence();
+    let user = SubmitOrigin::user(Some(tid), 0);
+    let submit =
+        |worker: &mut CoreWorker, store: &mut WorkbenchStore, text: &str, origin: &SubmitOrigin| {
+            let (meta, item, created) = worker
+                .db
+                .submit_prompt(
+                    &thread.workspace_id,
+                    Some(tid),
+                    text,
+                    HarnessKind::Agy,
+                    None,
+                    None,
+                    origin,
+                    now,
+                )
+                .unwrap();
+            let seq = item.item_seq;
+            store.apply_prompt_submitted(meta, item, created, origin);
+            seq
+        };
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(32),
+    };
+    let update = |worker: &mut CoreWorker, raw| {
+        worker.handle_agy_event(tid.clone(), agy_tool_event(raw));
+        events
+            .drain_ready()
+            .into_iter()
+            .find_map(|ev| match ev.event {
+                CoreEvent::AgyPlanUpdated { plan, .. } => Some(plan),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let seq_a = submit(&mut worker, &mut store, "A", &user);
+    let a = update(
+        &mut worker,
+        serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"old", "name":"update_steps",
+            "args":{"steps":[{"content":"A","status":"in_progress"}]}
+        }),
+    );
+    assert_eq!(a.turn_seq, Some(seq_a));
+    assert!(store.apply_agy_plan_updated(tid.clone(), a));
+    submit(
+        &mut worker,
+        &mut store,
+        "[workbench thread watch] wake",
+        &SubmitOrigin::WatchWake {
+            watch_ids: vec!["w".into()],
+        },
+    );
+    let wake = update(
+        &mut worker,
+        serde_json::json!({
+            "sessionUpdate":"plan","entries":[{"content":"A continued","status":"in_progress"}]
+        }),
+    );
+    assert_eq!(wake.turn_seq, Some(seq_a));
+    assert!(store.apply_agy_plan_updated(tid.clone(), wake));
+    let _writer = wo149_attach_client(&mut worker, tid);
+    worker.agy_factory = Some(Arc::new(|_| panic!("steer must reuse the ACP session")));
+    worker.handle_command(UiCommand::SubmitPrompt {
+        request_next_prompts: false,
+        workspace_id: thread.workspace_id.clone(),
+        thread_id: Some(tid.clone()),
+        content: "steer B".into(),
+        harness: HarnessKind::Agy,
+        model_id: None,
+        thinking_level: None,
+        origin: user,
+        references: Vec::new(),
+    });
+    let seq_b = events
+        .drain_ready()
+        .into_iter()
+        .find_map(|ev| match ev.event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                let seq = user_item.item_seq;
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+                Some(seq)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(seq_b > seq_a);
+    let steers: i64 = worker.db.conn().query_row(
+        "SELECT COUNT(*) FROM event_journal WHERE thread_id = ?1 AND event_type = 'agy.turn.steered'",
+        [tid], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(steers, 1);
+    let mut late = update(
+        &mut worker,
+        serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"old", "status":"completed"
+        }),
+    );
+    assert_eq!(late.turn_seq, Some(seq_a));
+    assert!(!store.apply_agy_plan_updated(tid.clone(), late.clone()));
+    assert!(store.agy_plan_for(tid).is_none());
+    let b = update(
+        &mut worker,
+        serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"new", "name":"update_steps",
+            "args":{"steps":[{"content":"B","status":"in_progress"}]}
+        }),
+    );
+    assert_eq!(b.turn_seq, Some(seq_b));
+    assert!(store.apply_agy_plan_updated(tid.clone(), b.clone()));
+    assert!(!store.apply_agy_plan_updated(tid.clone(), late.clone()));
+    late.entries.clear();
+    assert!(!store.apply_agy_plan_updated(tid.clone(), late));
+    assert_eq!(store.agy_plan_for(tid), Some(&b));
+}
+
+#[test]
+fn wo149_rerun_with_reused_or_lower_seq_and_native_replacement_expire_plan() {
+    use crate::model::{AgyPlanEntry, AgyPlanSnapshot, AgyPlanStepStatus};
+    let (_, thread, _) = agy_worker_with_active_turn();
+    let tid = &thread.id;
+    for seq in [10, 30] {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.threads.push(thread.clone());
+        let mut plan = AgyPlanSnapshot {
+            turn_seq: Some(30),
+            updated_at_ms: 1,
+            entries: vec![AgyPlanEntry {
+                content: "A".into(),
+                status: AgyPlanStepStatus::InProgress,
+                priority: None,
+            }],
+        };
+        assert!(store.apply_agy_plan_updated(tid.clone(), plan.clone()));
+        store.apply_prompt_submitted(
+            thread.clone(),
+            SequencedTranscriptItem {
+                item_seq: seq,
+                item: TranscriptItem::user("edit", "rerun", "now"),
+            },
+            false,
+            &SubmitOrigin::User {
+                draft_key: "__edit_rerun__".into(),
+                draft_version: 0,
+            },
+        );
+        assert!(store.agy_plan_for(tid).is_none());
+        if seq < 30 {
+            assert!(!store.apply_agy_plan_updated(tid.clone(), plan.clone()));
+        }
+        plan.turn_seq = Some(seq);
+        assert!(store.apply_agy_plan_updated(tid.clone(), plan));
+        store.apply_native_session_updated(tid, thread.native_session_id.clone());
+        assert!(store.agy_plan_for(tid).is_some());
+        store.apply_native_session_updated(tid, Some("replacement".into()));
+        assert!(store.agy_plan_for(tid).is_none());
+    }
+}
+
+#[test]
+fn wo149_pending_watch_reaches_native_acceptance_after_listener_settles() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    let sid = "native-agy-final";
+    let now = unix_epoch_ms();
+    let writer = wo149_attach_client(&mut worker, &tid);
+    worker.agy_factory = Some(Arc::new(|_| panic!("expected existing ACP session")));
+    worker.handle_agy_event(tid.clone(), agy_tool_event(serde_json::json!({
+        "sessionUpdate":"tool_call_update", "toolCallId":"tc-bg-1", "status":"completed",
+        "rawOutput":{"output":format!("Tool is running as a background task with task id: {sid}/task-1\n")}
+    })));
+    complete_agy_prompt(&mut worker, &tid);
+    let parent = worker.db.get_thread_metadata(&tid, now).unwrap().unwrap();
+    let child = worker
+        .db
+        .create_thread(
+            &parent.workspace_id,
+            "child",
+            HarnessKind::Agy,
+            None,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    let watch = register_watch(
+        &mut worker.db,
+        &RegisterWatchRequest {
+            target_thread_id: child.id,
+            notify_thread_id: tid.clone(),
+            target_host_id: None,
+            delegation_request_id: None,
+            timeout_ms: None,
+        },
+        Some(&InitialTerminalSnapshot {
+            outcome: WatchTerminalOutcome::Succeeded,
+            result_cursor_seq: None,
+            failure_reason: None,
+        }),
+        now,
+    )
+    .unwrap()
+    .record()
+    .clone();
+    worker.drain_pending_watches_for_parent(&tid, now);
+    assert_eq!(
+        get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+        WatchState::PendingDelivery
+    );
+
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"list", "name":"manage_task",
+            "status":"completed", "rawInput":{"Action":"list"}, "rawOutput":"No running tasks."
+        })),
+    );
+    worker.tick_agy_background_and_wake_observers(now);
+    assert_eq!(
+        get_watch(&worker.db, &watch.id).unwrap().unwrap().state,
+        WatchState::Delivered
+    );
+    assert!(worker.active_agy_turns.contains_key(&tid));
+    drop(writer);
+}
+
+#[test]
+fn wo149_late_tool_summary_and_unknown_to_idle_do_not_strand_mailbox() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Unknown);
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let now = unix_epoch_ms();
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+    complete_agy_prompt(&mut worker, &tid);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"tc-bg-1", "status":"in_progress"
+        })),
+    );
+    assert!(
+        worker
+            .db
+            .get_thread_metadata(&tid, now)
+            .unwrap()
+            .unwrap()
+            .state
+            .is_running()
+    );
+    worker.long_session_enabled_threads.insert(tid.clone());
+    worker
+        .thread_mailbox
+        .enqueue(&tid, "parent", "follow-up", now);
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(worker.thread_mailbox.has_pending(&tid));
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+    worker.tick_agy_background_and_wake_observers(now);
+    assert!(!worker.thread_mailbox.has_pending(&tid));
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
 }
 
 #[test]

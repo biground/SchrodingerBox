@@ -1782,6 +1782,11 @@ pub struct AgyPlanEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgyPlanSnapshot {
     pub entries: Vec<AgyPlanEntry>,
+    /// Sequence of the prompt owning this update, if available.
+    #[serde(default)]
+    pub turn_seq: Option<i64>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 impl AgyPlanSnapshot {
@@ -2431,6 +2436,11 @@ pub struct WorkbenchStore {
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
+    /// Last real prompt, retained even while its plan panel is empty.
+    pub agy_plan_prompt_seqs: BTreeMap<String, i64>,
+    /// A detached task may re-enter Running after TurnStopped. Preserve the FIFO
+    /// until the next real submission, independent of the stop button timeout.
+    pub stopped_thread_ids: BTreeSet<String>,
     /// Per-thread ACP-confirmed `agy` execution mode ID (`V3-09`).
     /// Only updated by authoritative `CoreEvent::SessionModeUpdated`; never inherited across threads.
     pub agy_session_modes: BTreeMap<String, String>,
@@ -2588,6 +2598,8 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_plan_prompt_seqs: BTreeMap::new(),
+            stopped_thread_ids: BTreeSet::new(),
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
@@ -2673,6 +2685,8 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_plan_prompt_seqs: BTreeMap::new(),
+            stopped_thread_ids: BTreeSet::new(),
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
@@ -3379,6 +3393,8 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_plan_prompt_seqs: BTreeMap::new(),
+            stopped_thread_ids: BTreeSet::new(),
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
@@ -6802,6 +6818,7 @@ impl WorkbenchStore {
             return self.apply_prompt_submitted(thread_meta, user_item, true, origin);
         }
 
+        self.begin_submitted_task(&thread_meta, &user_item, origin);
         let thread_id = thread_meta.id.clone();
         let target_workspace_id = thread_meta.workspace_id.clone();
         if let Some(pos) = self
@@ -6944,6 +6961,26 @@ impl WorkbenchStore {
         }
     }
 
+    fn begin_submitted_task(
+        &mut self,
+        thread: &ThreadSummary,
+        prompt: &SequencedTranscriptItem,
+        origin: &SubmitOrigin,
+    ) {
+        if matches!(origin, SubmitOrigin::WatchWake { .. })
+            || !is_user_or_parent_prompt_item(&prompt.item)
+        {
+            return;
+        }
+        self.stopped_thread_ids.remove(&thread.id);
+        if thread.harness == HarnessKind::Agy {
+            // Edit/rerun truncates the transcript and can reuse or lower item_seq.
+            self.agy_plans.remove(&thread.id);
+            self.agy_plan_prompt_seqs
+                .insert(thread.id.clone(), prompt.item_seq);
+        }
+    }
+
     /// Applies a persisted prompt submission returned by `CoreRuntime`, strictly isolating
     /// background origins (`Delegation` / `WatchWake`) from user focus and draft state (`M4-06`).
     pub fn apply_prompt_submitted(
@@ -6954,6 +6991,7 @@ impl WorkbenchStore {
         origin: &SubmitOrigin,
     ) -> PromptSubmittedOutcome {
         let thread_id = thread_meta.id.clone();
+        self.begin_submitted_task(&thread_meta, &user_item, origin);
         let target_workspace_id = thread_meta.workspace_id.clone();
         // R-010: promote the submitted thread's workspace to the top of `workspaces` to stay
         // synchronized with SQLite `ORDER BY last_active_at_ms DESC`.
@@ -7164,6 +7202,7 @@ impl WorkbenchStore {
         updated_thread: ThreadSummary,
         notice_item: SequencedTranscriptItem,
     ) -> Option<(usize, Vec<usize>)> {
+        self.stopped_thread_ids.insert(updated_thread.id.clone());
         let thread = self
             .threads
             .iter_mut()
@@ -7347,6 +7386,10 @@ impl WorkbenchStore {
         native_session_id: Option<String>,
     ) {
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if thread.native_session_id.is_some() && thread.native_session_id != native_session_id {
+                self.agy_plans.remove(thread_id);
+                self.agy_plan_prompt_seqs.remove(thread_id);
+            }
             thread.native_session_id = native_session_id;
         }
     }
@@ -7488,6 +7531,8 @@ impl WorkbenchStore {
         self.disconnect_banners.remove(id);
         self.agy_background_statuses.remove(id);
         self.agy_plans.remove(id);
+        self.agy_plan_prompt_seqs.remove(id);
+        self.stopped_thread_ids.remove(id);
         self.agy_session_modes.remove(id);
         self.agy_thread_commands.remove(id);
         self.prompt_anchors.remove(id);
@@ -7861,10 +7906,22 @@ impl WorkbenchStore {
     /// Overwrites the latest read-only agy execution plan snapshot for `thread_id` (`V3-12`).
     /// Returns `true` when the stored snapshot actually changed.
     pub fn apply_agy_plan_updated(&mut self, thread_id: String, plan: AgyPlanSnapshot) -> bool {
+        // Reject late updates (including clears) even before the new plan arrives.
+        if self
+            .agy_plan_prompt_seqs
+            .get(&thread_id)
+            .is_some_and(|&seq| plan.turn_seq != Some(seq))
+        {
+            return false;
+        }
         if plan.is_empty() {
             return self.agy_plans.remove(&thread_id).is_some();
         }
-        if self.agy_plans.get(&thread_id) == Some(&plan) {
+        if let Some(previous) = self.agy_plans.get_mut(&thread_id)
+            && previous.turn_seq == plan.turn_seq
+            && previous.entries == plan.entries
+        {
+            previous.updated_at_ms = previous.updated_at_ms.max(plan.updated_at_ms);
             return false;
         }
         self.agy_plans.insert(thread_id, plan);

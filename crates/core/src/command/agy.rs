@@ -1019,6 +1019,11 @@ impl CoreWorker {
             .is_some_and(|s| !s.trim().is_empty());
         for ev in std::mem::take(&mut open_res.retained_events) {
             match ev {
+                // A plan replayed by session/load belongs to a previous prompt.
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::Plan { .. },
+                    ..
+                } if is_cold_resume => {}
                 AgyEvent::SessionUpdate {
                     update: AgySessionUpdate::ConfigUpdate { config_options },
                     ..
@@ -1316,19 +1321,7 @@ impl CoreWorker {
         );
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
 
-        self.agy_background_trackers
-            .entry(local_tid.to_string())
-            .or_default();
-        let mut observer = AgyWakeObserver::new();
-        let initial_native_status = self.agy_native_reader.read_conversation_status(&sid);
-        if is_cold_resume {
-            observer.seed_baseline(self.agy_native_reader.as_ref(), &sid);
-        } else {
-            observer.set_last_native_status(initial_native_status);
-        }
-        self.agy_wake_observers
-            .insert(local_tid.to_string(), observer);
-        self.emit_agy_background_status(local_tid, Some(initial_native_status));
+        self.init_agy_background(local_tid, &sid, is_cold_resume);
 
         if let Some(latency_ms) = resume_latency_ms {
             self.last_agy_resume_latency_ms = Some(latency_ms);
@@ -1355,6 +1348,40 @@ impl CoreWorker {
             cold_resumed: is_cold_resume,
             resume_latency_ms,
         })
+    }
+
+    pub(super) fn init_agy_background(&mut self, local_tid: &str, sid: &str, cold: bool) {
+        let tracker = self
+            .agy_background_trackers
+            .entry(local_tid.to_string())
+            .or_default();
+        let mut observer = AgyWakeObserver::new();
+        if cold {
+            observer.seed_baseline(self.agy_native_reader.as_ref(), sid, tracker);
+            // A kill or an empty list need not produce a native SYSTEM_MESSAGE.
+            // Reuse the durable journal, scoped to this thread and native session.
+            if let Ok(mut stmt) = self.db.conn().prepare(
+                "SELECT payload_json FROM event_journal WHERE thread_id = ?1 AND event_type IN (
+                    'agy.background_task.settled', 'agy.background_task.killed',
+                    'agy.background_task.reconciled_empty_list', 'agy.background_task.reconciled_idle')",
+            ) && let Ok(rows) = stmt.query_map([local_tid], |row| row.get::<_, String>(0))
+            {
+                let prefix = format!("{sid}/task-");
+                for payload in rows.flatten() {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload)
+                        && let Some(id) = value["task_id"].as_str()
+                        && id.starts_with(&prefix)
+                    {
+                        tracker.settle_task(id);
+                    }
+                }
+            }
+        } else {
+            observer.set_last_native_status(self.agy_native_reader.read_conversation_status(sid));
+        }
+        self.agy_wake_observers
+            .insert(local_tid.to_string(), observer);
+        self.emit_agy_background_status(local_tid, None);
     }
 
     pub(super) fn apply_agy_config_overrides(
@@ -1495,6 +1522,11 @@ impl CoreWorker {
         self.touch_agy_activity(&thread.id);
         if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
             observer.cancel_expected_wake();
+        }
+        if !self.active_agy_turns.contains_key(&thread.id)
+            && let Some(tracker) = self.agy_background_trackers.get_mut(&thread.id)
+        {
+            tracker.clear_pending_idle_confirm();
         }
 
         if self.active_agy_turns.contains_key(&thread.id) {
@@ -2211,6 +2243,47 @@ impl CoreWorker {
         self.persist_agy_tool_card(local_tid, record, now);
     }
 
+    fn reconcile_agy_task_cards(
+        &mut self,
+        local_tid: &str,
+        tasks: Vec<TrackedBackgroundTask>,
+        empty_list: bool,
+        now: i64,
+    ) {
+        let (event, note) = if empty_list {
+            (
+                "agy.background_task.reconciled_empty_list",
+                "[已通过 manage_task(list) 确认无活跃后台任务并自动核销]",
+            )
+        } else {
+            (
+                "agy.background_task.reconciled_idle",
+                "[原生会话已持续完全空闲，已核销本地后台任务，未收到退出码]",
+            )
+        };
+        for mut tracked in tasks {
+            let mut out = std::mem::take(&mut tracked.accumulated_output);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(note);
+            self.settle_agy_detached_task_card(
+                local_tid,
+                &tracked,
+                ToolStatus::Succeeded,
+                (empty_list && tracked.is_command).then_some(0),
+                out,
+                now,
+            );
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                event,
+                &serde_json::json!({ "task_id": tracked.task_id }).to_string(),
+                now,
+            );
+        }
+    }
+
     pub(super) fn settle_agy_subagent_card(
         &mut self,
         local_tid: &str,
@@ -2391,10 +2464,55 @@ impl CoreWorker {
         retired
     }
 
+    fn latest_agy_prompt_seq(&self, thread_id: &str) -> Option<i64> {
+        // Ignore autonomous watch/stall prompts just as the desktop store does.
+        let mut stmt = self
+            .db
+            .conn()
+            .prepare(
+                "SELECT item_seq, payload_json FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'user' ORDER BY item_seq DESC",
+            )
+            .ok()?;
+        let mut rows = stmt.query([thread_id]).ok()?;
+        while let Some(row) = rows.next().ok()? {
+            let json: String = row.get(1).ok()?;
+            let item = serde_json::from_str(&json).ok()?;
+            if crate::model::is_user_or_parent_prompt_item(&item) {
+                return row.get(0).ok();
+            }
+        }
+        None
+    }
+
+    fn emit_agy_plan(
+        &self,
+        thread_id: String,
+        entries: Vec<crate::model::AgyPlanEntry>,
+        turn_seq: Option<i64>,
+        now: i64,
+    ) {
+        self.emit(CoreEvent::AgyPlanUpdated {
+            thread_id,
+            plan: AgyPlanSnapshot {
+                entries,
+                turn_seq,
+                updated_at_ms: now,
+            },
+        });
+    }
+
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
         let now = unix_epoch_ms();
+        let starts_tool = matches!(
+            &event,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ToolCall(_),
+                ..
+            }
+        );
         match event {
-            AgyEvent::SessionUpdate { update, .. } => match update {
+            AgyEvent::SessionUpdate { session_id, update } => match update {
                 AgySessionUpdate::UserText { .. } => {}
                 AgySessionUpdate::AgentThought { text, .. } => {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
@@ -2491,47 +2609,75 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
-                    if self.is_stale_agy_stream_event(&local_tid) {
+                    if self.is_stale_agy_stream_event(&local_tid)
+                        || (!session_id.is_empty()
+                            && self
+                                .agy_session_ids
+                                .get(&local_tid)
+                                .is_some_and(|sid| sid != &session_id))
+                    {
                         return;
                     }
+                    let has_turn = self.active_agy_turns.contains_key(&local_tid);
+                    // A fresh foreground tool_call may reuse a previous wire ID.
+                    // A tool_call_update must keep the original association.
+                    if has_turn
+                        && starts_tool
+                        && let Some(tracker) = self.agy_background_trackers.get_mut(&local_tid)
+                    {
+                        tracker.forget_tool_wire(&incoming.tool_call_id);
+                    }
+                    let tracker = self.agy_background_trackers.get(&local_tid);
+                    // A replay's first in_progress frame has no task ID yet. Ignore
+                    // both frames before they can reopen observation or a running card.
+                    if !has_turn
+                        && tracker.is_some_and(|t| t.is_settled_task_wire(&incoming.tool_call_id))
+                    {
+                        return;
+                    }
+                    let owner = tracker
+                        .and_then(|t| t.plan_prompt_seqs.get(&incoming.tool_call_id))
+                        .copied();
                     self.touch_agy_activity(&local_tid);
-                    if self.active_agy_turns.contains_key(&local_tid) {
+                    if has_turn {
                         self.record_child_turn_activity(&local_tid);
                     }
 
-                    // V3-12: Real `agy.EXE v1.5.30` emits `update_steps` as `tool_call`/`tool_call_update`.
-                    // Project it as a single overwritten plan snapshot without spawning transcript
-                    // tool bubbles or arming background/wake Gate-4 blockers.
-                    let is_plan_tool = is_agy_plan_tool_call(&incoming)
-                        || self
-                            .active_agy_turns
-                            .get(&local_tid)
-                            .and_then(|t| t.tools_by_wire_id.get(&incoming.tool_call_id))
-                            .is_some_and(|st| is_agy_plan_tool_call(&st.update));
-                    if is_plan_tool {
-                        let merged_plan_tool = if let Some(turn) =
-                            self.active_agy_turns.get_mut(&local_tid)
+                    // V3-12: only the owner survives the turn. Keep the full tool
+                    // payload turn-local and offloaded, and never project plan frames as tool cards.
+                    if is_agy_plan_tool_call(&incoming) || owner.is_some() {
+                        let turn_seq = owner.unwrap_or_else(|| {
+                            let seq = self.latest_agy_prompt_seq(&local_tid);
+                            self.agy_background_trackers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .plan_prompt_seqs
+                                .insert(incoming.tool_call_id.clone(), seq);
+                            seq
+                        });
+                        let entries = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
                         {
                             let wire_id = incoming.tool_call_id.clone();
-                            let mut state =
-                                if let Some(mut state) = turn.tools_by_wire_id.remove(&wire_id) {
-                                    state.restore_for_merge(
-                                        &mut self.db,
-                                        &local_tid,
-                                        now,
-                                        Some(&incoming),
-                                    );
-                                    state.update.merge_from(incoming);
-                                    state
-                                } else {
-                                    ActiveAgyToolState {
-                                        item_id: String::new(),
-                                        update: incoming,
-                                        saved_payload: None,
-                                        saved_raw_output: false,
-                                        started_at: Instant::now(),
-                                    }
-                                };
+                            let mut state = if !starts_tool
+                                && let Some(mut state) = turn.tools_by_wire_id.remove(&wire_id)
+                            {
+                                state.restore_for_merge(
+                                    &mut self.db,
+                                    &local_tid,
+                                    now,
+                                    Some(&incoming),
+                                );
+                                state.update.merge_from(incoming);
+                                state
+                            } else {
+                                ActiveAgyToolState {
+                                    item_id: String::new(),
+                                    update: incoming,
+                                    saved_payload: None,
+                                    saved_raw_output: false,
+                                    started_at: Instant::now(),
+                                }
+                            };
                             let entries = extract_agy_plan_from_tool_call(&state.update);
                             if let Err(err) = state.offload(Some(turn), None) {
                                 eprintln!("Failed to spool agy plan: {err}");
@@ -2541,11 +2687,8 @@ impl CoreWorker {
                         } else {
                             extract_agy_plan_from_tool_call(&incoming)
                         };
-                        if let Some(entries) = merged_plan_tool {
-                            self.emit(CoreEvent::AgyPlanUpdated {
-                                thread_id: local_tid,
-                                plan: AgyPlanSnapshot { entries },
-                            });
+                        if let Some(entries) = entries {
+                            self.emit_agy_plan(local_tid, entries, turn_seq, now);
                         }
                         return;
                     }
@@ -2562,12 +2705,6 @@ impl CoreWorker {
                             .agy_inflight_tools_by_wire_id
                             .get(&local_tid)
                             .is_some_and(|tools| tools.contains_key(&incoming.tool_call_id));
-                    if !finishing_tool && !self.active_agy_turns.contains_key(&local_tid) {
-                        self.agy_wake_observers
-                            .entry(local_tid.clone())
-                            .or_default()
-                            .observe_activity(self.agy_wake_expect_timeout, Instant::now());
-                    }
                     self.flush_agy_thought_block(&local_tid, now);
                     self.flush_agy_text_block(&local_tid, now);
 
@@ -2621,21 +2758,63 @@ impl CoreWorker {
                             &other_output
                         }
                     };
+                    // ACP also wraps the notice in a single output field (M5-01).
+                    // Do not unwrap a command result with exit_code or parse printed JSON.
+                    let spawn_output = match merged_update.raw_output.as_ref() {
+                        Some(serde_json::Value::Object(fields)) if fields.len() == 1 => fields
+                            .get("output")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(""),
+                        _ => output_text,
+                    };
                     let native_sid = self.agy_session_ids.get(&local_tid).cloned();
                     let tool_succeeded = merged_update.tool_status().is_succeeded();
                     let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
-
-                    if tool_succeeded
-                        && let Some(detected) = detect_agy_background_task(
+                    let empty_list = tool_succeeded
+                        && crate::harness::agy_background::is_manage_task_list_empty(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                            output_text,
+                        );
+                    let detected = if tool_succeeded {
+                        detect_agy_background_task(
                             merged_update.display_name(),
                             merged_update.kind.as_deref(),
                             merged_update.args.as_ref(),
-                            output_text,
+                            spawn_output,
                             native_sid.as_deref(),
                         )
+                    } else {
+                        None
+                    };
+                    let replay = detected.as_ref().is_some_and(|task| {
+                        self.agy_background_trackers
+                            .get(&local_tid)
+                            .is_some_and(|tracker| {
+                                !tracker
+                                    .can_track_task(&task.task_id, task.timer_duration.is_some())
+                            })
+                    });
+                    if !finishing_tool && !replay && !self.active_agy_turns.contains_key(&local_tid)
                     {
+                        // Poll once for the idle transition without adding a new 90s
+                        // wait for an empty list. Preserve any previous wake deadline.
+                        let window = if empty_list {
+                            Duration::ZERO
+                        } else {
+                            self.agy_wake_expect_timeout
+                        };
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .observe_activity(window, Instant::now());
+                    }
+
+                    if let Some(detected) = detected {
                         let (is_command, command, cwd) = match &record.payload {
-                            ToolPayload::Command { command, cwd, .. } => {
+                            ToolPayload::Command { command, cwd, .. }
+                                if detected.timer_duration.is_none() =>
+                            {
                                 (true, Some(command.clone()), cwd.clone())
                             }
                             _ => (false, None, fallback_cwd.clone()),
@@ -2649,6 +2828,8 @@ impl CoreWorker {
                             command,
                             cwd,
                             is_command,
+                            timer_duration: detected.timer_duration,
+                            spawned_at: Instant::now(),
                             log_offset: 0,
                             accumulated_output: output_text.to_owned(),
                             started_at: state.started_at,
@@ -2657,7 +2838,7 @@ impl CoreWorker {
                             .agy_background_trackers
                             .entry(local_tid.clone())
                             .or_default()
-                            .track_task(tracked)
+                            .track_wire_task(&wire_id, tracked)
                         {
                             let _ = self.db.append_journal_event(
                                 Some(&local_tid),
@@ -2680,8 +2861,15 @@ impl CoreWorker {
                     {
                         let removed = self
                             .agy_background_trackers
-                            .get_mut(&local_tid)
-                            .and_then(|tracker| tracker.kill_task(&killed_task_id));
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .kill_task(&killed_task_id);
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "agy.background_task.killed",
+                            &serde_json::json!({ "task_id": killed_task_id }).to_string(),
+                            now,
+                        );
                         if let Some(tracked) = removed {
                             let mut out = tracked.accumulated_output.clone();
                             if !out.is_empty() && !out.ends_with('\n') {
@@ -2696,48 +2884,16 @@ impl CoreWorker {
                                 out,
                                 now,
                             );
-                            let _ = self.db.append_journal_event(
-                                Some(&local_tid),
-                                "agy.background_task.killed",
-                                &serde_json::json!({ "task_id": killed_task_id }).to_string(),
-                                now,
-                            );
                             self.emit_agy_background_status(&local_tid, None);
                         }
-                    } else if tool_succeeded
-                        && crate::harness::agy_background::is_manage_task_list_empty(
-                            merged_update.display_name(),
-                            merged_update.args.as_ref(),
-                            output_text,
-                        )
-                    {
+                    } else if empty_list {
                         let cleared = self
                             .agy_background_trackers
                             .get_mut(&local_tid)
                             .map(AgyBackgroundTracker::clear_all_tasks)
                             .unwrap_or_default();
                         if !cleared.is_empty() {
-                            for tracked in cleared {
-                                let mut out = tracked.accumulated_output.clone();
-                                if !out.is_empty() && !out.ends_with('\n') {
-                                    out.push('\n');
-                                }
-                                out.push_str("[已通过 manage_task(list) 确认无活跃后台任务并自动核销]");
-                                self.settle_agy_detached_task_card(
-                                    &local_tid,
-                                    &tracked,
-                                    ToolStatus::Succeeded,
-                                    tracked.is_command.then_some(0),
-                                    out,
-                                    now,
-                                );
-                                let _ = self.db.append_journal_event(
-                                    Some(&local_tid),
-                                    "agy.background_task.reconciled_empty_list",
-                                    &serde_json::json!({ "task_id": tracked.task_id }).to_string(),
-                                    now,
-                                );
-                            }
+                            self.reconcile_agy_task_cards(&local_tid, cleared, true, now);
                             self.emit_agy_background_status(&local_tid, None);
                         }
                     } else if !tool_failed
@@ -3041,10 +3197,8 @@ impl CoreWorker {
                     if self.active_agy_turns.contains_key(&local_tid) {
                         self.record_child_turn_activity(&local_tid);
                     }
-                    self.emit(CoreEvent::AgyPlanUpdated {
-                        thread_id: local_tid,
-                        plan: AgyPlanSnapshot { entries },
-                    });
+                    let turn_seq = self.latest_agy_prompt_seq(&local_tid);
+                    self.emit_agy_plan(local_tid, entries, turn_seq, now);
                 }
                 AgySessionUpdate::AvailableCommands { commands } => {
                     if self.is_stale_agy_stream_event(&local_tid) {
@@ -3539,6 +3693,24 @@ impl CoreWorker {
                     .get(&local_tid)
                     .map(|sid| self.agy_native_reader.read_conversation_status(sid))
                     .unwrap_or(AgyNativeStatus::Unknown);
+                let cleared_bg_pending_idle = self
+                    .agy_background_trackers
+                    .get_mut(&local_tid)
+                    .is_some_and(AgyBackgroundTracker::take_pending_idle_confirm);
+                if cleared_bg_pending_idle
+                    && !is_cancelled
+                    && !had_error
+                    && native_status != AgyNativeStatus::Idle
+                    && !self
+                        .agy_background_trackers
+                        .get(&local_tid)
+                        .is_some_and(AgyBackgroundTracker::has_active_work)
+                {
+                    self.agy_wake_observers
+                        .entry(local_tid.clone())
+                        .or_default()
+                        .observe_activity(Duration::ZERO, completed_instant);
+                }
                 let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
                 let has_active_bg_work = self
                     .agy_background_trackers
@@ -3768,6 +3940,7 @@ impl CoreWorker {
                 && last_native != Some(AgyNativeStatus::Running)
                 && !retry_idle_tools
                 && !has_armed_watch
+                && !self.thread_mailbox.has_ready_batch(&local_tid)
             {
                 let observer = self
                     .agy_wake_observers
@@ -3804,7 +3977,8 @@ impl CoreWorker {
                 .insert(local_tid.clone(), tracker);
             self.agy_wake_observers.insert(local_tid.clone(), observer);
 
-            let mut had_meaningful_activity = false;
+            let mut had_meaningful_activity = !outcome.reconciled_tasks.is_empty();
+            self.reconcile_agy_task_cards(&local_tid, outcome.reconciled_tasks, false, now);
 
             // 1. Stream incremental task log deltas to UI.
             for log_delta in outcome.task_log_deltas {
@@ -4010,45 +4184,46 @@ impl CoreWorker {
                             turn_metrics: meta.turn_metrics,
                         });
                     }
-                } else if meta
-                    .state
-                    .running_summary()
-                    .is_some_and(|s| s.starts_with("后台监听中"))
-                {
-                    let completed = ThreadRunState::Completed;
-                    let _ = self.db.update_thread_state_and_metrics(
-                        &local_tid,
-                        &completed,
-                        &meta.turn_metrics,
-                        now,
-                    );
-                    self.record_delegation_terminal_for_child(
-                        &local_tid,
-                        DelegationPhase::Succeeded,
-                        None,
-                        now,
-                    );
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: local_tid.clone(),
-                        state: completed,
-                        turn_metrics: meta.turn_metrics,
-                    });
-                    self.touch_agy_activity(&local_tid);
-                }
-                if !remaining_bg_work && outcome.native_status == AgyNativeStatus::Idle {
+                } else if outcome.native_status == AgyNativeStatus::Idle {
                     if self.has_queued_agy_events(&local_tid) {
                         continue;
                     }
-                    if retry_idle_tools {
-                        self.settle_idle_agy_tools(&local_tid, now);
+                    // A late ACP tool can replace the listening summary before
+                    // the same poll settles the last task.
+                    let completed_listener = meta.state.is_running()
+                        && (has_local_bg
+                            || is_observing
+                            || meta
+                                .state
+                                .running_summary()
+                                .is_some_and(|s| s.starts_with("后台监听中")));
+                    if completed_listener {
+                        let completed = ThreadRunState::Completed;
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &local_tid,
+                            &completed,
+                            &meta.turn_metrics,
+                            now,
+                        );
+                        // Publish the transition before delegation hydration
+                        // overwrites the desktop's previous Running state.
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: local_tid.clone(),
+                            state: completed,
+                            turn_metrics: meta.turn_metrics,
+                        });
+                        self.touch_agy_activity(&local_tid);
                     }
-                    if has_armed_watch {
+                    self.settle_idle_agy_tools(&local_tid, now);
+                    if completed_listener || has_armed_watch {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
                             DelegationPhase::Succeeded,
                             None,
                             now,
                         );
+                    }
+                    if has_armed_watch {
                         self.on_target_thread_terminal(
                             &local_tid,
                             WatchTerminalOutcome::Succeeded,
@@ -4459,6 +4634,8 @@ impl CoreWorker {
             Ok((submitted_thread, user_item, created_new_thread)) => {
                 let model_id = thread.model_id.clone();
                 let thinking_level = thread.thinking_level;
+                self.thread_mailbox
+                    .resume_after_submission(tid, &origin, &user_item.item);
                 self.emit(CoreEvent::PromptSubmitted {
                     thread: submitted_thread.clone(),
                     user_item,
