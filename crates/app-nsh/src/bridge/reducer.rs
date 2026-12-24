@@ -17,18 +17,19 @@ use workbench_core::peer::RemoteThreadViewUpdate;
 use crate::contracts::{PageConsumer, QUEUED_SUBMIT_ORIGIN_PREFIX, SearchConsumer};
 use crate::shell::layout::should_auto_open_right_on_cold_start;
 use crate::store::{
-    BtwStreamState, DirtyFlags, LocalSessionsImportSummary, MonitorDisplayDigest,
-    NextPromptsSnapshot, Origin, PermissionedPairingCodePayload,
-    RemoteDelegationsReconciledSnapshot, RemoteWorkspaceDirSnapshot, RemoteWorkspaceFileSnapshot,
-    RowKey, ThreadTransitionRecord, UiStore,
+    BtwStreamState, DirtyFlags, LatestSelectionTarget, LocalSessionsImportSummary,
+    MonitorDisplayDigest, NextPromptsSnapshot, Origin, PageDirection, PendingCreateOrigin,
+    PermissionedPairingCodePayload, RemoteDelegationsReconciledSnapshot,
+    RemoteWorkspaceDirSnapshot, RemoteWorkspaceFileSnapshot, RowKey, ThreadTransitionRecord,
+    UiStore,
 };
 use crate::theme::{
     TOAST_DEFAULT_DURATION, ToastTone, TurnOutcome, clear_thread_unread_preference,
-    hydrate_harness_defaults_if_unset, local_thread_pref_key, open_session_tab_preference,
-    remote_thread_pref_key, retain_session_tabs_preference, set_session_tab_active_preference,
-    set_thread_unread_preference,
+    clear_unread_prefix_preference, hydrate_harness_defaults_if_unset, local_thread_pref_key,
+    remote_thread_pref_key, retain_session_tabs_preference, set_thread_unread_preference,
 };
 
+use super::dispatch::build_page_command;
 use super::stream::{LocalStreamFlush, RemoteStreamFlush, StreamDeltaKind};
 
 /// Explicit result of applying one coalesced streaming flush (`P1-3`).
@@ -55,7 +56,10 @@ pub enum EffectRequest {
         thread_id: String,
     },
     ClearRemoteStreamScope,
-    NotifyObservers(Box<CoreEvent>),
+    NotifyObservers {
+        event: Box<CoreEvent>,
+        transition: Option<ThreadTransitionRecord>,
+    },
     StopPump,
 }
 
@@ -160,6 +164,7 @@ pub fn reduce(
     effects: &mut Vec<EffectRequest>,
 ) {
     let observer_clone = (!ui.event_observers.is_empty()).then(|| event.clone());
+    let mut emitted_transition: Option<ThreadTransitionRecord> = None;
 
     match event {
         CoreEvent::InitialStateLoaded(snapshot) => {
@@ -187,11 +192,12 @@ pub fn reduce(
                 (model.background_host_mode, pending)
             };
             *ui.initial_state_loaded.borrow_mut() = true;
+            *ui.startup_retry_dispatched.borrow_mut() = false;
             ui.transient.borrow_mut().startup_error = None;
             // F1: update reactive signal ONLY; App root's sole tray effect calls `set_tray` / `set_quit_mode`.
             ui.signals.background_host_mode.set(effective_bg);
 
-            // F6: do NOT prune persisted off-page tabs while `PinnedThreadsHydrated` is still pending!
+            // F6 / R2-06: do NOT prune persisted off-page tabs while `PinnedThreadsHydrated` is still pending!
             let awaiting_hydration = *ui.pending_initial_hydration.borrow();
             {
                 let model = ui.model.borrow();
@@ -200,6 +206,12 @@ pub fn reduce(
                 if !awaiting_hydration {
                     let _ = tabs.reconcile_with_store(&model);
                 }
+            }
+
+            // R2-06: once initial snapshot arrives (and no off-page hydration is pending), load
+            // the transcript body for a valid persisted active tab unless started in new-thread mode.
+            if !awaiting_hydration {
+                maybe_schedule_startup_active_tab_load(ui, effects);
             }
 
             // F7: run the one-shot `vw >= 1560 && has_pending` cold-start right-panel decision once.
@@ -231,8 +243,11 @@ pub fn reduce(
             // recovery snapshots back to disk, `F6`).
             if let Some(valid_tabs) = pruned_tabs {
                 let _ = retain_session_tabs_preference(|k| valid_tabs.iter().any(|v| v == k));
-                let _ = ui.sync_preferences_from_authoritative();
+                let synced = ui.sync_preferences_from_authoritative();
+                ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
             }
+            // R2-06: if startup active-tab load waited for off-page hydration, trigger it now.
+            maybe_schedule_startup_active_tab_load(ui, effects);
             dirty.sidebar = true;
             dirty.session_tabs = true;
         }
@@ -261,26 +276,86 @@ pub fn reduce(
         }
         CoreEvent::ThreadCreated { thread, tail_page } => {
             let tid = thread.id.clone();
-            ui.model
-                .borrow_mut()
-                .apply_thread_tail_page(thread, tail_page, None);
-            let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
-            let pref_key = local_thread_pref_key(&tid);
-            let _ = clear_thread_unread_preference(&pref_key);
-            // F6: persist opened tab symmetrically with close/reopen.
-            let _ = open_session_tab_preference(pref_key.clone(), None);
-            let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-            let _ = ui.sync_preferences_from_authoritative();
-            ui.session_tabs.borrow_mut().open_tab(pref_key);
-            dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
-            dirty.mark_refresh_mounted_thread(Origin::Local, tid);
-            dirty.evict_non_resident_rows = true;
-            dirty.sidebar = true;
-            dirty.session_tabs = true;
-            dirty.composer = true;
-            dirty.workspace = true;
-            dirty.prompt_rail = true;
-            dirty.active_thread_changed = true;
+            let pending = {
+                let mut slot = ui.pending_thread_create.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|p| p.origin == PendingCreateOrigin::Local)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            let switched_away = match ui.latest_selection.borrow().as_ref() {
+                Some(LatestSelectionTarget::Thread {
+                    host_id, thread_id, ..
+                }) => !(host_id.is_none() && thread_id == &tid),
+                Some(LatestSelectionTarget::NewThread {
+                    generation,
+                    host_id,
+                    ..
+                }) => {
+                    host_id.is_some()
+                        || pending
+                            .as_ref()
+                            .is_some_and(|p| *generation > p.selection_gen)
+                }
+                None => false,
+            };
+
+            if switched_away {
+                // R2-03: user already navigated to another thread B while creation was in flight;
+                // update sidebar list in background without stealing active view!
+                let mut model = ui.model.borrow_mut();
+                if let Some(ref p) = pending
+                    && !p.is_queued_submit
+                {
+                    let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                    if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                        ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                    }
+                }
+                model.threads.retain(|t| t.id != tid);
+                model.threads.insert(0, thread);
+                dirty.sidebar = true;
+                dirty.composer = true;
+            } else {
+                {
+                    let mut model = ui.model.borrow_mut();
+                    model.apply_thread_tail_page(thread, tail_page, None);
+                    if let Some(ref p) = pending
+                        && !p.is_queued_submit
+                    {
+                        let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                        if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                            ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                        }
+                    }
+                }
+                // R2-03: transition `latest_selection` from `NewThread` -> concrete local `Thread`.
+                let next_gen = ui.next_request_generation();
+                *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: tid.clone(),
+                    generation: next_gen,
+                });
+                ui.notify_recovery_target(Some(tid.clone()), None);
+                let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
+                let pref_key = local_thread_pref_key(&tid);
+                let _ = clear_thread_unread_preference(&pref_key);
+                let _ = ui.open_and_activate_session_tab(pref_key);
+                dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
+                dirty.mark_refresh_mounted_thread(Origin::Local, tid);
+                dirty.evict_non_resident_rows = true;
+                dirty.sidebar = true;
+                dirty.session_tabs = true;
+                dirty.composer = true;
+                dirty.workspace = true;
+                dirty.prompt_rail = true;
+                dirty.active_thread_changed = true;
+            }
         }
         CoreEvent::ThreadSelected {
             thread,
@@ -318,11 +393,8 @@ pub fn reduce(
                 let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
                 let pref_key = local_thread_pref_key(&tid);
                 let _ = clear_thread_unread_preference(&pref_key);
-                // F6: persist opened & active tab symmetrically with close/reopen.
-                let _ = open_session_tab_preference(pref_key.clone(), None);
-                let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-                let _ = ui.sync_preferences_from_authoritative();
-                ui.session_tabs.borrow_mut().open_tab(pref_key);
+                // F6 / R2-06: single authoritative open + activate mutation.
+                let _ = ui.open_and_activate_session_tab(pref_key);
                 effects.push(EffectRequest::ClearRemoteStreamScope);
                 dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
                 dirty.mark_refresh_mounted_thread(Origin::Local, tid);
@@ -386,74 +458,182 @@ pub fn reduce(
             }
         }
         CoreEvent::SearchResults(page) => {
-            // F4 / P2-1: route strictly by `ActiveSearchRequest` ownership without skipping
-            // `NotifyObservers`; palette search NEVER pollutes sidebar state.
-            let active_req = ui.active_search.borrow().clone();
-            match active_req {
-                Some(req) => {
-                    let matches_request = req.query == page.query
+            // F4 / R2-04: verify consumer ownership, active generation, and `(query, inbox, page,
+            // page_size)` BEFORE mutating `WorkbenchStore`; Palette results NEVER touch sidebar!
+            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+                let mut coord = ui.search_coordinator.borrow_mut();
+                if let Some(ref req) = coord.in_flight {
+                    let matches = req.query == page.query
                         && req.inbox_only == page.inbox_only
-                        && req.page == page.page;
-                    if matches_request {
-                        match req.consumer {
-                            SearchConsumer::Palette => {
-                                if ui.overlays.borrow().palette_open {
-                                    ui.transient.borrow_mut().palette_search_results = Some(page);
-                                    dirty.overlay = true;
-                                    dirty.transient = true;
-                                }
+                        && req.page == page.page
+                        && req.page_size == page.page_size;
+                    if matches {
+                        let req = coord.in_flight.take().expect("checked in_flight");
+                        let valid = req.generation == coord.current_generation(req.consumer);
+                        let next = coord.take_next_queued();
+                        if let Some(ref n) = next {
+                            coord.in_flight = Some(n.clone());
+                            *ui.active_search.borrow_mut() = Some(n.clone());
+                        } else {
+                            *ui.active_search.borrow_mut() = None;
+                        }
+                        (Some(req), valid, false, next)
+                    } else {
+                        (None, false, false, None)
+                    }
+                } else {
+                    let unsolicited =
+                        coord.sidebar_generation == 0 && coord.palette_generation == 0;
+                    (None, unsolicited, unsolicited, None)
+                }
+            };
+
+            if let Some(req) = matched_req {
+                if is_valid_gen {
+                    match req.consumer {
+                        SearchConsumer::Palette => {
+                            if ui.overlays.borrow().palette_open {
+                                ui.transient.borrow_mut().palette_search_results = Some(page);
+                                dirty.overlay = true;
+                                dirty.transient = true;
                             }
-                            SearchConsumer::Sidebar => {
-                                let append = page.page > 0;
-                                ui.model.borrow_mut().apply_search_page(page, append);
-                                dirty.sidebar = true;
-                            }
+                        }
+                        SearchConsumer::Sidebar => {
+                            let append = page.page > 0;
+                            ui.model.borrow_mut().apply_search_page(page, append);
+                            dirty.sidebar = true;
                         }
                     }
                 }
-                None => {
-                    let append = page.page > 0;
-                    ui.model.borrow_mut().apply_search_page(page, append);
-                    dirty.sidebar = true;
-                }
+            } else if unsolicited_fallback {
+                let append = page.page > 0;
+                ui.model.borrow_mut().apply_search_page(page, append);
+                dirty.sidebar = true;
+            }
+
+            if let Some(next) = next_queued {
+                effects.push(EffectRequest::DispatchCommand(Box::new(
+                    UiCommand::SearchThreads {
+                        query: next.query,
+                        inbox_only: next.inbox_only,
+                        page: next.page,
+                        page_size: next.page_size,
+                    },
+                )));
             }
         }
         CoreEvent::OlderTranscriptPageLoaded(page) => {
             let tid = page.thread_id.clone();
-            let active_page = ui.active_page_request.borrow().clone();
-            if let Some(req) = active_page
-                && req.consumer == PageConsumer::LibraryInspector
-            {
-                if req.thread_id == tid {
-                    ui.transient.borrow_mut().library_inspector_page = Some(page);
-                    dirty.workspace = true;
-                    dirty.transient = true;
+            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                if let Some(ref req) = coord.older_in_flight {
+                    if req.thread_id == tid {
+                        let req = coord.older_in_flight.take().expect("checked older");
+                        let valid = req.generation == coord.current_generation(req.consumer);
+                        let next = coord.take_next_queued(PageDirection::Older);
+                        if let Some(ref n) = next {
+                            coord.older_in_flight = Some(n.clone());
+                            *ui.active_page_request.borrow_mut() = Some(n.clone());
+                        } else {
+                            *ui.active_page_request.borrow_mut() = coord.newer_in_flight.clone();
+                        }
+                        (Some(req), valid, false, next)
+                    } else {
+                        (None, false, false, None)
+                    }
+                } else {
+                    let unsolicited =
+                        coord.transcript_generation == 0 && coord.inspector_generation == 0;
+                    (None, unsolicited, unsolicited, None)
                 }
-            } else {
+            };
+
+            if let Some(req) = matched_req {
+                if is_valid_gen {
+                    match req.consumer {
+                        PageConsumer::LibraryInspector => {
+                            ui.transient.borrow_mut().library_inspector_page = Some(page);
+                            dirty.workspace = true;
+                            dirty.transient = true;
+                        }
+                        PageConsumer::Transcript => {
+                            let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
+                            if prepended > 0 {
+                                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                                dirty.prompt_rail = true;
+                            }
+                        }
+                    }
+                }
+            } else if unsolicited_fallback {
                 let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
                 if prepended > 0 {
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                     dirty.prompt_rail = true;
                 }
             }
+
+            if let Some(next) = next_queued {
+                effects.push(EffectRequest::DispatchCommand(Box::new(
+                    build_page_command(&next),
+                )));
+            }
         }
         CoreEvent::NewerTranscriptPageLoaded(page) => {
             let tid = page.thread_id.clone();
-            let active_page = ui.active_page_request.borrow().clone();
-            if let Some(req) = active_page
-                && req.consumer == PageConsumer::LibraryInspector
-            {
-                if req.thread_id == tid {
-                    ui.transient.borrow_mut().library_inspector_page = Some(page);
-                    dirty.workspace = true;
-                    dirty.transient = true;
+            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                if let Some(ref req) = coord.newer_in_flight {
+                    if req.thread_id == tid {
+                        let req = coord.newer_in_flight.take().expect("checked newer");
+                        let valid = req.generation == coord.current_generation(req.consumer);
+                        let next = coord.take_next_queued(PageDirection::Newer);
+                        if let Some(ref n) = next {
+                            coord.newer_in_flight = Some(n.clone());
+                            *ui.active_page_request.borrow_mut() = Some(n.clone());
+                        } else {
+                            *ui.active_page_request.borrow_mut() = coord.older_in_flight.clone();
+                        }
+                        (Some(req), valid, false, next)
+                    } else {
+                        (None, false, false, None)
+                    }
+                } else {
+                    let unsolicited =
+                        coord.transcript_generation == 0 && coord.inspector_generation == 0;
+                    (None, unsolicited, unsolicited, None)
                 }
-            } else {
+            };
+
+            if let Some(req) = matched_req {
+                if is_valid_gen {
+                    match req.consumer {
+                        PageConsumer::LibraryInspector => {
+                            ui.transient.borrow_mut().library_inspector_page = Some(page);
+                            dirty.workspace = true;
+                            dirty.transient = true;
+                        }
+                        PageConsumer::Transcript => {
+                            let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
+                            if appended > 0 {
+                                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                                dirty.prompt_rail = true;
+                            }
+                        }
+                    }
+                }
+            } else if unsolicited_fallback {
                 let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
                 if appended > 0 {
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
                     dirty.prompt_rail = true;
                 }
+            }
+
+            if let Some(next) = next_queued {
+                effects.push(EffectRequest::DispatchCommand(Box::new(
+                    build_page_command(&next),
+                )));
             }
         }
         CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
@@ -540,31 +720,88 @@ pub fn reduce(
             let is_queued_origin = origin
                 .user_draft_key_and_version()
                 .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX));
-            let outcome = ui.model.borrow_mut().apply_prompt_submitted(
-                thread,
-                user_item,
-                created_new_thread,
-                &origin,
-            );
-            if !is_queued_origin
-                && outcome.cleared_matching_draft
-                && let Some((dk, ver)) = origin.user_draft_key_and_version()
-            {
-                ui.record_draft_saved(dk, ver, true);
+            let pending = if created_new_thread {
+                let mut slot = ui.pending_thread_create.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|p| p.origin == PendingCreateOrigin::Local)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let switched_away_on_create = created_new_thread
+                && match ui.latest_selection.borrow().as_ref() {
+                    Some(LatestSelectionTarget::Thread {
+                        host_id, thread_id, ..
+                    }) => !(host_id.is_none() && thread_id == &tid),
+                    Some(LatestSelectionTarget::NewThread {
+                        generation,
+                        host_id,
+                        ..
+                    }) => {
+                        host_id.is_some()
+                            || pending
+                                .as_ref()
+                                .is_some_and(|p| *generation > p.selection_gen)
+                    }
+                    None => false,
+                };
+
+            if switched_away_on_create {
+                // R2-03: user switched to another session B while first local prompt was creating
+                // a new thread; preserve B as active view while updating sidebar and clearing
+                // the original new-thread draft only if its version still matches.
+                let mut model = ui.model.borrow_mut();
+                let prev_active_local = model.active_thread_id.clone();
+                let outcome =
+                    model.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+                model.active_thread_id = prev_active_local;
+                if !is_queued_origin
+                    && outcome.cleared_matching_draft
+                    && let Some((dk, ver)) = origin.user_draft_key_and_version()
+                {
+                    ui.record_draft_saved(dk, ver, true);
+                }
+                dirty.sidebar = true;
+                dirty.composer = true;
+            } else {
+                let outcome = ui.model.borrow_mut().apply_prompt_submitted(
+                    thread,
+                    user_item,
+                    created_new_thread,
+                    &origin,
+                );
+                if !is_queued_origin
+                    && outcome.cleared_matching_draft
+                    && let Some((dk, ver)) = origin.user_draft_key_and_version()
+                {
+                    ui.record_draft_saved(dk, ver, true);
+                }
+                if created_new_thread {
+                    // R2-03: transition `latest_selection` from `NewThread` -> real local `Thread`
+                    // so subsequent `ThreadTailPageLoaded` for `tid` is accepted as active!
+                    let next_gen = ui.next_request_generation();
+                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                        host_id: None,
+                        shared_workspace_id: None,
+                        thread_id: tid.clone(),
+                        generation: next_gen,
+                    });
+                    ui.notify_recovery_target(Some(tid.clone()), None);
+                    let pref_key = local_thread_pref_key(&tid);
+                    let _ = ui.open_and_activate_session_tab(pref_key);
+                }
+                dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                dirty.sidebar = true;
+                dirty.session_tabs = true;
+                dirty.composer = true;
+                dirty.prompt_rail = true;
+                dirty.active_thread_changed = true;
             }
-            if created_new_thread {
-                let pref_key = local_thread_pref_key(&tid);
-                let _ = open_session_tab_preference(pref_key.clone(), None);
-                let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-                let _ = ui.sync_preferences_from_authoritative();
-                ui.session_tabs.borrow_mut().open_tab(pref_key);
-            }
-            dirty.mark_thread_list_rebuild(Origin::Local, tid);
-            dirty.sidebar = true;
-            dirty.session_tabs = true;
-            dirty.composer = true;
-            dirty.prompt_rail = true;
-            dirty.active_thread_changed = true;
         }
         CoreEvent::TurnStopped {
             updated_thread,
@@ -572,6 +809,25 @@ pub fn reduce(
             ..
         } => {
             let tid = updated_thread.id.clone();
+            let next_state = updated_thread.state.clone();
+            let prev_state = ui
+                .model
+                .borrow()
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.state.clone())
+                .unwrap_or(workbench_core::model::ThreadRunState::Idle);
+            let transition = ThreadTransitionRecord {
+                host_id: None,
+                thread_id: tid.clone(),
+                prev_running: prev_state.is_running(),
+                prev_state,
+                next_state,
+                was_user_stop: true,
+            };
+            ui.record_thread_transition(transition.clone());
+            emitted_transition = Some(transition);
             // F5: resolve real transcript item_id for every interrupted tool row and bump meta_rev.
             let interrupted_item_ids: Vec<String> = {
                 let mut model = ui.model.borrow_mut();
@@ -598,6 +854,7 @@ pub fn reduce(
             dirty.sidebar = true;
             dirty.composer = true;
             dirty.prompt_rail = true;
+            dirty.transient = true;
         }
         CoreEvent::InteractionRequested {
             updated_thread,
@@ -700,6 +957,7 @@ pub fn reduce(
                 merged_chunks: 1,
                 min_seq: 0,
                 max_seq: 0,
+                first_received_at: None,
             };
             let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
@@ -721,6 +979,7 @@ pub fn reduce(
                 merged_chunks: 1,
                 min_seq: 0,
                 max_seq: 0,
+                first_received_at: None,
             };
             let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
@@ -737,6 +996,7 @@ pub fn reduce(
                 merged_chunks: 1,
                 min_seq: 0,
                 max_seq: 0,
+                first_received_at: None,
             };
             let _ = apply_local_stream_flush(ui, &flush, dirty);
         }
@@ -929,17 +1189,19 @@ pub fn reduce(
             state,
             turn_metrics,
         } => {
-            let (is_active, prev_running, was_user_stop) = {
+            let (is_active, prev_state, was_user_stop) = {
                 let model = ui.model.borrow();
                 let active = model.active_thread_id.as_deref() == Some(thread_id.as_str());
-                let prev_run = model
+                let prev = model
                     .threads
                     .iter()
                     .find(|t| t.id == thread_id)
-                    .is_some_and(|t| t.state.is_running());
+                    .map(|t| t.state.clone())
+                    .unwrap_or(workbench_core::model::ThreadRunState::Idle);
                 let stopped = model.stopped_thread_ids.contains(&thread_id);
-                (active, prev_run, stopped)
+                (active, prev, stopped)
             };
+            let prev_running = prev_state.is_running();
             let terminal_outcome = if prev_running {
                 match &state {
                     workbench_core::model::ThreadRunState::Completed => Some(TurnOutcome::Done),
@@ -951,13 +1213,18 @@ pub fn reduce(
             } else {
                 None
             };
-            // F2: expose pre/post run transition & `was_user_stop` for `208` queue auto-dequeue.
-            ui.transient.borrow_mut().last_thread_transition = Some(ThreadTransitionRecord {
+            // F2 / Prep-A: preserve per-event pre/post state & `was_user_stop` without overwriting
+            // earlier transitions in the same batch!
+            let transition = ThreadTransitionRecord {
+                host_id: None,
                 thread_id: thread_id.clone(),
                 prev_running,
+                prev_state,
                 next_state: state.clone(),
                 was_user_stop,
-            });
+            };
+            ui.record_thread_transition(transition.clone());
+            emitted_transition = Some(transition);
             ui.model
                 .borrow_mut()
                 .apply_thread_state_updated(&thread_id, state, turn_metrics);
@@ -1107,7 +1374,30 @@ pub fn reduce(
             dirty.settings = true;
         }
         CoreEvent::PairedPeerRevocationUpdated { peers, .. } => {
+            let revoked_hosts: Vec<String> = peers
+                .iter()
+                .filter(|p| p.revoked)
+                .map(|p| p.host_id.clone())
+                .collect();
             ui.model.borrow_mut().set_paired_peers(peers);
+            // R2-06: synchronously prune tabs belonging to revoked remote peers.
+            if !revoked_hosts.is_empty() {
+                let tabs_to_remove: Vec<String> = ui
+                    .session_tabs
+                    .borrow()
+                    .tabs
+                    .iter()
+                    .filter(|key| {
+                        key.strip_prefix("remote:")
+                            .and_then(|rest| rest.split_once(':'))
+                            .is_some_and(|(h, _)| revoked_hosts.iter().any(|rh| rh == h))
+                    })
+                    .cloned()
+                    .collect();
+                if ui.remove_session_tabs_authoritative(&tabs_to_remove) {
+                    dirty.session_tabs = true;
+                }
+            }
             dirty.peers = true;
             dirty.sidebar = true;
             dirty.settings = true;
@@ -1116,6 +1406,18 @@ pub fn reduce(
             ui.model
                 .borrow_mut()
                 .apply_paired_peer_removed(&host_id, peers);
+            let prefix = format!("remote:{host_id}:");
+            let tabs_to_remove: Vec<String> = ui
+                .session_tabs
+                .borrow()
+                .tabs
+                .iter()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let _ = ui.remove_session_tabs_authoritative(&tabs_to_remove);
+            let _ = clear_unread_prefix_preference(&prefix);
+            let _ = ui.sync_preferences_from_authoritative();
             effects.push(EffectRequest::ClearRemoteStreamScope);
             dirty.evict_non_resident_rows = true;
             dirty.peers = true;
@@ -1192,36 +1494,98 @@ pub fn reduce(
             subscription_id,
         } => {
             let tid = thread.thread_id.clone();
-            // F4 / P2-1 / P2-3: ignore late remote open if user already switched to a newer
-            // different target or NewThread empty state, while still notifying observers.
-            let stale_selection = ui
-                .latest_selection
-                .borrow()
-                .as_ref()
-                .is_some_and(|sel| !sel.matches_remote(&host_id, &tid));
-            if stale_selection {
+            let sw_id = thread.shared_workspace_id.clone();
+
+            // R2-03: match an in-flight `CreateRemoteThread` strictly by `(host_id, shared_workspace_id)`
+            // rather than blindly accepting any `RemoteThreadOpened` from the same host!
+            let matched_pending_create = {
+                let mut slot = ui.pending_thread_create.borrow_mut();
+                let matches = slot.as_ref().is_some_and(|p| {
+                    p.origin == PendingCreateOrigin::Remote
+                        && p.host_id.as_deref() == Some(host_id.as_str())
+                        && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                });
+                if matches { slot.take() } else { None }
+            };
+
+            let accept_active = if let Some(ref pending) = matched_pending_create {
+                // Only take active focus if the user did NOT switch away to another thread B!
+                ui.latest_selection
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|sel| sel.is_new_thread_with_gen(pending.selection_gen))
+            } else {
+                ui.latest_selection
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|sel| sel.matches_remote(&host_id, &tid))
+            };
+
+            if !accept_active {
+                // Stale remote open OR remote create completed after user switched to thread B:
+                // update sidebar summary only, clear original draft only if version matches,
+                // NEVER steal active view or rebind remote stream!
+                let mut model = ui.model.borrow_mut();
+                let entry = model.remote_host_states.entry(host_id.clone()).or_default();
+                if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
+                    *existing = thread;
+                } else {
+                    entry.threads.insert(0, thread);
+                }
+                if let Some(ref p) = matched_pending_create
+                    && !p.is_queued_submit
+                {
+                    let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                    if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                        ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                    }
+                }
                 dirty.sidebar = true;
             } else {
                 let origin = Origin::Remote {
                     host: host_id.clone(),
                 };
-                ui.model
-                    .borrow_mut()
-                    .apply_remote_thread_opened_with_pending(
+                {
+                    let mut model = ui.model.borrow_mut();
+                    model.apply_remote_thread_opened_with_pending(
                         host_id.clone(),
                         thread,
                         snapshot,
                         pending_interactions,
                         subscription_id,
                     );
+                    if let Some(ref p) = matched_pending_create
+                        && !p.is_queued_submit
+                    {
+                        let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                        if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                            ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                        }
+                    }
+                }
+                if matched_pending_create.is_some() {
+                    // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
+                    let next_gen = ui.next_request_generation();
+                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                        host_id: Some(host_id.clone()),
+                        shared_workspace_id: (!sw_id.is_empty()).then_some(sw_id.clone()),
+                        thread_id: tid.clone(),
+                        generation: next_gen,
+                    });
+                    ui.notify_recovery_target(
+                        None,
+                        Some((
+                            host_id.clone(),
+                            tid.clone(),
+                            (!sw_id.is_empty()).then_some(sw_id),
+                        )),
+                    );
+                }
                 let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
                 let pref_key = remote_thread_pref_key(&host_id, &tid);
                 let _ = clear_thread_unread_preference(&pref_key);
-                // F6: persist remote tab open symmetrically with close/reopen.
-                let _ = open_session_tab_preference(pref_key.clone(), None);
-                let _ = set_session_tab_active_preference(Some(pref_key.clone()));
-                let _ = ui.sync_preferences_from_authoritative();
-                ui.session_tabs.borrow_mut().open_tab(pref_key);
+                // F6 / R2-06: single authoritative open + activate mutation.
+                let _ = ui.open_and_activate_session_tab(pref_key);
                 effects.push(EffectRequest::RebindRemoteStreamScope {
                     host_id: host_id.clone(),
                     thread_id: tid.clone(),
@@ -1358,9 +1722,28 @@ pub fn reduce(
             dirty.composer = true;
             dirty.sidebar = true;
         }
-        CoreEvent::RemoteThreadStopped { .. } => {
+        CoreEvent::RemoteThreadStopped { host_id, thread_id } => {
+            let prev_state = ui
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                .map(|v| v.summary.state.clone())
+                .unwrap_or(workbench_core::model::ThreadRunState::Idle);
+            let transition = ThreadTransitionRecord {
+                host_id: Some(host_id),
+                thread_id,
+                prev_running: prev_state.is_running(),
+                prev_state,
+                next_state: workbench_core::model::ThreadRunState::Idle,
+                was_user_stop: true,
+            };
+            ui.record_thread_transition(transition.clone());
+            emitted_transition = Some(transition);
             dirty.composer = true;
             dirty.sidebar = true;
+            dirty.transient = true;
         }
         CoreEvent::RemoteCapabilitiesLoaded(caps) => {
             ui.model.borrow_mut().apply_remote_capabilities_loaded(caps);
@@ -1527,12 +1910,18 @@ pub fn reduce(
             archived_threads,
             ..
         } => {
+            let tab_keys: Vec<String> = archived_thread_ids
+                .iter()
+                .map(|tid| local_thread_pref_key(tid))
+                .collect();
             for tid in &archived_thread_ids {
                 dirty.mark_dispose_thread(Origin::Local, tid.clone());
             }
             ui.model
                 .borrow_mut()
                 .apply_threads_archived(&archived_thread_ids, archived_threads);
+            // R2-06: synchronously remove archived thread tabs and advance active tab.
+            let _ = ui.remove_session_tabs_authoritative(&tab_keys);
             dirty.sidebar = true;
             dirty.session_tabs = true;
             dirty.settings = true;
@@ -1666,6 +2055,95 @@ pub fn reduce(
             dirty.workspace = true;
         }
         CoreEvent::Error { operation, message } => {
+            // R2-03: clear failed pending create while preserving the full draft (never auto-retry).
+            let (base_op, _) = super::recovery::parse_operation_and_target(&operation);
+            if matches!(
+                base_op,
+                "CreateRemoteThread"
+                    | "SubmitPrompt"
+                    | "SubmitAnnotatedPrompt"
+                    | "SubmitMediaPrompt"
+                    | "CreateThread"
+            ) {
+                let mut cleared = false;
+                {
+                    let mut slot = ui.pending_thread_create.borrow_mut();
+                    if slot.is_some() {
+                        *slot = None;
+                        cleared = true;
+                    }
+                }
+                if cleared {
+                    ui.transient.borrow_mut().last_submit_rejection =
+                        Some(format!("{operation}: {message}"));
+                    dirty.composer = true;
+                    dirty.transient = true;
+                }
+            }
+            // R2-04: release failed single-flight search/page slot and pump next valid queued item.
+            if base_op == "SearchThreads" {
+                let next_search = {
+                    let mut coord = ui.search_coordinator.borrow_mut();
+                    coord.in_flight = None;
+                    let next = coord.take_next_queued();
+                    if let Some(ref n) = next {
+                        coord.in_flight = Some(n.clone());
+                        *ui.active_search.borrow_mut() = Some(n.clone());
+                    } else {
+                        *ui.active_search.borrow_mut() = None;
+                    }
+                    next
+                };
+                if let Some(next) = next_search {
+                    effects.push(EffectRequest::DispatchCommand(Box::new(
+                        UiCommand::SearchThreads {
+                            query: next.query,
+                            inbox_only: next.inbox_only,
+                            page: next.page,
+                            page_size: next.page_size,
+                        },
+                    )));
+                }
+            } else if matches!(
+                base_op,
+                "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq"
+            ) {
+                let next_page = {
+                    let mut coord = ui.page_coordinator.borrow_mut();
+                    coord.older_in_flight = None;
+                    let next = coord.take_next_queued(PageDirection::Older);
+                    if let Some(ref n) = next {
+                        coord.older_in_flight = Some(n.clone());
+                        *ui.active_page_request.borrow_mut() = Some(n.clone());
+                    } else {
+                        *ui.active_page_request.borrow_mut() = coord.newer_in_flight.clone();
+                    }
+                    next
+                };
+                if let Some(next) = next_page {
+                    effects.push(EffectRequest::DispatchCommand(Box::new(
+                        build_page_command(&next),
+                    )));
+                }
+            } else if base_op == "LoadNewerTranscriptPage" {
+                let next_page = {
+                    let mut coord = ui.page_coordinator.borrow_mut();
+                    coord.newer_in_flight = None;
+                    let next = coord.take_next_queued(PageDirection::Newer);
+                    if let Some(ref n) = next {
+                        coord.newer_in_flight = Some(n.clone());
+                        *ui.active_page_request.borrow_mut() = Some(n.clone());
+                    } else {
+                        *ui.active_page_request.borrow_mut() = coord.older_in_flight.clone();
+                    }
+                    next
+                };
+                if let Some(next) = next_page {
+                    effects.push(EffectRequest::DispatchCommand(Box::new(
+                        build_page_command(&next),
+                    )));
+                }
+            }
             effects.push(EffectRequest::ShowToast {
                 tone: ToastTone::Error,
                 message: format!("{operation}: {message}"),
@@ -1679,7 +2157,90 @@ pub fn reduce(
     }
 
     if let Some(ev) = observer_clone {
-        effects.push(EffectRequest::NotifyObservers(Box::new(ev)));
+        effects.push(EffectRequest::NotifyObservers {
+            event: Box::new(ev),
+            transition: emitted_transition,
+        });
+    }
+}
+
+/// Loads the transcript body for a valid persisted active session tab once after initial state
+/// (and off-page hydration if needed) completes, mirroring GPUI `crates/app/src/layout/mod.rs:1561-1594`
+/// while preserving blank new-thread startup mode (`R2-06`).
+fn maybe_schedule_startup_active_tab_load(ui: &UiStore, effects: &mut Vec<EffectRequest>) {
+    if *ui.startup_active_tab_loaded.borrow() || *ui.start_in_new_thread_mode.borrow() {
+        return;
+    }
+    if ui.latest_selection.borrow().is_some() {
+        *ui.startup_active_tab_loaded.borrow_mut() = true;
+        return;
+    }
+    let already_has_active = {
+        let model = ui.model.borrow();
+        model.active_thread_id.is_some() || model.active_remote_thread.is_some()
+    };
+    if already_has_active {
+        *ui.startup_active_tab_loaded.borrow_mut() = true;
+        return;
+    }
+    let Some(active_tab) = ui.session_tabs.borrow().active_tab.clone() else {
+        *ui.startup_active_tab_loaded.borrow_mut() = true;
+        return;
+    };
+
+    if let Some(local_id) = active_tab.strip_prefix("local:") {
+        let exists = {
+            let model = ui.model.borrow();
+            model
+                .threads
+                .iter()
+                .any(|t| t.id == local_id && !model.is_thread_archived(&t.id))
+        };
+        if exists {
+            *ui.startup_active_tab_loaded.borrow_mut() = true;
+            let next_gen = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: local_id.to_owned(),
+                generation: next_gen,
+            });
+            effects.push(EffectRequest::DispatchCommand(Box::new(
+                UiCommand::SelectThread {
+                    thread_id: local_id.to_owned(),
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
+            )));
+        }
+    } else if let Some(rest) = active_tab.strip_prefix("remote:")
+        && let Some((host_id, thread_id)) = rest.split_once(':')
+    {
+        let peer_valid = {
+            let model = ui.model.borrow();
+            model
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && !p.revoked)
+        };
+        if peer_valid {
+            *ui.startup_active_tab_loaded.borrow_mut() = true;
+            let next_gen = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some(host_id.to_owned()),
+                shared_workspace_id: None,
+                thread_id: thread_id.to_owned(),
+                generation: next_gen,
+            });
+            effects.push(EffectRequest::DispatchCommand(Box::new(
+                UiCommand::OpenRemoteThread {
+                    host_id: host_id.to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    shared_workspace_id: None,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    stream_queue_capacity: None,
+                },
+            )));
+        }
     }
 }
 
@@ -1738,8 +2299,11 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
         EffectRequest::DispatchCommand(cmd) => {
             let _ = super::dispatch::dispatch_core_command(ui, *cmd);
         }
-        EffectRequest::NotifyObservers(ev) => {
-            ui.event_observers.notify(ui, &ev);
+        EffectRequest::NotifyObservers { event, transition } => {
+            if let Some(rec) = transition {
+                ui.transient.borrow_mut().last_thread_transition = Some(rec);
+            }
+            ui.event_observers.notify(ui, &event);
         }
         _ => {}
     }

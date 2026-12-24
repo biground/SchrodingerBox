@@ -11,13 +11,17 @@
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
+use workbench_core::theme::ThemeMode;
 
-use crate::contracts::{FeatureCtx, UiIntent};
+use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent};
 use crate::features;
 use crate::theme::{
-    SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX, current_theme,
-    render_toast_overlay_with_action_at_top,
+    GlassRole, SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX,
+    current_theme, glass, render_toast_overlay_with_action_at_top,
 };
+use crate::window::{TOPBAR_HEIGHT, mica_enabled};
+
+use super::layout::{NARROW_DRAWER_BREAKPOINT, TREE_WIDTH};
 
 /// Resolves the floating Toast top offset depending on whether the session tab strip is shown.
 pub const fn main_shell_toast_top_offset_px(session_nav_mode: SessionNavMode) -> f32 {
@@ -30,6 +34,75 @@ pub const fn main_shell_toast_top_offset_px(session_nav_mode: SessionNavMode) ->
 /// Renders isolated full-window overlay hosts for `213` (command palette / import modal),
 /// `210` (image/table lightbox), and the floating Toast pill (`F7`).
 pub fn render_global_overlays(cx: FeatureCtx) -> AnyElement {
+    let store_narrow_sb = Rc::clone(&cx.store);
+    let cx_narrow_sb = cx.clone();
+    let narrow_sidebar_drawer_host = dynamic(move || {
+        let open = store_narrow_sb.signals.narrow_sidebar_drawer_open.get();
+        let vw = store_narrow_sb.signals.viewport_width.get();
+        let _ = store_narrow_sb.signals.overlay_rev.get();
+        let mode = store_narrow_sb.signals.theme_mode.get();
+        if !open || vw >= NARROW_DRAWER_BREAKPOINT {
+            return view()
+                .test_id("shell-narrow-sidebar-drawer-host")
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .pointer_events(PointerEvents::None)
+                .into_element();
+        }
+        let port = store_narrow_sb.narrow_sidebar_overlay.borrow().clone();
+        let content = port.and_then(|p| p.render_narrow_sidebar_overlay(&cx_narrow_sb));
+        let theme = current_theme();
+        let drawer_glass = glass(GlassRole::Drawer, mode == ThemeMode::Dark, !mica_enabled());
+        let drawer_w = TREE_WIDTH.max(264.0).min((vw - 48.0).max(240.0));
+        let cx_dismiss = cx_narrow_sb.clone();
+
+        // Full-window unclipped narrow-screen sidebar drawer sitting above the 56 DIP rail
+        // so `206` can expose sessions, search, and Peer panels at 640-759 DIP (`Prep-C`).
+        view()
+            .test_id("shell-narrow-sidebar-drawer-host")
+            .absolute()
+            .top(px(TOPBAR_HEIGHT))
+            .bottom(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .pointer_events(PointerEvents::Auto)
+            .child(
+                view()
+                    .test_id("shell-narrow-sidebar-drawer-backdrop")
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bg(theme.scrim)
+                    .on_press(move || {
+                        cx_dismiss.dispatch(UiIntent::DismissOverlay(
+                            OverlayDismissTarget::NarrowSidebarDrawer,
+                        ))
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("shell-narrow-sidebar-drawer")
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(drawer_w))
+                    .bg(drawer_glass.tint)
+                    .border_r_1()
+                    .border_color(drawer_glass.edge)
+                    .shadow(drawer_glass.shadow)
+                    .flex()
+                    .flex_col()
+                    .when_some(content, |panel, el| panel.child(el)),
+            )
+            .into_element()
+    });
+
     let store_cmd = Rc::clone(&cx.store);
     let cx_cmd = cx.clone();
     let command_modal_host = dynamic(move || {
@@ -148,6 +221,7 @@ pub fn render_global_overlays(cx: FeatureCtx) -> AnyElement {
         .left(px(0.))
         .right(px(0.))
         .pointer_events(PointerEvents::BoxNone)
+        .child(narrow_sidebar_drawer_host)
         .child(command_modal_host)
         .child(lightbox_modal_host)
         .child(toast_host)

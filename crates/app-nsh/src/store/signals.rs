@@ -57,9 +57,13 @@ pub struct DomainSignals {
     pub workbench_window_active: Signal<bool>,
     /// Whether the main workbench window is currently maximized (`F7` / topbar chrome).
     pub workbench_window_maximized: Signal<bool>,
-    /// Reactive flag mirrored with `UiStore::shutdown_closing` so the root tray effect removes
-    /// the tray icon deterministically upon graceful shutdown (`F1`).
+    /// Reactive flag mirrored with `UiStore::shutdown_closing` sealing new business commands (`R2-01`).
     pub shutdown_closing: Signal<bool>,
+    /// Set to `true` ONLY after graceful exit finishes draft ack wait (or records explicit failure)
+    /// so the App root tray effect calls `set_tray(None)` in the exact `R2-01` shutdown order.
+    pub tray_withdrawn_for_shutdown: Signal<bool>,
+    /// Controls the full-window unclipped narrow-screen (`640–759 DIP`) sidebar overlay (`Prep-C`).
+    pub narrow_sidebar_drawer_open: Signal<bool>,
     /// Whether Settings -> Monitor live telemetry polling currently owns memory sampling (`F6`).
     pub monitor_live_enabled: Signal<bool>,
     /// Active light/dark theme polarity.
@@ -154,6 +158,8 @@ impl DomainSignals {
             workbench_window_active: signal(true),
             workbench_window_maximized: signal(false),
             shutdown_closing: signal(false),
+            tray_withdrawn_for_shutdown: signal(false),
+            narrow_sidebar_drawer_open: signal(false),
             monitor_live_enabled: signal(false),
             theme_mode: signal(theme_mode),
             settings_open: signal(false),

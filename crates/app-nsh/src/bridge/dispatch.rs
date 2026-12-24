@@ -12,32 +12,36 @@ use workbench_core::model::{
 };
 use workbench_core::peer::RemoteInteractionAction;
 
+use crate::bridge::recovery::{RecoveryCommand, RecoveryCommandMeta};
 use crate::contracts::{
-    ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, OverlayDismissTarget,
-    PreflightReviewOutcome, PreflightReviewRequest, QuestionSubmission, RevealAnnotationRequest,
-    SendDraftPayload, ToastActionIntent, UiIntent, UiPreferencePatch,
+    ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, DraftTarget,
+    OverlayDismissTarget, PageConsumer, PreflightReviewOutcome, PreflightReviewRequest,
+    QuestionSubmission, RevealAnnotationRequest, SearchConsumer, SendDraftPayload,
+    ToastActionIntent, UiIntent, UiPreferencePatch,
 };
 use crate::platform_open::{open_workspace_folder, open_workspace_terminal};
 use crate::runtime::{clear_cli_lifecycle_override, shutdown_core};
-use crate::shell::layout::compute_shell_metrics;
+use crate::shell::layout::{
+    NARROW_DRAWER_BREAKPOINT, close_right_panel_with_intent, open_right_panel_with_intent,
+};
 use crate::shell::shortcuts::{collect_visible_f6_regions, cycle_f6_region};
 use crate::store::{
     ActivePageRequest, ActiveSearchRequest, BackpressuredCommand, DirtyFlags,
-    LatestSelectionTarget, UiStore,
+    LatestSelectionTarget, PageDirection, PendingCreateOrigin, PendingThreadCreate, ShutdownReport,
+    UiStore,
 };
 use crate::theme::{
     TOAST_ACTION_DURATION, TOAST_DEFAULT_DURATION, ToastAction, ToastTone, apply_theme_mode,
-    close_session_tab_preference, open_session_tab_preference, preferences::update_ui_preferences,
-    set_auto_check_updates, set_code_font_size, set_code_font_size_px,
-    set_custom_public_addr_preference, set_default_approval_mode_preference,
+    preferences::update_ui_preferences, set_auto_check_updates, set_code_font_size,
+    set_code_font_size_px, set_custom_public_addr_preference, set_default_approval_mode_preference,
     set_default_harness_preference, set_default_thinking_level_preference,
     set_harness_binary_override, set_hidden_workspace_preference, set_humorous_process_copy,
     set_main_content_width_preference, set_manual_default_model_preference, set_motion_preference,
     set_new_session_model_policy, set_peer_share_channel_preference, set_pinned_thread_preference,
     set_prompt_prediction_enabled, set_prose_font_size, set_prose_font_size_px,
     set_remote_access_enabled_preference, set_session_nav_mode_preference,
-    set_session_tab_active_preference, set_sidebar_width_preference, set_ui_density,
-    toggle_detached_thread_preference, toggle_pinned_thread_preference,
+    set_sidebar_width_preference, set_ui_density, toggle_detached_thread_preference,
+    toggle_pinned_thread_preference,
 };
 use crate::window::SettingsOpenAction;
 
@@ -86,22 +90,121 @@ pub const fn is_idempotent_command(cmd: &UiCommand) -> bool {
     )
 }
 
+fn has_live_command_transport(ui: &UiStore) -> bool {
+    if ui.core.is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    if ui.command_sink.borrow().is_some() {
+        return true;
+    }
+    false
+}
+
+fn try_send_to_transport(
+    ui: &UiStore,
+    cmd: UiCommand,
+) -> Result<SendDisposition, CommandSendError> {
+    if let Some(core) = ui.core.as_ref() {
+        return core.try_send(cmd);
+    }
+    #[cfg(test)]
+    if let Some(sink) = ui.command_sink.borrow().clone() {
+        return sink(cmd);
+    }
+    Err(CommandSendError::Disconnected)
+}
+
 /// Dispatches `cmd` to `CoreRuntime` without blocking the NSH engine thread while preserving
-/// strict causal FIFO ordering for mutating writes under backpressure (`F3`).
+/// strict causal FIFO ordering for mutating writes under backpressure (`F3`, `R2-02`).
 pub fn dispatch_core_command(
     ui: &UiStore,
     cmd: UiCommand,
 ) -> Result<SendDisposition, CommandSendError> {
-    let Some(core) = ui.core.as_ref() else {
+    if !has_live_command_transport(ui) {
         return Err(CommandSendError::Disconnected);
-    };
-    dispatch_core_command_with(ui, cmd, |c| core.try_send(c))
+    }
+    dispatch_core_command_with(ui, cmd, |c| try_send_to_transport(ui, c))
+}
+
+/// Dispatches a generation-tagged [`RecoveryCommand`], preserving its [`RecoveryCommandMeta`]
+/// across backpressure queues until Core accepts it or a newer generation invalidates it (`R2-05`).
+pub fn dispatch_recovery_command(
+    ui: &UiStore,
+    rcmd: RecoveryCommand,
+) -> Result<SendDisposition, CommandSendError> {
+    if !has_live_command_transport(ui) {
+        return Err(CommandSendError::Disconnected);
+    }
+    dispatch_recovery_command_with(ui, rcmd, |c| try_send_to_transport(ui, c))
+}
+
+/// Parameterized recovery command dispatch preserving [`RecoveryCommandMeta`] (testable, `R2-05`).
+pub(crate) fn dispatch_recovery_command_with<F>(
+    ui: &UiStore,
+    rcmd: RecoveryCommand,
+    try_send: F,
+) -> Result<SendDisposition, CommandSendError>
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
+    let meta = rcmd.meta();
+    dispatch_core_command_with_meta(ui, rcmd.command, Some(meta), try_send)
 }
 
 /// Parameterized core command dispatch preserving causal order under backpressure (testable).
 pub(crate) fn dispatch_core_command_with<F>(
     ui: &UiStore,
     cmd: UiCommand,
+    try_send: F,
+) -> Result<SendDisposition, CommandSendError>
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
+    dispatch_core_command_with_meta(ui, cmd, None, try_send)
+}
+
+fn is_recovery_meta_valid(ui: &UiStore, meta: &RecoveryCommandMeta) -> bool {
+    ui.recovery_validator_hook
+        .borrow()
+        .clone()
+        .is_none_or(|validate| validate(meta))
+}
+
+/// Coalesces a newer `SaveDraft` for the same `draft_key` into an existing pending `SaveDraft`
+/// ONLY when no non-`SaveDraft` mutating command (or manual-blocked head barrier) sits between
+/// them (`R2-02`: never overtakes causal writes).
+fn try_coalesce_tail_save_draft(
+    pending: &mut [BackpressuredCommand],
+    payload: &workbench_core::model::DraftPayload,
+) -> bool {
+    for entry in pending.iter_mut().rev() {
+        if entry.idempotent {
+            continue;
+        }
+        if entry.waiting_manual {
+            return false;
+        }
+        match &mut entry.command {
+            UiCommand::SaveDraft { payload: existing } => {
+                if existing.draft_key == payload.draft_key {
+                    if payload.version >= existing.version {
+                        *existing = payload.clone();
+                    }
+                    return true;
+                }
+            }
+            // Non-SaveDraft mutating command acts as an immovable causal barrier.
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn dispatch_core_command_with_meta<F>(
+    ui: &UiStore,
+    cmd: UiCommand,
+    recovery: Option<RecoveryCommandMeta>,
     mut try_send: F,
 ) -> Result<SendDisposition, CommandSendError>
 where
@@ -113,32 +216,62 @@ where
         return Err(CommandSendError::Disconnected);
     }
 
-    let idempotent = is_idempotent_command(&cmd);
-    let has_pending_mutating = !idempotent
-        && ui
-            .pending_backpressure
-            .borrow()
-            .iter()
-            .any(|entry| !entry.idempotent);
+    // R2-05: reject stale recovery command BEFORE touching the Core channel (sent count == 0).
+    if let Some(ref meta) = recovery
+        && !is_recovery_meta_valid(ui, meta)
+    {
+        return Err(CommandSendError::Disconnected);
+    }
 
-    // F3: never allow a newer mutating command B to jump ahead of an unaccepted mutating command A.
+    let idempotent = is_idempotent_command(&cmd);
+    let has_manual_head = !ui.exhausted_backpressure.borrow().is_empty();
+    let has_pending_mutating = !idempotent
+        && (has_manual_head
+            || ui
+                .pending_backpressure
+                .borrow()
+                .iter()
+                .any(|entry| !entry.idempotent));
+
+    // F3 / R2-02: never allow a newer mutating command B or C to jump ahead of a pending or
+    // exhausted-waiting-manual mutating command A.
     if has_pending_mutating {
         let kind = cmd.kind_name();
-        ui.pending_backpressure
-            .borrow_mut()
-            .push(BackpressuredCommand {
-                command: cmd.clone(),
-                idempotent: false,
-                attempts: 0,
-            });
-        show_backpressure_toast(
-            ui,
-            format!("cmd-backpressure:{kind}"),
-            ToastTone::Warning,
-            format!("核心命令队列繁忙，已按顺序暂存 {kind} 等待重试"),
-        );
-        if let Some(hook) = ui.backpressure_retry_hook.borrow().clone() {
-            hook();
+        {
+            let mut pending = ui.pending_backpressure.borrow_mut();
+            let coalesced = match &cmd {
+                UiCommand::SaveDraft { payload } => {
+                    try_coalesce_tail_save_draft(&mut pending, payload)
+                }
+                _ => false,
+            };
+            if !coalesced {
+                pending.push(BackpressuredCommand {
+                    command: cmd.clone(),
+                    idempotent: false,
+                    attempts: 0,
+                    waiting_manual: false,
+                    recovery: None,
+                });
+            }
+        }
+        if has_manual_head {
+            show_backpressure_toast(
+                ui,
+                format!("cmd-backpressure-blocked:{kind}"),
+                ToastTone::Warning,
+                format!("前序写命令等待人工处理，已按顺序阻断并暂存 {kind}"),
+            );
+        } else {
+            show_backpressure_toast(
+                ui,
+                format!("cmd-backpressure:{kind}"),
+                ToastTone::Warning,
+                format!("核心命令队列繁忙，已按顺序暂存 {kind} 等待重试"),
+            );
+            if let Some(hook) = ui.backpressure_retry_hook.borrow().clone() {
+                hook();
+            }
         }
         return Err(CommandSendError::Backpressure {
             command: Box::new(cmd),
@@ -148,7 +281,13 @@ where
 
     let result = try_send(cmd);
     match &result {
-        Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {}
+        Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+            if let Some(ref meta) = recovery
+                && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
+            {
+                hook(meta);
+            }
+        }
         Err(CommandSendError::Backpressure { command, capacity }) => {
             let kind = command.kind_name();
             ui.pending_backpressure
@@ -157,6 +296,8 @@ where
                     command: (**command).clone(),
                     idempotent,
                     attempts: 0,
+                    waiting_manual: false,
+                    recovery,
                 });
             show_backpressure_toast(
                 ui,
@@ -164,11 +305,19 @@ where
                 ToastTone::Warning,
                 format!("核心命令队列繁忙（上限 {capacity}），已暂存 {kind} 等待自动重试"),
             );
-            if let Some(hook) = ui.backpressure_retry_hook.borrow().clone() {
+            if (idempotent || !has_manual_head)
+                && !*ui.shutdown_closing.borrow()
+                && let Some(hook) = ui.backpressure_retry_hook.borrow().clone()
+            {
                 hook();
             }
         }
         Err(CommandSendError::Disconnected) => {
+            if recovery.is_some()
+                && let Some(hook) = ui.recovery_failure_hook.borrow().clone()
+            {
+                hook("CoreDisconnected", "后台核心命令通道已断开");
+            }
             let id = ui.toast.borrow_mut().show_deduped(
                 "core-disconnected",
                 ToastTone::Error,
@@ -203,19 +352,24 @@ fn show_backpressure_toast(ui: &UiStore, dedup_key: String, tone: ToastTone, mes
     ui.signals.toast_rev.set(next);
 }
 
-/// Retries previously backpressured commands in strict FIFO order (`F3`).
+/// Retries previously backpressured commands in strict FIFO order (`F3`, `R2-02`, `R2-05`).
 pub fn retry_backpressured_commands(ui: &UiStore) -> usize {
-    let Some(core) = ui.core.as_ref() else {
+    if !has_live_command_transport(ui) {
         return 0;
-    };
-    retry_backpressured_with(ui, |cmd| core.try_send(cmd))
+    }
+    retry_backpressured_with(ui, |cmd| try_send_to_transport(ui, cmd))
 }
 
 /// Core FIFO backpressure retry implementation parameterized by sender for deterministic testing.
 ///
-/// Exhausted mutating commands are NEVER dropped: their full original [`UiCommand`] payload is
-/// moved into `ui.exhausted_backpressure` so automatic spinning stops while the user can manually
-/// retry or cancel them (`F3`).
+/// Invariants (`R2-02`, `R2-05`):
+/// - When mutating head A reaches auto-retry cap, A enters `waiting_manual` (`exhausted_backpressure`)
+///   and **head-of-line blocks ALL subsequent mutating writes (B, C, ...)** while stopping
+///   automatic retry spinning until the user manually retries or cancels A.
+/// - Queued recovery commands re-validate their [`RecoveryCommandMeta`] before every retry; stale
+///   recovery commands are dropped immediately (sent count == 0), and exhausted/disconnected
+///   recovery commands notify `RecoveryCoordinator` via `recovery_failure_hook`.
+/// - `Disconnected` halts automatic delivery immediately while preserving pending entries.
 pub(crate) fn retry_backpressured_with<F>(ui: &UiStore, mut try_send: F) -> usize
 where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
@@ -229,12 +383,28 @@ where
         return 0;
     }
 
+    let mut manual_head_blocked = !ui.exhausted_backpressure.borrow().is_empty();
     let mut sent = 0usize;
     let mut remaining = Vec::new();
     let mut blocked = false;
+    let mut disconnected = false;
     let mut newly_exhausted: Vec<BackpressuredCommand> = Vec::new();
+    let mut recovery_exhausted = false;
+    let mut recovery_disconnected = false;
 
     for mut entry in queued {
+        // R2-05: drop stale recovery commands immediately before attempting retry.
+        if let Some(ref meta) = entry.recovery
+            && !is_recovery_meta_valid(ui, meta)
+        {
+            continue;
+        }
+        // R2-02: head-of-line block ALL mutating commands while any earlier mutating write is
+        // waiting for manual retry or cancellation.
+        if !entry.idempotent && manual_head_blocked {
+            remaining.push(entry);
+            continue;
+        }
         if blocked {
             remaining.push(entry);
             continue;
@@ -246,30 +416,49 @@ where
         };
         if entry.attempts >= max_attempts {
             if !entry.idempotent {
+                entry.waiting_manual = true;
                 newly_exhausted.push(entry);
+                manual_head_blocked = true;
+                blocked = true;
+            } else if entry.recovery.is_some() {
+                recovery_exhausted = true;
             }
             continue;
         }
         entry.attempts = entry.attempts.saturating_add(1);
         match try_send(entry.command.clone()) {
-            Ok(_) => sent += 1,
+            Ok(_) => {
+                sent += 1;
+                if let Some(ref meta) = entry.recovery
+                    && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
+                {
+                    hook(meta);
+                }
+            }
             Err(CommandSendError::Backpressure { command, .. }) => {
                 entry.command = *command;
                 if entry.attempts >= max_attempts {
                     if !entry.idempotent {
+                        entry.waiting_manual = true;
                         newly_exhausted.push(entry);
+                        manual_head_blocked = true;
+                        blocked = true;
+                    } else if entry.recovery.is_some() {
+                        recovery_exhausted = true;
                     }
-                    // Stop spinning on this exhausted command; preserve causal order by pausing
-                    // any subsequent mutating commands until user retries/cancels or next turn.
-                    blocked = true;
                 } else {
                     remaining.push(entry);
                     blocked = true;
                 }
             }
             Err(CommandSendError::Disconnected) => {
+                entry.attempts = entry.attempts.saturating_sub(1);
+                if entry.recovery.is_some() {
+                    recovery_disconnected = true;
+                }
                 remaining.push(entry);
                 blocked = true;
+                disconnected = true;
             }
         }
     }
@@ -298,11 +487,43 @@ where
             ui,
             format!("cmd-backpressure-exhausted:{last_kind}"),
             ToastTone::Error,
-            format!("命令 {last_kind} 重试多次仍拥塞，已保留原内容，可手动重试或取消"),
+            format!(
+                "命令 {last_kind} 重试多次仍拥塞，已保留原内容并暂停后续写入，可手动重试或取消"
+            ),
         );
     }
 
-    if !ui.pending_backpressure.borrow().is_empty()
+    if recovery_disconnected {
+        if let Some(hook) = ui.recovery_failure_hook.borrow().clone() {
+            hook("CoreDisconnected", "后台核心在恢复重试期间断开");
+        }
+    } else if recovery_exhausted && let Some(hook) = ui.recovery_failure_hook.borrow().clone() {
+        hook("RecoveryRetryExhausted", "恢复命令重试次数耗尽");
+    }
+
+    if disconnected {
+        let id = ui.toast.borrow_mut().show_deduped(
+            "core-disconnected",
+            ToastTone::Error,
+            "后台核心已断开，未决命令已保留且停止自动投递",
+            TOAST_DEFAULT_DURATION,
+            Instant::now(),
+        );
+        ui.signals.toast_action.set(None);
+        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let next = ui.signals.toast_rev.get_untracked().saturating_add(1);
+        ui.signals.toast_rev.set(next);
+        return sent;
+    }
+
+    // R2-02: stop useless timer spinning when all remaining entries are mutating commands blocked
+    // behind a waiting-manual head.
+    let has_auto_retryable = ui
+        .pending_backpressure
+        .borrow()
+        .iter()
+        .any(|entry| entry.idempotent || !manual_head_blocked);
+    if has_auto_retryable
         && !*ui.shutdown_closing.borrow()
         && let Some(hook) = ui.backpressure_retry_hook.borrow().clone()
     {
@@ -313,15 +534,27 @@ where
 }
 
 /// Moves preserved exhausted commands back into the active FIFO queue (resetting attempts to 0)
-/// and immediately performs one retry pass (`F3`).
+/// and immediately performs one retry pass (`F3`, `R2-02`).
 pub fn retry_exhausted_commands(ui: &UiStore) -> usize {
+    if !has_live_command_transport(ui) {
+        return 0;
+    }
+    retry_exhausted_commands_with(ui, |cmd| try_send_to_transport(ui, cmd))
+}
+
+/// Parameterized manual retry of exhausted commands in strict FIFO order (`R2-02`, testable).
+pub(crate) fn retry_exhausted_commands_with<F>(ui: &UiStore, try_send: F) -> usize
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
     let mut restored: Vec<BackpressuredCommand> =
         std::mem::take(&mut *ui.exhausted_backpressure.borrow_mut());
     if restored.is_empty() {
-        return retry_backpressured_commands(ui);
+        return retry_backpressured_with(ui, try_send);
     }
     for entry in &mut restored {
         entry.attempts = 0;
+        entry.waiting_manual = false;
     }
     {
         let mut pending = ui.pending_backpressure.borrow_mut();
@@ -334,14 +567,66 @@ pub fn retry_exhausted_commands(ui: &UiStore) -> usize {
         .get_untracked()
         .saturating_add(1);
     ui.signals.exhausted_commands_rev.set(next_ex);
-    retry_backpressured_commands(ui)
+    retry_backpressured_with(ui, try_send)
+}
+
+/// Cancels one waiting-manual exhausted command and, once no waiting-manual head remains,
+/// immediately releases queued successor writes in original FIFO order (`R2-02`).
+pub(crate) fn cancel_exhausted_command_with<F>(
+    ui: &UiStore,
+    index: usize,
+    try_send: F,
+) -> (bool, usize)
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
+    let removed = {
+        let mut list = ui.exhausted_backpressure.borrow_mut();
+        if index < list.len() {
+            Some(list.remove(index))
+        } else {
+            None
+        }
+    };
+    if removed.is_none() {
+        return (false, 0);
+    }
+    let next_ex = ui
+        .signals
+        .exhausted_commands_rev
+        .get_untracked()
+        .saturating_add(1);
+    ui.signals.exhausted_commands_rev.set(next_ex);
+    let sent = if ui.exhausted_backpressure.borrow().is_empty()
+        && !ui.pending_backpressure.borrow().is_empty()
+    {
+        retry_backpressured_with(ui, try_send)
+    } else {
+        0
+    };
+    (true, sent)
 }
 
 /// Flushes `UiCommand::SaveDraft` for every dirty draft owner (local, empty-state, and remote
-/// keys) plus the active composer draft if unconfirmed (`F2`, `F3`).
+/// keys) plus the active composer draft if unconfirmed, strictly obeying FIFO write queue ordering
+/// (`F2`, `F3`, `R2-01`, `R2-02`).
 ///
-/// Returns `(draft_key, target_version)` pairs for every `SaveDraft` accepted by `CoreRuntime`.
-pub fn flush_all_dirty_drafts(ui: &UiStore) -> Vec<(String, u64)> {
+/// Returns `(accepted_drafts, rejected_keys)`. Rejected drafts are NEVER treated as saved.
+pub fn flush_all_dirty_drafts_detailed(ui: &UiStore) -> (Vec<(String, u64)>, Vec<String>) {
+    if !has_live_command_transport(ui) {
+        return flush_all_dirty_drafts_with(ui, |_| Err(CommandSendError::Disconnected));
+    }
+    flush_all_dirty_drafts_with(ui, |cmd| try_send_to_transport(ui, cmd))
+}
+
+/// Parameterized dirty-draft flush strictly routed through [`dispatch_core_command_with`] (`R2-01`, `R2-02`).
+pub(crate) fn flush_all_dirty_drafts_with<F>(
+    ui: &UiStore,
+    mut try_send: F,
+) -> (Vec<(String, u64)>, Vec<String>)
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
     let mut candidate_keys: BTreeSet<String> =
         ui.dirty_draft_owners.borrow().keys().cloned().collect();
     {
@@ -360,7 +645,7 @@ pub fn flush_all_dirty_drafts(ui: &UiStore) -> Vec<(String, u64)> {
     }
 
     if candidate_keys.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let payloads: Vec<_> = {
@@ -375,53 +660,78 @@ pub fn flush_all_dirty_drafts(ui: &UiStore) -> Vec<(String, u64)> {
     };
 
     let mut flushed = Vec::new();
-    let mut unsent_keys = Vec::new();
+    let mut rejected = Vec::new();
     for payload in payloads {
         let dk = payload.draft_key.clone();
         let ver = payload.version;
-        let sent = if let Some(core) = ui.core.as_ref() {
-            if core
-                .try_send(UiCommand::SaveDraft {
-                    payload: payload.clone(),
-                })
-                .is_ok()
-            {
-                true
-            } else {
-                // P2-2: fall back to `dispatch_core_command` so backpressured `SaveDraft` is
-                // retained in the FIFO queue instead of silently dropped.
-                dispatch_core_command(ui, UiCommand::SaveDraft { payload }).is_ok()
-            }
-        } else {
-            false
-        };
-        if sent {
+        // R2-02: NEVER bypass the ordered write queue with raw `core.try_send`!
+        let res = dispatch_core_command_with(ui, UiCommand::SaveDraft { payload }, &mut try_send);
+        if res.is_ok() {
             flushed.push((dk, ver));
         } else {
-            unsent_keys.push(dk);
+            rejected.push(dk);
         }
     }
-    if !unsent_keys.is_empty() && *ui.shutdown_closing.borrow() {
-        ui.transient.borrow_mut().startup_error = Some(format!(
-            "退出时草稿未能立即发送保存：{}",
-            unsent_keys.join(", ")
-        ));
+    if !rejected.is_empty() && *ui.shutdown_closing.borrow() {
+        let msg = format!("退出时草稿未能立即发送保存：{}", rejected.join(", "));
+        eprintln!("[sb-nsh][shutdown] {msg}");
+        ui.transient.borrow_mut().startup_error = Some(msg);
     }
-    flushed
+    (flushed, rejected)
 }
 
-/// Executes the `F3` unified graceful shutdown sequence:
-/// 1. Seals new business commands (`shutdown_closing = true` + signal so root tray effect removes tray);
-/// 2. Flushes buffered stream deltas synchronously (`try_borrow_mut` safe, never re-entering `PumpDriver`);
-/// 3. Flushes **all** dirty draft owners (including remote keys) via `SaveDraft` and registers
-///    `(draft_key, target_version)` ack waiters;
-/// 4. When running inside the live NSH engine (`call_nsh_quit == true` & `try_os().is_some()`),
-///    awaits matching `CoreEvent::DraftSaved { applied: true }` receipts while the event pump stays
-///    alive (bounded to `250 ms`), requests `core.request_shutdown()`, awaits off-engine
-///    `shutdown_core()` completion, cleans up hooks/rows, and ONLY THEN calls `desktop::quit()`
-///    (Windows `process::exit` safe!);
-/// 5. Outside a live engine (unit tests / `on_app_quit` fallback), performs non-blocking teardown
-///    on a background thread immediately.
+/// Flushes `UiCommand::SaveDraft` for every dirty draft owner and returns accepted `(key, version)` pairs.
+pub fn flush_all_dirty_drafts(ui: &UiStore) -> Vec<(String, u64)> {
+    flush_all_dirty_drafts_detailed(ui).0
+}
+
+fn emit_single_quit(ui: &UiStore) -> bool {
+    {
+        let mut emitted = ui.quit_emitted.borrow_mut();
+        if *emitted {
+            return false;
+        }
+        *emitted = true;
+    }
+    batch(|| {
+        ui.signals.settings_open.set(false);
+        ui.signals.workbench_open.set(false);
+        ui.signals.workbench_window_active.set(false);
+    });
+    let quit_fn = ui.quit_executor.borrow_mut().take();
+    ui.dispose_dynamic_rows();
+    ui.clear_runtime_hooks();
+    if let Some(exec) = quit_fn {
+        exec();
+    } else if nsh_core::element::try_os().is_some() {
+        nsh_core::element::desktop::quit();
+    }
+    true
+}
+
+fn claim_core_shutdown_once(ui: &UiStore) -> bool {
+    let mut ran = ui.shutdown_core_executed.borrow_mut();
+    if *ran {
+        false
+    } else {
+        *ran = true;
+        true
+    }
+}
+
+/// Executes the `F3` / `R2-01` unified graceful shutdown sequence:
+/// 1. Idempotent guard (`shutdown_closing`): repeated exit triggers run teardown at most once;
+/// 2. Seals new business commands while keeping the App root, event pump, and `DraftSaved`
+///    receipt waiters alive (and keeping tray alive until draft wait finishes);
+/// 3. Flushes buffered stream deltas synchronously (`try_borrow_mut` safe);
+/// 4. Flushes ALL dirty draft owners via ordered queue (`rejected` drafts are NEVER treated as saved)
+///    and registers `(draft_key, expected_version)` ack waiters;
+/// 5. Awaits `DraftSaved { version >= expected && applied == true }` up to `250 ms`, producing a
+///    structured [`ShutdownReport`] (and stderr diagnostic on any rejection/timeout/failure);
+/// 6. Withdraws tray (`tray_withdrawn_for_shutdown = true` / `set_tray(None)`);
+/// 7. Executes `shutdown_core()` off-engine at most once (bounded to `1500 ms`);
+/// 8. Disposes dynamic rows & runtime hooks, then emits `Quit` ONCE via the single testable
+///    `QuitExecutor` / `nsh_core::element::desktop::quit()` exit.
 pub fn begin_graceful_quit(ui: &UiStore, call_nsh_quit: bool) {
     let already_closing = {
         let mut closing = ui.shutdown_closing.borrow_mut();
@@ -440,129 +750,315 @@ pub fn begin_graceful_quit(ui: &UiStore, call_nsh_quit: bool) {
         flush_hook();
     }
 
-    // 2. Flush every dirty draft owner (local + remote keys) and register ack waiters.
-    let sent_drafts = flush_all_dirty_drafts(ui);
+    // 2. Flush every dirty draft owner through ordered dispatch (distinguishing live Core vs offline).
+    let had_core = has_live_command_transport(ui);
+    let (sent_drafts, rejected_drafts) = if had_core {
+        flush_all_dirty_drafts_detailed(ui)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let waiters: Vec<(String, u64, flume::Receiver<bool>)> = sent_drafts
-        .into_iter()
+        .iter()
         .map(|(dk, ver)| {
-            let rx = ui.register_draft_save_waiter(dk.clone(), ver);
-            (dk, ver, rx)
+            let rx = ui.register_draft_save_waiter(dk.clone(), *ver);
+            (dk.clone(), *ver, rx)
         })
         .collect();
 
+    let initial_report = ShutdownReport {
+        had_core,
+        flushed_drafts: sent_drafts,
+        confirmed_drafts: Vec::new(),
+        rejected_drafts,
+        failed_drafts: Vec::new(),
+        core_shutdown_invoked: false,
+        core_shutdown_completed: false,
+        core_shutdown_error: None,
+        quit_emitted: false,
+    };
+    *ui.shutdown_report.borrow_mut() = Some(initial_report.clone());
+
     let core_opt = ui.core.clone();
+    let has_test_quit_exec = ui.quit_executor.borrow().is_some();
+    let can_run_async_engine =
+        call_nsh_quit && (nsh_core::element::try_os().is_some() || has_test_quit_exec);
 
-    // 3. Live NSH async teardown: keep pump alive to observe `DraftSaved`, then wait off-engine
-    //    `shutdown_core()` completion before calling `desktop::quit()` (`F3`, `P2-2`).
-    if call_nsh_quit && nsh_core::element::try_os().is_some() {
-        let ui_weak_waiters = waiters;
-        let core_async = core_opt;
-        let shutdown_sig = ui.signals.shutdown_closing;
-        let ui_weak = ui
-            .app_owner
-            .run(|| use_context::<Rc<UiStore>>().map(|arc| Rc::downgrade(&arc)));
-        ui.app_owner.run(move || {
-            spawn(async move {
-                let deadline = Instant::now() + Duration::from_millis(GRACEFUL_EXIT_DRAFT_WAIT_MS);
-                let mut unconfirmed: Vec<String> = Vec::new();
-                for (dk, _ver, rx) in ui_weak_waiters {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        unconfirmed.push(format!("{dk}(timeout)"));
-                        continue;
-                    }
-                    // Poll non-blockingly in short slices while the event pump remains alive on
-                    // the engine thread to receive `CoreEvent::DraftSaved`.
-                    loop {
-                        match rx.try_recv() {
-                            Ok(true) => break,
-                            Ok(false) => {
-                                unconfirmed.push(format!("{dk}(applied=false)"));
-                                break;
-                            }
-                            Err(flume::TryRecvError::Disconnected) => {
-                                unconfirmed.push(format!("{dk}(disconnected)"));
-                                break;
-                            }
-                            Err(flume::TryRecvError::Empty) => {
-                                let rem = deadline.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    unconfirmed.push(format!("{dk}(timeout)"));
-                                    break;
-                                }
-                                timer(rem.min(Duration::from_millis(10))).await;
-                            }
-                        }
-                    }
-                }
-                if !unconfirmed.is_empty()
-                    && let Some(store) = ui_weak.as_ref().and_then(std::rc::Weak::upgrade)
-                {
-                    store.transient.borrow_mut().startup_error = Some(format!(
-                        "退出时部分草稿未确认落盘：{}",
-                        unconfirmed.join(", ")
-                    ));
-                }
-
-                if let Some(core) = core_async {
-                    core.request_shutdown();
-                }
-
-                // Run synchronous `shutdown_core()` off the engine thread and await completion
-                // before invoking `desktop::quit()` (prevents Windows `process::exit` races).
-                let (done_tx, done_rx) = flume::bounded::<bool>(1);
-                let _ = std::thread::Builder::new()
-                    .name("sb-nsh-shutdown".into())
-                    .spawn(move || {
-                        let stopped = shutdown_core();
-                        let _ = done_tx.try_send(stopped);
-                    });
-                let join_deadline =
-                    Instant::now() + Duration::from_millis(GRACEFUL_EXIT_CORE_JOIN_WAIT_MS);
-                loop {
-                    match done_rx.try_recv() {
-                        Ok(_) | Err(flume::TryRecvError::Disconnected) => break,
-                        Err(flume::TryRecvError::Empty) => {
-                            let rem = join_deadline.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                break;
-                            }
-                            timer(rem.min(Duration::from_millis(15))).await;
-                        }
-                    }
-                }
-
-                let _ = shutdown_sig;
-                if nsh_core::element::try_os().is_some() {
-                    nsh_core::element::desktop::quit();
-                }
-            });
-        });
-        return;
+    // 3. Live NSH engine or real-root test harness async teardown.
+    if can_run_async_engine {
+        let ui_rc_opt = ui.app_owner.run(|| use_context::<Rc<UiStore>>());
+        if let Some(store_rc) = ui_rc_opt {
+            run_graceful_quit_async(store_rc, waiters, initial_report, core_opt);
+            return;
+        }
     }
 
-    // Non-engine / `on_app_quit` fallback teardown off the engine thread.
-    let _ = std::thread::Builder::new()
-        .name("sb-nsh-shutdown".into())
-        .spawn(move || {
-            if !waiters.is_empty() {
-                let deadline = Instant::now() + Duration::from_millis(GRACEFUL_EXIT_DRAFT_WAIT_MS);
-                for (_, _, rx) in waiters {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let _ = rx.recv_timeout(rem);
+    // 4. Synchronous / fallback teardown path (unit tests without NSH engine context or `on_app_quit`).
+    let mut report = initial_report;
+    if !waiters.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(GRACEFUL_EXIT_DRAFT_WAIT_MS);
+        for (dk, ver, rx) in waiters {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(true) => report.confirmed_drafts.push((dk, ver)),
+                Ok(false) => report.failed_drafts.push(format!("{dk}(applied=false)")),
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    report.failed_drafts.push(format!("{dk}(timeout)"));
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    report.failed_drafts.push(format!("{dk}(disconnected)"));
                 }
             }
-            if let Some(core) = core_opt {
-                core.request_shutdown();
+        }
+    }
+    if let Some(diag) = report.diagnostic_summary() {
+        eprintln!("[sb-nsh][shutdown] {diag}");
+        ui.transient.borrow_mut().startup_error = Some(diag);
+    }
+
+    // Withdraw tray AFTER draft confirmation/failure.
+    ui.signals.tray_withdrawn_for_shutdown.set(true);
+    if nsh_core::element::try_os().is_some() {
+        nsh_core::element::desktop::set_tray(None);
+    }
+
+    // Execute shutdown_core() at most once.
+    if claim_core_shutdown_once(ui) {
+        report.core_shutdown_invoked = true;
+        if let Some(core) = core_opt {
+            core.request_shutdown();
+        }
+        if let Some(runner) = ui.core_shutdown_runner.borrow().clone() {
+            report.core_shutdown_completed = runner();
+        } else {
+            let (done_tx, done_rx) = flume::bounded::<bool>(1);
+            match std::thread::Builder::new()
+                .name("sb-nsh-shutdown".into())
+                .spawn(move || {
+                    let stopped = shutdown_core();
+                    let _ = done_tx.try_send(stopped);
+                }) {
+                Ok(_) => match done_rx
+                    .recv_timeout(Duration::from_millis(GRACEFUL_EXIT_CORE_JOIN_WAIT_MS))
+                {
+                    Ok(stopped) => {
+                        report.core_shutdown_completed = stopped || !report.had_core;
+                    }
+                    Err(_) => {
+                        report.core_shutdown_error = Some("后台核心关停等待超过 1500ms".to_owned());
+                    }
+                },
+                Err(err) => {
+                    report.core_shutdown_error = Some(format!("后台关停线程启动失败：{err}"));
+                }
             }
-            let _ = shutdown_core();
-        });
+        }
+    }
+
+    if let Some(diag) = report.diagnostic_summary() {
+        eprintln!("[sb-nsh][shutdown] {diag}");
+        ui.transient.borrow_mut().startup_error = Some(diag);
+    }
+
+    if call_nsh_quit {
+        report.quit_emitted = true;
+        *ui.shutdown_report.borrow_mut() = Some(report);
+        let _ = emit_single_quit(ui);
+    } else {
+        *ui.shutdown_report.borrow_mut() = Some(report);
+    }
 }
 
-/// Applies one typed single-writer composer draft mutation (`F2`).
+/// Starts the async `R2-01` graceful quit workflow directly on an explicit `Rc<UiStore>`
+/// (usable both from live `render_app_root` and from headless NSH `Core` regression tests).
+pub fn begin_graceful_quit_rc(ui: &Rc<UiStore>, call_nsh_quit: bool) {
+    let already_closing = {
+        let mut closing = ui.shutdown_closing.borrow_mut();
+        let prev = *closing;
+        *closing = true;
+        prev
+    };
+    ui.signals.shutdown_closing.set(true);
+    if already_closing {
+        return;
+    }
+    if let Some(flush_hook) = ui.pump_flush_hook.borrow().clone() {
+        flush_hook();
+    }
+    let had_core = has_live_command_transport(ui);
+    let (sent_drafts, rejected_drafts) = if had_core {
+        flush_all_dirty_drafts_detailed(ui)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let waiters: Vec<(String, u64, flume::Receiver<bool>)> = sent_drafts
+        .iter()
+        .map(|(dk, ver)| {
+            let rx = ui.register_draft_save_waiter(dk.clone(), *ver);
+            (dk.clone(), *ver, rx)
+        })
+        .collect();
+    let report = ShutdownReport {
+        had_core,
+        flushed_drafts: sent_drafts,
+        confirmed_drafts: Vec::new(),
+        rejected_drafts,
+        failed_drafts: Vec::new(),
+        core_shutdown_invoked: false,
+        core_shutdown_completed: false,
+        core_shutdown_error: None,
+        quit_emitted: false,
+    };
+    *ui.shutdown_report.borrow_mut() = Some(report.clone());
+    if call_nsh_quit {
+        run_graceful_quit_async(Rc::clone(ui), waiters, report, ui.core.clone());
+    } else {
+        let _ = claim_core_shutdown_once(ui);
+    }
+}
+
+fn run_graceful_quit_async(
+    store_rc: Rc<UiStore>,
+    waiters: Vec<(String, u64, flume::Receiver<bool>)>,
+    mut report: ShutdownReport,
+    core_opt: Option<std::sync::Arc<workbench_core::command::CoreHandle>>,
+) {
+    let owner = store_rc.app_owner;
+    owner.run(move || {
+        spawn(async move {
+            let deadline = Instant::now() + Duration::from_millis(GRACEFUL_EXIT_DRAFT_WAIT_MS);
+            for (dk, ver, rx) in waiters {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    report.failed_drafts.push(format!("{dk}(timeout)"));
+                    continue;
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(true) => {
+                            report.confirmed_drafts.push((dk, ver));
+                            break;
+                        }
+                        Ok(false) => {
+                            report.failed_drafts.push(format!("{dk}(applied=false)"));
+                            break;
+                        }
+                        Err(flume::TryRecvError::Disconnected) => {
+                            report.failed_drafts.push(format!("{dk}(disconnected)"));
+                            break;
+                        }
+                        Err(flume::TryRecvError::Empty) => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                report.failed_drafts.push(format!("{dk}(timeout)"));
+                                break;
+                            }
+                            timer(rem.min(Duration::from_millis(10))).await;
+                        }
+                    }
+                }
+            }
+
+            if let Some(diag) = report.diagnostic_summary() {
+                eprintln!("[sb-nsh][shutdown] {diag}");
+                store_rc.transient.borrow_mut().startup_error = Some(diag);
+            }
+
+            // Step 1 post-draft: withdraw tray icon (`R2-01`).
+            store_rc.signals.tray_withdrawn_for_shutdown.set(true);
+            if nsh_core::element::try_os().is_some() {
+                nsh_core::element::desktop::set_tray(None);
+            }
+
+            // Step 2 post-draft: execute `shutdown_core()` at most once (bounded to 1500 ms).
+            if claim_core_shutdown_once(&store_rc) {
+                report.core_shutdown_invoked = true;
+                if let Some(core) = core_opt {
+                    core.request_shutdown();
+                }
+                if let Some(runner) = store_rc.core_shutdown_runner.borrow().clone() {
+                    report.core_shutdown_completed = runner();
+                } else {
+                    let (done_tx, done_rx) = flume::bounded::<bool>(1);
+                    match std::thread::Builder::new()
+                        .name("sb-nsh-shutdown".into())
+                        .spawn(move || {
+                            let stopped = shutdown_core();
+                            let _ = done_tx.try_send(stopped);
+                        }) {
+                        Ok(_) => {
+                            let join_deadline = Instant::now()
+                                + Duration::from_millis(GRACEFUL_EXIT_CORE_JOIN_WAIT_MS);
+                            loop {
+                                match done_rx.try_recv() {
+                                    Ok(stopped) => {
+                                        report.core_shutdown_completed =
+                                            stopped || !report.had_core;
+                                        break;
+                                    }
+                                    Err(flume::TryRecvError::Disconnected) => {
+                                        report.core_shutdown_error =
+                                            Some("后台关停线程异常退出".to_owned());
+                                        break;
+                                    }
+                                    Err(flume::TryRecvError::Empty) => {
+                                        let rem =
+                                            join_deadline.saturating_duration_since(Instant::now());
+                                        if rem.is_zero() {
+                                            report.core_shutdown_error =
+                                                Some("后台核心关停等待超过 1500ms".to_owned());
+                                            break;
+                                        }
+                                        timer(rem.min(Duration::from_millis(15))).await;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            report.core_shutdown_error =
+                                Some(format!("后台关停线程启动失败：{err}"));
+                        }
+                    }
+                }
+            }
+
+            if let Some(diag) = report.diagnostic_summary() {
+                eprintln!("[sb-nsh][shutdown] {diag}");
+                store_rc.transient.borrow_mut().startup_error = Some(diag);
+            }
+
+            report.quit_emitted = true;
+            *store_rc.shutdown_report.borrow_mut() = Some(report);
+
+            // Step 3 post-draft: dispose dynamic rows/hooks and emit Quit ONCE via sole exit.
+            let _ = emit_single_quit(&store_rc);
+        });
+    });
+}
+
+/// Bounded best-effort OS forced-termination fallback invoked by `on_app_quit` (`R2-01`).
+/// Never re-runs `shutdown_core()` if graceful exit has already claimed it.
+pub fn begin_forced_app_quit_fallback(ui: &UiStore) {
+    if !*ui.shutdown_closing.borrow() {
+        begin_graceful_quit(ui, false);
+    } else if claim_core_shutdown_once(ui) {
+        if let Some(core) = ui.core.as_ref() {
+            core.request_shutdown();
+        }
+        if let Some(runner) = ui.core_shutdown_runner.borrow().clone() {
+            let _ = runner();
+        } else {
+            let _ = shutdown_core();
+        }
+    }
+    ui.dispose_dynamic_rows();
+    ui.clear_runtime_hooks();
+}
+
+/// Applies one typed single-writer composer draft mutation (`F2`, `R2-03`).
+///
+/// Uses [`DraftTarget::from_target_owner`] so an explicit `Some("")` maps strictly to the local
+/// blank new-thread draft (`None` in `WorkbenchStore`) and **NEVER** falls back to the currently
+/// active thread!
 pub fn apply_draft_mutation(
     ui: &UiStore,
     target_owner: Option<&str>,
@@ -570,10 +1066,28 @@ pub fn apply_draft_mutation(
     mutation: DraftMutation,
     dirty: &mut DirtyFlags,
 ) -> DraftMutationResult {
-    let resolved_owner: Option<String> = target_owner
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
-        .or_else(|| ui.model.borrow().active_composer_draft_key());
+    apply_draft_mutation_target(
+        ui,
+        DraftTarget::from_target_owner(target_owner),
+        expected_version,
+        mutation,
+        dirty,
+    )
+}
+
+/// Applies one typed single-writer composer draft mutation to an explicit [`DraftTarget`] (`R2-03`).
+pub fn apply_draft_mutation_target(
+    ui: &UiStore,
+    target: DraftTarget,
+    expected_version: Option<u64>,
+    mutation: DraftMutation,
+    dirty: &mut DirtyFlags,
+) -> DraftMutationResult {
+    let resolved_owner: Option<String> = match target {
+        DraftTarget::Current => ui.model.borrow().active_composer_draft_key(),
+        DraftTarget::LocalNewThread => None,
+        DraftTarget::Thread(owner) => Some(owner),
+    };
     let owner_ref = resolved_owner.as_deref();
     let draft_key = resolved_owner.clone().unwrap_or_default();
 
@@ -700,16 +1214,19 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 thread_id: thread_id.clone(),
                 generation,
             });
-            // F4: notify recovery coordinator immediately when switching threads mid-recovery.
-            if let Some(hook) = ui.recovery_target_hook.borrow().clone() {
-                if let Some(hid) = host_id {
-                    hook(
-                        None,
-                        Some((hid.clone(), thread_id.clone(), shared_workspace_id.clone())),
-                    );
-                } else {
-                    hook(Some(thread_id.clone()), None);
-                }
+            // R2-04: switching active transcript invalidates in-flight Transcript pagination
+            // without disturbing LibraryInspector pagination.
+            ui.page_coordinator
+                .borrow_mut()
+                .invalidate_consumer(PageConsumer::Transcript);
+            // F4 / R2-05: notify recovery coordinator immediately (or buffer on borrow conflict).
+            if let Some(hid) = host_id {
+                ui.notify_recovery_target(
+                    None,
+                    Some((hid.clone(), thread_id.clone(), shared_workspace_id.clone())),
+                );
+            } else {
+                ui.notify_recovery_target(Some(thread_id.clone()), None);
             }
             if let Some(host_id) = host_id {
                 let _ = dispatch_core_command(
@@ -744,21 +1261,52 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
         UiIntent::NewThread {
             workspace_id,
             harness,
+            host_id,
+            shared_workspace_id,
         } => {
             let _ = flush_all_dirty_drafts(ui);
             let generation = ui.next_request_generation();
-            *ui.latest_selection.borrow_mut() =
-                Some(LatestSelectionTarget::NewThread { generation });
+            let clean_host = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let clean_sw = shared_workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::NewThread {
+                generation,
+                host_id: clean_host.clone(),
+                shared_workspace_id: clean_sw.clone(),
+            });
+            // R2-03 / R2-05: entering blank local/remote new-thread composer cancels stale thread
+            // recovery reload and invalidates Transcript pagination.
+            ui.notify_recovery_target(None, None);
+            ui.page_coordinator
+                .borrow_mut()
+                .invalidate_consumer(PageConsumer::Transcript);
             {
                 let mut model = ui.model.borrow_mut();
-                if let Some(ws) = workspace_id {
-                    model.active_workspace_id = ws.clone();
+                if let (Some(hid), Some(sw_id)) = (clean_host, clean_sw) {
+                    model.start_remote_new_thread_draft(hid, sw_id, None);
+                    if let Some(h) = harness
+                        && let Some(ref mut draft) = model.remote_new_thread_draft
+                    {
+                        draft.harness = *h;
+                    }
+                } else {
+                    let _ = model.clear_remote_new_thread_draft();
+                    if let Some(ws) = workspace_id {
+                        model.active_workspace_id = ws.clone();
+                    }
+                    if let Some(h) = harness {
+                        model.set_new_thread_harness(*h);
+                    }
+                    model.active_thread_id = None;
+                    let _ = model.close_active_remote_thread();
                 }
-                if let Some(h) = harness {
-                    model.set_new_thread_harness(*h);
-                }
-                model.active_thread_id = None;
-                let _ = model.close_active_remote_thread();
             }
             dirty.active_thread_changed = true;
             dirty.composer = true;
@@ -772,22 +1320,13 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             page,
             page_size,
         } => {
-            let generation = ui.next_request_generation();
-            *ui.active_search.borrow_mut() = Some(ActiveSearchRequest {
-                consumer: *consumer,
-                query: query.clone(),
-                inbox_only: *inbox_only,
-                page: *page,
-                generation,
-            });
-            let _ = dispatch_core_command(
+            enqueue_or_dispatch_search(
                 ui,
-                UiCommand::SearchThreads {
-                    query: query.clone(),
-                    inbox_only: *inbox_only,
-                    page: *page,
-                    page_size: *page_size,
-                },
+                *consumer,
+                query.clone(),
+                *inbox_only,
+                *page,
+                *page_size,
             );
         }
         UiIntent::LoadOlderTranscript {
@@ -796,19 +1335,15 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             before_seq,
             limit,
         } => {
-            let generation = ui.next_request_generation();
-            *ui.active_page_request.borrow_mut() = Some(ActivePageRequest {
-                consumer: *consumer,
-                thread_id: thread_id.clone(),
-                generation,
-            });
-            let _ = dispatch_core_command(
+            enqueue_or_dispatch_page(
                 ui,
-                UiCommand::LoadOlderTranscriptPage {
-                    thread_id: thread_id.clone(),
-                    before_seq: *before_seq,
-                    limit: *limit,
-                },
+                *consumer,
+                None,
+                thread_id.clone(),
+                PageDirection::Older,
+                *before_seq,
+                *limit,
+                None,
             );
         }
         UiIntent::LoadNewerTranscript {
@@ -817,19 +1352,15 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             after_seq,
             limit,
         } => {
-            let generation = ui.next_request_generation();
-            *ui.active_page_request.borrow_mut() = Some(ActivePageRequest {
-                consumer: *consumer,
-                thread_id: thread_id.clone(),
-                generation,
-            });
-            let _ = dispatch_core_command(
+            enqueue_or_dispatch_page(
                 ui,
-                UiCommand::LoadNewerTranscriptPage {
-                    thread_id: thread_id.clone(),
-                    after_seq: *after_seq,
-                    limit: *limit,
-                },
+                *consumer,
+                None,
+                thread_id.clone(),
+                PageDirection::Newer,
+                *after_seq,
+                *limit,
+                None,
             );
         }
         UiIntent::OpenNewThreadMenu => {
@@ -907,17 +1438,18 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             );
         }
         UiIntent::OpenRightRoute(route) => {
-            // F7: route through `LayoutState::ensure_right_panel_visible(vw)` so 640-759 DIP
-            // drawer mode becomes reachable instead of staying hidden.
+            // F7 / Prep-C: preserve explicit user intent across all breakpoints (680 <-> 760 <-> 1280).
             let vw = ui.signals.viewport_width.get_untracked();
             let vh = ui.signals.viewport_height.get_untracked();
             let visible = {
                 let mut layout = ui.layout.borrow_mut();
                 layout.right_panel_tab = route.tab();
-                layout.ensure_right_panel_visible(vw);
-                compute_shell_metrics(&layout, vw, vh).right_panel_visible
+                open_right_panel_with_intent(&mut layout, vw, vh)
             };
             batch(|| {
+                if vw < NARROW_DRAWER_BREAKPOINT {
+                    ui.signals.narrow_sidebar_drawer_open.set(false);
+                }
                 ui.signals.right_panel_route.set(*route);
                 ui.signals.right_panel_open.set(visible);
             });
@@ -928,16 +1460,39 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let vh = ui.signals.viewport_height.get_untracked();
             let visible = {
                 let mut layout = ui.layout.borrow_mut();
-                layout.close_right_panel(vw);
-                compute_shell_metrics(&layout, vw, vh).right_panel_visible
+                close_right_panel_with_intent(&mut layout, vw, vh)
             };
             ui.signals.right_panel_open.set(visible);
             dirty.workspace = true;
         }
         UiIntent::ToggleSidebar => {
-            let collapsed = !ui.signals.sidebar_collapsed.get_untracked();
-            ui.layout.borrow_mut().sidebar_user_open = !collapsed;
-            ui.signals.sidebar_collapsed.set(collapsed);
+            let vw = ui.signals.viewport_width.get_untracked();
+            if vw < NARROW_DRAWER_BREAKPOINT {
+                // Prep-C: in narrow 640-759 DIP mode, toggle the unclipped full-window sidebar
+                // overlay drawer for `206` (and close overlapping right drawer when opening).
+                let next_open = !ui.signals.narrow_sidebar_drawer_open.get_untracked();
+                if next_open {
+                    let vh = ui.signals.viewport_height.get_untracked();
+                    let right_vis = {
+                        let mut layout = ui.layout.borrow_mut();
+                        close_right_panel_with_intent(&mut layout, vw, vh)
+                    };
+                    batch(|| {
+                        ui.signals.right_panel_open.set(right_vis);
+                        ui.signals.narrow_sidebar_drawer_open.set(true);
+                    });
+                } else {
+                    ui.signals.narrow_sidebar_drawer_open.set(false);
+                }
+                dirty.overlay = true;
+            } else {
+                let collapsed = !ui.signals.sidebar_collapsed.get_untracked();
+                ui.layout.borrow_mut().sidebar_user_open = !collapsed;
+                batch(|| {
+                    ui.signals.sidebar_collapsed.set(collapsed);
+                    ui.signals.narrow_sidebar_drawer_open.set(false);
+                });
+            }
             dirty.sidebar = true;
         }
         UiIntent::OpenSettings(section) => {
@@ -986,6 +1541,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 overlays.palette_open = false;
                 overlays.palette_initial_query = None;
             }
+            // R2-04: closing palette immediately invalidates its search generation so late replies
+            // from the previous open session cannot backfill after reopen.
+            ui.search_coordinator
+                .borrow_mut()
+                .invalidate_consumer(SearchConsumer::Palette);
             ui.transient.borrow_mut().palette_search_results = None;
             dirty.overlay = true;
             dirty.transient = true;
@@ -1004,55 +1564,74 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 let vh = ui.signals.viewport_height.get_untracked();
                 let visible = {
                     let mut layout = ui.layout.borrow_mut();
-                    layout.close_right_panel(vw);
-                    compute_shell_metrics(&layout, vw, vh).right_panel_visible
+                    close_right_panel_with_intent(&mut layout, vw, vh)
                 };
                 ui.signals.right_panel_open.set(visible);
                 dirty.workspace = true;
+            } else if matches!(target, OverlayDismissTarget::NarrowSidebarDrawer) {
+                ui.signals.narrow_sidebar_drawer_open.set(false);
             } else {
-                let mut overlays = ui.overlays.borrow_mut();
-                match target {
-                    OverlayDismissTarget::CommandPalette => {
-                        overlays.palette_open = false;
-                        overlays.palette_initial_query = None;
+                let mut closed_palette = false;
+                {
+                    let mut overlays = ui.overlays.borrow_mut();
+                    match target {
+                        OverlayDismissTarget::CommandPalette => {
+                            overlays.palette_open = false;
+                            overlays.palette_initial_query = None;
+                            closed_palette = true;
+                        }
+                        OverlayDismissTarget::ImportSessionsModal => {
+                            overlays.import_sessions_open = false;
+                        }
+                        OverlayDismissTarget::Lightbox => {
+                            overlays.lightbox_open = false;
+                        }
+                        OverlayDismissTarget::ScratchpadConflict => {
+                            overlays.scratchpad_conflict_open = false;
+                        }
+                        OverlayDismissTarget::MentionMenu => overlays.mention_menu_open = false,
+                        OverlayDismissTarget::SlashMenu => overlays.slash_menu_open = false,
+                        OverlayDismissTarget::HeaderMoreMenu => {
+                            overlays.header_more_menu_open = false
+                        }
+                        OverlayDismissTarget::WorkspaceQuickMenu => {
+                            overlays.workspace_quick_menu_open = false
+                        }
+                        OverlayDismissTarget::NewThreadMenu => {
+                            overlays.new_thread_menu_open = false
+                        }
+                        OverlayDismissTarget::AddWorkspaceMenu => {
+                            overlays.add_workspace_menu_open = false
+                        }
+                        OverlayDismissTarget::WorkspaceContextMenu => {
+                            overlays.workspace_context_menu_open = false
+                        }
+                        OverlayDismissTarget::ThreadContextMenu => {
+                            overlays.thread_context_menu_open = false
+                        }
+                        OverlayDismissTarget::ComposerMenu => overlays.composer_menu_open = false,
+                        OverlayDismissTarget::DangerousConfirm => {
+                            overlays.dangerous_confirm_open = false
+                        }
+                        OverlayDismissTarget::SlashTemplateModal => {
+                            overlays.slash_template_modal_open = false
+                        }
+                        OverlayDismissTarget::PeerManagerModal => {
+                            overlays.peer_manager_open = false
+                        }
+                        OverlayDismissTarget::AnnotationPopover => {
+                            overlays.annotation_popover_open = false
+                        }
+                        OverlayDismissTarget::ResponsiveDrawer
+                        | OverlayDismissTarget::NarrowSidebarDrawer => unreachable!(),
                     }
-                    OverlayDismissTarget::ImportSessionsModal => {
-                        overlays.import_sessions_open = false;
-                    }
-                    OverlayDismissTarget::Lightbox => {
-                        overlays.lightbox_open = false;
-                    }
-                    OverlayDismissTarget::ScratchpadConflict => {
-                        overlays.scratchpad_conflict_open = false;
-                    }
-                    OverlayDismissTarget::MentionMenu => overlays.mention_menu_open = false,
-                    OverlayDismissTarget::SlashMenu => overlays.slash_menu_open = false,
-                    OverlayDismissTarget::HeaderMoreMenu => overlays.header_more_menu_open = false,
-                    OverlayDismissTarget::WorkspaceQuickMenu => {
-                        overlays.workspace_quick_menu_open = false
-                    }
-                    OverlayDismissTarget::NewThreadMenu => overlays.new_thread_menu_open = false,
-                    OverlayDismissTarget::AddWorkspaceMenu => {
-                        overlays.add_workspace_menu_open = false
-                    }
-                    OverlayDismissTarget::WorkspaceContextMenu => {
-                        overlays.workspace_context_menu_open = false
-                    }
-                    OverlayDismissTarget::ThreadContextMenu => {
-                        overlays.thread_context_menu_open = false
-                    }
-                    OverlayDismissTarget::ComposerMenu => overlays.composer_menu_open = false,
-                    OverlayDismissTarget::DangerousConfirm => {
-                        overlays.dangerous_confirm_open = false
-                    }
-                    OverlayDismissTarget::SlashTemplateModal => {
-                        overlays.slash_template_modal_open = false
-                    }
-                    OverlayDismissTarget::PeerManagerModal => overlays.peer_manager_open = false,
-                    OverlayDismissTarget::AnnotationPopover => {
-                        overlays.annotation_popover_open = false
-                    }
-                    OverlayDismissTarget::ResponsiveDrawer => unreachable!(),
+                }
+                if closed_palette {
+                    ui.search_coordinator
+                        .borrow_mut()
+                        .invalidate_consumer(SearchConsumer::Palette);
+                    ui.transient.borrow_mut().palette_search_results = None;
+                    dirty.transient = true;
                 }
             }
             dirty.overlay = true;
@@ -1082,10 +1661,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
         }
         UiIntent::CloseSessionTab { tab_key } => {
-            let next_active = ui.session_tabs.borrow_mut().close_tab(tab_key);
-            let _ = close_session_tab_preference(tab_key);
-            let _ = set_session_tab_active_preference(next_active.clone());
-            let _ = ui.sync_preferences_from_authoritative();
+            let next_active = ui.close_session_tab_authoritative(tab_key);
             if let Some(next_key) = next_active.as_deref() {
                 dispatch_select_for_tab_key(ui, next_key);
             }
@@ -1101,10 +1677,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.toast = true;
         }
         UiIntent::ReopenClosedTab => {
-            if let Some(restored) = ui.session_tabs.borrow_mut().reopen_last_closed() {
-                let _ = open_session_tab_preference(restored.clone(), None);
-                let _ = set_session_tab_active_preference(Some(restored.clone()));
-                let _ = ui.sync_preferences_from_authoritative();
+            if let Some(restored) = ui.reopen_closed_session_tab_authoritative() {
                 dispatch_select_for_tab_key(ui, &restored);
                 dirty.session_tabs = true;
             }
@@ -1264,8 +1837,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
         }
         UiIntent::ExplicitQuit => {
             *ui.explicit_exit_requested.borrow_mut() = true;
-            ui.signals.settings_open.set(false);
-            ui.signals.workbench_open.set(false);
+            // R2-01: keep App root, windows, event pump, and receipt waiters intact during the
+            // 250ms DraftSaved window; `emit_single_quit` closes windows and emits the sole Quit
+            // only after draft confirmation/failure + tray withdrawal + `shutdown_core()`.
             begin_graceful_quit(ui, true);
             return;
         }
@@ -1273,15 +1847,20 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let _ = retry_exhausted_commands(ui);
         }
         UiIntent::CancelBackpressuredCommand { index } => {
-            let removed = {
-                let mut list = ui.exhausted_backpressure.borrow_mut();
-                if *index < list.len() {
-                    Some(list.remove(*index))
-                } else {
-                    None
-                }
+            let (removed, _) = if has_live_command_transport(ui) {
+                cancel_exhausted_command_with(ui, *index, |cmd| try_send_to_transport(ui, cmd))
+            } else {
+                let removed = {
+                    let mut list = ui.exhausted_backpressure.borrow_mut();
+                    if *index < list.len() {
+                        Some(list.remove(*index))
+                    } else {
+                        None
+                    }
+                };
+                (removed.is_some(), 0)
             };
-            if removed.is_some() {
+            if removed {
                 dirty.exhausted_commands = true;
             }
         }
@@ -1341,9 +1920,29 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 }
             }
         }
-        UiIntent::DispatchCore(cmd) => {
-            let _ = dispatch_core_command(ui, (**cmd).clone());
-        }
+        UiIntent::DispatchCore(cmd) => match &**cmd {
+            // R2-04: route `LoadTranscriptUntilSeq` through the same single-flight Older page
+            // coordinator because Core replies with `OlderTranscriptPageLoaded`.
+            UiCommand::LoadTranscriptUntilSeq {
+                thread_id,
+                target_seq,
+                before_seq,
+            } => {
+                enqueue_or_dispatch_page(
+                    ui,
+                    PageConsumer::Transcript,
+                    None,
+                    thread_id.clone(),
+                    PageDirection::Older,
+                    *before_seq,
+                    DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    Some(*target_seq),
+                );
+            }
+            _ => {
+                let _ = dispatch_core_command(ui, (**cmd).clone());
+            }
+        },
         UiIntent::Custom { .. } => unreachable!(),
     }
     ui.commit_dirty(&dirty);
@@ -1385,10 +1984,88 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
     }
 
     // 2. Validate & build Core command (preserving files, remote creation validation, queued origin).
+    let is_first_create = payload
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let pending_create = if is_first_create {
+        let origin = if payload.remote_host_id.is_some() {
+            PendingCreateOrigin::Remote
+        } else {
+            PendingCreateOrigin::Local
+        };
+        let selection_gen = {
+            let current = ui.latest_selection.borrow().clone();
+            match current {
+                Some(LatestSelectionTarget::NewThread { generation, .. }) => generation,
+                _ => {
+                    let next_gen = ui.next_request_generation();
+                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::NewThread {
+                        generation: next_gen,
+                        host_id: payload.remote_host_id.clone(),
+                        shared_workspace_id: payload.remote_shared_workspace_id.clone(),
+                    });
+                    next_gen
+                }
+            }
+        };
+        Some(PendingThreadCreate {
+            origin,
+            selection_gen,
+            host_id: payload
+                .remote_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            shared_workspace_id: payload
+                .remote_shared_workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            workspace_id: payload.workspace_id.clone(),
+            draft_key: payload.draft_key.clone(),
+            draft_version: payload.draft_version,
+            is_queued_submit: payload.submit_source.is_queued(),
+        })
+    } else {
+        None
+    };
+
+    // R2-03: serialize remote creation single-flight per target so two concurrent creates can
+    // never ambiguously claim an unrelated `RemoteThreadOpened`.
+    if let Some(ref pending) = pending_create
+        && pending.origin == PendingCreateOrigin::Remote
+        && let Some(existing) = ui.pending_thread_create.borrow().as_ref()
+        && existing.origin == PendingCreateOrigin::Remote
+        && existing.host_id == pending.host_id
+    {
+        let reason = "该远端主机已有创建中的新会话，请等待当前创建完成后再发送".to_owned();
+        ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
+        let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
+        ui.signals.toast_action.set(None);
+        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        dirty.composer = true;
+        dirty.toast = true;
+        dirty.transient = true;
+        return;
+    }
+
     match build_submit_command(payload) {
         Ok(cmd) => {
             ui.transient.borrow_mut().last_submit_rejection = None;
-            let _ = dispatch_core_command(ui, cmd);
+            if let Some(pending) = pending_create {
+                *ui.pending_thread_create.borrow_mut() = Some(pending);
+            }
+            let send_res = dispatch_core_command(ui, cmd);
+            if matches!(send_res, Err(CommandSendError::Disconnected))
+                && has_live_command_transport(ui)
+            {
+                // Live Core disconnected before accepting creation: clear pending create and keep draft.
+                *ui.pending_thread_create.borrow_mut() = None;
+            }
             dirty.composer = true;
         }
         Err(reason) => {
@@ -1400,6 +2077,128 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             dirty.toast = true;
             dirty.transient = true;
         }
+    }
+}
+
+fn enqueue_or_dispatch_search(
+    ui: &UiStore,
+    consumer: SearchConsumer,
+    query: String,
+    inbox_only: bool,
+    page: usize,
+    page_size: usize,
+) {
+    let to_send = {
+        let mut coord = ui.search_coordinator.borrow_mut();
+        let generation = coord.bump_generation(consumer);
+        let req = ActiveSearchRequest {
+            consumer,
+            query,
+            inbox_only,
+            page,
+            page_size,
+            generation,
+        };
+        if coord.in_flight.is_none() {
+            coord.in_flight = Some(req.clone());
+            *ui.active_search.borrow_mut() = Some(req.clone());
+            Some(req)
+        } else {
+            match consumer {
+                SearchConsumer::Sidebar => coord.queued_sidebar = Some(req),
+                SearchConsumer::Palette => coord.queued_palette = Some(req),
+            }
+            None
+        }
+    };
+    if let Some(req) = to_send {
+        let _ = dispatch_core_command(
+            ui,
+            UiCommand::SearchThreads {
+                query: req.query,
+                inbox_only: req.inbox_only,
+                page: req.page,
+                page_size: req.page_size,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_or_dispatch_page(
+    ui: &UiStore,
+    consumer: PageConsumer,
+    host_id: Option<String>,
+    thread_id: String,
+    direction: PageDirection,
+    cursor_seq: i64,
+    limit: usize,
+    until_seq: Option<i64>,
+) {
+    let to_send = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        let generation = coord.bump_generation(consumer);
+        let req = ActivePageRequest {
+            consumer,
+            host_id,
+            thread_id,
+            direction,
+            cursor_seq,
+            limit,
+            until_seq,
+            generation,
+        };
+        let in_flight_slot = match direction {
+            PageDirection::Older => &mut coord.older_in_flight,
+            PageDirection::Newer => &mut coord.newer_in_flight,
+        };
+        if in_flight_slot.is_none() {
+            *in_flight_slot = Some(req.clone());
+            *ui.active_page_request.borrow_mut() = Some(req.clone());
+            Some(req)
+        } else {
+            match (direction, consumer) {
+                (PageDirection::Older, PageConsumer::Transcript) => {
+                    coord.queued_older_transcript = Some(req);
+                }
+                (PageDirection::Older, PageConsumer::LibraryInspector) => {
+                    coord.queued_older_inspector = Some(req);
+                }
+                (PageDirection::Newer, PageConsumer::Transcript) => {
+                    coord.queued_newer_transcript = Some(req);
+                }
+                (PageDirection::Newer, PageConsumer::LibraryInspector) => {
+                    coord.queued_newer_inspector = Some(req);
+                }
+            }
+            None
+        }
+    };
+    if let Some(req) = to_send {
+        let cmd = build_page_command(&req);
+        let _ = dispatch_core_command(ui, cmd);
+    }
+}
+
+pub(crate) fn build_page_command(req: &ActivePageRequest) -> UiCommand {
+    if let Some(target_seq) = req.until_seq {
+        return UiCommand::LoadTranscriptUntilSeq {
+            thread_id: req.thread_id.clone(),
+            target_seq,
+            before_seq: req.cursor_seq,
+        };
+    }
+    match req.direction {
+        PageDirection::Older => UiCommand::LoadOlderTranscriptPage {
+            thread_id: req.thread_id.clone(),
+            before_seq: req.cursor_seq,
+            limit: req.limit,
+        },
+        PageDirection::Newer => UiCommand::LoadNewerTranscriptPage {
+            thread_id: req.thread_id.clone(),
+            after_seq: req.cursor_seq,
+            limit: req.limit,
+        },
     }
 }
 
@@ -1530,10 +2329,9 @@ fn apply_preference_patch(ui: &UiStore, patch: UiPreferencePatch, dirty: &mut Di
 
 fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) {
     let _ = flush_all_dirty_drafts(ui);
-    let _ = set_session_tab_active_preference(Some(tab_key.to_owned()));
-    let _ = ui.sync_preferences_from_authoritative();
-    ui.session_tabs.borrow_mut().set_active(tab_key);
-    dispatch_select_for_tab_key(ui, tab_key);
+    if ui.activate_session_tab(tab_key) {
+        dispatch_select_for_tab_key(ui, tab_key);
+    }
 }
 
 fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
@@ -1545,9 +2343,10 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             thread_id: local_id.to_owned(),
             generation,
         });
-        if let Some(hook) = ui.recovery_target_hook.borrow().clone() {
-            hook(Some(local_id.to_owned()), None);
-        }
+        ui.page_coordinator
+            .borrow_mut()
+            .invalidate_consumer(PageConsumer::Transcript);
+        ui.notify_recovery_target(Some(local_id.to_owned()), None);
         let _ = dispatch_core_command(
             ui,
             UiCommand::SelectThread {
@@ -1565,9 +2364,10 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             thread_id: thread_id.to_owned(),
             generation,
         });
-        if let Some(hook) = ui.recovery_target_hook.borrow().clone() {
-            hook(None, Some((host_id.to_owned(), thread_id.to_owned(), None)));
-        }
+        ui.page_coordinator
+            .borrow_mut()
+            .invalidate_consumer(PageConsumer::Transcript);
+        ui.notify_recovery_target(None, Some((host_id.to_owned(), thread_id.to_owned(), None)));
         let _ = dispatch_core_command(
             ui,
             UiCommand::OpenRemoteThread {
@@ -1607,6 +2407,9 @@ pub(crate) fn build_submit_command(payload: SendDraftPayload) -> Result<UiComman
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "远端新建会话缺少 shared_workspace_id，已保留草稿".to_owned())?;
+            if !payload.references.is_empty() {
+                return Err("远端新建会话暂不支持会话引用，已阻止发送并保留完整草稿".to_owned());
+            }
             if !payload.images.is_empty() {
                 return Err("远端新建会话暂不支持图片附件，已保留完整草稿".to_owned());
             }

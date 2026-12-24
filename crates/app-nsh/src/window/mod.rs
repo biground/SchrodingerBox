@@ -57,14 +57,13 @@ pub fn initial_lifecycle_mode() -> LifecycleMode {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Maps SchrodingerBox's [`LifecycleMode`] to NSH's [`QuitMode`] (`WO-200 §6.4`):
-/// `BackgroundHost` keeps the root alive via `QuitMode::Explicit` even when all visible windows
-/// close, while `DesktopCoupled` follows the platform default (`QuitMode::Platform`).
-pub const fn quit_mode_for_lifecycle(mode: LifecycleMode) -> QuitMode {
-    match mode {
-        LifecycleMode::BackgroundHost => QuitMode::Explicit,
-        LifecycleMode::DesktopCoupled => QuitMode::Platform,
-    }
+/// Maps SchrodingerBox's [`LifecycleMode`] to NSH's [`QuitMode`] (`WO-200 §6.4`, `R2-01`):
+/// BOTH `BackgroundHost` and `DesktopCoupled` MUST stay under `QuitMode::Explicit` from startup
+/// so NSH's `flush_windows` NEVER emits an automatic `DesktopCommand::Quit` upon removing the
+/// last visible window; the App root solely owns the async `DraftSaved` + `shutdown_core()`
+/// teardown before emitting a single explicit `Quit`.
+pub const fn quit_mode_for_lifecycle(_mode: LifecycleMode) -> QuitMode {
+    QuitMode::Explicit
 }
 
 /// Applies NSH's [`set_quit_mode`] for `mode` when invoked inside a live desktop NSH engine.
@@ -922,7 +921,7 @@ mod tests {
         );
         assert_eq!(
             quit_mode_for_lifecycle(LifecycleMode::DesktopCoupled),
-            QuitMode::Platform
+            QuitMode::Explicit
         );
         assert!(!render_pipeline_label().is_empty());
     }

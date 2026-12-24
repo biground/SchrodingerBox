@@ -23,6 +23,7 @@ pub enum MainWindowEscAction {
     ClosePeerManagerModal,
     DismissAnnotationPopover,
     CloseResponsiveDrawer,
+    CloseNarrowSidebarDrawer,
     DismissToast,
     ClearTextSelection,
     None,
@@ -51,6 +52,7 @@ pub struct EscStackState {
     pub peer_manager_open: bool,
     pub annotation_popover_open: bool,
     pub drawer_open: bool,
+    pub narrow_sidebar_drawer_open: bool,
     pub toast_visible: bool,
     pub has_clearable_selection: bool,
 }
@@ -70,7 +72,7 @@ pub const fn decide_main_window_esc_from_state(state: EscStackState) -> MainWind
     if state.import_sessions_open {
         return MainWindowEscAction::CloseImportSessionsModal;
     }
-    decide_main_window_esc_action(
+    let base = decide_main_window_esc_action(
         false,
         state.palette_open,
         state.mention_menu_open,
@@ -89,7 +91,18 @@ pub const fn decide_main_window_esc_from_state(state: EscStackState) -> MainWind
         state.drawer_open,
         state.toast_visible,
         state.has_clearable_selection,
-    )
+    );
+    if state.narrow_sidebar_drawer_open
+        && matches!(
+            base,
+            MainWindowEscAction::DismissToast
+                | MainWindowEscAction::ClearTextSelection
+                | MainWindowEscAction::None
+        )
+    {
+        return MainWindowEscAction::CloseNarrowSidebarDrawer;
+    }
+    base
 }
 
 /// Exact 1:1 port of the 18-layer `decide_main_window_esc_action` priority stack.
@@ -228,6 +241,7 @@ mod tests {
             peer_manager_open: true,
             annotation_popover_open: true,
             drawer_open: true,
+            narrow_sidebar_drawer_open: true,
             toast_visible: true,
             has_clearable_selection: true,
         };
@@ -252,6 +266,7 @@ mod tests {
             MainWindowEscAction::ClosePeerManagerModal,
             MainWindowEscAction::DismissAnnotationPopover,
             MainWindowEscAction::CloseResponsiveDrawer,
+            MainWindowEscAction::CloseNarrowSidebarDrawer,
             MainWindowEscAction::DismissToast,
             MainWindowEscAction::ClearTextSelection,
         ];
@@ -282,8 +297,9 @@ mod tests {
                 16 => s.peer_manager_open = false,
                 17 => s.annotation_popover_open = false,
                 18 => s.drawer_open = false,
-                19 => s.toast_visible = false,
-                20 => s.has_clearable_selection = false,
+                19 => s.narrow_sidebar_drawer_open = false,
+                20 => s.toast_visible = false,
+                21 => s.has_clearable_selection = false,
                 _ => unreachable!(),
             }
         }

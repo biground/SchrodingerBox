@@ -833,39 +833,20 @@ pub fn unix_secs_to_local_ymd_hms(secs: i64) -> Option<LocalDateTime> {
     }
     #[cfg(unix)]
     {
-        // Standard POSIX `struct tm` prefix (9 `c_int` fields) followed by generous padding for
-        // BSD/glibc extensions (`tm_gmtoff`, `tm_zone`).
-        #[repr(C)]
-        struct RawTm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            _ext_padding: [usize; 4],
-        }
-
-        unsafe extern "C" {
-            fn localtime_r(timep: *const i64, result: *mut RawTm) -> *mut RawTm;
-        }
-
-        let t = secs;
-        let mut out = std::mem::MaybeUninit::<RawTm>::zeroed();
-        // SAFETY: `localtime_r` writes into our private buffer and returns null on failure.
+        let t = libc::time_t::try_from(secs).ok()?;
+        let mut out = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `libc::localtime_r` writes into our private `libc::tm` buffer and returns
+        // null on failure.
         let tm = unsafe {
-            let ptr = localtime_r(&t, out.as_mut_ptr());
+            let ptr = libc::localtime_r(&t, out.as_mut_ptr());
             if ptr.is_null() {
                 return None;
             }
             out.assume_init()
         };
         Some(LocalDateTime {
-            year: tm.tm_year + 1900,
-            month: u32::try_from(tm.tm_mon + 1).ok()?,
+            year: tm.tm_year.checked_add(1900)?,
+            month: u32::try_from(tm.tm_mon.checked_add(1)?).ok()?,
             day: u32::try_from(tm.tm_mday).ok()?,
             hour: u32::try_from(tm.tm_hour).ok()?,
             minute: u32::try_from(tm.tm_min).ok()?,

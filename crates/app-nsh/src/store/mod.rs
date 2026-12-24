@@ -27,16 +27,20 @@ use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntr
 use workbench_core::theme::ThemeMode;
 use workbench_core::watch::WatchdogAlertEntry;
 
-use crate::bridge::recovery::PumpMetrics;
+use crate::bridge::recovery::{PumpMetrics, RecoveryCommandMeta};
 use crate::contracts::{
-    DefaultPreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
-    FocusRegionConsumerRegistry, IntentHandlerRegistry, PageConsumer, PreflightReviewPort,
-    ReviewSubTab, RightPanelRoute, SearchConsumer, SessionSubTab, SettingsCloseInterceptorRegistry,
+    CompositePreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
+    FocusRegionConsumerRegistry, IntentHandlerRegistry, NarrowSidebarOverlayPort, PageConsumer,
+    PreflightRevalidateRegistry, PreflightReviewPort, ReviewSubTab, RightPanelRoute,
+    SearchConsumer, SessionSubTab, SettingsCloseInterceptorRegistry,
 };
 use crate::shell::esc_stack::{BlockingModalState, EscStackState};
 use crate::shell::session_tabs::SessionTabsState;
 use crate::shell::shortcuts::ShellShortcutGuard;
-use crate::theme::{FocusRingRegistry, ToastController, UiPreferences, current_ui_preferences};
+use crate::theme::{
+    FocusRingRegistry, ToastController, UiPreferences, current_ui_preferences,
+    preferences::update_ui_preferences_if_changed,
+};
 use crate::window::{SettingsOpenCoordinator, TrayCommand};
 
 pub use rows::{Origin, RowKey, RowSlot, RowStore};
@@ -114,35 +118,244 @@ pub struct RemoteDelegationsReconciledSnapshot {
     pub updated: Vec<DelegationRecord>,
 }
 
-/// Records the pre/post state of a thread run-state transition for `208` queue auto-dequeue (`F2`).
+/// Records the pre/post state of a thread run-state transition for `208` queue auto-dequeue (`F2`, `Prep-A`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTransitionRecord {
+    pub host_id: Option<String>,
     pub thread_id: String,
     pub prev_running: bool,
+    pub prev_state: ThreadRunState,
     pub next_state: ThreadRunState,
     pub was_user_stop: bool,
 }
 
-/// Ownership metadata for the latest in-flight `SearchThreads` request (`F4`).
+/// Ownership metadata for one `SearchThreads` request (`F4`, `R2-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSearchRequest {
     pub consumer: SearchConsumer,
     pub query: String,
     pub inbox_only: bool,
     pub page: usize,
+    pub page_size: usize,
     pub generation: u64,
 }
 
-/// Ownership metadata for the latest in-flight transcript page request (`F4`).
+/// Consumer-isolated single-flight coordinator for `SearchThreads` (`R2-04`).
+///
+/// Because `CoreEvent::SearchResults` carries no generic request ID, at most ONE accepted search
+/// stays in flight while each consumer (`Sidebar` vs `Palette`) maintains its own independent
+/// generation and queued latest request.
+#[derive(Debug, Clone, Default)]
+pub struct SearchCoordinatorState {
+    pub sidebar_generation: u64,
+    pub palette_generation: u64,
+    pub in_flight: Option<ActiveSearchRequest>,
+    pub queued_sidebar: Option<ActiveSearchRequest>,
+    pub queued_palette: Option<ActiveSearchRequest>,
+}
+
+impl SearchCoordinatorState {
+    pub fn current_generation(&self, consumer: SearchConsumer) -> u64 {
+        match consumer {
+            SearchConsumer::Sidebar => self.sidebar_generation,
+            SearchConsumer::Palette => self.palette_generation,
+        }
+    }
+
+    pub fn bump_generation(&mut self, consumer: SearchConsumer) -> u64 {
+        let slot = match consumer {
+            SearchConsumer::Sidebar => &mut self.sidebar_generation,
+            SearchConsumer::Palette => &mut self.palette_generation,
+        };
+        *slot = slot.saturating_add(1);
+        *slot
+    }
+
+    pub fn invalidate_consumer(&mut self, consumer: SearchConsumer) {
+        let _ = self.bump_generation(consumer);
+        match consumer {
+            SearchConsumer::Sidebar => self.queued_sidebar = None,
+            SearchConsumer::Palette => self.queued_palette = None,
+        }
+    }
+
+    pub fn take_next_queued(&mut self) -> Option<ActiveSearchRequest> {
+        if let Some(req) = self.queued_palette.take()
+            && req.generation == self.palette_generation
+        {
+            return Some(req);
+        }
+        if let Some(req) = self.queued_sidebar.take()
+            && req.generation == self.sidebar_generation
+        {
+            return Some(req);
+        }
+        None
+    }
+}
+
+/// Direction of a transcript history page request (`R2-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageDirection {
+    Older,
+    Newer,
+}
+
+/// Ownership metadata for one transcript history page request (`F4`, `R2-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivePageRequest {
     pub consumer: PageConsumer,
+    pub host_id: Option<String>,
     pub thread_id: String,
+    pub direction: PageDirection,
+    pub cursor_seq: i64,
+    pub limit: usize,
+    pub until_seq: Option<i64>,
     pub generation: u64,
 }
 
+/// Consumer-isolated single-flight coordinator for transcript pagination (`R2-04`).
+///
+/// Serializes requests sharing the same reply event type (`OlderTranscriptPageLoaded`, including
+/// `LoadTranscriptUntilSeq`, vs `NewerTranscriptPageLoaded`) so `Transcript` and `LibraryInspector`
+/// can never cross-contaminate each other's buffers.
+#[derive(Debug, Clone, Default)]
+pub struct PageCoordinatorState {
+    pub transcript_generation: u64,
+    pub inspector_generation: u64,
+    pub older_in_flight: Option<ActivePageRequest>,
+    pub newer_in_flight: Option<ActivePageRequest>,
+    pub queued_older_transcript: Option<ActivePageRequest>,
+    pub queued_older_inspector: Option<ActivePageRequest>,
+    pub queued_newer_transcript: Option<ActivePageRequest>,
+    pub queued_newer_inspector: Option<ActivePageRequest>,
+}
+
+impl PageCoordinatorState {
+    pub fn current_generation(&self, consumer: PageConsumer) -> u64 {
+        match consumer {
+            PageConsumer::Transcript => self.transcript_generation,
+            PageConsumer::LibraryInspector => self.inspector_generation,
+        }
+    }
+
+    pub fn bump_generation(&mut self, consumer: PageConsumer) -> u64 {
+        let slot = match consumer {
+            PageConsumer::Transcript => &mut self.transcript_generation,
+            PageConsumer::LibraryInspector => &mut self.inspector_generation,
+        };
+        *slot = slot.saturating_add(1);
+        *slot
+    }
+
+    pub fn invalidate_consumer(&mut self, consumer: PageConsumer) {
+        let _ = self.bump_generation(consumer);
+        match consumer {
+            PageConsumer::Transcript => {
+                self.queued_older_transcript = None;
+                self.queued_newer_transcript = None;
+            }
+            PageConsumer::LibraryInspector => {
+                self.queued_older_inspector = None;
+                self.queued_newer_inspector = None;
+            }
+        }
+    }
+
+    pub fn take_next_queued(&mut self, direction: PageDirection) -> Option<ActivePageRequest> {
+        match direction {
+            PageDirection::Older => {
+                if let Some(req) = self.queued_older_transcript.take()
+                    && req.generation == self.transcript_generation
+                {
+                    return Some(req);
+                }
+                if let Some(req) = self.queued_older_inspector.take()
+                    && req.generation == self.inspector_generation
+                {
+                    return Some(req);
+                }
+                None
+            }
+            PageDirection::Newer => {
+                if let Some(req) = self.queued_newer_transcript.take()
+                    && req.generation == self.transcript_generation
+                {
+                    return Some(req);
+                }
+                if let Some(req) = self.queued_newer_inspector.take()
+                    && req.generation == self.inspector_generation
+                {
+                    return Some(req);
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Origin of an in-flight first-message thread creation (`R2-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCreateOrigin {
+    Local,
+    Remote,
+}
+
+/// Registered identity for an in-flight local or remote thread creation (`R2-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingThreadCreate {
+    pub origin: PendingCreateOrigin,
+    pub selection_gen: u64,
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub workspace_id: String,
+    pub draft_key: String,
+    pub draft_version: u64,
+    pub is_queued_submit: bool,
+}
+
+/// Structured observable diagnostic report produced by every graceful exit run (`R2-01`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Distinguishes offline/no-DB replay mode (`false`) from live `CoreRuntime` worker (`true`).
+    pub had_core: bool,
+    pub flushed_drafts: Vec<(String, u64)>,
+    pub confirmed_drafts: Vec<(String, u64)>,
+    pub rejected_drafts: Vec<String>,
+    pub failed_drafts: Vec<String>,
+    pub core_shutdown_invoked: bool,
+    pub core_shutdown_completed: bool,
+    pub core_shutdown_error: Option<String>,
+    pub quit_emitted: bool,
+}
+
+impl ShutdownReport {
+    pub fn has_failure(&self) -> bool {
+        !self.rejected_drafts.is_empty()
+            || !self.failed_drafts.is_empty()
+            || self.core_shutdown_error.is_some()
+    }
+
+    pub fn diagnostic_summary(&self) -> Option<String> {
+        if !self.has_failure() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.rejected_drafts.is_empty() {
+            parts.push(format!("拒收草稿: {}", self.rejected_drafts.join(", ")));
+        }
+        if !self.failed_drafts.is_empty() {
+            parts.push(format!("未确认草稿: {}", self.failed_drafts.join(", ")));
+        }
+        if let Some(ref err) = self.core_shutdown_error {
+            parts.push(format!("核心关停异常: {err}"));
+        }
+        Some(parts.join("；"))
+    }
+}
+
 /// Latest user selection intent across local threads, remote threads, jump-to-seq, and explicit
-/// new-thread empty state (`F4`, `P2-3`).
+/// new-thread empty state (local or remote; `F4`, `P2-3`, `R2-03`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LatestSelectionTarget {
     Thread {
@@ -151,13 +364,23 @@ pub enum LatestSelectionTarget {
         thread_id: String,
         generation: u64,
     },
-    /// User explicitly navigated to the blank new-thread composer (`UiIntent::NewThread`);
-    /// late `ThreadSelected` / `ThreadTailPageLoaded` / `RemoteThreadOpened` replies must NOT
-    /// steal focus back to an older session.
-    NewThread { generation: u64 },
+    /// User explicitly navigated to the blank local or remote new-thread composer (`UiIntent::NewThread`);
+    /// late `ThreadSelected` / `ThreadTailPageLoaded` / unrelated `RemoteThreadOpened` replies
+    /// must NOT steal focus back to an older session.
+    NewThread {
+        generation: u64,
+        host_id: Option<String>,
+        shared_workspace_id: Option<String>,
+    },
 }
 
 impl LatestSelectionTarget {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Thread { generation, .. } | Self::NewThread { generation, .. } => *generation,
+        }
+    }
+
     pub fn matches_local(&self, tid: &str) -> bool {
         matches!(
             self,
@@ -178,6 +401,10 @@ impl LatestSelectionTarget {
                 ..
             } if host_id == hid && thread_id == tid
         )
+    }
+
+    pub fn is_new_thread_with_gen(&self, expected_gen: u64) -> bool {
+        matches!(self, Self::NewThread { generation, .. } if *generation == expected_gen)
     }
 }
 
@@ -226,9 +453,12 @@ pub struct TransientPayloads {
     pub last_draft_mutation: Option<DraftMutationResult>,
     /// Visible reason when preflight review or remote parameter validation blocked a send (`F2`).
     pub last_submit_rejection: Option<String>,
-    /// Latest thread run-state transition with `prev_running` & `was_user_stop` (`F2`).
+    /// Latest thread run-state transition with `prev_running`, `prev_state` & `was_user_stop` (`F2`, `Prep-A`).
     pub last_thread_transition: Option<ThreadTransitionRecord>,
-    /// Explicit startup failure / initial-snapshot timeout reason (`F4`).
+    /// Ordered per-event queue of all thread run-state transitions observed without overwriting
+    /// earlier transitions in the same batch (`Prep-A`: drainable via `UiStore::drain_thread_transitions`).
+    pub thread_transitions: Vec<ThreadTransitionRecord>,
+    /// Explicit startup failure / initial-snapshot timeout / shutdown failure reason (`F4`, `R2-01`).
     pub startup_error: Option<String>,
 }
 
@@ -238,6 +468,22 @@ pub struct BackpressuredCommand {
     pub command: UiCommand,
     pub idempotent: bool,
     pub attempts: u8,
+    /// True when a mutating head command hit auto-retry cap and now blocks all later writes (`R2-02`).
+    pub waiting_manual: bool,
+    /// Preserved recovery generation/phase/target metadata until Core accepts the command (`R2-05`).
+    pub recovery: Option<RecoveryCommandMeta>,
+}
+
+impl BackpressuredCommand {
+    pub fn new(command: UiCommand, idempotent: bool) -> Self {
+        Self {
+            command,
+            idempotent,
+            attempts: 0,
+            waiting_manual: false,
+            recovery: None,
+        }
+    }
 }
 
 /// Overlay / modal / menu visibility flags consolidated in one place so `ShellShortcutGuard`,
@@ -329,6 +575,7 @@ impl OverlayFlags {
             peer_manager_open: self.peer_manager_open,
             annotation_popover_open: self.annotation_popover_open,
             drawer_open,
+            narrow_sidebar_drawer_open: false,
             toast_visible,
             has_clearable_selection: self.has_clearable_selection,
         }
@@ -370,21 +617,42 @@ pub struct UiStore {
     pub confirmed_draft_versions: RefCell<BTreeMap<String, (u64, bool)>>,
     /// Active exit waiters awaiting matching `CoreEvent::DraftSaved` receipts (`F3`).
     pub draft_save_waiters: RefCell<Vec<DraftSaveWaiter>>,
-    /// Ownership of the latest in-flight search request (`F4`).
+    /// Ownership of the latest in-flight search request (`F4`, mirrored from `search_coordinator`).
     pub active_search: RefCell<Option<ActiveSearchRequest>>,
-    /// Ownership of the latest in-flight transcript page request (`F4`).
+    /// Consumer-isolated single-flight search coordinator (`R2-04`).
+    pub search_coordinator: RefCell<SearchCoordinatorState>,
+    /// Ownership of the latest in-flight transcript page request (`F4`, mirrored from `page_coordinator`).
     pub active_page_request: RefCell<Option<ActivePageRequest>>,
-    /// Latest user thread selection intent (`F4`).
+    /// Consumer-isolated single-flight history page coordinator (`R2-04`).
+    pub page_coordinator: RefCell<PageCoordinatorState>,
+    /// Latest user thread selection intent (`F4`, `R2-03`).
     pub latest_selection: RefCell<Option<LatestSelectionTarget>>,
-    /// True while persisted pinned/tab local IDs are still awaiting `PinnedThreadsHydrated` (`F6`).
+    /// Registered in-flight local/remote thread creation identity (`R2-03`).
+    pub pending_thread_create: RefCell<Option<PendingThreadCreate>>,
+    /// Pending user recovery target buffered if `PumpDriver` was momentarily borrowed (`R2-05`).
+    pub pending_recovery_target:
+        RefCell<Option<(Option<String>, Option<(String, String, Option<String>)>)>>,
+    /// True while persisted pinned/tab local IDs are still awaiting `PinnedThreadsHydrated` (`F6`, `R2-06`).
     pub pending_initial_hydration: RefCell<bool>,
+    /// Monotonic guard generation incremented every recovery cycle scheduling hydration (`R2-06`).
+    pub hydration_guard_gen: RefCell<u64>,
+    /// True when launched explicitly in blank new-thread mode (suppresses startup active-tab load, `R2-06`).
+    pub start_in_new_thread_mode: RefCell<bool>,
+    /// True once startup active-tab transcript auto-load has been evaluated (`R2-06`).
+    pub startup_active_tab_loaded: RefCell<bool>,
     /// True in automation / replay / benchmark CLI runs where background telemetry polling must stay off (`F6`).
     pub automation_disable_polling: RefCell<bool>,
     /// Last displayed memory telemetry digest used to suppress redundant `monitor_rev` bumps (`F6`).
     pub last_monitor_digest: RefCell<Option<MonitorDisplayDigest>>,
     pub event_observers: Rc<EventObserverRegistry>,
     pub intent_handlers: Rc<IntentHandlerRegistry>,
+    /// Composable multi-slot preflight reviewer shared across `210` & `211` (`Prep-B`).
+    pub composite_preflight_review: Rc<CompositePreflightReviewPort>,
+    /// Revalidation callback registry notifying `208` when `210`/`211` finish async review (`Prep-B`).
+    pub preflight_revalidate: Rc<PreflightRevalidateRegistry>,
     pub preflight_review: RefCell<Rc<dyn PreflightReviewPort>>,
+    /// Unclipped full-window narrow-screen (`640–759 DIP`) sidebar overlay port (`Prep-C`, `206`).
+    pub narrow_sidebar_overlay: RefCell<Option<Rc<dyn NarrowSidebarOverlayPort>>>,
     pub settings_close_interceptors: Rc<SettingsCloseInterceptorRegistry>,
     pub focus_consumers: Rc<FocusRegionConsumerRegistry>,
     pub tray_tx: RefCell<Option<flume::Sender<TrayCommand>>>,
@@ -392,14 +660,41 @@ pub struct UiStore {
     pub backpressure_retry_hook: RefCell<Option<Rc<dyn Fn()>>>,
     pub restore_workbench_hook: RefCell<Option<Rc<dyn Fn()>>>,
     pub recovery_target_hook: RefCell<Option<RecoveryTargetHook>>,
+    pub recovery_validator_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta) -> bool>>>,
+    pub recovery_accepted_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta)>>>,
+    pub recovery_failure_hook: RefCell<Option<Rc<dyn Fn(&str, &str)>>>,
     pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
+    /// Structured observable outcome of the graceful shutdown sequence (`R2-01`).
+    pub shutdown_report: RefCell<Option<ShutdownReport>>,
+    /// Single testable final `Quit` exit hook (defaults to `nsh_core::element::desktop::quit()`, `R2-01`).
+    pub quit_executor: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Single testable `shutdown_core` runner (defaults to off-engine `runtime::shutdown_core()`, `R2-01`).
+    pub core_shutdown_runner: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    pub shutdown_core_executed: RefCell<bool>,
+    pub quit_emitted: RefCell<bool>,
     pub shutdown_closing: RefCell<bool>,
     pub explicit_exit_requested: RefCell<bool>,
     pub lifecycle_mode_explicit: RefCell<bool>,
     pub initial_state_loaded: RefCell<bool>,
+    pub startup_retry_dispatched: RefCell<bool>,
     pub cold_start_auto_open_checked: RefCell<bool>,
     reveal_request_seq: RefCell<u64>,
     request_generation_seq: RefCell<u64>,
+    /// Test-only command transport override allowing deterministic bounded-channel tests of
+    /// `handle_intent`, `begin_graceful_quit`, `PumpDriver`, and backpressure without SQLite.
+    #[cfg(test)]
+    pub(crate) command_sink: RefCell<
+        Option<
+            Rc<
+                dyn Fn(
+                    workbench_core::command::UiCommand,
+                ) -> Result<
+                    workbench_core::command::SendDisposition,
+                    workbench_core::command::CommandSendError,
+                >,
+            >,
+        >,
+    >,
 }
 
 impl UiStore {
@@ -527,6 +822,9 @@ impl UiStore {
 
         let needs_hydration =
             !crate::bridge::ingress::collect_local_hydration_ids(&preferences).is_empty();
+        let composite_preflight_review = Rc::new(CompositePreflightReviewPort::new());
+        let preflight_port: Rc<dyn PreflightReviewPort> =
+            Rc::clone(&composite_preflight_review) as Rc<dyn PreflightReviewPort>;
 
         Self {
             app_owner,
@@ -556,14 +854,24 @@ impl UiStore {
             confirmed_draft_versions: RefCell::new(BTreeMap::new()),
             draft_save_waiters: RefCell::new(Vec::new()),
             active_search: RefCell::new(None),
+            search_coordinator: RefCell::new(SearchCoordinatorState::default()),
             active_page_request: RefCell::new(None),
+            page_coordinator: RefCell::new(PageCoordinatorState::default()),
             latest_selection: RefCell::new(None),
+            pending_thread_create: RefCell::new(None),
+            pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
+            hydration_guard_gen: RefCell::new(u64::from(needs_hydration)),
+            start_in_new_thread_mode: RefCell::new(false),
+            startup_active_tab_loaded: RefCell::new(false),
             automation_disable_polling: RefCell::new(automation_disable_polling),
             last_monitor_digest: RefCell::new(None),
             event_observers: Rc::new(EventObserverRegistry::new()),
             intent_handlers: Rc::new(IntentHandlerRegistry::new()),
-            preflight_review: RefCell::new(Rc::new(DefaultPreflightReviewPort)),
+            composite_preflight_review,
+            preflight_revalidate: Rc::new(PreflightRevalidateRegistry::new()),
+            preflight_review: RefCell::new(preflight_port),
+            narrow_sidebar_overlay: RefCell::new(None),
             settings_close_interceptors: Rc::new(SettingsCloseInterceptorRegistry::new()),
             focus_consumers: Rc::new(FocusRegionConsumerRegistry::new()),
             tray_tx: RefCell::new(None),
@@ -571,14 +879,25 @@ impl UiStore {
             backpressure_retry_hook: RefCell::new(None),
             restore_workbench_hook: RefCell::new(None),
             recovery_target_hook: RefCell::new(None),
+            recovery_validator_hook: RefCell::new(None),
+            recovery_accepted_hook: RefCell::new(None),
+            recovery_failure_hook: RefCell::new(None),
             toast_expiry_hook: RefCell::new(None),
+            shutdown_report: RefCell::new(None),
+            quit_executor: RefCell::new(None),
+            core_shutdown_runner: RefCell::new(None),
+            shutdown_core_executed: RefCell::new(false),
+            quit_emitted: RefCell::new(false),
             shutdown_closing: RefCell::new(false),
             explicit_exit_requested: RefCell::new(false),
             lifecycle_mode_explicit: RefCell::new(lifecycle_mode_explicit),
             initial_state_loaded: RefCell::new(false),
+            startup_retry_dispatched: RefCell::new(false),
             cold_start_auto_open_checked: RefCell::new(false),
             reveal_request_seq: RefCell::new(0),
             request_generation_seq: RefCell::new(0),
+            #[cfg(test)]
+            command_sink: RefCell::new(None),
         }
     }
 
@@ -604,6 +923,172 @@ impl UiStore {
         self.preferences.set(authoritative.clone());
         sync_model_retention_sets(&mut self.model.borrow_mut(), &authoritative);
         authoritative
+    }
+
+    /// Re-arms hydration protection for a new recovery cycle whenever persisted pins or tabs
+    /// require `PinnedThreadsHydrated` before tab pruning (`R2-06`).
+    pub fn arm_hydration_guard(&self, prefs: &UiPreferences) -> bool {
+        let needs = !crate::bridge::ingress::collect_local_hydration_ids(prefs).is_empty();
+        if needs {
+            let mut guard_gen = self.hydration_guard_gen.borrow_mut();
+            *guard_gen = guard_gen.saturating_add(1);
+        }
+        *self.pending_initial_hydration.borrow_mut() = needs;
+        needs
+    }
+
+    /// Single authoritative session-tab open & activate mutation (`R2-06`):
+    /// mutates `UiPreferences` once (tail-append, max 64 cap) and derives `preferences`,
+    /// `session_tabs`, and `model` retention sets from that exact snapshot so memory and disk
+    /// never diverge in order, set membership, or active key.
+    pub fn open_and_activate_session_tab(&self, key: String) -> bool {
+        let mut accepted = false;
+        update_ui_preferences_if_changed(|prefs| {
+            let clean = key.trim().to_owned();
+            if clean.is_empty() || clean == crate::shell::session_tabs::DRAFT_TAB_KEY {
+                return false;
+            }
+            let already_present = prefs.session_tabs.iter().any(|k| k == &clean);
+            let opened = if already_present {
+                true
+            } else {
+                prefs.open_session_tab(clean.clone(), None)
+            };
+            accepted = opened;
+            if !opened {
+                return false;
+            }
+            let active_changed = prefs.set_session_tab_active(Some(clean));
+            !already_present || active_changed
+        });
+        let synced = self.sync_preferences_from_authoritative();
+        self.session_tabs
+            .borrow_mut()
+            .sync_from_preferences(&synced);
+        accepted
+    }
+
+    /// Single authoritative session-tab activation (`R2-06`): activates `key` if present (or opens
+    /// under cap) and synchronizes memory, preferences, and model retention sets.
+    pub fn activate_session_tab(&self, key: &str) -> bool {
+        self.open_and_activate_session_tab(key.to_owned())
+    }
+
+    /// Single authoritative session-tab close (`R2-06`): removes `key` from `UiPreferences`,
+    /// selects the neighbor active key deterministically, pushes `key` onto the independent undo
+    /// stack, and derives `session_tabs` + `model` retention from the authoritative snapshot.
+    pub fn close_session_tab_authoritative(&self, key: &str) -> Option<String> {
+        let mut removed = false;
+        let mut next_active = None;
+        update_ui_preferences_if_changed(|prefs| {
+            let Some(pos) = prefs.session_tabs.iter().position(|k| k == key) else {
+                return false;
+            };
+            let was_active = prefs.session_tab_active.as_deref() == Some(key);
+            prefs.session_tabs.remove(pos);
+            removed = true;
+            if was_active {
+                let candidate = if pos < prefs.session_tabs.len() {
+                    prefs.session_tabs.get(pos).cloned()
+                } else {
+                    prefs.session_tabs.last().cloned()
+                };
+                prefs.session_tab_active = candidate;
+            }
+            next_active = prefs.session_tab_active.clone();
+            true
+        });
+        if removed {
+            self.session_tabs
+                .borrow_mut()
+                .record_closed_for_undo(key.to_owned());
+        }
+        let synced = self.sync_preferences_from_authoritative();
+        self.session_tabs
+            .borrow_mut()
+            .sync_from_preferences(&synced);
+        if removed { next_active } else { None }
+    }
+
+    /// Single authoritative session-tab undo restore (`R2-06`): restores the top key from the
+    /// closed undo stack through the exact same 64-cap authoritative mutation path.
+    pub fn reopen_closed_session_tab_authoritative(&self) -> Option<String> {
+        let candidate = self.session_tabs.borrow().closed_stack.last()?.clone();
+        if !self.open_and_activate_session_tab(candidate.clone()) {
+            return None;
+        }
+        let _ = self.session_tabs.borrow_mut().closed_stack.pop();
+        Some(candidate)
+    }
+
+    /// Single authoritative batch tab removal used by `ThreadArchived` and peer revocation (`R2-06`).
+    pub fn remove_session_tabs_authoritative(&self, keys: &[String]) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        let changed = update_ui_preferences_if_changed(|prefs| {
+            let before = prefs.session_tabs.len();
+            let active_removed = prefs
+                .session_tab_active
+                .as_deref()
+                .is_some_and(|a| keys.iter().any(|k| k == a));
+            let active_pos = prefs
+                .session_tab_active
+                .as_deref()
+                .and_then(|a| prefs.session_tabs.iter().position(|k| k == a));
+            prefs
+                .session_tabs
+                .retain(|k| !keys.iter().any(|rm| rm == k));
+            if active_removed {
+                let next = active_pos
+                    .and_then(|pos| {
+                        if pos < prefs.session_tabs.len() {
+                            prefs.session_tabs.get(pos).cloned()
+                        } else {
+                            prefs.session_tabs.last().cloned()
+                        }
+                    })
+                    .or_else(|| prefs.session_tabs.first().cloned());
+                prefs.session_tab_active = next;
+            }
+            prefs.session_tabs.len() != before || active_removed
+        });
+        {
+            let mut tabs = self.session_tabs.borrow_mut();
+            tabs.closed_stack.retain(|k| !keys.iter().any(|rm| rm == k));
+        }
+        let synced = self.sync_preferences_from_authoritative();
+        self.session_tabs
+            .borrow_mut()
+            .sync_from_preferences(&synced);
+        changed
+    }
+
+    /// Records one per-event thread run-state transition without overwriting earlier transitions
+    /// in the same batch (`Prep-A`).
+    pub fn record_thread_transition(&self, record: ThreadTransitionRecord) {
+        let mut tr = self.transient.borrow_mut();
+        tr.last_thread_transition = Some(record.clone());
+        tr.thread_transitions.push(record);
+    }
+
+    /// Drains all queued per-event [`ThreadTransitionRecord`] items in FIFO order (`Prep-A`, `208`).
+    pub fn drain_thread_transitions(&self) -> Vec<ThreadTransitionRecord> {
+        std::mem::take(&mut self.transient.borrow_mut().thread_transitions)
+    }
+
+    /// Updates recovery target immediately if hook is free, or buffers into `pending_recovery_target`
+    /// if `PumpDriver` is momentarily borrowed (`R2-05`).
+    pub fn notify_recovery_target(
+        &self,
+        local_thread: Option<String>,
+        remote_thread: Option<(String, String, Option<String>)>,
+    ) {
+        *self.pending_recovery_target.borrow_mut() =
+            Some((local_thread.clone(), remote_thread.clone()));
+        if let Some(hook) = self.recovery_target_hook.borrow().clone() {
+            hook(local_thread, remote_thread);
+        }
     }
 
     /// Marks `draft_key` as having unsaved/unconfirmed edits at `version` (`F2`/`F3`).
@@ -826,10 +1311,19 @@ impl UiStore {
         *self.backpressure_retry_hook.borrow_mut() = None;
         *self.restore_workbench_hook.borrow_mut() = None;
         *self.recovery_target_hook.borrow_mut() = None;
+        *self.recovery_validator_hook.borrow_mut() = None;
+        *self.recovery_accepted_hook.borrow_mut() = None;
+        *self.recovery_failure_hook.borrow_mut() = None;
         *self.toast_expiry_hook.borrow_mut() = None;
+        *self.quit_executor.borrow_mut() = None;
+        *self.core_shutdown_runner.borrow_mut() = None;
         *self.tray_tx.borrow_mut() = None;
         *self.settings_window_ref.borrow_mut() = None;
         self.draft_save_waiters.borrow_mut().clear();
+        #[cfg(test)]
+        {
+            *self.command_sink.borrow_mut() = None;
+        }
     }
 
     /// Releases all dynamic per-row owners on application root teardown.
