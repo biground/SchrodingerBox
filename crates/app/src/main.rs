@@ -368,6 +368,7 @@ icon_assets!(
         CircleAlert,
         CircleCheck,
         CircleDashed,
+        CircleDollarSign,
         CircleDot,
         CircleSlash,
         CircleX,
@@ -379,6 +380,7 @@ icon_assets!(
         EyeOff,
         FileDiff,
         FileText,
+        Flame,
         FoldVertical,
         Folder,
         FolderOpen,
@@ -389,6 +391,7 @@ icon_assets!(
         GitMerge,
         Globe,
         Hand,
+        Hourglass,
         Inbox,
         Info,
         Layers,
@@ -410,6 +413,7 @@ icon_assets!(
         PinOff,
         Plug,
         Plus,
+        RefreshCw,
         RotateCcw,
         Search,
         Server,
@@ -434,6 +438,7 @@ icon_assets!(
         WindowMinimize,
         WindowRestore,
         X,
+        Zap,
     ]
 );
 

@@ -8,24 +8,25 @@
 //! 5. **费用估算** (public-price USD estimate with itemized breakdown & unpriced-model notice)
 //!
 //! Strict honesty invariant: any unmeasured field renders as `—` (strip) or `未知` (detail),
-//! never fabricated zeroes. All text sizes strictly use `theme.fonts.*` / `theme.typo.*` tokens
-//! (passing `wo_003_app_source_contains_no_sub_15px_font_sizes`).
+//! never fabricated zeroes. The quota panel uses a 15 DIP floor, including tooltips.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use gpui::{
-    Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    fill, point, prelude::FluentBuilder, px, size, svg,
+    Bounds, Context, Corners, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, fill, point, prelude::FluentBuilder, px, size, svg,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind,
-    LongSessionPhase, LongSessionPolicyConfig, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot,
-    TurnMetrics, format_compact_tokens, format_cost_micros, format_duration_ms,
-    format_permille_percent, format_speed_x10,
+    AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, LongSessionPhase,
+    LongSessionPolicyConfig, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot, TurnMetrics,
+    format_compact_tokens, format_cost_micros, format_duration_ms, format_permille_percent,
+    format_speed_x10,
 };
+use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
@@ -411,6 +412,105 @@ pub struct QuotaBackcalcWindowSpec {
 const QUOTA_FIVE_HOUR_MS: i64 = 5 * 3_600_000;
 const QUOTA_WEEKLY_MS: i64 = 7 * 86_400_000;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum QuotaPaceStatus {
+    Exhausted,
+    Sampling,
+    Sustainable { projected_remaining_pct: f32 },
+    Depleting { eta_secs: u64 },
+}
+
+impl QuotaPaceStatus {
+    fn priority(self, remaining_pct: f32) -> SignalPriority {
+        match self {
+            Self::Exhausted => SignalPriority::Error,
+            Self::Depleting { eta_secs } if eta_secs <= 25 * 60 || remaining_pct <= 12.0 => {
+                SignalPriority::Error
+            }
+            Self::Depleting { .. } => SignalPriority::Pending,
+            Self::Sustainable { .. } if remaining_pct <= 20.0 => SignalPriority::Pending,
+            _ => SignalPriority::Success,
+        }
+    }
+
+    fn label(self, leading: bool) -> String {
+        match self {
+            Self::Exhausted => "已耗尽".into(),
+            Self::Sampling => "采样中".into(),
+            Self::Sustainable {
+                projected_remaining_pct,
+            } if leading => {
+                format!("充裕 · 重置余 {}%", projected_remaining_pct.round())
+            }
+            Self::Sustainable { .. } => "充裕".into(),
+            Self::Depleting { eta_secs } => format!("~{} 耗尽", format_quota_duration(eta_secs)),
+        }
+    }
+}
+
+/// WO-148: the marker tracks time left, independently of the animated quota fill.
+fn quota_pace(
+    remaining_pct: f32,
+    window_secs: u64,
+    resets_at_ms: Option<i64>,
+    now_ms: i64,
+) -> (QuotaPaceStatus, Option<f32>) {
+    if remaining_pct <= 0.0 {
+        return (QuotaPaceStatus::Exhausted, None);
+    }
+    let unknown = (QuotaPaceStatus::Sampling, None);
+    let Some(window_ms) = window_secs.checked_mul(1000) else {
+        return unknown;
+    };
+    let Some(reset) = resets_at_ms.filter(|&t| now_ms >= 0 && t > now_ms) else {
+        return unknown;
+    };
+    let left_ms = (reset - now_ms) as u64;
+    if !remaining_pct.is_finite() || remaining_pct > 100.0 || left_ms > window_ms {
+        return unknown;
+    }
+    let elapsed_ms = window_ms - left_ms;
+    let passed = elapsed_ms as f64 / window_ms as f64;
+    let tick = (passed >= 0.03).then_some((1.0 - passed) as f32);
+    if passed < 0.05 {
+        return (QuotaPaceStatus::Sampling, tick);
+    }
+
+    let remaining = f64::from(remaining_pct);
+    let used = 100.0 - remaining;
+    // Compare both percentages at the input precision. Widening only the reported
+    // percentage would misclassify equal fractional values (e.g. 91.7% left).
+    let time_left_pct = (100.0 * left_ms as f64 / window_ms as f64) as f32;
+    let status = if remaining_pct < time_left_pct {
+        let eta_secs = (elapsed_ms as f64 / 1000.0 * remaining / used).round() as u64;
+        QuotaPaceStatus::Depleting { eta_secs }
+    } else {
+        QuotaPaceStatus::Sustainable {
+            projected_remaining_pct: if remaining_pct == time_left_pct {
+                0.0
+            } else {
+                (100.0 - used / passed) as f32
+            },
+        }
+    };
+    (status, tick)
+}
+
+fn format_quota_duration(secs: u64) -> String {
+    if secs < 60 {
+        return "<1m".into();
+    }
+    let mins = secs.saturating_add(30) / 60;
+    let hours = mins / 60;
+    match (hours, mins % 60) {
+        (0, _) => format!("{mins}m"),
+        (24.., _) if hours.is_multiple_of(24) => format!("{}d", hours / 24),
+        (24.., _) => format!("{}d {}h", hours / 24, hours % 24),
+        (_, 0) => format!("{hours}h"),
+        (_, m) => format!("{hours}h {m}m"),
+    }
+}
+
 /// Stable cache key for one `agy` quota bucket card.
 pub fn agy_quota_backcalc_key(bucket: &QuotaBucket) -> String {
     format!("agy:{}:{}:{}", bucket.group_order, bucket.id, bucket.window)
@@ -423,33 +523,27 @@ pub fn codex_quota_backcalc_key(role: &str) -> String {
 
 /// Parses a quota window duration in milliseconds from its typed period or raw label.
 pub fn parse_quota_window_duration_ms(period: QuotaPeriodKind, raw_window: &str) -> i64 {
+    // Local analytics can query a fallback interval. Forecasts require a known period.
+    known_quota_window_ms(period, raw_window).unwrap_or(QUOTA_FIVE_HOUR_MS)
+}
+
+fn known_quota_window_ms(period: QuotaPeriodKind, raw_window: &str) -> Option<i64> {
     match period {
-        QuotaPeriodKind::FiveHour => QUOTA_FIVE_HOUR_MS,
-        QuotaPeriodKind::Weekly => QUOTA_WEEKLY_MS,
+        QuotaPeriodKind::FiveHour => Some(QUOTA_FIVE_HOUR_MS),
+        QuotaPeriodKind::Weekly => Some(QUOTA_WEEKLY_MS),
         QuotaPeriodKind::Unknown => {
             let trimmed = raw_window.trim().to_ascii_lowercase();
-            if let Some(val) = trimmed
-                .strip_suffix('h')
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&v| v > 0)
-            {
-                return val.saturating_mul(3_600_000);
-            }
-            if let Some(val) = trimmed
-                .strip_suffix('d')
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&v| v > 0)
-            {
-                return val.saturating_mul(86_400_000);
-            }
-            if let Some(val) = trimmed
-                .strip_suffix('m')
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&v| v > 0)
-            {
-                return val.saturating_mul(60_000);
-            }
-            QUOTA_FIVE_HOUR_MS
+            let multiplier = match trimmed.as_bytes().last()? {
+                b'h' => 3_600_000,
+                b'd' => 86_400_000,
+                b'm' => 60_000,
+                _ => return None,
+            };
+            trimmed[..trimmed.len() - 1]
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)?
+                .checked_mul(multiplier)
         }
     }
 }
@@ -493,8 +587,7 @@ pub fn build_agy_quota_backcalc_specs(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .and_then(parse_reset_utc_secs)
-                .map(|secs| secs.saturating_mul(1000));
+                .and_then(parse_reset_utc_ms);
             let (start_ms, end_ms) = resolve_quota_window_bounds(reset_at_ms, duration_ms, now_ms);
             QuotaBackcalcWindowSpec {
                 cache_key: agy_quota_backcalc_key(bucket),
@@ -525,10 +618,7 @@ pub fn build_codex_quota_backcalc_specs(
             .filter(|&m| m > 0)
             .map(|m| (m as i64).saturating_mul(60_000))
             .unwrap_or(fallback_ms);
-        let reset_at_ms = win
-            .resets_at
-            .and_then(normalize_unix_epoch_secs)
-            .map(|secs| secs.saturating_mul(1000));
+        let reset_at_ms = win.resets_at.and_then(normalize_unix_epoch_ms);
         let (start_ms, end_ms) = resolve_quota_window_bounds(reset_at_ms, duration_ms, now_ms);
         specs.push(QuotaBackcalcWindowSpec {
             cache_key: codex_quota_backcalc_key(role),
@@ -618,6 +708,24 @@ pub fn estimate_quota_backcalc(
 }
 
 impl ComposerUsageMetricsState {
+    fn context_metrics(&self) -> (Option<u64>, Option<u64>, Option<u16>) {
+        let usage = self.usage.as_ref();
+        let ctx_used = usage
+            .and_then(|u| u.context_used_tokens)
+            .or(self.turn_metrics.context_used_tokens);
+        let ctx_window = usage
+            .and_then(|u| u.context_window_tokens)
+            .or(self.turn_metrics.context_window_tokens)
+            .filter(|&w| w > 0);
+        let ctx_permille = usage
+            .and_then(|u| u.context_usage_permille)
+            .or_else(|| match (ctx_used, ctx_window) {
+                (Some(u), Some(w)) => SessionUsageSnapshot::ratio_permille(u, w),
+                _ => None,
+            });
+        (ctx_used, ctx_window, ctx_permille)
+    }
+
     /// Returns whether the active session supports `agy` account quota display & popover.
     pub fn supports_agy_quota(&self) -> bool {
         self.harness == HarnessKind::Agy && !self.is_remote
@@ -790,7 +898,7 @@ pub fn compute_usage_popover_bounds(
     max_height: f32,
 ) -> (f32, f32) {
     let max_width = match kind {
-        UsagePopoverKind::Quota => 400.0,
+        UsagePopoverKind::Quota => 480.0,
         UsagePopoverKind::Context => 440.0,
         UsagePopoverKind::LongSessionHelp => 440.0,
     };
@@ -805,6 +913,10 @@ pub fn format_reset_time_display(raw_iso: Option<&str>) -> String {
 }
 
 fn parse_reset_utc_secs(raw: &str) -> Option<i64> {
+    parse_reset_utc_ms(raw).map(|ms| ms.div_euclid(1000))
+}
+
+fn parse_reset_utc_ms(raw: &str) -> Option<i64> {
     // The shared session parser also accepts zone-less timestamps and normalizes invalid dates.
     // Require an explicit ISO zone and a valid calendar date for quota deadlines.
     if !raw.is_ascii() {
@@ -845,7 +957,7 @@ fn parse_reset_utc_secs(raw: &str) -> Option<i64> {
         "04" | "06" | "09" | "11" => 30,
         _ => 31,
     };
-    (head[8..10].parse::<u32>().ok()? <= max_day).then_some(ms.div_euclid(1000))
+    (head[8..10].parse::<u32>().ok()? <= max_day).then_some(ms)
 }
 
 fn format_reset_countdown(remaining_secs: i64) -> String {
@@ -872,14 +984,14 @@ fn format_reset_countdown(remaining_secs: i64) -> String {
     }
 }
 
-fn normalize_unix_epoch_secs(raw: i64) -> Option<i64> {
+fn normalize_unix_epoch_ms(raw: i64) -> Option<i64> {
     if raw <= 0 {
         return None;
     }
     if raw >= 100_000_000_000 {
-        Some(raw.div_euclid(1000))
-    } else {
         Some(raw)
+    } else {
+        raw.checked_mul(1000)
     }
 }
 
@@ -922,10 +1034,10 @@ fn format_codex_reset_time_at(
     now_utc_secs: i64,
     fixed_offset_secs: Option<i32>,
 ) -> String {
-    let Some(reset_secs) = resets_at.and_then(normalize_unix_epoch_secs) else {
+    let Some(reset_ms) = resets_at.and_then(normalize_unix_epoch_ms) else {
         return "未知".to_string();
     };
-    format_reset_epoch_secs_at(reset_secs, now_utc_secs, fixed_offset_secs)
+    format_reset_epoch_secs_at(reset_ms / 1000, now_utc_secs, fixed_offset_secs)
         .unwrap_or_else(|| "未知".to_string())
 }
 
@@ -1147,19 +1259,7 @@ pub fn build_usage_strip_summary_with_codex_limits(
     };
 
     // 2. Context window (core meter #2)
-    let ctx_used = usage
-        .and_then(|u| u.context_used_tokens)
-        .or(state.turn_metrics.context_used_tokens);
-    let ctx_window = usage
-        .and_then(|u| u.context_window_tokens)
-        .or(state.turn_metrics.context_window_tokens)
-        .filter(|&w| w > 0);
-    let ctx_permille = usage
-        .and_then(|u| u.context_usage_permille)
-        .or_else(|| match (ctx_used, ctx_window) {
-            (Some(u), Some(w)) => SessionUsageSnapshot::ratio_permille(u, w),
-            _ => None,
-        });
+    let (ctx_used, ctx_window, ctx_permille) = state.context_metrics();
     let ctx_text = match (ctx_used, ctx_window, ctx_permille) {
         (Some(used), Some(win), Some(pm)) => format!(
             "上下文 {} ({}/{})",
@@ -1249,15 +1349,6 @@ pub fn build_usage_strip_summary_with_codex_limits(
         items,
         compact_text,
         tooltip_text,
-    }
-}
-
-fn tone_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
-    match tone {
-        UsageMetricTone::Faint => theme.text_faint,
-        UsageMetricTone::Muted => theme.text_muted,
-        UsageMetricTone::Caution => theme.signal_pending_ink,
-        UsageMetricTone::Danger => theme.signal_error_ink,
     }
 }
 
@@ -1760,14 +1851,70 @@ fn detail_row(theme: &GpuiTheme, label: impl Into<String>, value: impl Into<Stri
         )
 }
 
+fn meter_track(ratio: f32, height: f32, track: gpui::Hsla, fill: gpui::Hsla) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(height))
+        .rounded(px(height / 2.))
+        .bg(track)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(ratio.clamp(0., 1.)))
+                .rounded(px(height / 2.))
+                .bg(fill),
+        )
+}
+
 fn progress_bar(theme: &GpuiTheme, fill_ratio: f32, tone: UsageMetricTone) -> impl IntoElement {
-    progress_bar_with_snap(theme, fill_ratio, tone, None)
+    meter_track(fill_ratio, 4., theme.inset, bar_fill_color(theme, tone)).my(px(3.))
+}
+
+fn quota_icon(icon: IconName, size: f32, color: gpui::Hsla) -> gpui::Svg {
+    svg()
+        .path(icon.path())
+        .text_color(color)
+        .size(px(size))
+        .flex_shrink_0()
+}
+
+fn quota_hint(
+    theme: &GpuiTheme,
+    id: &'static str,
+    text: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = theme.clone();
+    let text = text.into();
+    div().id(id).tooltip(move |window, cx| {
+        Tooltip::new(text.clone())
+            .max_w(px(320.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(theme.r_control)
+            .bg(theme.raised)
+            .border_color(theme.line_strong)
+            .text_color(theme.text)
+            .text_size(px(15.))
+            .line_height(px(21.))
+            .font_features(theme.tabular_nums())
+            .build(window, cx)
+    })
+}
+
+fn quota_track_color(theme: &GpuiTheme) -> gpui::Hsla {
+    match theme.mode {
+        ThemeMode::Dark => theme.active,
+        ThemeMode::Light => gpui::rgb(0xdad6cc).into(),
+    }
 }
 
 fn progress_bar_with_snap(
     theme: &GpuiTheme,
     fill_ratio: f32,
-    tone: UsageMetricTone,
+    fill_color: gpui::Hsla,
+    leading: bool,
+    remaining_time_ratio: Option<f32>,
     snap_frame: Option<QuotaSnapFrame>,
 ) -> impl IntoElement {
     let displayed_ratio = snap_frame
@@ -1781,26 +1928,17 @@ fn progress_bar_with_snap(
     let ember_hex = lerp_rgb_hex(0xf97316, 0xef4444, 0.35);
     let ash_hex = theme.palette.text_faint;
 
+    let height = if leading { 8. } else { 6. };
     div()
         .relative()
         .w_full()
-        .h(px(4.))
-        .my(px(3.))
-        .child(
-            div()
-                .w_full()
-                .h_full()
-                .rounded(px(2.))
-                .bg(theme.inset)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(displayed_ratio))
-                        .rounded(px(2.))
-                        .bg(bar_fill_color(theme, tone)),
-                ),
-        )
+        .flex_shrink_0()
+        .child(meter_track(
+            displayed_ratio,
+            height,
+            quota_track_color(theme),
+            fill_color,
+        ))
         .when_some(particles, |bar, particles| {
             bar.child(
                 div()
@@ -1842,133 +1980,44 @@ fn progress_bar_with_snap(
                     ),
             )
         })
-}
-
-fn render_quota_backcalc_badge(
-    theme: &GpuiTheme,
-    badge_id: String,
-    estimate: Option<QuotaBackcalcEstimate>,
-) -> impl IntoElement {
-    let base = div()
-        .id(SharedString::from(badge_id))
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .text_size(theme.fonts.meta());
-    match estimate {
-        Some(est) => {
-            let tip = est.tooltip_text;
-            base.text_color(theme.text_muted)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(est.short_label)
-        }
-        None => base.text_color(theme.text_faint).child("反推待采样"),
-    }
-}
-
-fn render_quota_bucket_card(
-    theme: &GpuiTheme,
-    bucket: &QuotaBucket,
-    card_index: usize,
-    is_leading: bool,
-    snap_elapsed_secs: Option<f32>,
-    sample: Option<QuotaWindowUsageSample>,
-) -> impl IntoElement {
-    let group_label = bucket
-        .localized_group_name()
-        .unwrap_or_else(|| "默认分组".to_string());
-    let title = format!("{} · {}", group_label, bucket.window_display_label());
-    let value = format!(
-        "剩余 {}%（已用 {}%）",
-        bucket.remaining_percent, bucket.used_percent
-    );
-    let reset_text = format!("重置：{}", format_reset_time_display(bucket.reset_time.as_deref()));
-    let tone = quota_tone(bucket.used_percent);
-    let remaining_pct = (bucket.remaining_permille as f32) / 10.0;
-    let cache_key = agy_quota_backcalc_key(bucket);
-    let snap_frame = snap_elapsed_secs
-        .map(|elapsed| compute_quota_snap_state(remaining_pct, elapsed, quota_snap_seed(&cache_key)));
-    let backcalc = sample.and_then(|s| {
-        estimate_quota_backcalc(
-            f64::from(bucket.used_percent),
-            f64::from(bucket.remaining_percent),
-            s.cost_usd(),
-            s.tokens,
-        )
-    });
-
-    div()
-        .w_full()
-        .p(px(8.))
-        .rounded(theme.r_control)
-        .bg(if is_leading {
-            theme.inset
-        } else {
-            gpui::transparent_black()
+        .when_some(remaining_time_ratio, |bar, ratio| {
+            let tip = format!(
+                "时间基线 · 还剩 {:.0}% 时间，额度条短于刻度时预计会提前耗尽",
+                ratio * 100.
+            );
+            let opacity = if theme.mode == ThemeMode::Dark {
+                0.76
+            } else {
+                0.80
+            };
+            // A wider hover target surrounds the 2 DIP line and its 1 DIP halo.
+            bar.child(
+                quota_hint(theme, "quota-time-tick", tip)
+                    .absolute()
+                    .left(gpui::relative(ratio))
+                    .ml(px(-6.))
+                    .w(px(12.))
+                    .top(px(-4.))
+                    .bottom(px(-4.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(4.))
+                            .h_full()
+                            .p(px(1.))
+                            .bg(theme.inset)
+                            .rounded(px(2.))
+                            .child(
+                                div()
+                                    .w(px(2.))
+                                    .h_full()
+                                    .rounded(px(1.))
+                                    .bg(theme.text.opacity(opacity)),
+                            ),
+                    ),
+            )
         })
-        .border_1()
-        .border_color(if is_leading {
-            theme.line_strong
-        } else {
-            theme.line
-        })
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .text_size(theme.fonts.caption())
-                        .font_weight(if is_leading {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(theme.text)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme.fonts.caption())
-                        .text_color(tone_color(theme, tone))
-                        .child(value),
-                ),
-        )
-        .child(progress_bar_with_snap(
-            theme,
-            (bucket.remaining_permille as f32) / 1000.0,
-            tone,
-            snap_frame,
-        ))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text_faint)
-                        .child(reset_text),
-                )
-                .child(render_quota_backcalc_badge(
-                    theme,
-                    format!("quota-backcalc-agy-{card_index}"),
-                    backcalc,
-                )),
-        )
 }
 
 /// Renders the floating account-quota or context/session-metrics detail popover above the composer
@@ -1981,10 +2030,26 @@ pub fn render_usage_metrics_popover(
     kind: UsagePopoverKind,
     host_width: f32,
     max_height: f32,
-    _window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let (popover_w, popover_max_h) = compute_usage_popover_bounds(kind, host_width, max_height);
+    let is_quota = kind == UsagePopoverKind::Quota;
+    if is_quota {
+        // The task belongs to the open popover. Dropping its element state stops the timer.
+        window.use_keyed_state("quota-countdown", cx, |_, cx| {
+            cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(15))
+                        .await;
+                    if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+    }
     let popover_id = match kind {
         UsagePopoverKind::Quota => "composer-usage-quota-popover",
         UsagePopoverKind::Context => "composer-usage-context-popover",
@@ -1997,12 +2062,19 @@ pub fn render_usage_metrics_popover(
         .bottom_full()
         .when(kind == UsagePopoverKind::LongSessionHelp, |el| el.right_0())
         .when(kind != UsagePopoverKind::LongSessionHelp, |el| el.left_0())
-        .mb(px(6.))
+        .mb(px(if is_quota { 10. } else { 6. }))
         .occlude()
         .w(px(popover_w))
         .max_h(px(popover_max_h))
         .overflow_y_scroll()
         .p(px(12.))
+        .when(is_quota, |panel| {
+            if popover_w < 480. {
+                panel.p(px(14.))
+            } else {
+                panel.px(px(18.)).py(px(16.))
+            }
+        })
         .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()
@@ -2011,6 +2083,17 @@ pub fn render_usage_metrics_popover(
         .flex()
         .flex_col()
         .gap(px(4.))
+        .when(is_quota, |panel| {
+            panel.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(theme.r_shell)
+                    .right(theme.r_shell)
+                    .h(px(1.))
+                    .bg(theme.glass_edge),
+            )
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -2019,7 +2102,9 @@ pub fn render_usage_metrics_popover(
         }));
 
     card = match kind {
-        UsagePopoverKind::Quota => card.child(render_quota_popover_body(theme, state, cx)),
+        UsagePopoverKind::Quota => {
+            card.child(render_quota_popover_body(theme, state, popover_w, None, cx))
+        }
         UsagePopoverKind::Context => card.child(render_context_popover_body(theme, state)),
         UsagePopoverKind::LongSessionHelp => {
             let long_session = cx
@@ -2037,362 +2122,744 @@ pub fn render_usage_metrics_popover(
     card
 }
 
-fn render_codex_quota_window_card(
-    theme: &GpuiTheme,
-    role_key: &'static str,
-    role_label: &'static str,
-    window: &CodexRateLimitWindow,
-    is_leading: bool,
-    snap_elapsed_secs: Option<f32>,
-    sample: Option<QuotaWindowUsageSample>,
-) -> impl IntoElement {
-    let window_label = codex_window_display_label(window.window_duration_mins, role_label);
-    let title = if window_label == role_label {
-        window_label
-    } else {
-        format!("{role_label} · {window_label}")
-    };
-    let (value, fill_ratio, tone, backcalc) = match (
-        codex_window_remaining_percent(window),
-        window.used_percent,
+fn session_io_label(usage: Option<&SessionUsageSnapshot>) -> String {
+    match (
+        usage.and_then(|u| u.input_tokens),
+        usage.and_then(|u| u.output_tokens),
     ) {
-        (Some(rem), Some(used)) => {
-            let used_clamped = used.min(100);
-            let estimate = sample.and_then(|s| {
-                estimate_quota_backcalc(
-                    f64::from(used_clamped),
-                    f64::from(rem),
-                    s.cost_usd(),
-                    s.tokens,
-                )
-            });
-            (
-                format!("剩余 {rem}%（已用 {used_clamped}%）"),
-                Some((rem as f32) / 100.0),
-                quota_tone(used),
-                estimate,
+        (Some(i), Some(o)) => {
+            let reason_suffix = usage
+                .and_then(|u| u.reasoning_output_tokens)
+                .filter(|&r| r > 0)
+                .map(|r| format!("（含思考 {}）", format_compact_tokens(r)))
+                .unwrap_or_default();
+            format!(
+                "{} / {}{}",
+                format_compact_tokens(i),
+                format_compact_tokens(o),
+                reason_suffix
             )
         }
-        _ => ("未知".to_string(), None, UsageMetricTone::Muted, None),
-    };
-    let reset_text = format!(
-        "重置：{}",
-        format_codex_reset_time_display(window.resets_at)
-    );
-    let cache_key = codex_quota_backcalc_key(role_key);
-    let snap_frame = fill_ratio.and_then(|ratio| {
-        snap_elapsed_secs.map(|elapsed| {
-            compute_quota_snap_state(ratio * 100.0, elapsed, quota_snap_seed(&cache_key))
-        })
-    });
+        (Some(i), None) => format!("{} / 未知", format_compact_tokens(i)),
+        (None, Some(o)) => format!("未知 / {}", format_compact_tokens(o)),
+        (None, None) => "未知".to_string(),
+    }
+}
 
+/// Both harnesses share the same visual hierarchy, thresholds and units.
+struct QuotaCard {
+    key: String,
+    period: String,
+    group: String,
+    remaining_pct: Option<f32>,
+    window_secs: u64,
+    resets_at_ms: Option<i64>,
+}
+
+impl QuotaCard {
+    fn agy(bucket: &QuotaBucket) -> Self {
+        let period = match bucket.period {
+            QuotaPeriodKind::FiveHour => "5h".into(),
+            QuotaPeriodKind::Weekly => "7d".into(),
+            QuotaPeriodKind::Unknown => bucket.window_display_label(),
+        };
+        let group = match bucket.localized_group_name().as_deref() {
+            Some("Claude 与 GPT 模型") => "Claude / GPT".into(),
+            Some("Gemini 模型") => "Gemini".into(),
+            Some(name) => name.to_owned(),
+            None if bucket.period == QuotaPeriodKind::Weekly => "周上限".into(),
+            None => String::new(),
+        };
+        Self {
+            key: agy_quota_backcalc_key(bucket),
+            period,
+            group,
+            remaining_pct: Some(f32::from(bucket.remaining_permille.min(1000)) / 10.),
+            window_secs: known_quota_window_ms(bucket.period, &bucket.window)
+                .map_or(0, |ms| ms as u64 / 1000),
+            resets_at_ms: bucket
+                .reset_time
+                .as_deref()
+                .map(str::trim)
+                .and_then(parse_reset_utc_ms),
+        }
+    }
+
+    fn codex(role: &'static str, window: &CodexRateLimitWindow) -> Self {
+        let mins = window.window_duration_mins;
+        let period = if mins == Some(10_080) {
+            "7d".into()
+        } else {
+            codex_window_short_label(mins, "")
+        };
+        let group = match (role, mins) {
+            ("primary", _) => "主窗口",
+            (_, Some(10_080)) => "周窗口",
+            _ => "副窗口",
+        };
+        Self {
+            key: codex_quota_backcalc_key(role),
+            period,
+            group: group.into(),
+            remaining_pct: codex_window_remaining_percent(window).map(f32::from),
+            window_secs: mins.and_then(|m| m.checked_mul(60)).unwrap_or_default(),
+            resets_at_ms: window.resets_at.and_then(normalize_unix_epoch_ms),
+        }
+    }
+
+    fn pace_tooltip(
+        &self,
+        pace: QuotaPaceStatus,
+        reset_secs: Option<u64>,
+        reset_clock: Option<String>,
+    ) -> String {
+        if pace == QuotaPaceStatus::Exhausted {
+            return reset_clock.map_or_else(
+                || "额度已耗尽，等待重置".into(),
+                |clock| format!("已耗尽，预计 {clock} 恢复"),
+            );
+        }
+        let Some((left, pct)) = reset_secs
+            .zip(self.remaining_pct)
+            .filter(|_| self.window_secs > 0)
+        else {
+            return "等待有效的额度和窗口时间".into();
+        };
+        if pace == QuotaPaceStatus::Sampling {
+            return "窗口已过不足 5%，暂不预测耗尽时间".into();
+        }
+        let rate = (100. - pct) * 3600. / (self.window_secs - left) as f32;
+        if let QuotaPaceStatus::Depleting { eta_secs } = pace {
+            let early = format_quota_duration(left.saturating_sub(eta_secs));
+            format!("当前消耗 {rate:.1}%/h · 预计比重置提前 {early} 耗尽")
+        } else {
+            format!("当前消耗 {rate:.1}%/h · 重置前不会耗尽")
+        }
+    }
+}
+
+fn quota_signal(theme: &GpuiTheme, tone: SignalPriority) -> crate::theme::SignalColors {
+    let mut signal = theme.signal(tone);
+    let (bg, border) = match (theme.mode, tone) {
+        (ThemeMode::Dark, SignalPriority::Error) => (0.13, 0.40),
+        (ThemeMode::Dark, _) => (0.12, 0.38),
+        (ThemeMode::Light, SignalPriority::Error) => (0.10, 0.36),
+        (ThemeMode::Light, _) => (0.10, 0.34),
+    };
+    signal.bg = signal.dot.opacity(bg);
+    signal.border = signal.dot.opacity(border);
+    signal
+}
+
+fn render_quota_pace(
+    theme: &GpuiTheme,
+    pace: QuotaPaceStatus,
+    tone: SignalPriority,
+    signal: crate::theme::SignalColors,
+    leading: bool,
+    tip: String,
+) -> impl IntoElement {
+    let alert = matches!(
+        pace,
+        QuotaPaceStatus::Depleting { .. } | QuotaPaceStatus::Exhausted
+    );
+    let (icon, color) = match pace {
+        QuotaPaceStatus::Exhausted => (IconName::Ban, signal.ink),
+        QuotaPaceStatus::Sampling => (IconName::Hourglass, theme.text_faint),
+        QuotaPaceStatus::Depleting { .. } => (IconName::Flame, signal.ink),
+        QuotaPaceStatus::Sustainable { .. } => (IconName::CircleCheck, theme.signal_success_ink),
+    };
+    quota_hint(theme, "quota-pace", tip)
+        .flex()
+        .items_center()
+        .gap(px(if leading { 6. } else { 5. }))
+        .whitespace_nowrap()
+        .text_color(if alert { signal.ink } else { theme.text_muted })
+        .when(leading, |pill| pill.font_weight(FontWeight::MEDIUM))
+        .when(leading && alert, |pill| {
+            pill.px(px(8.))
+                .py(px(2.))
+                .rounded(theme.r_chip)
+                .border_1()
+                .border_color(signal.border)
+                .bg(signal.bg)
+                .when(tone == SignalPriority::Error, |p| {
+                    p.font_weight(FontWeight::SEMIBOLD)
+                })
+        })
+        .child(quota_icon(icon, 15., color))
+        .child(pace.label(leading))
+}
+
+fn render_quota_backcalc_badge(
+    theme: &GpuiTheme,
+    estimate: Option<QuotaBackcalcEstimate>,
+) -> impl IntoElement {
+    let (label, tip, color) = match estimate {
+        Some(est) => {
+            let usd = |value: f64| {
+                if (1.0..10.0).contains(&value) {
+                    format!("${value:.2}")
+                } else {
+                    format_backcalc_usd(value)
+                }
+            };
+            let label = format!(
+                "{} / {}",
+                usd(est.estimated_remaining_usd),
+                usd(est.estimated_total_usd)
+            );
+            (label, est.tooltip_text, theme.text_muted)
+        }
+        None => ("—".into(), "本地消费待采样".into(), theme.text_faint),
+    };
+    quota_hint(theme, "quota-backcalc", tip)
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(quota_icon(
+            IconName::CircleDollarSign,
+            15.,
+            theme.text_faint,
+        ))
+        .child(label)
+}
+
+fn render_quota_bucket_card(
+    theme: &GpuiTheme,
+    card: QuotaCard,
+    leading: bool,
+    visual: &ComposerQuotaVisualState,
+    now_ms: i64,
+) -> impl IntoElement {
+    let remaining = card.remaining_pct;
+    let reset = card.resets_at_ms.filter(|&ms| {
+        ms > now_ms
+            && (card.window_secs == 0
+                || (ms - now_ms) as u64 <= card.window_secs.saturating_mul(1000))
+    });
+    let (pace, tick) = remaining.map_or((QuotaPaceStatus::Sampling, None), |pct| {
+        quota_pace(pct, card.window_secs, reset, now_ms)
+    });
+    let tone = remaining.map_or(SignalPriority::Idle, |pct| pace.priority(pct));
+    let signal = quota_signal(theme, tone);
+    let warning = matches!(tone, SignalPriority::Error | SignalPriority::Pending);
+    let (pct_text, pct_tip) = match remaining {
+        Some(pct) => (
+            format!("{}%", if pct > 0. { pct.round().max(1.) } else { 0. }),
+            format!("剩余 {:.1}% · 已用 {:.1}%", pct, 100. - pct),
+        ),
+        None => ("—".into(), "尚未收到额度占比".into()),
+    };
+    let snap_frame = remaining
+        .zip(visual.snap_elapsed_secs)
+        .map(|(pct, elapsed)| compute_quota_snap_state(pct, elapsed, quota_snap_seed(&card.key)));
+    let estimate = remaining
+        .zip(visual.backcalc_samples.get(&card.key))
+        .and_then(|(pct, sample)| {
+            estimate_quota_backcalc(
+                100. - f64::from(pct),
+                f64::from(pct),
+                sample.cost_usd(),
+                sample.tokens,
+            )
+        });
+
+    let reset_clock = reset
+        .and_then(|ms| reset_calendar_parts(ms / 1000, true))
+        .map(|(m, d, h, min)| format!("{m:02}-{d:02} {h:02}:{min:02}"));
+    let reset_secs = reset
+        .filter(|_| reset_clock.is_some())
+        .map(|ms| (ms - now_ms) as u64 / 1000);
+    let reset_tip = reset_clock.as_ref().map_or_else(
+        || "重置时间待更新".into(),
+        |clock| format!("重置时刻 · {clock}"),
+    );
+    let reset_label = reset_secs
+        .map(format_quota_duration)
+        .unwrap_or_else(|| "—".into());
+    let pace_tip = card.pace_tooltip(pace, reset_secs, reset_clock);
+    let pace_pill = render_quota_pace(theme, pace, tone, signal, leading, pace_tip);
+
+    let has_period = !card.period.is_empty();
+    let title = div()
+        .flex()
+        .min_w_0()
+        .items_baseline()
+        .gap(px(4.))
+        .font_weight(if leading {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when(has_period, |title| title.child(card.period))
+        .when(!card.group.is_empty(), |title| {
+            let name = if has_period {
+                format!("· {}", card.group)
+            } else {
+                card.group
+            };
+            title.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(leading, |s| {
+                        s.text_color(theme.text_muted)
+                            .font_weight(FontWeight::NORMAL)
+                    })
+                    .child(name),
+            )
+        });
     div()
+        .id(SharedString::from(card.key))
         .w_full()
-        .p(px(8.))
-        .rounded(theme.r_control)
-        .bg(if is_leading {
-            theme.inset
-        } else {
-            gpui::transparent_black()
-        })
-        .border_1()
-        .border_color(if is_leading {
-            theme.line_strong
-        } else {
-            theme.line
-        })
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .text_size(theme.fonts.caption())
-                        .font_weight(if is_leading {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(theme.text)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme.fonts.caption())
-                        .text_color(tone_color(theme, tone))
-                        .child(value),
-                ),
-        )
-        .when_some(fill_ratio, |card, ratio| {
-            card.child(progress_bar_with_snap(theme, ratio, tone, snap_frame))
+        .border_1()
+        .border_color(theme.line)
+        .rounded(theme.r_control)
+        .px(px(13.))
+        .py(px(10.))
+        .gap(px(7.))
+        .when(leading, |el| {
+            el.bg(theme.inset)
+                .border_color(if warning {
+                    signal.border
+                } else {
+                    theme.line_strong
+                })
+                .rounded(px(8.))
+                .px(px(15.))
+                .py(px(14.))
+                .gap(px(10.))
         })
         .child(
             div()
-                .w_full()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(if leading { 10. } else { 8. }))
+                .child(title)
+                .child(
+                    quota_hint(theme, "quota-pct", pct_tip)
+                        .flex_shrink_0()
+                        .text_size(px(if leading { 24. } else { 16. }))
+                        .line_height(px(if leading { 24. } else { 22. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if warning { signal.ink } else { theme.text })
+                        .child(pct_text),
+                ),
+        )
+        .when_some(remaining, |el, pct| {
+            el.child(progress_bar_with_snap(
+                theme,
+                pct / 100.,
+                signal.dot,
+                leading,
+                tick,
+                snap_frame,
+            ))
+        })
+        .child(
+            div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(10.))
+                .flex_wrap()
+                .child(pace_pill)
                 .child(
                     div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text_faint)
-                        .child(reset_text),
-                )
-                .child(render_quota_backcalc_badge(
-                    theme,
-                    format!("quota-backcalc-codex-{role_key}"),
-                    backcalc,
-                )),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            quota_hint(theme, "quota-reset", reset_tip)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .whitespace_nowrap()
+                                .text_color(theme.text_muted)
+                                .child(quota_icon(IconName::Clock, 15., theme.text_faint))
+                                .child(reset_label),
+                        )
+                        .child(render_quota_backcalc_badge(theme, estimate)),
+                ),
         )
 }
 
-/// Renders the dedicated account quota popover body dynamically for the active local Harness
-/// (`agy` or `Codex`, strictly without context/performance/cache/cost details).
+fn render_quota_telemetry(
+    theme: &GpuiTheme,
+    state: &ComposerUsageMetricsState,
+    width: f32,
+) -> impl IntoElement {
+    let usage = state.usage.as_ref();
+    let (used, limit, permille) = state.context_metrics();
+    let tokens = |n: Option<u64>| n.map(format_compact_tokens).unwrap_or_else(|| "—".into());
+    let token_label = format!("{}/{}", tokens(used), tokens(limit));
+    let percent = |pm: Option<u16>| {
+        pm.map(format_permille_percent)
+            .unwrap_or_else(|| "—".into())
+    };
+    let cache = usage.and_then(SessionUsageSnapshot::effective_cache_hit_permille);
+    let context_tip = format!(
+        "上下文 {} ({token_label}) · 缓存命中 {}",
+        percent(permille),
+        percent(cache)
+    );
+    let ctx_label =
+        permille.map_or_else(|| "—".into(), |pm| format!("{}%", (pm.min(1000) + 5) / 10));
+    let (ink, fill) = match context_tone(permille) {
+        UsageMetricTone::Danger => (theme.signal_error_ink, theme.signal_error),
+        UsageMetricTone::Caution => (theme.signal_pending_ink, theme.signal_pending),
+        _ => (theme.text, theme.signal_running),
+    };
+    let cost = usage
+        .and_then(|u| {
+            u.estimated_cost_micros
+                .map(|m| format_cost_micros(m, !u.unpriced_models.is_empty()))
+        })
+        .unwrap_or_else(|| "—".into());
+    let speed = usage
+        .and_then(SessionUsageSnapshot::effective_speed_x10)
+        .map(format_speed_x10)
+        .unwrap_or_else(|| "—".into());
+    let ttft = usage
+        .and_then(SessionUsageSnapshot::effective_ttft_ms)
+        .map(format_duration_ms)
+        .unwrap_or_else(|| "—".into());
+    let mut cost_tip = format!(
+        "本会话估算 {cost} · 输入 / 输出 {} · 首字 {ttft} · {speed}",
+        session_io_label(usage)
+    );
+    if let Some(u) = usage.filter(|u| !u.unpriced_models.is_empty()) {
+        cost_tip.push_str(&format!(" · 未计价 {}", u.unpriced_models.join(", ")));
+    }
+
+    // Preserve both headline values on narrow hosts. Hover always exposes every reading.
+    div()
+        .id("quota-telemetry")
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(13.))
+        .py(px(10.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .text_color(theme.text_muted)
+        .whitespace_nowrap()
+        .child(
+            quota_hint(theme, "quota-context", context_tip)
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(px(8.))
+                .child(quota_icon(IconName::Layers, 16., theme.text_faint))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink)
+                        .child(ctx_label),
+                )
+                .when(width >= 300., |group| {
+                    group.child(div().w(px(36.)).flex_shrink_0().child(meter_track(
+                        f32::from(permille.unwrap_or_default()) / 1000.,
+                        5.,
+                        quota_track_color(theme),
+                        fill,
+                    )))
+                })
+                .when(width >= 450., |group| {
+                    group.child(div().min_w_0().truncate().child(token_label))
+                }),
+        )
+        .when(width >= 480., |bar| {
+            bar.child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .flex_shrink_0()
+                    .bg(theme.line_strong),
+            )
+        })
+        .child(
+            quota_hint(theme, "quota-cost", cost_tip)
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(px(8.))
+                .child(quota_icon(
+                    IconName::CircleDollarSign,
+                    16.,
+                    theme.text_faint,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(cost),
+                )
+                .when(width >= 360., |group| {
+                    group
+                        .child(quota_icon(IconName::Zap, 16., theme.text_faint).ml(px(4.)))
+                        .child(div().min_w_0().truncate().child(speed))
+                }),
+        )
+}
+
+fn quota_action(
+    theme: &GpuiTheme,
+    id: &'static str,
+    tip: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    quota_hint(theme, id, tip)
+        .size(px(32.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.r_control)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(|s| s.bg(theme.hover).border_color(theme.line))
+        .active(|s| s.bg(theme.active))
+}
+
 fn render_quota_popover_body(
     theme: &GpuiTheme,
     state: &ComposerUsageMetricsState,
+    width: f32,
+    relay: Option<gpui::AnyElement>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let ordered_buckets: Vec<QuotaBucket> = state
-        .agy_quota
-        .as_ref()
-        .map(|snap| {
-            snap.ordered_buckets_for_model(state.model_id.as_deref())
-                .into_iter()
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let codex_rate_limits = cx
+    let now_ms = workbench_core::store::unix_epoch_ms();
+    let agy = state.supports_agy_quota();
+    let refreshing = agy && state.agy_quota_refreshing;
+    let codex = cx
         .try_global::<ComposerCodexRateLimitsState>()
-        .and_then(|st| st.snapshot.clone());
-    let (snap_elapsed_secs, backcalc_samples) = cx
-        .try_global::<ComposerQuotaVisualState>()
-        .map(|st| (st.snap_elapsed_secs, st.backcalc_samples.clone()))
-        .unwrap_or_default();
-    let is_agy_local = state.supports_agy_quota();
-    let is_codex_local = state.supports_codex_quota();
-    let refreshing = state.agy_quota_refreshing;
-    let quota_error = state.agy_quota_error.clone();
-    let codex_snap = is_codex_local
-        .then_some(codex_rate_limits.as_ref())
-        .flatten();
-    let codex_plan = codex_snap
+        .and_then(|s| s.snapshot.as_ref())
+        .filter(|_| state.supports_codex_quota());
+    let plan = codex
         .and_then(|s| s.plan_type.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let codex_reached = codex_snap
+        .map(|name| match name {
+            "plus" => "Plus",
+            "pro" => "Pro",
+            "free" => "Free",
+            "team" => "Team",
+            _ => name,
+        });
+    let reached = codex
         .and_then(|s| s.rate_limit_reached_type.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let codex_primary = codex_snap.and_then(|s| s.primary.clone());
-    let codex_secondary = codex_snap.and_then(|s| s.secondary.clone());
-    let has_codex_windows = codex_primary.is_some() || codex_secondary.is_some();
-
-    div()
+        .filter(|s| !s.is_empty());
+    let windows: Vec<_> = if agy {
+        state
+            .agy_quota
+            .iter()
+            .flat_map(|snap| snap.ordered_buckets_for_model(state.model_id.as_deref()))
+            .map(QuotaCard::agy)
+            .collect()
+    } else if let Some(snap) = codex {
+        [
+            ("primary", snap.primary.as_ref()),
+            ("secondary", snap.secondary.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(role, window)| window.map(|w| QuotaCard::codex(role, w)))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let refresh_tip = if refreshing {
+        "正在同步…".to_string()
+    } else if !agy {
+        "刷新本地费用反推 · Codex 额度随引擎自动同步".into()
+    } else if let Some(snap) = state.agy_quota.as_ref().filter(|s| s.fetched_at_ms > 0) {
+        let age = now_ms.saturating_sub(snap.fetched_at_ms).max(0) as u64 / 1000;
+        if age < 60 {
+            "刷新额度 · 刚刚同步".into()
+        } else {
+            format!("刷新额度 · {} 前同步", format_quota_duration(age))
+        }
+    } else {
+        "刷新额度".into()
+    };
+    let engine = if agy {
+        "Antigravity"
+    } else {
+        state.harness.label()
+    };
+    let header = div()
         .w_full()
         .flex()
-        .flex_col()
-        .gap(px(6.))
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
         .child(
             div()
-                .w_full()
-                .pb(px(4.))
-                .border_b_1()
-                .border_color(theme.line)
                 .flex()
                 .items_center()
-                .justify_between()
+                .min_w_0()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(theme.fonts.ui_sm())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(usage_popover_title_for_harness(
-                            UsagePopoverKind::Quota,
-                            state.harness,
-                        )),
+                        .size(px(24.))
+                        .flex_shrink_0()
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::sidebar::render_engine_badge(theme, state.harness)),
                 )
-                .when(is_agy_local, |hdr| {
-                    hdr.child(
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(engine),
+                )
+                .when_some(plan, |row, plan| {
+                    row.child(
                         div()
-                            .id("btn-popover-refresh-agy-quota")
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(theme.r_control)
+                            .min_w_0()
+                            .truncate()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .border_1()
                             .border_color(theme.line)
-                            .text_size(theme.fonts.meta())
-                            .text_color(if refreshing {
-                                theme.text_faint
-                            } else {
-                                theme.text
-                            })
-                            .when(!refreshing, |btn| {
-                                btn.cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_agy_quota(true, cx);
-                                        this.trigger_quota_backcalc_refresh(true, cx);
-                                    }))
-                            })
-                            .child(if refreshing { "刷新中…" } else { "刷新额度" }),
-                    )
-                })
-                .when_some(codex_plan, |hdr, plan| {
-                    hdr.child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(theme.r_control)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .text_size(theme.fonts.meta())
                             .text_color(theme.text_muted)
-                            .child(format!("方案：{plan}")),
+                            .child(plan.to_owned()),
                     )
                 }),
         )
-        .when(!is_agy_local && !is_codex_local, |col| {
-            col.child(
-                div()
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child(format!(
-                        "当前引擎（{}）暂未提供账户额度查询",
-                        state.harness.label()
-                    )),
-            )
-        })
-        .when(is_codex_local, |col| {
-            col.when_some(codex_reached, |col, reached| {
-                col.child(
-                    div()
-                        .p(px(6.))
-                        .rounded(theme.r_control)
-                        .bg(theme.signal_error.opacity(0.14))
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.signal_error_ink)
-                        .child(format!("当前已触发额度限制：{reached}")),
-                )
-            })
-            .when(has_codex_windows, |col| {
-                let has_primary = codex_primary.is_some();
-                let primary_sample = backcalc_samples
-                    .get(&codex_quota_backcalc_key("primary"))
-                    .copied();
-                let secondary_sample = backcalc_samples
-                    .get(&codex_quota_backcalc_key("secondary"))
-                    .copied();
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .when_some(codex_primary, |list, win| {
-                            list.child(render_codex_quota_window_card(
-                                theme,
-                                "primary",
-                                "主窗口",
-                                &win,
-                                true,
-                                snap_elapsed_secs,
-                                primary_sample,
-                            ))
-                        })
-                        .when_some(codex_secondary, |list, win| {
-                            list.child(render_codex_quota_window_card(
-                                theme,
-                                "secondary",
-                                "副窗口",
-                                &win,
-                                !has_primary,
-                                snap_elapsed_secs,
-                                secondary_sample,
-                            ))
-                        }),
-                )
-            })
-            .when(!has_codex_windows, |col| {
-                col.child(
-                    div()
-                        .text_size(theme.fonts.caption())
-                        .text_color(theme.text_muted)
-                        .child("尚未收到 Codex 窗口额度快照，发送消息后将自动同步"),
-                )
-            })
-        })
-        .when(is_agy_local && !ordered_buckets.is_empty(), |col| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .children(ordered_buckets.iter().enumerate().map(|(i, bucket)| {
-                        let sample = backcalc_samples
-                            .get(&agy_quota_backcalc_key(bucket))
-                            .copied();
-                        render_quota_bucket_card(
-                            theme,
-                            bucket,
-                            i,
-                            i == 0,
-                            snap_elapsed_secs,
-                            sample,
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.))
+                .when(
+                    agy || windows.iter().any(|w| w.remaining_pct.is_some()),
+                    |row| {
+                        let id = if agy {
+                            "btn-popover-refresh-agy-quota"
+                        } else {
+                            "btn-popover-refresh-codex-cost"
+                        };
+                        let icon = quota_icon(
+                            IconName::RefreshCw,
+                            16.,
+                            if refreshing {
+                                theme.text_faint
+                            } else {
+                                theme.text_muted
+                            },
                         )
-                    })),
-            )
-        })
-        .when(is_agy_local && ordered_buckets.is_empty() && refreshing, |col| {
-            col.child(
+                        .when(refreshing && !theme.reduce_motion, |svg| {
+                            svg.with_timed_transformation(
+                                gpui::TimedTransformation::rotation(
+                                    Duration::from_millis(520),
+                                    gpui::Transformation::default(),
+                                )
+                                .with_max_fps(24.),
+                            )
+                        });
+                        row.child(
+                            quota_action(theme, id, refresh_tip)
+                                .when(!refreshing, |btn| {
+                                    btn.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if agy {
+                                                this.refresh_agy_quota(true, cx);
+                                            }
+                                            this.trigger_quota_backcalc_refresh(true, cx);
+                                        },
+                                    ))
+                                })
+                                .child(icon),
+                        )
+                    },
+                )
+                .child(
+                    quota_action(theme, "btn-popover-close-quota", "关闭")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_usage_popover(cx)))
+                        .child(quota_icon(IconName::X, 16., theme.text_muted)),
+                ),
+        );
+
+    let fallback = ComposerQuotaVisualState::default();
+    let visual = cx
+        .try_global::<ComposerQuotaVisualState>()
+        .unwrap_or(&fallback);
+    let mut cards = windows
+        .into_iter()
+        .enumerate()
+        .map(|(i, card)| render_quota_bucket_card(theme, card, i == 0, visual, now_ms));
+    let error = state.agy_quota_error.as_deref().filter(|_| agy);
+    let mut body = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .text_size(px(15.))
+        .line_height(px(21.))
+        .font_features(theme.tabular_nums())
+        .text_color(theme.text)
+        .child(header)
+        .when_some(reached, |el, reason| {
+            el.child(
                 div()
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("正在通过 agy --print=/usage 查询账户额度…"),
+                    .text_color(theme.signal_error_ink)
+                    .child(format!("已触发额度限制 · {reason}")),
             )
-        })
-        .when(
-            is_agy_local && ordered_buckets.is_empty() && !refreshing && quota_error.is_none(),
-            |col| {
-                col.child(
-                    div()
-                        .text_size(theme.fonts.caption())
-                        .text_color(theme.text_muted)
-                        .child("尚未获取额度数据，可点击右上角「刷新额度」立即查询"),
-                )
-            },
+        });
+    if let Some(hero) = cards.next() {
+        body = body.child(hero);
+        if cards.len() > 0 {
+            body = body.child(div().w_full().flex().flex_col().gap(px(8.)).children(cards));
+        }
+    } else if error.is_none() {
+        let message = if refreshing {
+            "正在同步额度…"
+        } else if agy {
+            "尚未获取额度，点击右上角刷新"
+        } else {
+            "尚未收到额度，发送消息后自动同步"
+        };
+        body = body.child(div().text_color(theme.text_muted).child(message));
+    }
+    body.when_some(error, |el, err| {
+        el.child(
+            div()
+                .text_color(theme.signal_pending_ink)
+                .child(format!("额度查询异常 · {err}")),
         )
-        .when_some(
-            is_agy_local.then_some(quota_error).flatten(),
-            |col, err| {
-                col.child(
-                    div()
-                        .p(px(6.))
-                        .rounded(theme.r_control)
-                        .bg(theme.signal_pending.opacity(0.14))
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.signal_pending_ink)
-                        .child(format!("额度查询异常：{err}")),
-                )
-            },
-        )
+    })
+    .child(render_quota_telemetry(theme, state, width))
+    // WO-149 supplies the live relay controls. None contributes no child or gap.
+    .children(relay)
 }
 
 /// Renders the dedicated context/performance/cache/token-cost detail popover body (strictly
@@ -2404,19 +2871,7 @@ fn render_context_popover_body(
     let usage = state.usage.as_ref();
 
     // Context metrics
-    let ctx_used = usage
-        .and_then(|u| u.context_used_tokens)
-        .or(state.turn_metrics.context_used_tokens);
-    let ctx_window = usage
-        .and_then(|u| u.context_window_tokens)
-        .or(state.turn_metrics.context_window_tokens)
-        .filter(|&w| w > 0);
-    let ctx_permille = usage
-        .and_then(|u| u.context_usage_permille)
-        .or_else(|| match (ctx_used, ctx_window) {
-            (Some(u), Some(w)) => SessionUsageSnapshot::ratio_permille(u, w),
-            _ => None,
-        });
+    let (ctx_used, ctx_window, ctx_permille) = state.context_metrics();
     let ctx_value = match (ctx_used, ctx_window, ctx_permille) {
         (Some(u), Some(w), Some(pm)) => format!(
             "{} / {} ({})",
@@ -2485,27 +2940,7 @@ fn render_context_popover_body(
     };
 
     // Token breakdown & Cost
-    let in_out_value = match (
-        usage.and_then(|u| u.input_tokens),
-        usage.and_then(|u| u.output_tokens),
-    ) {
-        (Some(i), Some(o)) => {
-            let reason_suffix = usage
-                .and_then(|u| u.reasoning_output_tokens)
-                .filter(|&r| r > 0)
-                .map(|r| format!("（含思考 {}）", format_compact_tokens(r)))
-                .unwrap_or_default();
-            format!(
-                "{} / {}{}",
-                format_compact_tokens(i),
-                format_compact_tokens(o),
-                reason_suffix
-            )
-        }
-        (Some(i), None) => format!("{} / 未知", format_compact_tokens(i)),
-        (None, Some(o)) => format!("未知 / {}", format_compact_tokens(o)),
-        (None, None) => "未知".to_string(),
-    };
+    let in_out_value = session_io_label(usage);
     let total_tokens_value = usage
         .and_then(|u| u.total_tokens)
         .map(format_compact_tokens)
@@ -3071,7 +3506,7 @@ mod tests {
         assert_eq!(wh, 320.0);
         assert_eq!(
             compute_usage_popover_bounds(UsagePopoverKind::Quota, 720.0, 320.0),
-            (400.0, 320.0)
+            (480.0, 320.0)
         );
         assert_eq!(
             compute_usage_popover_bounds(UsagePopoverKind::Quota, 240.0, 160.0),
@@ -3349,6 +3784,178 @@ mod tests {
             "12-26 10:44 · 即将重置"
         );
         assert_eq!(format_codex_reset_time_display(None), "未知");
+    }
+
+    const NOW_MS: i64 = 1_798_000_000_000;
+    const FIVE_HOURS: u64 = 18_000;
+
+    fn pace_after(remaining: f32, elapsed_ms: i64) -> (QuotaPaceStatus, Option<f32>) {
+        let reset = NOW_MS + FIVE_HOURS as i64 * 1000 - elapsed_ms;
+        quota_pace(remaining, FIVE_HOURS, Some(reset), NOW_MS)
+    }
+
+    #[test]
+    fn wo_148_exhaustion_hides_tick_even_with_missing_time() {
+        assert_eq!(
+            pace_after(0.0, 6_480_000),
+            (QuotaPaceStatus::Exhausted, None)
+        );
+        assert_eq!(
+            quota_pace(-1.0, 0, None, NOW_MS).0,
+            QuotaPaceStatus::Exhausted
+        );
+    }
+
+    #[test]
+    fn wo_148_time_tick_starts_at_three_percent_independently_of_sampling() {
+        assert_eq!(pace_after(96.0, 539_999), (QuotaPaceStatus::Sampling, None));
+        assert_eq!(
+            pace_after(96.0, 540_000),
+            (QuotaPaceStatus::Sampling, Some(0.97))
+        );
+        assert_eq!(pace_after(96.0, 899_999).0, QuotaPaceStatus::Sampling);
+        assert_eq!(
+            pace_after(96.0, 900_000),
+            (
+                QuotaPaceStatus::Sustainable {
+                    projected_remaining_pct: 20.0
+                },
+                Some(0.95)
+            )
+        );
+    }
+
+    #[test]
+    fn wo_148_sustainable_projects_unused_share_and_handles_zero_burn() {
+        let (status, tick) = pace_after(72.0, 6_480_000);
+        let QuotaPaceStatus::Sustainable {
+            projected_remaining_pct,
+        } = status
+        else {
+            panic!("expected sustainable pace, got {status:?}");
+        };
+        assert!((projected_remaining_pct - 22.2222).abs() < 0.001);
+        assert_eq!(tick, Some(0.64));
+        assert_eq!(status.label(true), "充裕 · 重置余 22%");
+        assert_eq!(status.label(false), "充裕");
+        assert_eq!(
+            pace_after(100.0, 9_000_000).0,
+            QuotaPaceStatus::Sustainable {
+                projected_remaining_pct: 100.0
+            }
+        );
+        // Running out exactly at reset is sustainable.
+        assert_eq!(
+            pace_after(50.0, 9_000_000).0,
+            QuotaPaceStatus::Sustainable {
+                projected_remaining_pct: 0.0
+            }
+        );
+        // Agy reports tenths of a percent. The same boundary must hold at that precision.
+        assert_eq!(
+            pace_after(91.7, 1_494_000).0,
+            QuotaPaceStatus::Sustainable {
+                projected_remaining_pct: 0.0
+            }
+        );
+    }
+
+    #[test]
+    fn wo_148_depleting_eta_uses_elapsed_time_and_current_remaining_quota() {
+        let (tight, tick) = pace_after(28.0, 6_480_000);
+        assert_eq!(tight, QuotaPaceStatus::Depleting { eta_secs: 2_520 });
+        assert_eq!(tight.label(true), "~42m 耗尽");
+        assert_eq!(tight.priority(28.), SignalPriority::Pending);
+        assert_eq!(tight.priority(12.), SignalPriority::Error);
+        assert_eq!(
+            QuotaPaceStatus::Depleting { eta_secs: 1500 }.priority(28.),
+            SignalPriority::Error
+        );
+        assert_eq!(
+            QuotaPaceStatus::Depleting { eta_secs: 1501 }.priority(28.),
+            SignalPriority::Pending
+        );
+        assert_eq!(tick, Some(0.64));
+        let (longer, _) = pace_after(50.0, 8_100_000);
+        assert_eq!(longer, QuotaPaceStatus::Depleting { eta_secs: 8_100 });
+        assert_eq!(longer.label(false), "~2h 15m 耗尽");
+    }
+
+    #[test]
+    fn wo_148_compact_countdowns_round_minutes_and_show_weekly_resets() {
+        assert_eq!(format_quota_duration(59), "<1m");
+        assert_eq!(format_quota_duration(89), "1m");
+        assert_eq!(format_quota_duration(90), "2m");
+        assert_eq!(format_quota_duration(3_599), "1h");
+        assert_eq!(format_quota_duration(11_520), "3h 12m");
+        assert_eq!(format_quota_duration(277_200), "3d 5h");
+        assert_eq!(format_quota_duration(604_800), "7d");
+        let weekly = quota_pace(60.0, 604_800, Some(NOW_MS + 302_400_000), NOW_MS);
+        assert_eq!(
+            weekly,
+            (
+                QuotaPaceStatus::Sustainable {
+                    projected_remaining_pct: 20.0
+                },
+                Some(0.5)
+            )
+        );
+    }
+
+    #[test]
+    fn wo_148_unknown_period_does_not_borrow_the_analytics_fallback() {
+        assert_eq!(
+            known_quota_window_ms(QuotaPeriodKind::Unknown, "rolling"),
+            None
+        );
+        assert_eq!(known_quota_window_ms(QuotaPeriodKind::Unknown, "0h"), None);
+        assert_eq!(
+            known_quota_window_ms(QuotaPeriodKind::Unknown, "30m"),
+            Some(1_800_000)
+        );
+        assert_eq!(
+            known_quota_window_ms(QuotaPeriodKind::Weekly, "weekly"),
+            Some(604_800_000)
+        );
+        assert_eq!(normalize_unix_epoch_ms(1_798_000_000), Some(NOW_MS));
+        assert_eq!(normalize_unix_epoch_ms(NOW_MS + 345), Some(NOW_MS + 345));
+        assert_eq!(normalize_unix_epoch_ms(0), None);
+        assert_eq!(
+            parse_reset_utc_ms("2026-12-26T02:44:20.345Z"),
+            Some(1_798_253_060_345)
+        );
+        assert_eq!(parse_reset_utc_ms("2026-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn wo_148_invalid_or_stale_data_cannot_produce_forecasts_or_ticks() {
+        for reset in [
+            None,
+            Some(-1),
+            Some(NOW_MS - 1),
+            Some(NOW_MS),
+            Some(i64::MAX),
+        ] {
+            assert_eq!(
+                quota_pace(15.0, FIVE_HOURS, reset, NOW_MS),
+                (QuotaPaceStatus::Sampling, None)
+            );
+        }
+        let reset = Some(NOW_MS + 1_000);
+        for secs in [0, u64::MAX] {
+            assert_eq!(
+                quota_pace(15.0, secs, reset, NOW_MS),
+                (QuotaPaceStatus::Sampling, None)
+            );
+        }
+        assert_eq!(
+            quota_pace(15.0, FIVE_HOURS, reset, i64::MIN),
+            (QuotaPaceStatus::Sampling, None)
+        );
+        assert_eq!(
+            pace_after(f32::NAN, 9_000_000),
+            (QuotaPaceStatus::Sampling, None)
+        );
     }
 
     #[test]
