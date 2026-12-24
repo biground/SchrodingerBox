@@ -2,6 +2,7 @@
 //! shown with the primitives (texts, views, images), styled by the app
 //! part by part.
 
+mod annotations;
 mod common;
 pub mod document;
 mod extension;
@@ -14,6 +15,7 @@ mod math;
 mod parts;
 mod search;
 mod selection;
+mod source_map;
 mod tex_text;
 mod view;
 
@@ -24,6 +26,10 @@ mod view;
 pub use self::formula::install as install_math;
 pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
+    annotations::{
+        HighlightHit, LeafAnchor, RangeHighlight, RevealTarget, TableScrollContext,
+        TableScrollHook, TextViewAnnotations,
+    },
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
         Inline, ListItem, Table, TableCell,
@@ -36,6 +42,7 @@ pub use self::{
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
     search::TextViewRange,
     selection::{TextSelectionFormat, TextSelectionOptions},
+    source_map::{Affinity, BlockMap, MapKind, Piece, SourceMap},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
         TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewImageContext,

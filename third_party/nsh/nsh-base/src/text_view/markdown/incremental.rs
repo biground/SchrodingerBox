@@ -104,7 +104,7 @@ use nsh_core::element::SharedString;
 use super::{
     Converter, Tree,
     container::{fence_closes, is_blank_line},
-    is_element, latex, matching_close, parse_whole_in,
+    is_element, latex, matching_close, parse_whole_in, parse_whole_with_maps_in,
     streaming::{blank_lines, repair_tail},
     tree, unclosed_element,
 };
@@ -115,6 +115,7 @@ use crate::{
         common::Slugger,
         document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
         extension::ConversionId,
+        source_map::{BlockMap, LineEndingMap, RewriteMap, SourceMap, apply_rewrite_map},
     },
 };
 
@@ -406,6 +407,8 @@ struct Prefix {
     lines: usize,
     /// Its blocks.
     blocks: Vec<SharedBlock>,
+    /// Local source-to-plain maps parallel to `blocks` (populated when `need_map`).
+    maps: Vec<BlockMap>,
     /// The anchors of its headings.
     slugger: Slugger,
     /// The text holds what needs all of it read on every change (a
@@ -430,21 +433,56 @@ impl Incremental {
         self.parse_in_steps(parser, source, STEP)
     }
 
+    /// Markdown `source` read with `parser` together with its bidirectional
+    /// [`SourceMap`] at `revision`, reusing stable prefix block maps without
+    /// re-parsing untouched blocks.
+    pub(crate) fn parse_with_map(
+        &mut self,
+        parser: &Parser,
+        source: &SharedString,
+        revision: u64,
+    ) -> (Parsed, Rc<SourceMap>) {
+        let (_, crlf) = LineEndingMap::normalize(source.as_str());
+        let (parsed, maps) = self.parse_in_steps_inner(parser, source, STEP, true);
+        let map = Rc::new(SourceMap::assemble(revision, source.clone(), &maps, &crlf));
+        (parsed, map)
+    }
+
     /// [`Self::parse`], a long text read `step` bytes of lines at a time.
     /// It is one conversion for plugins, whatever parts it is read in.
     fn parse_in_steps(&mut self, parser: &Parser, source: &SharedString, step: usize) -> Parsed {
+        self.parse_in_steps_inner(parser, source, step, false).0
+    }
+
+    fn parse_in_steps_inner(
+        &mut self,
+        parser: &Parser,
+        source: &SharedString,
+        step: usize,
+        need_map: bool,
+    ) -> (Parsed, Vec<BlockMap>) {
         let conversion = ConversionId::next();
         // What it keeps is of the last text only.
         let edit = self.edit.take();
         if !incremental(parser) {
             self.clear();
-            return parse_whole_in(parser, source, conversion).into();
+            if need_map {
+                let (n_lf, _) = LineEndingMap::normalize(source.as_str());
+                let (doc, maps) = parse_whole_with_maps_in(parser, &n_lf, conversion);
+                return (doc.into(), maps);
+            }
+            return (parse_whole_in(parser, source, conversion).into(), Vec::new());
         }
-        let text = if source.contains('\r') {
+        let text: SharedString = if source.contains('\r') {
             source.replace("\r\n", "\n").replace('\r', "\n").into()
         } else {
             source.clone()
         };
+        // If `need_map` just turned on while cached prefix/edit lacked maps,
+        // drop the mapless cache so block maps stay synchronized with blocks.
+        if need_map && self.prefix.maps.len() != self.prefix.blocks.len() {
+            self.prefix = Prefix::default();
+        }
         // A plugin may read any of the source (`ParseContext::source`):
         // what it made of a shorter text is not final. A text read with
         // plugins is read from its start every time, a long one in parts.
@@ -466,7 +504,11 @@ impl Incremental {
             self.edit = None;
             self.parser = Some(parser.clone());
             self.text = text.clone();
-            return parse_whole_in(parser, &text, conversion).into();
+            if need_map {
+                let (doc, maps) = parse_whole_with_maps_in(parser, &text, conversion);
+                return (doc.into(), maps);
+            }
+            return (parse_whole_in(parser, &text, conversion).into(), Vec::new());
         }
         // A text read whole last time (it defines a link or a footnote):
         // only the blocks around what changed are read (`Edit`), more text
@@ -474,7 +516,9 @@ impl Incremental {
         if parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && let Some(edit) = &edit
-            && let Some((parsed, next)) = edit.apply(parser, conversion, text.as_str())
+            && (!need_map || edit.need_map)
+            && let Some((parsed, maps, next)) =
+                edit.apply(parser, conversion, text.as_str(), need_map)
         {
             self.text = text;
             self.prefix = Prefix {
@@ -482,7 +526,7 @@ impl Incremental {
                 ..Prefix::default()
             };
             self.edit = Some(next);
-            return parsed;
+            return (parsed, maps);
         }
         let read = if grew {
             self.text.len()
@@ -497,6 +541,10 @@ impl Incremental {
         let whole = (!parser.plugins.is_empty() && self.text.len() > 2 * step)
             .then(|| super::prepare(parser, Cow::Borrowed(self.text.as_str())));
         let whole = whole.as_deref();
+        if need_map && whole.is_some() {
+            let (doc, maps) = parse_whole_with_maps_in(parser, &self.text, conversion);
+            return (doc.into(), maps);
+        }
         // A text read whole for its definitions is read from its start
         // again, which keeps what the next change needs (`Edit`): a text
         // read whole without it would have every append after it read whole.
@@ -504,12 +552,22 @@ impl Incremental {
             self.prefix = Prefix::default();
         }
         self.prefix
-            .advance(parser, conversion, &self.text, whole, read, step);
-        if let Some(parsed) = self.prefix.read(parser, conversion, &self.text, whole) {
+            .advance(parser, conversion, &self.text, whole, read, step, need_map);
+        if let Some((parsed, maps)) =
+            self.prefix
+                .read(parser, conversion, &self.text, whole, need_map)
+        {
             self.edit = self.prefix.edit.take();
-            return parsed;
+            return (parsed, maps);
         }
-        parse_whole_in(parser, &self.text, conversion).into()
+        if need_map {
+            let (doc, maps) = parse_whole_with_maps_in(parser, &self.text, conversion);
+            return (doc.into(), maps);
+        }
+        (
+            parse_whole_in(parser, &self.text, conversion).into(),
+            Vec::new(),
+        )
     }
 
     /// Forgets the text: the next one is read whole.
@@ -1389,9 +1447,9 @@ fn insertion_trigger(text: &str) -> bool {
 enum Read {
     /// The whole document: the text, read from its start, defines a link
     /// or a footnote.
-    Whole(Document),
-    /// The blocks after the boundary.
-    Open(Vec<Block>),
+    Whole(Document, Vec<BlockMap>),
+    /// The blocks after the boundary, with optional local block maps.
+    Open(Vec<Block>, Vec<BlockMap>),
 }
 
 impl Prefix {
@@ -1404,18 +1462,30 @@ impl Prefix {
         conversion: ConversionId,
         text: &str,
         whole: Option<&str>,
-    ) -> Option<Parsed> {
-        let open = match self.settle(parser, conversion, text, whole, true)? {
-            Read::Whole(document) => return Some(document.into()),
-            Read::Open(open) => open,
+        need_map: bool,
+    ) -> Option<(Parsed, Vec<BlockMap>)> {
+        let (open, open_maps) = match self.settle(parser, conversion, text, whole, true, need_map)? {
+            Read::Whole(document, maps) => return Some((document.into(), maps)),
+            Read::Open(open, open_maps) => (open, open_maps),
         };
         let mut blocks = Vec::with_capacity(self.blocks.len() + open.len());
         blocks.extend(self.blocks.iter().cloned());
         blocks.extend(open.into_iter().map(SharedBlock::new));
-        Some(Parsed {
-            blocks,
-            footnotes: Vec::new(),
-        })
+        let maps = if need_map {
+            let mut maps = Vec::with_capacity(self.maps.len() + open_maps.len());
+            maps.extend(self.maps.iter().cloned());
+            maps.extend(open_maps);
+            maps
+        } else {
+            Vec::new()
+        };
+        Some((
+            Parsed {
+                blocks,
+                footnotes: Vec::new(),
+            },
+            maps,
+        ))
     }
 
     /// Moves the boundary through `text` past `read` (what an earlier
@@ -1423,6 +1493,7 @@ impl Prefix {
     /// bytes past the last one, each from the boundary on (the module's
     /// documentation). What is left past the last of them, `step` bytes at
     /// least, is the next read's.
+    #[allow(clippy::too_many_arguments)]
     fn advance(
         &mut self,
         parser: &Parser,
@@ -1431,6 +1502,7 @@ impl Prefix {
         whole: Option<&str>,
         read: usize,
         step: usize,
+        need_map: bool,
     ) {
         let mut cut = read.max(self.end);
         if text.len() - cut <= 2 * step || may_define(&text[self.end..]) {
@@ -1439,13 +1511,6 @@ impl Prefix {
         let mut to = cut + step;
         let mut probed = false;
         while !self.whole {
-            // A read ends where a boundary may: after a line that follows
-            // a blank line. Lines with none between them (a long list, a
-            // table, code) are not read for nothing. When there is no such
-            // line ahead, one bounded look behind the step may still find
-            // the start of a strict table or fenced block, whose own reader
-            // can keep what it reads. It happens once: probing again where
-            // the boundary did not move would defeat the doubling below.
             let next = match after_blank(text, to) {
                 Some(next) => Some(next),
                 None if !probed => {
@@ -1462,10 +1527,10 @@ impl Prefix {
             }
             cut = next;
             let end = self.end;
-            match self.settle(parser, conversion, &text[..cut], whole, false) {
-                Some(Read::Open(_)) => {}
+            match self.settle(parser, conversion, &text[..cut], whole, false, need_map) {
+                Some(Read::Open(_, _)) => {}
                 // What is read whole is the last read's.
-                Some(Read::Whole(_)) | None => return,
+                Some(Read::Whole(_, _)) | None => return,
             }
             // Where the boundary stayed, the next read goes twice as far.
             to = if self.end > end {
@@ -1490,6 +1555,7 @@ impl Prefix {
         text: &str,
         whole: Option<&str>,
         open: bool,
+        need_map: bool,
     ) -> Option<Read> {
         let tail = &text[self.end..];
         let first = self.end == 0;
@@ -1498,7 +1564,7 @@ impl Prefix {
         // dropped, so the text is read from its start at once.
         if !first && may_define(tail) {
             *self = Self::default();
-            return self.settle(parser, conversion, text, whole, open);
+            return self.settle(parser, conversion, text, whole, open, need_map);
         }
         // Where the lines after a blank line start, for the repair's scan.
         let mut blanks = Vec::new();
@@ -1523,20 +1589,29 @@ impl Prefix {
         let repair_clean = matches!(repaired, Cow::Borrowed(_));
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
-        let (source, written) = if parser.options.math {
+        let (source, written, tail_rewrite) = if parser.options.math {
             let mut offsets = Vec::new();
-            match latex::rewrite_blanks(&repaired, &mut |at, to| offsets.push((at, to))) {
-                Some(source) => (Cow::Owned(source), Some(offsets)),
-                None => (repaired, None),
+            if need_map {
+                match latex::rewrite_blanks_with_map(&repaired, &mut |at, to| {
+                    offsets.push((at, to))
+                }) {
+                    Some((source, rw)) => (Cow::Owned(source), Some(offsets), rw),
+                    None => (repaired, None, RewriteMap::default()),
+                }
+            } else {
+                match latex::rewrite_blanks(&repaired, &mut |at, to| offsets.push((at, to))) {
+                    Some(source) => (Cow::Owned(source), Some(offsets), RewriteMap::default()),
+                    None => (repaired, None, RewriteMap::default()),
+                }
             }
         } else {
-            (repaired, None)
+            (repaired, None, RewriteMap::default())
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
         if !first && matches!(source, Cow::Owned(_)) && may_define(&source) {
             *self = Self::default();
-            return self.settle(parser, conversion, text, whole, open);
+            return self.settle(parser, conversion, text, whole, open, need_map);
         }
         // Strict pipe tables and fenced code are the large blocks whose
         // finished parts can be kept with confidence: a table row is one
@@ -1544,18 +1619,17 @@ impl Prefix {
         // fence, and no other block follows either shape. Anything outside
         // them falls through to the tree of the whole tail. A checkpoint is
         // append-only state, so it is reused while moving the boundary too.
-        if parser.plugins.is_empty() {
+        if parser.plugins.is_empty() && !need_map {
             let mut cached_code = self.code.take();
             if let Some(cache) = &mut cached_code
                 && let Some(block) = cache.append(&source)
             {
                 self.code = cached_code;
-                return Some(Read::Open(if open { vec![block] } else { Vec::new() }));
+                return Some(Read::Open(
+                    if open { vec![block] } else { Vec::new() },
+                    Vec::new(),
+                ));
             }
-            // A cache that failed while the tail still starts with its
-            // canonical lines proved the tail mixed for good (a repair or
-            // edit reaching the cached lines only means this cache is
-            // unusable, not that the shape is wrong).
             if let Some(cache) = &cached_code
                 && source.starts_with(cache.source.as_str())
                 && repair_clean
@@ -1566,12 +1640,11 @@ impl Prefix {
                 match CodePrefix::parse(parser, conversion, &source) {
                     CodeRead::Block(block, cache) => {
                         self.code = cache.map(|cache| *cache);
-                        return Some(Read::Open(if open { vec![*block] } else { Vec::new() }));
+                        return Some(Read::Open(
+                            if open { vec![*block] } else { Vec::new() },
+                            Vec::new(),
+                        ));
                     }
-                    // A tail the repair rewrote is transient: what it
-                    // fails for now may be valid once the constructs the
-                    // repair closes are written. Only a failure in text
-                    // read exactly as written is latched.
                     CodeRead::Mixed => self.code_failed |= repair_clean,
                     CodeRead::NoFence => {}
                 }
@@ -1581,15 +1654,18 @@ impl Prefix {
                 && let Some(table) = cache.append(parser, conversion, &source)
             {
                 self.table = cached_table;
-                return Some(Read::Open(if open {
-                    vec![Block::Table(table)]
-                } else {
-                    Vec::new()
-                }));
+                return Some(Read::Open(
+                    if open {
+                        vec![Block::Table(table)]
+                    } else {
+                        Vec::new()
+                    },
+                    Vec::new(),
+                ));
             }
             if open && let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
                 self.table = Some(cache);
-                return Some(Read::Open(vec![Block::Table(table)]));
+                return Some(Read::Open(vec![Block::Table(table)], Vec::new()));
             }
             if open {
                 let mut cached_list = self.list.take();
@@ -1597,13 +1673,13 @@ impl Prefix {
                     && let Some(list) = cache.append(parser, conversion, &source, unchanged)
                 {
                     self.list = cached_list;
-                    return Some(Read::Open(vec![list]));
+                    return Some(Read::Open(vec![list], Vec::new()));
                 }
                 if let Some((list, cache)) =
                     ListPrefix::parse(parser, conversion, &source, unchanged)
                 {
                     self.list = Some(cache);
-                    return Some(Read::Open(vec![list]));
+                    return Some(Read::Open(vec![list], Vec::new()));
                 }
             }
         }
@@ -1614,30 +1690,44 @@ impl Prefix {
             // need to read the whole text.
             self.whole = before.iter().any(defines);
             if self.whole || defines(last) {
-                // A definition changes the blocks before the boundary too
-                // (references to it resolve, footnotes are numbered): the
-                // whole text is read, now and, from its start, next time.
                 if !first {
                     *self = Self::default();
                     return None;
                 }
-                // A read before the last one moves the boundary only.
                 if !open {
-                    return Some(Read::Whole(Document::default()));
+                    return Some(Read::Whole(Document::default(), Vec::new()));
                 }
-                // The tree is the whole text's, definitions included: it
-                // is the document, with no second parse.
                 let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
                 converter.source = tree.source;
-                if let Some(read) = Edit::read(&mut converter, parser, tree.source, nodes) {
-                    let (document, edit) = read;
+                if need_map {
+                    converter.enable_maps(vec![0], vec![unchanged]);
+                }
+                if let Some(read) = Edit::read(
+                    &mut converter,
+                    parser,
+                    tree.source,
+                    nodes,
+                    need_map,
+                    tail_rewrite.clone(),
+                ) {
+                    let (document, maps, edit) = read;
                     self.edit = Some(edit);
-                    return Some(Read::Whole(document));
+                    return Some(Read::Whole(document, maps));
                 }
                 let mut blocks = Vec::new();
                 converter.blocks_into(nodes, &mut blocks);
                 let footnotes = converter.footnotes();
-                return Some(Read::Whole(Document { blocks, footnotes }));
+                let mut maps = if need_map {
+                    converter.take_all_maps()
+                } else {
+                    Vec::new()
+                };
+                if !tail_rewrite.is_identity() {
+                    for bm in &mut maps {
+                        *bm = apply_rewrite_map(bm, &tail_rewrite);
+                    }
+                }
+                return Some(Read::Whole(Document { blocks, footnotes }, maps));
             }
         }
         // Front matter is the first lines up to its closing line: until
@@ -1659,9 +1749,6 @@ impl Prefix {
         // where the tail is in it (it starts a line, so columns stay).
         let converted = match whole {
             Some(whole) => {
-                // The tail is repaired and rewritten as the end of the
-                // whole text is (the module's documentation); a read before
-                // the last one ends early, so only up to the boundary.
                 debug_assert!(
                     if open {
                         whole[self.parsed..] == *tree.source
@@ -1685,21 +1772,44 @@ impl Prefix {
         let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
         converter.source = converted;
         converter.slugger = std::mem::take(&mut self.slugger);
+        if need_map {
+            converter.enable_maps(vec![0], vec![unchanged]);
+        }
         let mut done = Vec::new();
         converter.blocks_into(&nodes[..count], &mut done);
+        let mut done_maps = if need_map {
+            converter.take_block_maps()
+        } else {
+            Vec::new()
+        };
         let mut after = Vec::new();
+        let mut after_maps = Vec::new();
         if open {
             converter.slugger.mark();
             converter.blocks_into(&nodes[count..], &mut after);
             converter.slugger.rewind();
+            if need_map {
+                after_maps = converter.take_block_maps();
+            }
         }
         if open
+            && !need_map
             && parser.plugins.is_empty()
             && let [Block::Table(table)] = after.as_slice()
         {
             self.table = TablePrefix::from_read(&source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
+
+        let base_shift = self.end as isize;
+        if need_map {
+            for bm in &mut done_maps {
+                *bm = apply_rewrite_map(bm, &tail_rewrite).shifted_source(base_shift);
+            }
+            for bm in &mut after_maps {
+                *bm = apply_rewrite_map(bm, &tail_rewrite).shifted_source(base_shift);
+            }
+        }
 
         if at != 0 {
             self.code_failed = false;
@@ -1708,7 +1818,10 @@ impl Prefix {
         self.parsed += to;
         self.lines += lines;
         self.blocks.extend(done.into_iter().map(SharedBlock::new));
-        Some(Read::Open(after))
+        if need_map {
+            self.maps.extend(done_maps);
+        }
+        Some(Read::Open(after, after_maps))
     }
 }
 
@@ -1731,6 +1844,14 @@ struct Edit {
     spans: Vec<Span>,
     blocks: Vec<SharedBlock>,
     footnotes: Vec<Footnote>,
+    /// Whether `block_maps` / `footnote_maps` were collected for this edit state.
+    need_map: bool,
+    /// Per-block maps parallel to `blocks` (in `N_lf`).
+    block_maps: Vec<BlockMap>,
+    /// Per-footnote-block maps parallel to `footnotes` children (in `N_lf`).
+    footnote_maps: Vec<BlockMap>,
+    /// Rewrite map of `source` relative to `N_lf`.
+    rewrite_map: RewriteMap,
     /// The source of its definitions, each followed by a blank line, and
     /// how many there are.
     definitions: String,
@@ -1773,7 +1894,9 @@ impl Edit {
         parser: &Parser,
         source: &'a str,
         nodes: &'a [Node],
-    ) -> Option<(Document, Edit)> {
+        need_map: bool,
+        rewrite_map: RewriteMap,
+    ) -> Option<(Document, Vec<BlockMap>, Edit)> {
         if !parser.plugins.is_empty() {
             return None;
         }
@@ -1830,11 +1953,33 @@ impl Edit {
             .trace
             .take()
             .is_some_and(|trace| !trace.headings.is_empty());
+        let (block_maps, footnote_maps, all_maps) = if need_map {
+            let mut bm = converter.take_block_maps();
+            let mut fm = converter.take_footnote_maps();
+            if !rewrite_map.is_identity() {
+                for m in &mut bm {
+                    *m = apply_rewrite_map(m, &rewrite_map);
+                }
+                for m in &mut fm {
+                    *m = apply_rewrite_map(m, &rewrite_map);
+                }
+            }
+            let mut all = Vec::with_capacity(bm.len() + fm.len());
+            all.extend(bm.iter().cloned());
+            all.extend(fm.iter().cloned());
+            (bm, fm, all)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let edit = Edit {
             source: source.to_owned(),
             spans,
             blocks: blocks.iter().cloned().map(SharedBlock::new).collect(),
             footnotes: footnotes.clone(),
+            need_map,
+            block_maps,
+            footnote_maps,
+            rewrite_map,
             definitions,
             defined,
             only_link_defs,
@@ -1843,7 +1988,7 @@ impl Edit {
             order,
             noted_headings,
         };
-        Some((Document { blocks, footnotes }, edit))
+        Some((Document { blocks, footnotes }, all_maps, edit))
     }
 
     /// `text` (its line endings `\n`), which replaces this edit's text, read
@@ -1854,11 +1999,18 @@ impl Edit {
         parser: &Parser,
         conversion: ConversionId,
         text: &str,
-    ) -> Option<(Parsed, Edit)> {
+        need_map: bool,
+    ) -> Option<(Parsed, Vec<BlockMap>, Edit)> {
         if self.definitions.is_empty() {
             return None;
         }
+        if need_map && (!self.rewrite_map.is_identity() || parser.options.streaming) {
+            return None;
+        }
         let new = super::prepare(parser, Cow::Borrowed(text));
+        if need_map && new.as_ref() != text {
+            return None;
+        }
         let old = self.source.as_str();
         let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
         let common = old_bytes.len().min(new_bytes.len());
@@ -1992,6 +2144,9 @@ impl Edit {
         let blocks = kept(first, |s| s.blocks)..kept(last, |s| s.blocks);
         let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
         converter.source = tree.source;
+        if need_map {
+            converter.enable_maps(vec![0], vec![region.len()]);
+        }
         for heading in &self.headings[..headings.start] {
             converter.slugger.slug(heading);
         }
@@ -2032,12 +2187,45 @@ impl Edit {
         }
 
         let shift = |n: usize| n + new.len() - old.len();
+        let delta = new.len() as isize - old.len() as isize;
         let moved = blocks.end;
         let read_len = read.len();
         let mut next_blocks = Vec::with_capacity(self.blocks.len() + read_len - blocks.len());
         next_blocks.extend(self.blocks[..blocks.start].iter().cloned());
         next_blocks.extend(read.into_iter().map(SharedBlock::new));
         next_blocks.extend(self.blocks[moved..].iter().cloned());
+        let (next_block_maps, next_footnote_maps, all_maps) = if need_map {
+            let region_shift = at as isize - prefix_len as isize;
+            let region_maps = converter
+                .take_block_maps()
+                .into_iter()
+                .map(|bm| bm.shifted_source(region_shift));
+            let mut nbm = Vec::with_capacity(self.block_maps.len() + read_len - blocks.len());
+            nbm.extend(self.block_maps[..blocks.start].iter().cloned());
+            nbm.extend(region_maps);
+            nbm.extend(
+                self.block_maps[moved..]
+                    .iter()
+                    .map(|bm| bm.shifted_source(delta)),
+            );
+            let nfm: Vec<BlockMap> = self
+                .footnote_maps
+                .iter()
+                .map(|fm| {
+                    if fm.source_base >= old_end {
+                        fm.shifted_source(delta)
+                    } else {
+                        fm.clone()
+                    }
+                })
+                .collect();
+            let mut all = Vec::with_capacity(nbm.len() + nfm.len());
+            all.extend(nbm.iter().cloned());
+            all.extend(nfm.iter().cloned());
+            (nbm, nfm, all)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let mut next_spans = Vec::with_capacity(first + region_spans.len() + spans.len() - last);
         next_spans.extend_from_slice(&spans[..first]);
         next_spans.extend(region_spans);
@@ -2063,6 +2251,10 @@ impl Edit {
             spans: next_spans,
             blocks: next_blocks,
             footnotes: self.footnotes.clone(),
+            need_map,
+            block_maps: next_block_maps,
+            footnote_maps: next_footnote_maps,
+            rewrite_map: RewriteMap::default(),
             definitions: self.definitions.clone(),
             defined: self.defined,
             only_link_defs: self.only_link_defs,
@@ -2071,7 +2263,7 @@ impl Edit {
             order: self.order.clone(),
             noted_headings: self.noted_headings,
         };
-        Some((parsed, next))
+        Some((parsed, all_maps, next))
     }
 }
 

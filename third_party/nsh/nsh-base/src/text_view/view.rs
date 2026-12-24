@@ -18,10 +18,14 @@ use nsh_core::{
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    annotations::{
+        LocalMap, PaintRect, TableScrollContext, TableScrollHook, TextViewAnnotations,
+        document_block_bases,
+    },
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::TextViewRange,
+    search::{BlockTarget, TextViewRange, block_units, blocks_units, inlines_units, units},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
@@ -323,6 +327,7 @@ pub struct TextViewApi {
     reported: Rc<std::cell::RefCell<Reported>>,
     found: Found,
     blocks: Rows,
+    annotations: Option<TextViewAnnotations>,
 }
 
 #[methods]
@@ -362,6 +367,7 @@ impl TextViewApi {
     pub fn reveal_range(&self, range: TextViewRange) {
         let (found, blocks) = (self.found.clone(), self.blocks.clone());
         let (matches, document) = (self.props.search_matches, self.document);
+        let annotations = self.annotations.clone();
         // The blocks a new current match leaves and enters are made again
         // with the change: their texts are known once that is shown.
         request_animation_frame(move |_| {
@@ -378,8 +384,16 @@ impl TextViewApi {
                     .filter(|(_, m)| meets(m))
                     .find_map(|(i, _)| found.get(&(i as u32)).copied())
             });
+            if held.is_none()
+                && annotations
+                    .as_ref()
+                    .is_some_and(|a| a.try_reveal_precise_from_api(range))
+            {
+                return;
+            }
             let target = held.or_else(|| {
-                let block = document.with_untracked(|d| super::search::block_at(d, range.start))?;
+                let block = document
+                    .with_untracked(|d| TextViewAnnotations::resolve_block_target(d, range.start))?;
                 blocks.borrow().get(&block).copied()
             });
             if let Some(target) = target {
@@ -393,9 +407,9 @@ impl TextViewApi {
 /// what `revealRange` brings into view.
 type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
 
-/// The rows a view shows, by their block's place: what `revealRange`
-/// brings into view for a range outside the search matches.
-type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
+/// The rows and footnote blocks a view shows, by their block target: what
+/// `revealRange` brings into view for a range outside the search matches.
+type Rows = Rc<std::cell::RefCell<std::collections::HashMap<BlockTarget, ElementRef>>>;
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -497,12 +511,18 @@ pub struct TextViewCodeActionEvent {
 #[component(methods = TextViewApi)]
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
+    let annotations = use_context::<TextViewAnnotations>();
+    let doc_annotations = annotations.clone();
+    let row_annotations = annotations.clone();
+    let note_annotations = annotations.clone();
+    let sel_annotations = annotations.clone();
     let parser_plugins = plugins.clone();
     // What was read of the Markdown last: a text that grew at its end (a
     // reply still arriving) is read from where it can still change, and
     // the blocks before are the ones made earlier, shared, so comparing
     // the documents and the rows compares pointers there.
     let read = std::cell::RefCell::new(Incremental::default());
+    let map_rev = std::cell::Cell::new(0u64);
     let document = computed(move || {
         let parser = || {
             Parser::new()
@@ -511,9 +531,19 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .plugins(&parser_plugins)
         };
         if let Some(markdown) = props.markdown.get() {
+            if let Some(ann) = &doc_annotations {
+                let rev = map_rev.get().wrapping_add(1);
+                map_rev.set(rev);
+                let (parsed, map) = read.borrow_mut().parse_with_map(&parser(), &markdown, rev);
+                ann.set_source_map(Some(map));
+                return parsed;
+            }
             return read.borrow_mut().parse(&parser(), &markdown);
         }
         read.borrow_mut().clear();
+        if let Some(ann) = &doc_annotations {
+            ann.set_source_map(None);
+        }
         if let Some(html) = props.html.get() {
             parser().html(&html).into()
         } else {
@@ -550,11 +580,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let row_found = found.clone();
     let blocks: Rows = Rc::default();
     let row_blocks = blocks.clone();
+    let note_blocks = blocks.clone();
+    let has_annotations = annotations.is_some();
     let rows = computed(move || {
         shown_document.with(|d| {
             let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
             let count = d.blocks.len();
+            let main_bases = has_annotations.then(|| document_block_bases(d).0);
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
@@ -573,9 +606,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         Some(old) if old == block => old.clone(),
                         _ => block.clone(),
                     };
+                    let plain_base = main_bases
+                        .as_ref()
+                        .and_then(|bases| bases.get(index).copied())
+                        .unwrap_or(0);
                     Row {
                         index,
                         tasks_before,
+                        plain_base,
                         block,
                         before,
                         last: index + 1 == count,
@@ -608,6 +646,31 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             kept.clone()
         })
     });
+    if let Some(ann) = &annotations {
+        let fb_blocks = blocks.clone();
+        ann.set_block_reveal(Some(Rc::new(move |range: TextViewRange| {
+            let target = document.with_untracked(|d| {
+                let total = super::search::block_starts(d)
+                    .last()
+                    .map_or(0, |s| s.range.end);
+                // Do not jump out-of-bounds/invalid anchors to offset 0.
+                if range.start > total {
+                    return None;
+                }
+                TextViewAnnotations::resolve_block_target(d, range.start)
+            });
+            if let Some(target) = target
+                && let Some(el) = fb_blocks.borrow().get(&target).copied()
+            {
+                el.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
+            }
+        })));
+        let ann_clean = ann.clone();
+        cleanup(move || {
+            ann_clean.set_block_reveal(None);
+            ann_clean.set_source_map(None);
+        });
+    }
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     let math_loaded = signal(false);
@@ -618,6 +681,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         reported: reported.clone(),
         found: found.clone(),
         blocks: blocks.clone(),
+        annotations: annotations.clone(),
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
@@ -638,6 +702,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         // a `selectable` view, the outer one's).
         .selectable(props.selectable)
         .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+            if let Some(ann) = &sel_annotations {
+                ann.set_selection_state(!e.text.is_empty(), e.dragging);
+            }
             *reported.borrow_mut() = Reported {
                 text: e.text.clone(),
                 start: e.start,
@@ -671,15 +738,17 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             move |row, _| {
                 let plugins = row_plugins.clone();
                 let found = row_found.clone();
+                let annotations = row_annotations.clone();
                 // The row's root, kept for `revealRange` by its block's place.
                 let root = element_ref();
                 let index = row.with_untracked(|r| r.index);
-                row_blocks.borrow_mut().insert(index, root);
+                let block_target = BlockTarget::Main(index);
+                row_blocks.borrow_mut().insert(block_target, root);
                 let blocks = row_blocks.clone();
                 cleanup(move || {
                     let mut blocks = blocks.borrow_mut();
-                    if blocks.get(&index) == Some(&root) {
-                        blocks.remove(&index);
+                    if blocks.get(&block_target) == Some(&root) {
+                        blocks.remove(&block_target);
                     }
                 });
                 // The runs of a long list this row has shown (`deferred_list`):
@@ -744,24 +813,35 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        let cx = Cx::read(
+                            &props,
+                            cx,
+                            plugins.clone(),
+                            math_loaded,
+                            found.clone(),
+                            annotations.clone(),
+                        );
                         if !is_terminal()
                             && props.options.get().streaming
                             && cx.render_table_actions.is_none()
                             && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
                         {
+                            cx.plain_base.set(row.with_untracked(|r| r.plain_base));
                             return cx.streaming_grid(row, width, align);
                         }
                         if let Some(shape) = list_shape.and_then(|shape| shape.get()) {
+                            cx.plain_base.set(row.with_untracked(|r| r.plain_base));
                             return cx.streaming_list(row, shape);
                         }
                         if let Some(code) = streamed_code
                             && let Some(shape) = code_shape.and_then(|shape| shape.get())
                         {
+                            cx.plain_base.set(row.with_untracked(|r| r.plain_base));
                             return cx.streaming_code(row, code, shape);
                         }
                         let row = row.get();
                         cx.task.set(row.tasks_before);
+                        cx.plain_base.set(row.plain_base);
                         if !props.options.get().streaming
                             && let Some(list) = cx.deferred_list(&row, &shown)
                         {
@@ -776,8 +856,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+            let cx = Cx::read(
+                &props,
+                cx,
+                plugins.clone(),
+                math_loaded,
+                found.clone(),
+                note_annotations.clone(),
+            );
             cx.task.set(tasks.get());
+            let note_bases = document.with_untracked(|d| document_block_bases(d).1);
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -788,20 +876,46 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
             Some(
                 cx.part(footnotes.child(gap), Part::Footnotes)
-                    .children(notes.iter().map(|note| {
+                    .children(notes.iter().enumerate().map(|(fi, note)| {
                         let key = format!("f{}", note.index);
+                        let bases = note_bases.get(fi).map(Vec::as_slice).unwrap_or(&[]);
+                        let blocks_map = note_blocks.clone();
                         cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
                             .child(cx.part(
                                 cx.chrome(text(format!("{}.", note.index))),
                                 Part::FootnoteLabel,
                             ))
                             .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
-                                    &note.children,
-                                    &key,
-                                    false,
-                                )
+                                let col = view().flex_col().flex_1().gap(px(4.0));
+                                let terminal = is_terminal();
+                                let shown: Vec<(usize, &Block)> = note
+                                    .children
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, b)| !terminal || !blank_in_terminal(b))
+                                    .collect();
+                                col.children(shown.iter().enumerate().map(|(at, &(bi, b))| {
+                                    let before =
+                                        Before::of(shown_before(shown[..at].iter().map(|(_, b)| *b)));
+                                    let base = bases.get(bi).copied().unwrap_or(0);
+                                    let target_ref = element_ref();
+                                    let block_target = BlockTarget::Footnote {
+                                        footnote: fi,
+                                        block: bi,
+                                    };
+                                    blocks_map.borrow_mut().insert(block_target, target_ref);
+                                    let clean_map = blocks_map.clone();
+                                    cleanup(move || {
+                                        let mut m = clean_map.borrow_mut();
+                                        if m.get(&block_target) == Some(&target_ref) {
+                                            m.remove(&block_target);
+                                        }
+                                    });
+                                    let el = cx.with_plain_base(base, || {
+                                        cx.block(b, &format!("{key}.{bi}"), false, before)
+                                    });
+                                    view().element_ref(&target_ref).child(el)
+                                }))
                             }))
                     })),
             )
@@ -913,6 +1027,14 @@ struct Cx {
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
+    /// Optional Rust-only annotations & geometry handle.
+    annotations: Option<TextViewAnnotations>,
+    /// Optional Rust-only table horizontal scroll viewport hook.
+    table_scroll_hook: Option<TableScrollHook>,
+    /// Current block's UTF-16 base offset in `Document::plain_text`.
+    plain_base: std::cell::Cell<u32>,
+    /// Enclosing table horizontal scroll ref, when rendering cells inside a table.
+    table_scroll: std::cell::Cell<Option<ElementRef>>,
 }
 
 impl Cx {
@@ -922,7 +1044,10 @@ impl Cx {
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
         found: Found,
+        annotations: Option<TextViewAnnotations>,
     ) -> Self {
+        let table_scroll_hook = use_context::<TableScrollHook>()
+            .or_else(|| annotations.as_ref().and_then(TextViewAnnotations::table_scroll_hook));
         Self {
             classes: props.classes.get(),
             styles: props.styles.get(),
@@ -952,7 +1077,158 @@ impl Cx {
             context_menu: props.context_menu.get(),
             scope,
             found,
+            annotations,
+            table_scroll_hook,
+            plain_base: std::cell::Cell::new(0),
+            table_scroll: std::cell::Cell::new(None),
         }
+    }
+
+    fn with_plain_base<R>(&self, base: u32, f: impl FnOnce() -> R) -> R {
+        let prev = self.plain_base.replace(base);
+        let out = f();
+        self.plain_base.set(prev);
+        out
+    }
+
+    fn with_table_scroll<R>(&self, scroll: Option<ElementRef>, f: impl FnOnce() -> R) -> R {
+        let prev = self.table_scroll.replace(scroll);
+        let out = f();
+        self.table_scroll.set(prev);
+        out
+    }
+
+    /// Wraps a rendered text leaf with geometry registration, non-layout
+    /// highlight backdrop rectangles, and lightweight mouse hit-testing when
+    /// [`TextViewAnnotations`] is active. Zero overhead when absent.
+    fn annotate_text(
+        &self,
+        t: Text,
+        plain: TextViewRange,
+        local_map: LocalMap,
+        excluded: Rc<[TextViewRange]>,
+        inset: Edges<Points>,
+        search_content: Option<&[Inline]>,
+    ) -> AnyElement {
+        let Some(ann) = &self.annotations else {
+            return t.into_element();
+        };
+        let target = element_ref();
+        if let Some(content) = search_content {
+            self.register_found_matches(content, target);
+        }
+        let paint_sig = signal(Vec::<PaintRect>::new());
+        let leaf_id = ann.register_leaf(
+            plain,
+            local_map,
+            excluded,
+            Some(target),
+            self.table_scroll.get(),
+            inset,
+            Some(paint_sig),
+        );
+        let ann_clean = ann.clone();
+        cleanup(move || ann_clean.unregister_leaf(leaf_id));
+        let ann_layout = ann.clone();
+        let t = t
+            .element_ref(&target)
+            .on_text_layout(move |g: &nsh_core::TextGeometry| {
+                ann_layout.update_leaf_geometry(leaf_id, g.clone());
+            });
+        let backdrop = dynamic(move || {
+            paint_sig.with(|rects| {
+                rects
+                    .iter()
+                    .map(|r| {
+                        view()
+                            .absolute()
+                            .left(Length::from(r.bounds.origin.x))
+                            .top(Length::from(r.bounds.origin.y))
+                            .w(Length::from(r.bounds.size.width))
+                            .h(Length::from(r.bounds.size.height))
+                            .rounded(px(2.0))
+                            .bg(AdaptiveColor::from(r.color))
+                            .pointer_events(PointerEvents::None)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let ann_move = ann.clone();
+        let ann_leave = ann.clone();
+        let ann_up = ann.clone();
+        view()
+            .relative()
+            .on_mouse_move(move |e: &MouseEvent| ann_move.handle_mouse_move(leaf_id, e))
+            .on_mouse_leave(move |_: &MouseEvent| ann_leave.handle_mouse_leave(leaf_id))
+            .on_mouse_up(move |e: &MouseEvent| ann_up.handle_mouse_up(leaf_id, e))
+            .child(backdrop)
+            .child(t)
+            .into_element()
+    }
+
+    /// Convenience wrapper for an inline-content [`Text`] leaf at `self.plain_base`.
+    fn annotate_inlines(&self, t: Text, content: &[Inline], inset: Edges<Points>) -> AnyElement {
+        if self.annotations.is_none() {
+            return t.into_element();
+        }
+        let base = self.plain_base.get();
+        let len = inlines_units(content);
+        let (local_map, excluded) = LocalMap::from_inlines(
+            content,
+            base,
+            is_terminal(),
+            self.render_math.is_some(),
+            self.render_image.is_some(),
+            self.render_custom.is_some() || !self.plugins.is_empty(),
+        );
+        self.annotate_text(
+            t,
+            TextViewRange::new(base, base + len),
+            local_map,
+            excluded,
+            inset,
+            Some(content),
+        )
+    }
+
+    /// Wraps a table's horizontal [`Scroll`] element with the registered
+    /// [`TableScrollHook`] (or identity pass-through when none is set).
+    fn wrap_table_scroll(
+        &self,
+        scroll_el: Scroll,
+        block_key: &str,
+        content_width: Option<Points>,
+        scroll_ref: Option<ElementRef>,
+    ) -> AnyElement {
+        let hook = self
+            .table_scroll_hook
+            .clone()
+            .or_else(|| self.annotations.as_ref().and_then(TextViewAnnotations::table_scroll_hook));
+        let Some(hook) = hook else {
+            return match scroll_ref {
+                Some(r) => scroll_el.element_ref(&r).into_element(),
+                None => scroll_el.into_element(),
+            };
+        };
+        let scroll_ref = scroll_ref.unwrap_or_else(element_ref);
+        let viewport_width = signal(None::<Points>);
+        let scroll_el = scroll_el
+            .element_ref(&scroll_ref)
+            .on_layout(move |b: &Bounds<Points>| {
+                let next = Some(b.size.width);
+                if viewport_width.get_untracked() != next {
+                    viewport_width.set(next);
+                }
+            });
+        hook.wrap(
+            scroll_el,
+            TableScrollContext {
+                block_key: SharedString::from(block_key.to_owned()),
+                content_width,
+                viewport_width: viewport_width.read_only(),
+                scroll_ref,
+            },
+        )
     }
 
     /// `tex` typeset, when it can be now.
@@ -1049,30 +1325,30 @@ impl Cx {
     /// `el`, the text of `content`, kept for `revealRange` when it
     /// holds search matches.
     fn holding_matches<E: Element>(&self, el: E, content: &[Inline]) -> E {
-        fn indices(inlines: &[Inline], out: &mut Vec<u32>) {
-            for inline in inlines {
-                match inline {
-                    Inline::SearchMatch { index, .. } => out.push(*index),
-                    Inline::Strong { content }
-                    | Inline::Emphasis { content }
-                    | Inline::Strikethrough { content }
-                    | Inline::Underline { content }
-                    | Inline::Highlight { content, .. }
-                    | Inline::TextStyle { content, .. }
-                    | Inline::Superscript { content }
-                    | Inline::Subscript { content }
-                    | Inline::Small { content }
-                    | Inline::Link { content, .. } => indices(content, out),
-                    _ => {}
-                }
-            }
+        // When `annotations` is active, `annotate_text` attaches one shared
+        // `ElementRef` for both leaf geometry and search-match reveal.
+        if self.annotations.is_some() {
+            return el;
         }
         let mut held = Vec::new();
-        indices(content, &mut held);
+        collect_search_match_indices(content, &mut held);
         if held.is_empty() {
             return el;
         }
         let target = element_ref();
+        self.register_found_matches_list(held, target);
+        el.element_ref(&target)
+    }
+
+    fn register_found_matches(&self, content: &[Inline], target: ElementRef) {
+        let mut held = Vec::new();
+        collect_search_match_indices(content, &mut held);
+        if !held.is_empty() {
+            self.register_found_matches_list(held, target);
+        }
+    }
+
+    fn register_found_matches_list(&self, held: Vec<u32>, target: ElementRef) {
         let found = self.found.clone();
         found.borrow_mut().extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
@@ -1080,7 +1356,6 @@ impl Cx {
                 .borrow_mut()
                 .retain(|i, t| !(held.contains(i) && *t == target));
         });
-        el.element_ref(&target)
     }
 
     /// The caret at the end of `el` when it is the last text.
@@ -1093,14 +1368,35 @@ impl Cx {
     }
 
     /// `blocks` in `column`, each keyed under `key`; the last one is
-    /// `tail`'s.
+    /// `tail`'s. `sep` is the UTF-16 separator length between consecutive
+    /// blocks in `Block::write_text` (`2` for quotes/details/custom, `1` for list items).
     fn blocks<E: ParentElement + Styled>(
         &self,
         column: E,
         blocks: &[Block],
         key: &str,
         tail: bool,
+        sep: u32,
     ) -> E {
+        // Compute per-block plain-text bases before terminal filtering so
+        // offsets match `Block::write_text` identically.
+        let bases: Vec<u32> = if self.annotations.is_some() {
+            let mut cur = self.plain_base.get();
+            blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    if i > 0 {
+                        cur = cur.saturating_add(sep);
+                    }
+                    let start = cur;
+                    cur = cur.saturating_add(block_units(b));
+                    start
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // A terminal draws nothing for a rule (the blank row between the
         // blocks around it is the break) nor for a paragraph of images
         // without alt text: they take no row, and no blank row either.
@@ -1113,7 +1409,10 @@ impl Cx {
         let n = shown.len();
         column.children(shown.iter().enumerate().map(|(at, &(i, b))| {
             let before = Before::of(shown_before(shown[..at].iter().map(|(_, b)| *b)));
-            self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before)
+            let base = bases.get(i).copied().unwrap_or(0);
+            self.with_plain_base(base, || {
+                self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before)
+            })
         }))
     }
 
@@ -1166,12 +1465,13 @@ impl Cx {
                     };
                     self.part(column, Part::Paragraph).into_element()
                 }
-                None => self
-                    .part(
+                None => {
+                    let t = self.part(
                         aligned(self.paragraph(content, key, tail), *align),
                         Part::Paragraph,
-                    )
-                    .into_element(),
+                    );
+                    self.annotate_inlines(t, content, Edges::zero())
+                }
             },
             Block::Heading {
                 level,
@@ -1196,6 +1496,7 @@ impl Cx {
                         .into_element();
                 }
                 let h = Heading::of(*level);
+                let mt = h.margin_top(before);
                 let el = self
                     .with_line(h.size * h.line, || {
                         aligned(self.paragraph(content, key, tail), *align)
@@ -1204,11 +1505,15 @@ impl Cx {
                     .text_size(px(h.size))
                     .line_height(px(h.size * h.line))
                     .letter_spacing(px(h.size * h.tracking))
-                    // A terminal's blank row before it is the one every
-                    // block after another takes (`block`).
-                    .mt(px(h.margin_top(before)))
                     .role(AccessibilityRole::Header);
-                self.parts(el, &[Part::Heading, part]).into_element()
+                if self.annotations.is_some() {
+                    let t = self.parts(el, &[Part::Heading, part]);
+                    let annotated = self.annotate_inlines(t, content, Edges::zero());
+                    view().mt(px(mt)).child(annotated).into_element()
+                } else {
+                    self.parts(el.mt(px(mt)), &[Part::Heading, part])
+                        .into_element()
+                }
             }
             Block::Blockquote {
                 children,
@@ -1225,6 +1530,7 @@ impl Cx {
                         children,
                         key,
                         tail,
+                        2,
                     )),
                     false => self.blocks(
                         column
@@ -1235,6 +1541,7 @@ impl Cx {
                         children,
                         key,
                         tail,
+                        2,
                     ),
                 };
                 self.part(quote, Part::Blockquote).into_element()
@@ -1405,18 +1712,38 @@ impl Cx {
         // content stays in line.
         let digits = decimal_digits((start as usize).saturating_add(n.saturating_sub(1)));
         let indent = ListIndent::Static(list_indent(ordered, start, n));
+        let item_bases: Vec<u32> = if self.annotations.is_some() {
+            let mut cur = self.plain_base.get();
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    if i > 0 {
+                        cur = cur.saturating_add(1);
+                    }
+                    let start = cur;
+                    cur = cur.saturating_add(blocks_units(&item.children, 1));
+                    start
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.list_depth.set(depth.saturating_add(1));
         let rows = range
             .map(|i| {
                 let key = format!("{key}.{i}");
-                self.list_item(
-                    (ordered, start, loose),
-                    &items[i],
-                    i,
-                    (depth, digits, indent),
-                    &key,
-                    tail && i + 1 == n,
-                )
+                let base = item_bases.get(i).copied().unwrap_or(0);
+                self.with_plain_base(base, || {
+                    self.list_item(
+                        (ordered, start, loose),
+                        &items[i],
+                        i,
+                        (depth, digits, indent),
+                        &key,
+                        tail && i + 1 == n,
+                    )
+                })
             })
             .collect();
         self.list_depth.set(depth);
@@ -1611,7 +1938,7 @@ impl Cx {
         // item's text and its nested lists, as it reads.
         let content = content.child(inside);
         let in_done = self.in_done.replace(done);
-        let content = self.blocks(content, &item.children, key, tail);
+        let content = self.blocks(content, &item.children, key, tail, 1);
         self.in_done.set(in_done);
         self.part(row, Part::ListItem)
             .child(before)
@@ -1619,6 +1946,9 @@ impl Cx {
     }
 
     fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
+        if self.annotations.is_some() {
+            return None;
+        }
         const RUN: usize = 16;
         let Block::List {
             ordered,
@@ -1784,6 +2114,7 @@ impl Cx {
                     children,
                     key,
                     tail,
+                    2,
                 ));
             return view()
                 .flex_row()
@@ -1819,7 +2150,7 @@ impl Cx {
             .bg(move || tint().opacity(0.08));
         self.parts(row, &[Part::Blockquote, Part::Alert, part])
             .child(self.part(icon, Part::AlertIcon))
-            .child(self.blocks(column, children, key, tail))
+            .child(self.blocks(column, children, key, tail, 2))
             .into_element()
     }
 
@@ -1846,7 +2177,8 @@ impl Cx {
             },
         };
         let block = code.clone();
-        self.code_frame(body, code.wrap, key, tail, move || block.clone())
+        let plain_len = units(code.code.trim_end_matches('\n'));
+        self.code_frame(body, code.wrap, key, tail, Some(plain_len), move || block.clone())
     }
 
     /// A top-level code block of a streaming view whose tokens the built-in
@@ -1885,7 +2217,7 @@ impl Cx {
                 _ => CodeBlock::default(),
             })
         };
-        self.code_frame(body, shape.wrap, &key, shape.last, block)
+        self.code_frame(body, shape.wrap, &key, shape.last, None, block)
     }
 
     /// A code block's frame around its code `body`: the app's actions
@@ -1898,6 +2230,7 @@ impl Cx {
         wrap: bool,
         key: &str,
         tail: bool,
+        plain_len: Option<u32>,
         code: impl Fn() -> CodeBlock + Clone + 'static,
     ) -> AnyElement {
         // The app's actions float over the top right corner, so the code
@@ -1954,14 +2287,43 @@ impl Cx {
             .text_size(px(CODE_SIZE))
             .line_height(px(CODE_SIZE * CODE_LINE));
         let body = self.part(body, Part::CodeBlockCode);
-        let content = if wrap {
+        let body_el = if let Some(len) = plain_len
+            && self.annotations.is_some()
+        {
+            let base = self.plain_base.get();
+            let inset = Edges {
+                top: px(14.0),
+                right: px(16.0),
+                bottom: px(14.0),
+                left: px(16.0),
+            };
+            let body = if wrap { body.w_full().min_w_0() } else { body };
+            let annotated = self.annotate_text(
+                body,
+                TextViewRange::new(base, base + len),
+                LocalMap::Identity,
+                Rc::from([]),
+                inset,
+                None,
+            );
+            if wrap {
+                view().w_full().min_w_0().child(annotated).into_element()
+            } else {
+                annotated
+            }
+        } else if wrap {
             body.w_full().min_w_0().into_element()
+        } else {
+            body.into_element()
+        };
+        let content = if wrap {
+            body_el
         } else {
             self.part(
                 scroll().horizontal().scrollbar(self.code_scroll_indicator),
                 Part::CodeBlockScroll,
             )
-            .child(body)
+            .child(body_el)
             .into_element()
         };
         // The actions last, so they are drawn over the code.
@@ -2059,10 +2421,18 @@ impl Cx {
             |glyph: &'static str| crate::terminal::glyph_column(glyph, move || theme().border);
         let last_row = table.rows.len();
         let mut lines = vec![ruled(['┌', '┬', '┐'])];
+        let scroll_ref = (self.annotations.is_some() || self.table_scroll_hook.is_some())
+            .then(element_ref);
+        let mut cell_cursor = self.plain_base.get();
+        let mut emitted_rows = 0usize;
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
         for (r, cells) in rows.enumerate().skip(headless) {
+            if emitted_rows > 0 {
+                cell_cursor = cell_cursor.saturating_add(1);
+            }
+            emitted_rows += 1;
             let head = r == 0;
             let row_parts: &[Part] = if head {
                 &[Part::TableRow, Part::TableHead]
@@ -2076,17 +2446,22 @@ impl Cx {
             };
             let mut placed = Vec::new();
             let mut col = 0;
-            for cell in cells.iter() {
+            for (ci, cell) in cells.iter().enumerate() {
+                if ci > 0 {
+                    cell_cursor = cell_cursor.saturating_add(1);
+                }
+                let base = cell_cursor;
+                cell_cursor = cell_cursor.saturating_add(inlines_units(&cell.content));
                 if col >= columns {
-                    break;
+                    continue;
                 }
                 let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
+                placed.push((col, span, cell.content.as_slice(), base));
                 col += span;
             }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            placed.extend((col..columns).map(|c| (c, 1, &[][..], cell_cursor)));
             let mut row = view().flex_row().child(bar("│ "));
-            for (n, (c, span, content)) in placed.into_iter().enumerate() {
+            for (n, (c, span, content, cell_base)) in placed.into_iter().enumerate() {
                 if n > 0 {
                     row = row.child(bar(" │ "));
                 }
@@ -2104,10 +2479,15 @@ impl Cx {
                     ColumnAlign::None => t,
                 };
                 let t = t.when(head, |t| t.font_weight(FontWeight::BOLD));
+                let cell_el = self.with_table_scroll(scroll_ref, || {
+                    self.with_plain_base(cell_base, || {
+                        self.annotate_inlines(t, content, Edges::zero())
+                    })
+                });
                 let cell = view()
                     .flex_none()
                     .w(move || Length::from(cell * cells() as f32));
-                row = row.child(self.parts(cell, cell_parts).child(t));
+                row = row.child(self.parts(cell, cell_parts).child(cell_el));
             }
             lines.push(self.parts(row.child(bar(" │")), row_parts).into_element());
             if head {
@@ -2125,18 +2505,21 @@ impl Cx {
                 room.set(n);
             }
         });
+        let content_width =
+            Some(cell * (natural.iter().sum::<usize>() + 3 * natural.len() + 1) as f32);
+        let scroll_view = self
+            .part(
+                scroll().horizontal().scrollbar(self.table_scrollbar),
+                Part::TableScroll,
+            )
+            .child(
+                self.part(view().flex_col().items_start(), Part::TableGrid)
+                    .children(lines),
+            );
+        let scroll_wrapped = self.wrap_table_scroll(scroll_view, key, content_width, scroll_ref);
         self.part(table_view, Part::Table)
             .child(actions)
-            .child(
-                self.part(
-                    scroll().horizontal().scrollbar(self.table_scrollbar),
-                    Part::TableScroll,
-                )
-                .child(
-                    self.part(view().flex_col().items_start(), Part::TableGrid)
-                        .children(lines),
-                ),
-            )
+            .child(scroll_wrapped)
             .into_element()
     }
 
@@ -2238,29 +2621,46 @@ impl Cx {
             })
             .unzip();
         let tracks = grid_tracks(&floors, &widths);
+        let scroll_ref = (self.annotations.is_some() || self.table_scroll_hook.is_some())
+            .then(element_ref);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
+        let mut cell_cursor = self.plain_base.get();
+        let mut emitted_rows = 0usize;
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
         for (r, cells) in rows.enumerate().skip(headless) {
+            if emitted_rows > 0 {
+                cell_cursor = cell_cursor.saturating_add(1);
+            }
+            emitted_rows += 1;
             let line = i16::try_from(r + 1 - headless).unwrap_or(i16::MAX);
             grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
             let mut placed = Vec::new();
             let mut col = 0;
-            for cell in cells.iter() {
+            for (ci, cell) in cells.iter().enumerate() {
+                if ci > 0 {
+                    cell_cursor = cell_cursor.saturating_add(1);
+                }
+                let base = cell_cursor;
+                cell_cursor = cell_cursor.saturating_add(inlines_units(&cell.content));
                 if col >= columns {
-                    break;
+                    continue;
                 }
                 let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
+                placed.push((col, span, cell.content.as_slice(), base));
                 col += span;
             }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
-            grid.extend(placed.into_iter().map(|(c, span, content)| {
+            placed.extend((col..columns).map(|c| (c, 1, &[][..], cell_cursor)));
+            grid.extend(placed.into_iter().map(|(c, span, content, cell_base)| {
                 let end = tail && r == last_row && c + span == columns;
-                let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
+                let content = self.with_table_scroll(scroll_ref, || {
+                    self.with_plain_base(cell_base, || {
+                        self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c))
+                    })
+                });
                 self.grid_cell(r, line, c, span)
                     .child(content)
                     .into_element()
@@ -2270,11 +2670,16 @@ impl Cx {
             self.chrome(view())
                 .child(r.render(format!("table:{key}"), table.clone()))
         });
+        let floor_sum: f32 = floors.iter().sum();
+        let content_width = Some(px(floor_sum * nsh_core::geometry::REM_SIZE.0));
         self.grid_frame(
             tracks,
-            Length::from(rems(floors.iter().sum())),
+            Length::from(rems(floor_sum)),
             actions,
             grid,
+            key,
+            content_width,
+            scroll_ref,
         )
     }
 
@@ -2321,8 +2726,13 @@ impl Cx {
             })
         });
         let key = row.with_untracked(|r| r.index.to_string());
-        let cx = self.clone();
+        let table_key = key.clone();
+        let scroll_ref = (self.annotations.is_some() || self.table_scroll_hook.is_some())
+            .then(element_ref);
+        let mut cx = self.clone();
         cx.line.set(TABLE_SIZE * TABLE_LINE);
+        cx.table_scroll.set(scroll_ref);
+        cx.annotations = None;
         let blocks = each(
             chunks,
             |c| c.index,
@@ -2382,7 +2792,13 @@ impl Cx {
             .border_t_1()
             .border_l_1()
             .border_color(move || theme().border);
-        let grid = self.table_frame(self.part(frame, Part::TableGrid).child(blocks), None);
+        let grid = self.table_frame(
+            self.part(frame, Part::TableGrid).child(blocks),
+            None,
+            &table_key,
+            None,
+            scroll_ref,
+        );
         if self.caret.is_none() {
             return grid;
         }
@@ -2446,7 +2862,8 @@ impl Cx {
         });
         let key = row.with_untracked(|r| r.index.to_string());
         let depth = self.list_depth.get();
-        let cx = self.clone();
+        let mut cx = self.clone();
+        cx.annotations = None;
         let rows = each(
             items,
             |r| r.index,
@@ -2525,13 +2942,13 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
-                match align {
+                let t = match align {
                     ColumnAlign::Center => t.text_center(),
                     ColumnAlign::Right => t.text_right(),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
-                }
-                .into_element()
+                };
+                self.annotate_inlines(t, content, Edges::zero())
             }
         }
     }
@@ -2563,12 +2980,16 @@ impl Cx {
         self.parts(cell, cell_parts)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grid_frame(
         &self,
         tracks: impl IntoReactive<SharedString>,
         minimum: impl IntoReactive<Length>,
         actions: Option<View>,
         grid: Vec<AnyElement>,
+        block_key: &str,
+        content_width: Option<Points>,
+        scroll_ref: Option<ElementRef>,
     ) -> AnyElement {
         // As wide as the view, never narrower than the floors: past them,
         // the scroll view moves it.
@@ -2581,24 +3002,32 @@ impl Cx {
             .border_l_1()
             .border_color(move || theme().border);
         let grid = self.part(frame, Part::TableGrid).children(grid);
-        self.table_frame(grid, actions)
+        self.table_frame(grid, actions, block_key, content_width, scroll_ref)
     }
 
     /// The table around a grid: text size, the actions, the scroll view.
-    fn table_frame(&self, grid: View, actions: Option<View>) -> AnyElement {
+    fn table_frame(
+        &self,
+        grid: View,
+        actions: Option<View>,
+        block_key: &str,
+        content_width: Option<Points>,
+        scroll_ref: Option<ElementRef>,
+    ) -> AnyElement {
         let table = view()
             .flex_col()
             .text_size(px(TABLE_SIZE))
             .line_height(px(TABLE_SIZE * TABLE_LINE));
+        let scroll_view = self
+            .part(
+                scroll().horizontal().scrollbar(self.table_scrollbar),
+                Part::TableScroll,
+            )
+            .child(grid);
+        let scroll_wrapped = self.wrap_table_scroll(scroll_view, block_key, content_width, scroll_ref);
         self.part(table, Part::Table)
             .child(actions)
-            .child(
-                self.part(
-                    scroll().horizontal().scrollbar(self.table_scrollbar),
-                    Part::TableScroll,
-                )
-                .child(grid),
-            )
+            .child(scroll_wrapped)
             .into_element()
     }
 
@@ -2611,11 +3040,22 @@ impl Cx {
         tail: bool,
     ) -> AnyElement {
         let shown = signal(open);
+        let base = self.plain_base.get();
+        let summary_len = inlines_units(summary);
         let marker = self
             .chrome(text(move || {
                 SharedString::from(if shown.get() { "▾ " } else { "▸ " })
             }))
             .text_color(move || theme().muted_foreground);
+        let summary_text = self.paragraph(summary, &format!("{key}.s"), false);
+        let summary_el = if self.annotations.is_some() {
+            view()
+                .flex_1()
+                .child(self.annotate_inlines(summary_text, summary, Edges::zero()))
+                .into_element()
+        } else {
+            summary_text.flex_1().into_element()
+        };
         let summary = self.part(
             view()
                 .flex_row()
@@ -2626,7 +3066,7 @@ impl Cx {
                 })
                 .on_press(move || shown.set(!shown.get()))
                 .child(self.part(marker, Part::SummaryMarker))
-                .child(self.paragraph(summary, &format!("{key}.s"), false).flex_1()),
+                .child(summary_el),
             Part::Summary,
         );
         // The content is made each time it opens, its tasks counted from
@@ -2637,9 +3077,12 @@ impl Cx {
             .set(first_task + children.iter().map(Block::tasks).sum::<u32>());
         let children = children.to_vec();
         let key = key.to_owned();
+        let body_base = base.saturating_add(summary_len).saturating_add(2);
         let body = move || {
             cx.task.set(first_task);
-            cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail)
+            cx.with_plain_base(body_base, || {
+                cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail, 2)
+            })
         };
         self.part(view().flex_col().gap(px(ITEM_GAP * 2.0)), Part::Details)
             .child(summary)
@@ -2662,16 +3105,26 @@ impl Cx {
                 &node.children,
                 key,
                 tail,
+                2,
             )
             .into_element()
         } else if !node.content.is_empty() {
-            self.paragraph(&node.content, key, tail).into_element()
+            let t = self.paragraph(&node.content, key, tail);
+            self.annotate_inlines(t, &node.content, Edges::zero())
         } else {
-            self.caret_after(
+            let t = self.caret_after(
                 text(node.text.clone()).when(self.selectable, |t| t.select_text()),
                 tail,
+            );
+            let base = self.plain_base.get();
+            self.annotate_text(
+                t,
+                TextViewRange::new(base, base + units(&node.text)),
+                LocalMap::Identity,
+                Rc::from([]),
+                Edges::zero(),
+                None,
             )
-            .into_element()
         };
         self.part(view().flex_col().child(el), Part::Custom)
             .into_element()
@@ -3113,6 +3566,25 @@ impl Cx {
             .child(self.part(el, Part::Image))
             .child(when(failed, move || alt_text(alt.clone())))
             .into_element()
+    }
+}
+
+fn collect_search_match_indices(inlines: &[Inline], out: &mut Vec<u32>) {
+    for inline in inlines {
+        match inline {
+            Inline::SearchMatch { index, .. } => out.push(*index),
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => collect_search_match_indices(content, out),
+            _ => {}
+        }
     }
 }
 
@@ -3727,6 +4199,8 @@ struct Row {
     index: usize,
     /// The tasks before this row, including those in closed disclosures.
     tasks_before: u32,
+    /// UTF-16 start offset of this block in `Document::plain_text` when annotations are active.
+    plain_base: u32,
     block: SharedBlock,
     /// What comes before it: a heading's room above it.
     before: Before,
@@ -3743,6 +4217,7 @@ impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index
             && self.tasks_before == other.tasks_before
+            && self.plain_base == other.plain_base
             && SharedBlock::ptr_eq(&self.block, &other.block)
             && self.before == other.before
             && self.last == other.last

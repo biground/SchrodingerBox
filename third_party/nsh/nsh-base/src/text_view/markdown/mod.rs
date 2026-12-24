@@ -33,6 +33,7 @@ use markdown::{
     ParseOptions,
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
+use nsh_core::element::SharedString;
 
 pub use self::incremental::MarkdownStream;
 use self::{container::Segment, offsets::Inserted};
@@ -49,6 +50,10 @@ use super::{
     },
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
+    search::{block_units, units},
+    source_map::{
+        BlockMap, BlockMapBuilder, LineEndingMap, RewriteMap, SourceMap, apply_rewrite_map,
+    },
 };
 use crate::{
     mdast_parse::to_mdast,
@@ -68,6 +73,115 @@ pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
 /// Markdown `source` read in one parse.
 pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
     parse_whole_in(parser, source, ConversionId::next())
+}
+
+/// Markdown `source` read together with its bidirectional [`SourceMap`].
+pub(crate) fn parse_with_source_map(
+    parser: &Parser,
+    source: &str,
+    revision: u64,
+) -> (Document, SourceMap) {
+    let raw = SharedString::from(source.to_owned());
+    let (n_lf, crlf) = LineEndingMap::normalize(source);
+    let (doc, n_lf_maps) = parse_whole_with_maps_in(parser, &n_lf, ConversionId::next());
+    let map = SourceMap::assemble(revision, raw, &n_lf_maps, &crlf);
+    (doc, map)
+}
+
+/// [`parse_whole`] producing per-block [`BlockMap`]s in `N_lf` coordinates
+/// (main blocks followed by footnote child blocks, matching `Document::plain_text`).
+pub(super) fn parse_whole_with_maps_in(
+    parser: &Parser,
+    n_lf_source: &str,
+    conversion: ConversionId,
+) -> (Document, Vec<BlockMap>) {
+    let (prepared, rewrite_map, valid_len) = prepare_with_map(parser, Cow::Borrowed(n_lf_source));
+    let source = prepared.as_ref();
+
+    let segments = if parser.extensions.iter().any(|e| e.container.is_some()) {
+        container::split(source, &parser.extensions)
+    } else {
+        vec![Segment::Markdown(0..source.len())]
+    };
+    let mut seg_bases = Vec::new();
+    markdown_ranges(&segments, &mut seg_bases);
+
+    let with_definitions: Vec<String>;
+    let mut trees = Vec::new();
+    parse_trees(parser, source, &segments, &mut trees);
+    let mut tree_valid_lens: Vec<usize> = seg_bases
+        .iter()
+        .map(|r| valid_len.saturating_sub(r.start).min(r.len()))
+        .collect();
+    if trees.len() > 1 {
+        let definitions = definitions(&trees);
+        if !definitions.is_empty() {
+            with_definitions = seg_bases
+                .iter()
+                .map(|r| format!("{}\n\n{definitions}", &source[r.clone()]))
+                .collect();
+            trees = with_definitions
+                .iter()
+                .zip(&seg_bases)
+                .map(|(text, r)| tree(parser, text, r.start == 0))
+                .collect();
+            tree_valid_lens = seg_bases
+                .iter()
+                .map(|r| valid_len.saturating_sub(r.start).min(r.len()))
+                .collect();
+        }
+    }
+
+    let mut converter = Converter::new(parser, &trees, conversion);
+    converter.enable_maps(
+        seg_bases.iter().map(|r| r.start).collect(),
+        tree_valid_lens,
+    );
+    let mut blocks = Vec::new();
+    let mut next = 0;
+    converter.segments(&segments, &trees, &mut next, &mut blocks);
+    let footnotes = converter.footnotes();
+    let mut maps = converter.take_all_maps();
+    if !rewrite_map.is_identity() {
+        for bm in &mut maps {
+            *bm = apply_rewrite_map(bm, &rewrite_map);
+        }
+    }
+    (Document { blocks, footnotes }, maps)
+}
+
+/// [`prepare`] returning the rewritten text, its [`RewriteMap`] back to `source`,
+/// and the prefix byte length unchanged by streaming repair.
+fn prepare_with_map<'s>(
+    parser: &Parser,
+    mut source: Cow<'s, str>,
+) -> (Cow<'s, str>, RewriteMap, usize) {
+    let mut valid_len = source.len();
+    if parser.options.streaming {
+        let repaired = match repair_streaming(&source) {
+            Cow::Owned(repaired) => Some(repaired),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(repaired) = repaired {
+            valid_len = source
+                .bytes()
+                .zip(repaired.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            source = Cow::Owned(repaired);
+        }
+    }
+    let mut rewrite_map = RewriteMap::default();
+    if parser.options.math {
+        let (rewritten, map) = latex::rewrite_with_map(&source);
+        if !map.is_identity() {
+            rewrite_map = map;
+        }
+        if let Cow::Owned(rewritten) = rewritten {
+            source = Cow::Owned(rewritten);
+        }
+    }
+    (source, rewrite_map, valid_len)
 }
 
 /// [`parse_whole`] as part of conversion `conversion` (what plugins are
@@ -501,7 +615,7 @@ struct Converter<'a> {
     /// Link and image definitions by identifier.
     definitions: HashMap<&'a str, &'a mdast::Definition>,
     /// Footnote definitions by identifier, with the source of their tree.
-    footnote_definitions: HashMap<&'a str, (&'a str, &'a mdast::FootnoteDefinition)>,
+    footnote_definitions: HashMap<&'a str, (&'a str, usize, usize, &'a mdast::FootnoteDefinition)>,
     /// Identifiers of the footnotes referred to, in the order of their
     /// first reference.
     footnote_order: Vec<&'a str>,
@@ -515,6 +629,26 @@ struct Converter<'a> {
     /// What the anchors and the footnote numbers of the blocks read depend
     /// on, recorded when set (`incremental::Edit`).
     trace: Option<Trace<'a>>,
+    /// Side-channel source-map collector (enabled only when a [`SourceMap`] is requested).
+    map_state: Option<MapState>,
+}
+
+/// Side-channel state attached to [`Converter`] when collecting [`BlockMap`]s.
+struct MapState {
+    /// Source base offset in prepared text for each parsed tree segment.
+    tree_bases: Vec<usize>,
+    /// Valid (non-repaired, non-appended-def) byte length for each parsed tree segment.
+    tree_valid_lens: Vec<usize>,
+    /// Base offset of the tree currently being converted.
+    cur_base: usize,
+    /// Valid length of the tree currently being converted.
+    cur_valid_len: usize,
+    /// Collected block maps for top-level blocks.
+    block_maps: Vec<BlockMap>,
+    /// Collected block maps for footnote child blocks.
+    footnote_maps: Vec<BlockMap>,
+    /// Whether we are currently converting footnote blocks (routes maps to `footnote_maps`).
+    in_footnotes: bool,
 }
 
 /// The texts of the headings read (what their anchors are made of) and the
@@ -539,19 +673,58 @@ impl<'a> Converter<'a> {
             depth: 0,
             preserve_line_breaks: parser.options.preserve_line_breaks,
             trace: None,
+            map_state: None,
         };
-        for tree in trees {
-            converter.collect(tree.source, &tree.root);
+        for (idx, tree) in trees.iter().enumerate() {
+            converter.collect(tree.source, idx, &tree.root);
         }
         converter
     }
 
-    /// Collects the definitions under `node` (the first of a name wins).
-    fn collect(&mut self, source: &'a str, node: &'a Node) {
-        self.collect_at(source, node, 0);
+    /// Enables side-channel [`BlockMap`] collection for this converter.
+    pub(super) fn enable_maps(&mut self, tree_bases: Vec<usize>, tree_valid_lens: Vec<usize>) {
+        let cur_base = tree_bases.first().copied().unwrap_or(0);
+        let cur_valid_len = tree_valid_lens.first().copied().unwrap_or(usize::MAX);
+        self.map_state = Some(MapState {
+            tree_bases,
+            tree_valid_lens,
+            cur_base,
+            cur_valid_len,
+            block_maps: Vec::new(),
+            footnote_maps: Vec::new(),
+            in_footnotes: false,
+        });
     }
 
-    fn collect_at(&mut self, source: &'a str, node: &'a Node, depth: usize) {
+    /// Drains all collected top-level block maps.
+    pub(super) fn take_block_maps(&mut self) -> Vec<BlockMap> {
+        self.map_state
+            .as_mut()
+            .map(|ms| std::mem::take(&mut ms.block_maps))
+            .unwrap_or_default()
+    }
+
+    /// Drains all collected footnote child block maps.
+    pub(super) fn take_footnote_maps(&mut self) -> Vec<BlockMap> {
+        self.map_state
+            .as_mut()
+            .map(|ms| std::mem::take(&mut ms.footnote_maps))
+            .unwrap_or_default()
+    }
+
+    /// Drains all collected block maps in `Document::plain_text` order (main then footnotes).
+    pub(super) fn take_all_maps(&mut self) -> Vec<BlockMap> {
+        let mut all = self.take_block_maps();
+        all.extend(self.take_footnote_maps());
+        all
+    }
+
+    /// Collects the definitions under `node` (the first of a name wins).
+    fn collect(&mut self, source: &'a str, tree_idx: usize, node: &'a Node) {
+        self.collect_at(source, tree_idx, node, 0);
+    }
+
+    fn collect_at(&mut self, source: &'a str, tree_idx: usize, node: &'a Node, depth: usize) {
         if depth >= MAX_DEPTH {
             return;
         }
@@ -562,9 +735,9 @@ impl<'a> Converter<'a> {
             Node::FootnoteDefinition(def) => {
                 self.footnote_definitions
                     .entry(&def.identifier)
-                    .or_insert((source, def));
+                    .or_insert((source, tree_idx, source.len(), def));
                 for child in &def.children {
-                    self.collect_at(source, child, depth + 1);
+                    self.collect_at(source, tree_idx, child, depth + 1);
                 }
             }
             Node::Root(_)
@@ -573,7 +746,7 @@ impl<'a> Converter<'a> {
             | Node::ListItem(_)
             | Node::MdxJsxFlowElement(_) => {
                 for child in node.children().into_iter().flatten() {
-                    self.collect_at(source, child, depth + 1);
+                    self.collect_at(source, tree_idx, child, depth + 1);
                 }
             }
             _ => {}
@@ -590,22 +763,38 @@ impl<'a> Converter<'a> {
         for segment in segments {
             match segment {
                 Segment::Markdown(_) => {
-                    let tree = &trees[*next];
+                    let tree_idx = *next;
+                    let tree = &trees[tree_idx];
                     *next += 1;
                     self.source = tree.source;
+                    if let Some(ms) = &mut self.map_state {
+                        ms.cur_base = ms.tree_bases.get(tree_idx).copied().unwrap_or(0);
+                        ms.cur_valid_len = ms
+                            .tree_valid_lens
+                            .get(tree_idx)
+                            .copied()
+                            .unwrap_or(tree.source.len());
+                    }
                     if let Some(children) = tree.root.children() {
                         self.blocks_into(children, out);
                     }
                 }
                 Segment::Container(container) => {
+                    let map_before = self.map_state.as_ref().map(|ms| ms.block_maps.len());
                     let mut children = Vec::new();
                     self.segments(&container.children, trees, next, &mut children);
-                    out.push(Block::Custom(CustomNode {
+                    let custom = Block::Custom(CustomNode {
                         name: container.name.clone(),
                         attributes: container.attributes.clone(),
                         children,
                         ..CustomNode::default()
-                    }));
+                    });
+                    if let (Some(ms), Some(before)) = (&mut self.map_state, map_before) {
+                        let child_maps: Vec<BlockMap> = ms.block_maps.drain(before..).collect();
+                        let combined = combine_child_block_maps(&child_maps, 2, block_units(&custom));
+                        ms.block_maps.push(combined);
+                    }
+                    out.push(custom);
                 }
             }
         }
@@ -616,12 +805,23 @@ impl<'a> Converter<'a> {
     fn footnotes(&mut self) -> Vec<Footnote> {
         let mut footnotes = Vec::new();
         let mut i = 0;
+        if let Some(ms) = &mut self.map_state {
+            ms.in_footnotes = true;
+        }
         while let Some(&id) = self.footnote_order.get(i) {
             i += 1;
-            let Some(&(source, def)) = self.footnote_definitions.get(id) else {
+            let Some(&(source, tree_idx, _, def)) = self.footnote_definitions.get(id) else {
                 continue;
             };
             self.source = source;
+            if let Some(ms) = &mut self.map_state {
+                ms.cur_base = ms.tree_bases.get(tree_idx).copied().unwrap_or(0);
+                ms.cur_valid_len = ms
+                    .tree_valid_lens
+                    .get(tree_idx)
+                    .copied()
+                    .unwrap_or(source.len());
+            }
             let mut children = Vec::new();
             self.blocks_into(&def.children, &mut children);
             footnotes.push(Footnote {
@@ -629,6 +829,9 @@ impl<'a> Converter<'a> {
                 index: i as u32,
                 children,
             });
+        }
+        if let Some(ms) = &mut self.map_state {
+            ms.in_footnotes = false;
         }
         footnotes
     }
@@ -687,18 +890,64 @@ impl<'a> Converter<'a> {
     }
 
     fn read_blocks(&mut self, nodes: &[Node], out: &mut Vec<Block>) {
+        let collect_top = self.depth == 1 && self.map_state.is_some();
         let mut i = 0;
         while i < nodes.len() {
+            let before = out.len();
+            let end_idx;
             if let Some(block) = self.offer_block(&nodes[i]) {
                 out.push(block);
+                end_idx = i;
             } else if let Some(close) = self.html_element(nodes, i, out) {
-                i = close;
+                end_idx = close;
             } else if let Some(close) = self.aligned_element(nodes, i, out) {
-                i = close;
+                end_idx = close;
             } else {
                 self.convert_block(&nodes[i], out);
+                end_idx = i;
             }
-            i += 1;
+            if collect_top && out.len() > before {
+                let (cur_base, cur_valid_len, in_footnotes) = {
+                    let ms = self.map_state.as_ref().unwrap();
+                    (ms.cur_base, ms.cur_valid_len, ms.in_footnotes)
+                };
+                let new_blocks = &out[before..];
+                let mut produced = Vec::with_capacity(new_blocks.len());
+                if new_blocks.len() == 1 && end_idx == i {
+                    produced.push(self.build_block_map(
+                        cur_base,
+                        cur_valid_len,
+                        &nodes[i],
+                        &new_blocks[0],
+                    ));
+                } else {
+                    let start = nodes[i]
+                        .position()
+                        .map_or(0, |p| p.start.offset.min(cur_valid_len));
+                    let end = nodes[end_idx]
+                        .position()
+                        .map_or(start, |p| p.end.offset.min(cur_valid_len));
+                    for b in new_blocks {
+                        let base = cur_base + start;
+                        let mut builder = BlockMapBuilder::new(base);
+                        let len = block_units(b);
+                        if len > 0 && end > start {
+                            builder.push_object(base..(cur_base + end), len);
+                        } else if len > 0 {
+                            builder.push_synthetic(len);
+                        }
+                        produced.push(builder.finish(len, base..(cur_base + end)));
+                    }
+                }
+                if let Some(ms) = &mut self.map_state {
+                    if in_footnotes {
+                        ms.footnote_maps.extend(produced);
+                    } else {
+                        ms.block_maps.extend(produced);
+                    }
+                }
+            }
+            i = end_idx + 1;
         }
     }
 
@@ -1496,4 +1745,911 @@ fn inlines_text(content: &[Inline]) -> String {
     let mut out = String::new();
     inline_text(content, &mut out);
     out
+}
+
+// --- SourceMap side-channel projection --------------------------------------
+
+impl<'a> Converter<'a> {
+    /// Builds a [`BlockMap`] for one top-level `block` converted from `node`.
+    pub(super) fn build_block_map(
+        &self,
+        seg_base: usize,
+        valid_len: usize,
+        node: &Node,
+        block: &Block,
+    ) -> BlockMap {
+        let valid_len = valid_len.min(self.source.len());
+        let (rel_start, rel_end) = node
+            .position()
+            .map_or((0, 0), |p| (p.start.offset.min(valid_len), p.end.offset.min(valid_len)));
+        let abs_range = (seg_base + rel_start)..(seg_base + rel_end.max(rel_start));
+        let mut builder = BlockMapBuilder::new(abs_range.start);
+        self.map_block_pieces(
+            &mut builder,
+            seg_base,
+            valid_len,
+            node,
+            block,
+            self.parser.options.preserve_line_breaks,
+        );
+        builder.finish(block_units(block), abs_range)
+    }
+
+    fn map_block_pieces(
+        &self,
+        builder: &mut BlockMapBuilder,
+        seg_base: usize,
+        valid_len: usize,
+        node: &Node,
+        block: &Block,
+        preserve_line_breaks: bool,
+    ) {
+        let (n_start, n_end) = node
+            .position()
+            .map_or((0, 0), |p| (p.start.offset.min(valid_len), p.end.offset.min(valid_len)));
+        match (node, block) {
+            (Node::Paragraph(p), Block::Paragraph { .. }) => {
+                self.map_inline_nodes(
+                    builder,
+                    seg_base,
+                    valid_len,
+                    n_start,
+                    n_end,
+                    &p.children,
+                    preserve_line_breaks,
+                );
+            }
+            (Node::Heading(h), Block::Heading { .. }) => {
+                self.map_inline_nodes(
+                    builder,
+                    seg_base,
+                    valid_len,
+                    n_start,
+                    n_end,
+                    &h.children,
+                    false,
+                );
+            }
+            (Node::Blockquote(quote), Block::Blockquote { children, alert: block_alert }) => {
+                let mut md_children: &[Node] = &quote.children;
+                let mut doc_children: &[Block] = children;
+                let mut first_done = false;
+                if block_alert.is_some()
+                    && let Some((_, first)) = alert(&quote.children)
+                {
+                    if first.is_some()
+                        && let (Some(Node::Paragraph(p)), Some(Block::Paragraph { .. })) =
+                            (quote.children.first(), children.first())
+                    {
+                        self.map_alert_first_paragraph(
+                            builder,
+                            seg_base,
+                            valid_len,
+                            p,
+                            preserve_line_breaks,
+                        );
+                        md_children = &quote.children[1..];
+                        doc_children = &children[1..];
+                        first_done = true;
+                    } else if first.is_none() {
+                        if let Some(first_node) = quote.children.first()
+                            && let Some(pos) = first_node.position()
+                        {
+                            let a = seg_base + pos.start.offset.min(valid_len);
+                            let b = seg_base + pos.end.offset.min(valid_len);
+                            builder.push_hidden(a..b);
+                        }
+                        md_children = &quote.children[1..];
+                    }
+                }
+                let mut m_iter = md_children.iter().filter(|n| !is_non_emitting_block(n));
+                for (idx, child_block) in doc_children.iter().enumerate() {
+                    if first_done || idx > 0 {
+                        builder.push_synthetic(2);
+                    }
+                    if let Some(md_child) = m_iter.next() {
+                        self.map_block_pieces(
+                            builder,
+                            seg_base,
+                            valid_len,
+                            md_child,
+                            child_block,
+                            preserve_line_breaks,
+                        );
+                    } else {
+                        builder.push_synthetic(block_units(child_block));
+                    }
+                }
+            }
+            (Node::List(list), Block::List { items, .. }) => {
+                let mut md_items = list.children.iter().filter_map(|n| match n {
+                    Node::ListItem(item) => Some(item),
+                    _ => None,
+                });
+                for (i, doc_item) in items.iter().enumerate() {
+                    if i > 0 {
+                        builder.push_synthetic(1);
+                    }
+                    if let Some(md_item) = md_items.next() {
+                        let mut md_blocks =
+                            md_item.children.iter().filter(|n| !is_non_emitting_block(n));
+                        for (j, child_block) in doc_item.children.iter().enumerate() {
+                            if j > 0 {
+                                builder.push_synthetic(1);
+                            }
+                            if let Some(md_child) = md_blocks.next() {
+                                self.map_block_pieces(
+                                    builder,
+                                    seg_base,
+                                    valid_len,
+                                    md_child,
+                                    child_block,
+                                    preserve_line_breaks,
+                                );
+                            } else {
+                                builder.push_synthetic(block_units(child_block));
+                            }
+                        }
+                    } else {
+                        for (j, child_block) in doc_item.children.iter().enumerate() {
+                            if j > 0 {
+                                builder.push_synthetic(1);
+                            }
+                            builder.push_synthetic(block_units(child_block));
+                        }
+                    }
+                }
+            }
+            (Node::Code(_), Block::CodeBlock(code)) => {
+                self.map_code_block(builder, seg_base, n_start, n_end, &code.code);
+            }
+            (Node::Table(md_table), Block::Table(doc_table)) => {
+                let mut md_rows = md_table.children.iter().filter_map(|r| match r {
+                    Node::TableRow(row) => Some(row),
+                    _ => None,
+                });
+                for (r_idx, doc_row) in doc_table.all_rows().enumerate() {
+                    if r_idx > 0 {
+                        builder.push_synthetic(1);
+                    }
+                    let md_row = md_rows.next();
+                    for (c_idx, doc_cell) in doc_row.iter().enumerate() {
+                        if c_idx > 0 {
+                            builder.push_synthetic(1);
+                        }
+                        if let Some(md_cell) = md_row.and_then(|r| r.children.get(c_idx)) {
+                            let (cs, ce) = md_cell.position().map_or((0, 0), |p| {
+                                (p.start.offset.min(valid_len), p.end.offset.min(valid_len))
+                            });
+                            let cell_children = md_cell.children().map_or(&[][..], Vec::as_slice);
+                            self.map_inline_nodes(
+                                builder,
+                                seg_base,
+                                valid_len,
+                                cs,
+                                ce,
+                                cell_children,
+                                preserve_line_breaks,
+                            );
+                        } else {
+                            let len = super::search::inlines_units(&doc_cell.content);
+                            builder.push_synthetic(len);
+                        }
+                    }
+                }
+            }
+            (Node::ThematicBreak(_), Block::Rule) => {
+                builder.push_hidden((seg_base + n_start)..(seg_base + n_end));
+            }
+            (_, other) => {
+                let len = block_units(other);
+                if n_end > n_start {
+                    builder.push_object((seg_base + n_start)..(seg_base + n_end), len);
+                } else {
+                    builder.push_synthetic(len);
+                }
+            }
+        }
+    }
+
+    fn map_alert_first_paragraph(
+        &self,
+        builder: &mut BlockMapBuilder,
+        seg_base: usize,
+        valid_len: usize,
+        paragraph: &mdast::Paragraph,
+        preserve_line_breaks: bool,
+    ) {
+        let Some(Node::Text(first_text)) = paragraph.children.first() else {
+            return;
+        };
+        let (ts, te) = first_text
+            .position
+            .as_ref()
+            .map_or((0, 0), |p| (p.start.offset.min(valid_len), p.end.offset.min(valid_len)));
+        let raw = self.source.get(ts..te).unwrap_or("");
+        let rest_in_val = first_text
+            .value
+            .find(']')
+            .and_then(|end| first_text.value[end + 1..].find('\n').map(|nl| end + 1 + nl + 1));
+        if let Some(val_start) = rest_in_val {
+            // Skip past the `[!KIND]...\n` line in `raw` as Hidden, then map the rest.
+            let raw_body_start = raw
+                .find('\n')
+                .map(|nl| {
+                    let mut i = nl + 1;
+                    while i < raw.len() && matches!(raw.as_bytes()[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    if raw.as_bytes().get(i) == Some(&b'>') {
+                        i += 1;
+                        if raw.as_bytes().get(i) == Some(&b' ') {
+                            i += 1;
+                        }
+                    }
+                    i
+                })
+                .unwrap_or(raw.len());
+            builder.push_hidden((seg_base + ts)..(seg_base + ts + raw_body_start));
+            map_text_lockstep(
+                builder,
+                &raw[raw_body_start..],
+                seg_base + ts + raw_body_start,
+                &first_text.value[val_start..],
+                preserve_line_breaks,
+            );
+            let tail_start = te;
+            let tail_end = paragraph
+                .position
+                .as_ref()
+                .map_or(te, |p| p.end.offset.min(valid_len));
+            if paragraph.children.len() > 1 {
+                self.map_inline_nodes(
+                    builder,
+                    seg_base,
+                    valid_len,
+                    tail_start,
+                    tail_end,
+                    &paragraph.children[1..],
+                    preserve_line_breaks,
+                );
+            }
+        } else {
+            // Marker ended with a hard Break: skip children[0..2].
+            let skip = if matches!(paragraph.children.get(1), Some(Node::Break(_))) {
+                2
+            } else {
+                1
+            };
+            let after_start = paragraph
+                .children
+                .get(skip)
+                .and_then(|n| n.position())
+                .map_or(te, |p| p.start.offset.min(valid_len));
+            builder.push_hidden((seg_base + ts)..(seg_base + after_start));
+            let p_end = paragraph
+                .position
+                .as_ref()
+                .map_or(after_start, |p| p.end.offset.min(valid_len));
+            if skip < paragraph.children.len() {
+                self.map_inline_nodes(
+                    builder,
+                    seg_base,
+                    valid_len,
+                    after_start,
+                    p_end,
+                    &paragraph.children[skip..],
+                    preserve_line_breaks,
+                );
+            }
+        }
+    }
+
+    fn map_code_block(
+        &self,
+        builder: &mut BlockMapBuilder,
+        seg_base: usize,
+        start: usize,
+        end: usize,
+        code: &str,
+    ) {
+        let Some(raw) = self.source.get(start..end) else {
+            builder.push_synthetic(units(code.trim_end_matches('\n')));
+            return;
+        };
+        let trimmed = code.trim_end_matches('\n');
+        let first_nl = raw.find('\n');
+        let first_line = first_nl.map_or(raw, |nl| &raw[..nl]);
+        let trimmed_first = first_line.trim_start_matches([' ', '>']);
+        let fenced = (trimmed_first.starts_with("```") || trimmed_first.starts_with("~~~"))
+            && first_nl.is_some();
+
+        let (mut raw_pos, fence_indent) = if fenced {
+            let nl = first_nl.unwrap();
+            let indent = first_line
+                .bytes()
+                .take_while(|&b| b == b' ')
+                .count()
+                .min(3);
+            builder.push_hidden((seg_base + start)..(seg_base + start + nl + 1));
+            (nl + 1, indent)
+        } else {
+            (0, 4)
+        };
+
+        if trimmed.is_empty() {
+            if raw_pos < raw.len() {
+                builder.push_hidden((seg_base + start + raw_pos)..(seg_base + end));
+            }
+            return;
+        }
+
+        let lines: Vec<&str> = trimmed.split('\n').collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > 0 {
+                // Previous raw line's `\n` maps to `\n` in plain text.
+                if raw_pos > 0 && raw.as_bytes().get(raw_pos - 1) == Some(&b'\n') {
+                    let nl_abs = seg_base + start + raw_pos - 1;
+                    builder.push_literal(nl_abs..(nl_abs + 1), "\n");
+                } else {
+                    builder.push_synthetic(1);
+                }
+            }
+            if raw_pos >= raw.len() {
+                builder.push_synthetic(units(line));
+                continue;
+            }
+            let rel_nl = raw[raw_pos..].find('\n');
+            let line_end = rel_nl.map_or(raw.len(), |i| raw_pos + i);
+            let raw_line = &raw[raw_pos..line_end];
+
+            // Compute exact stripped prefix on this raw line.
+            let prefix_len = code_line_prefix_len(raw_line, line, fence_indent, fenced);
+            if let Some(strip) = prefix_len {
+                if strip > 0 {
+                    builder.push_hidden((seg_base + start + raw_pos)..(seg_base + start + raw_pos + strip));
+                }
+                let body_abs = seg_base + start + raw_pos + strip;
+                builder.push_literal(body_abs..(body_abs + line.len()), line);
+                let after = raw_pos + strip + line.len();
+                if after < line_end {
+                    builder.push_hidden((seg_base + start + after)..(seg_base + start + line_end));
+                }
+            } else {
+                builder.push_decoded(
+                    (seg_base + start + raw_pos)..(seg_base + start + line_end),
+                    units(line),
+                );
+            }
+            raw_pos = rel_nl.map_or(raw.len(), |i| raw_pos + i + 1);
+        }
+        if raw_pos < raw.len() {
+            builder.push_hidden((seg_base + start + raw_pos)..(seg_base + end));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_inline_nodes(
+        &self,
+        builder: &mut BlockMapBuilder,
+        seg_base: usize,
+        valid_len: usize,
+        parent_start: usize,
+        parent_end: usize,
+        nodes: &[Node],
+        preserve_line_breaks: bool,
+    ) {
+        let mut cursor_src = parent_start;
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = &nodes[i];
+            let (ns, ne) = node.position().map_or((cursor_src, cursor_src), |p| {
+                (p.start.offset.min(valid_len), p.end.offset.min(valid_len))
+            });
+            if ns > cursor_src {
+                builder.push_hidden((seg_base + cursor_src)..(seg_base + ns));
+            }
+            // Paired inline HTML formatting element (`<strong>b *c*</strong>`).
+            if let Some((close, fragment)) = self.inline_element(nodes, i) {
+                let close_end = nodes[close]
+                    .position()
+                    .map_or(ne, |p| p.end.offset.min(valid_len));
+                if is_inline_formatting_open(node) {
+                    builder.push_hidden((seg_base + ns)..(seg_base + ne));
+                    let inner_end = nodes[close]
+                        .position()
+                        .map_or(close_end, |p| p.start.offset.min(valid_len));
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ne,
+                        inner_end,
+                        &nodes[i + 1..close],
+                        preserve_line_breaks,
+                    );
+                    builder.push_hidden((seg_base + inner_end)..(seg_base + close_end));
+                } else {
+                    let inlines = html::inlines(self.parser, fragment);
+                    let len = super::search::inlines_units(&inlines);
+                    builder.push_object((seg_base + ns)..(seg_base + close_end), len);
+                }
+                cursor_src = close_end.max(cursor_src);
+                i = close + 1;
+                continue;
+            }
+
+            match node {
+                Node::Text(t) => {
+                    let raw = self.source.get(ns..ne).unwrap_or("");
+                    map_text_lockstep(builder, raw, seg_base + ns, &t.value, preserve_line_breaks);
+                }
+                Node::Emphasis(e) => {
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ns,
+                        ne,
+                        &e.children,
+                        preserve_line_breaks,
+                    );
+                }
+                Node::Strong(s) => {
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ns,
+                        ne,
+                        &s.children,
+                        preserve_line_breaks,
+                    );
+                }
+                Node::Delete(d) => {
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ns,
+                        ne,
+                        &d.children,
+                        preserve_line_breaks,
+                    );
+                }
+                Node::Link(link) => {
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ns,
+                        ne,
+                        &link.children,
+                        preserve_line_breaks,
+                    );
+                }
+                Node::LinkReference(link) => {
+                    if self.definitions.contains_key(link.identifier.as_str()) {
+                        self.map_inline_nodes(
+                            builder,
+                            seg_base,
+                            valid_len,
+                            ns,
+                            ne,
+                            &link.children,
+                            preserve_line_breaks,
+                        );
+                    } else if let Some(raw) = self.source.get(ns..ne) {
+                        map_text_lockstep(builder, raw, seg_base + ns, raw, preserve_line_breaks);
+                    }
+                }
+                Node::InlineCode(code) => {
+                    self.map_inline_code(builder, seg_base, ns, ne, &code.value);
+                }
+                Node::InlineMath(math) => {
+                    builder.push_object((seg_base + ns)..(seg_base + ne), units(&math.value));
+                }
+                Node::Break(_) => {
+                    builder.push_decoded((seg_base + ns)..(seg_base + ne), 1);
+                }
+                Node::Image(img) => {
+                    if img.alt.is_empty() {
+                        builder.push_hidden((seg_base + ns)..(seg_base + ne));
+                    } else {
+                        builder.push_object((seg_base + ns)..(seg_base + ne), units(&img.alt));
+                    }
+                }
+                Node::ImageReference(img) => {
+                    if self.definitions.contains_key(img.identifier.as_str()) {
+                        if img.alt.is_empty() {
+                            builder.push_hidden((seg_base + ns)..(seg_base + ne));
+                        } else {
+                            builder.push_object((seg_base + ns)..(seg_base + ne), units(&img.alt));
+                        }
+                    } else if let Some(raw) = self.source.get(ns..ne) {
+                        map_text_lockstep(builder, raw, seg_base + ns, raw, preserve_line_breaks);
+                    }
+                }
+                Node::FootnoteReference(note) => {
+                    if let Some(&idx) = self.footnote_index.get(note.identifier.as_str()) {
+                        let len = 3 + idx.checked_ilog10().unwrap_or(0);
+                        builder.push_object((seg_base + ns)..(seg_base + ne), len);
+                    } else if let Some(raw) = self.source.get(ns..ne) {
+                        map_text_lockstep(builder, raw, seg_base + ns, raw, preserve_line_breaks);
+                    }
+                }
+                Node::Html(h) => {
+                    if self.parser.options.html && self.is_tag(&h.value) {
+                        let inlines = html::inlines(self.parser, &h.value);
+                        let len = super::search::inlines_units(&inlines);
+                        if len == 0 {
+                            builder.push_hidden((seg_base + ns)..(seg_base + ne));
+                        } else {
+                            builder.push_object((seg_base + ns)..(seg_base + ne), len);
+                        }
+                    } else if let Some(raw) = self.source.get(ns..ne) {
+                        map_text_lockstep(builder, raw, seg_base + ns, &h.value, preserve_line_breaks);
+                    }
+                }
+                Node::MdxJsxTextElement(el) => {
+                    self.map_inline_nodes(
+                        builder,
+                        seg_base,
+                        valid_len,
+                        ns,
+                        ne,
+                        &el.children,
+                        preserve_line_breaks,
+                    );
+                }
+                Node::MdxTextExpression(expr) => {
+                    builder.push_object((seg_base + ns)..(seg_base + ne), units(&expr.value));
+                }
+                other => {
+                    if let Some(children) = other.children() {
+                        self.map_inline_nodes(
+                            builder,
+                            seg_base,
+                            valid_len,
+                            ns,
+                            ne,
+                            children,
+                            preserve_line_breaks,
+                        );
+                    }
+                }
+            }
+            cursor_src = ne.max(cursor_src);
+            i += 1;
+        }
+        if parent_end > cursor_src {
+            builder.push_hidden((seg_base + cursor_src)..(seg_base + parent_end));
+        }
+    }
+
+    fn map_inline_code(
+        &self,
+        builder: &mut BlockMapBuilder,
+        seg_base: usize,
+        ns: usize,
+        ne: usize,
+        value: &str,
+    ) {
+        let Some(raw) = self.source.get(ns..ne) else {
+            builder.push_synthetic(units(value));
+            return;
+        };
+        let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+        if ticks == 0 || raw.len() < 2 * ticks || !raw.ends_with(&raw[..ticks]) {
+            builder.push_decoded((seg_base + ns)..(seg_base + ne), units(value));
+            return;
+        }
+        let inner = &raw[ticks..raw.len() - ticks];
+        let stripped = inner.len() >= 2
+            && inner.starts_with([' ', '\n'])
+            && inner.ends_with([' ', '\n'])
+            && inner.bytes().any(|b| !matches!(b, b' ' | b'\n'));
+        let pad = usize::from(stripped);
+        let body_start = ticks + pad;
+        let body_end = raw.len() - ticks - pad;
+        builder.push_hidden((seg_base + ns)..(seg_base + ns + body_start));
+        map_text_lockstep(
+            builder,
+            &raw[body_start..body_end],
+            seg_base + ns + body_start,
+            value,
+            false,
+        );
+        builder.push_hidden((seg_base + ns + body_end)..(seg_base + ne));
+    }
+}
+
+fn is_non_emitting_block(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Definition(_) | Node::FootnoteDefinition(_) | Node::MdxjsEsm(_)
+    )
+}
+
+fn is_inline_formatting_open(node: &Node) -> bool {
+    const FORMATTING: &[&str] = &[
+        "a", "b", "cite", "del", "dfn", "em", "font", "i", "ins", "mark", "s", "small", "span",
+        "strike", "strong", "sub", "sup", "u", "var",
+    ];
+    let Node::Html(tag) = node else {
+        return false;
+    };
+    unclosed_element(&tag.value)
+        .is_some_and(|name| FORMATTING.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+fn code_line_prefix_len(raw_line: &str, line: &str, fence_indent: usize, fenced: bool) -> Option<usize> {
+    if fenced {
+        let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+        let strip = fence_indent.min(leading_spaces);
+        if &raw_line[strip..] == line {
+            return Some(strip);
+        }
+    }
+    if raw_line.ends_with(line) {
+        let prefix = &raw_line[..raw_line.len() - line.len()];
+        if prefix.bytes().all(|b| matches!(b, b' ' | b'\t' | b'>')) {
+            return Some(prefix.len());
+        }
+    }
+    None
+}
+
+/// Deterministic lockstep scanner mapping a `Node::Text`'s raw Markdown slice
+/// `raw` (at absolute byte offset `abs_start`) to its decoded string `val`
+/// (with soft breaks folded to spaces unless `preserve_line_breaks` is set).
+fn map_text_lockstep(
+    builder: &mut BlockMapBuilder,
+    raw: &str,
+    abs_start: usize,
+    val: &str,
+    preserve_line_breaks: bool,
+) {
+    if raw.is_empty() {
+        if !val.is_empty() {
+            builder.push_synthetic(units(val));
+        }
+        return;
+    }
+    if raw == val && (preserve_line_breaks || !raw.contains('\n')) {
+        builder.push_literal(abs_start..(abs_start + raw.len()), raw);
+        return;
+    }
+    let rb = raw.as_bytes();
+    let vb = val.as_bytes();
+    let mut ri = 0usize;
+    let mut vi = 0usize;
+    let mut lit_start: Option<usize> = None;
+
+    let flush_lit = |builder: &mut BlockMapBuilder, lit_start: &mut Option<usize>, ri: usize| {
+        if let Some(rs) = lit_start.take()
+            && rs < ri
+        {
+            builder.push_literal((abs_start + rs)..(abs_start + ri), &raw[rs..ri]);
+        }
+    };
+
+    while ri < rb.len() && vi < vb.len() {
+        // 1) Soft line break (`\n` in `val`, mapped to space unless `preserve_line_breaks`).
+        if vb[vi] == b'\n' {
+            let mut s = ri;
+            while s < rb.len() && matches!(rb[s], b' ' | b'\t') {
+                s += 1;
+            }
+            if rb.get(s) == Some(&b'\n') {
+                flush_lit(builder, &mut lit_start, ri);
+                let mut e = s + 1;
+                while e < rb.len() && matches!(rb[e], b' ' | b'\t') {
+                    e += 1;
+                }
+                // Continuation inside blockquote (`> `): skip prefix when not present in `val`.
+                while e < rb.len() && rb[e] == b'>' && vb.get(vi + 1) != Some(&b'>') {
+                    e += 1;
+                    if rb.get(e) == Some(&b' ') || rb.get(e) == Some(&b'\t') {
+                        e += 1;
+                    }
+                    while e < rb.len() && matches!(rb[e], b' ' | b'\t') {
+                        e += 1;
+                    }
+                }
+                if preserve_line_breaks && ri == s && e == s + 1 {
+                    builder.push_literal((abs_start + ri)..(abs_start + e), "\n");
+                } else {
+                    builder.push_decoded((abs_start + ri)..(abs_start + e), 1);
+                }
+                ri = e;
+                vi += 1;
+                continue;
+            }
+        }
+        // 2) Backslash escape (`\` + ASCII punctuation -> punctuation).
+        if rb[ri] == b'\\'
+            && let Some(&next_b) = rb.get(ri + 1)
+            && next_b.is_ascii_punctuation()
+            && vb[vi] == next_b
+            && (next_b != b'\\' || rb.len() - ri > vb.len() - vi)
+        {
+            flush_lit(builder, &mut lit_start, ri);
+            builder.push_decoded((abs_start + ri)..(abs_start + ri + 2), 1);
+            ri += 2;
+            vi += 1;
+            continue;
+        }
+        // 3) HTML character reference (`&amp;`, `&#39;`, `&#x1F600;`, ...).
+        if rb[ri] == b'&'
+            && let Some(semi_rel) = find_entity_end(&raw[ri..])
+        {
+            let ent_end = ri + semi_rel + 1;
+            let entity = &raw[ri..ent_end];
+            if entity_matches_value(entity, &val[vi..], rb.len() - ri, vb.len() - vi)
+                && let Some(v_bytes) = entity_value_bytes(entity, &val[vi..], &raw[ent_end..])
+            {
+                flush_lit(builder, &mut lit_start, ri);
+                let u16_len = units(&val[vi..vi + v_bytes]);
+                builder.push_decoded((abs_start + ri)..(abs_start + ent_end), u16_len);
+                ri = ent_end;
+                vi += v_bytes;
+                continue;
+            }
+        }
+        // 4) Verbatim matching character.
+        let rc = raw[ri..].chars().next().unwrap();
+        let vc = val[vi..].chars().next().unwrap();
+        if rc == vc {
+            lit_start.get_or_insert(ri);
+            ri += rc.len_utf8();
+            vi += vc.len_utf8();
+            continue;
+        }
+        // 5) Fallback: remaining raw -> remaining val as a single Decoded piece.
+        flush_lit(builder, &mut lit_start, ri);
+        builder.push_decoded((abs_start + ri)..(abs_start + rb.len()), units(&val[vi..]));
+        ri = rb.len();
+        vi = vb.len();
+        break;
+    }
+
+    flush_lit(builder, &mut lit_start, ri);
+    if vi < vb.len() {
+        let rest_u16 = units(&val[vi..]);
+        if ri < rb.len() {
+            builder.push_decoded((abs_start + ri)..(abs_start + rb.len()), rest_u16);
+        } else {
+            builder.push_synthetic(rest_u16);
+        }
+    } else if ri < rb.len() {
+        builder.push_hidden((abs_start + ri)..(abs_start + rb.len()));
+    }
+}
+
+/// Finds the relative offset of `;` ending a valid HTML character reference at the
+/// start of `s`, or `None`.
+fn find_entity_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    let max = bytes.len().min(34);
+    for (i, &b) in bytes.iter().enumerate().take(max).skip(1) {
+        if b == b';' {
+            return (i >= 2).then_some(i);
+        }
+        if !(b.is_ascii_alphanumeric() || (i == 1 && b == b'#')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn entity_matches_value(entity: &str, val_rest: &str, raw_rem: usize, val_rem: usize) -> bool {
+    if val_rest.is_empty() {
+        return false;
+    }
+    let first = val_rest.chars().next().unwrap();
+    if let Some(num) = entity.strip_prefix("&#").and_then(|s| s.strip_suffix(';')) {
+        if val_rest.starts_with(entity) {
+            return false;
+        }
+        let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            num.parse::<u32>().ok()
+        };
+        if let Some(cp) = code {
+            let expected = char::from_u32(cp).unwrap_or('\u{FFFD}');
+            return first == expected || first == '\u{FFFD}';
+        }
+        return false;
+    }
+    // Named entity: `&amp;` decodes to `&` (shrinking length by 4 bytes).
+    if entity.eq_ignore_ascii_case("&amp;") {
+        return first == '&' && raw_rem > val_rem;
+    }
+    if val_rest.starts_with(entity) {
+        return false;
+    }
+    first != '&'
+}
+
+fn entity_value_bytes(entity: &str, val_rest: &str, raw_after: &str) -> Option<usize> {
+    let mut chars = val_rest.chars();
+    let first = chars.next()?;
+    let mut len = first.len_utf8();
+    if !entity.starts_with("&#")
+        && let Some(second) = chars.next()
+        && matches!(second, '\u{0338}' | '\u{FE00}' | '\u{20D2}')
+        && !raw_after.starts_with(second)
+    {
+        len += second.len_utf8();
+    }
+    Some(len)
+}
+
+/// Combines child [`BlockMap`]s (e.g. inside a `:::` container) into one [`BlockMap`].
+fn combine_child_block_maps(
+    child_maps: &[BlockMap],
+    sep_u16: u32,
+    expected_plain_len: u32,
+) -> BlockMap {
+    let source_base = child_maps.iter().map(|m| m.source_base).min().unwrap_or(0);
+    let mut pieces = Vec::new();
+    let mut non_ascii = Vec::new();
+    let mut plain_cursor = 0u32;
+    let mut max_src = 0usize;
+    for (idx, child) in child_maps.iter().enumerate() {
+        if idx > 0 && sep_u16 > 0 {
+            pieces.push(super::source_map::Piece {
+                src: 0..0,
+                plain: plain_cursor..(plain_cursor + sep_u16),
+                kind: super::source_map::MapKind::Synthetic,
+            });
+            plain_cursor += sep_u16;
+        }
+        let src_shift = child.source_base - source_base;
+        for p in child.pieces.iter() {
+            let src = if p.kind == super::source_map::MapKind::Synthetic {
+                0..0
+            } else {
+                let s = (p.src.start + src_shift)..(p.src.end + src_shift);
+                max_src = max_src.max(s.end);
+                s
+            };
+            pieces.push(super::source_map::Piece {
+                src,
+                plain: (p.plain.start + plain_cursor)..(p.plain.end + plain_cursor),
+                kind: p.kind,
+            });
+        }
+        for c in child.non_ascii.iter() {
+            non_ascii.push(super::source_map::NonAsciiChar {
+                rel_src: c.rel_src + src_shift,
+                rel_plain: c.rel_plain + plain_cursor,
+                utf8_len: c.utf8_len,
+                utf16_len: c.utf16_len,
+            });
+        }
+        plain_cursor += child.plain_len;
+    }
+    if plain_cursor < expected_plain_len {
+        pieces.push(super::source_map::Piece {
+            src: 0..0,
+            plain: plain_cursor..expected_plain_len,
+            kind: super::source_map::MapKind::Synthetic,
+        });
+        plain_cursor = expected_plain_len;
+    }
+    non_ascii.sort_unstable_by_key(|c| c.rel_src);
+    BlockMap {
+        source_base,
+        plain_base: 0,
+        pieces: pieces.into(),
+        non_ascii: non_ascii.into(),
+        plain_len: plain_cursor,
+        source_len: max_src,
+    }
 }
