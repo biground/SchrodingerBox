@@ -1243,7 +1243,7 @@ struct PiEnsureOutcome {
 
 #[derive(Default)]
 struct PiConfigEvents {
-    deferred: Vec<PiEvent>,
+    deferred: crate::harness::pi::PiDeferredEvents,
     model_change: Option<PiEvent>,
 }
 

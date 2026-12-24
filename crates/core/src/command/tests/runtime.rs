@@ -271,6 +271,11 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
             // The last frame must get past the bounded queue before the
             // reader can even see the response. Exercise both configuration RPCs.
             let burst = |server: &mut std::io::PipeWriter, tag: &str| {
+                // Roll the spool before crossing queue capacity. The reader
+                // must still make progress and preserve subsequent events.
+                writeln!(server, "{}", serde_json::json!({
+                    "type":"extension_ui_request","method":"notify","message": "界".repeat(100_000)
+                })).unwrap();
                 for _ in 0..=capacity {
                     server.write_all(b"{\"type\":\"agent_start\"}\n").unwrap();
                 }
@@ -349,7 +354,12 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
         );
         assert_eq!(
             pi_config_notices(&worker, &id),
-            ["model-ready", "thinking-ready"]
+            [
+                "界".repeat(100_000),
+                "model-ready".into(),
+                "界".repeat(100_000),
+                "thinking-ready".into()
+            ]
         );
         let events = worker.pi_clients[&id].event_receiver();
         // EOF and the asynchronous stats result can arrive in either order.

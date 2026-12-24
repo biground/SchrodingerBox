@@ -978,6 +978,7 @@ impl WorkbenchDb {
         let tx = self.conn.transaction()?;
         let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
         if deleted > 0 {
+            super::remember_deleted_draft_key(&tx, thread_id)?;
             tx.execute(
                 "DELETE FROM drafts WHERE draft_key = ?1",
                 params![thread_id],

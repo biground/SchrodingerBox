@@ -284,6 +284,67 @@ impl CoreWorker {
             return;
         }
 
+        self.deliver_checked_target_watches(
+            target_thread_id,
+            outcome,
+            reason,
+            now,
+            has_local_watch,
+            has_remote_watch,
+        );
+    }
+
+    // EOF is the last frame. Use the same native snapshot to authorize
+    // tool, delegation and Watch settlement before removing the client.
+    // Returns `true` when deferred normal completion was confirmed and settled.
+    pub(super) fn finish_deferred_agy_completion(&mut self, tid: &str, now: i64) -> bool {
+        if !self
+            .agy_wake_observers
+            .get_mut(tid)
+            .is_some_and(|obs| std::mem::take(&mut obs.pending_completion))
+            || self.active_agy_turns.contains_key(tid)
+            || self
+                .agy_clients
+                .get(tid)
+                .is_none_or(|client| client.pending_server_request_count() != 0)
+        {
+            return false;
+        }
+        let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now) else {
+            return false;
+        };
+        if meta.harness != HarnessKind::Agy
+            || meta.state != ThreadRunState::Completed
+            || !can_settle_watch_for_target(&self.build_target_settlement_context(tid, &meta))
+        {
+            return false;
+        }
+        self.settle_idle_agy_tools(tid, now);
+        self.record_delegation_terminal_for_child(tid, DelegationPhase::Succeeded, None, now);
+        let has_local_watch = has_armed_watch_for_target(&self.db, tid);
+        let has_remote_watch = self.has_remote_watch_for_target(tid);
+        if has_local_watch || has_remote_watch {
+            self.deliver_checked_target_watches(
+                tid,
+                WatchTerminalOutcome::Succeeded,
+                None,
+                now,
+                has_local_watch,
+                has_remote_watch,
+            );
+        }
+        true
+    }
+
+    fn deliver_checked_target_watches(
+        &mut self,
+        target_thread_id: &str,
+        outcome: WatchTerminalOutcome,
+        reason: Option<&str>,
+        now: i64,
+        has_local_watch: bool,
+        has_remote_watch: bool,
+    ) {
         let result_cursor_seq = self
             .db
             .read_thread_result(target_thread_id, 64)

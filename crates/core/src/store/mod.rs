@@ -535,11 +535,39 @@ fn is_generated_thread_key(key: &str) -> bool {
     key == format!("thr-{timestamp:x}-{counter}")
 }
 
+// SaveDraft also accepts arbitrary provisional keys. Keep exact deletion
+// evidence for this worker's lifetime without retaining a heap set or
+// evicting an ID while a late save may still arrive. SQLite deletes the
+// anonymous database on close. Set FILE only while opening its pager,
+// then restore the workbench's normal in-memory temporary tables.
+fn init_draft_guard(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA temp_store = FILE;
+         ATTACH DATABASE '' AS draft_guard;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA draft_guard.cache_size = -128;
+         CREATE TABLE draft_guard.retired (id TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TEMP TRIGGER clear_retired_draft_key AFTER INSERT ON main.threads
+         BEGIN
+             DELETE FROM retired WHERE id = NEW.id;
+         END;",
+    )
+}
+
+fn remember_deleted_draft_key(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    if !id.is_empty() && !is_generated_thread_key(id) {
+        conn.execute(
+            "INSERT OR IGNORE INTO draft_guard.retired (id) VALUES (?1)",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
 // A late ordinary or coalesced SaveDraft can follow a committed purge.
 // The guard and UPSERT are atomic. Archived threads still own their drafts.
 fn upsert_draft_row(
     conn: &Connection,
-    deleted_custom_ids: &BTreeSet<String>,
     key: &str,
     text: &str,
     version: i64,
@@ -549,7 +577,8 @@ fn upsert_draft_row(
     conn.execute(
         "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
          SELECT ?1, ?2, ?3, ?4, ?5
-         WHERE NOT ?6 OR EXISTS (SELECT 1 FROM threads WHERE id = ?1)
+         WHERE EXISTS (SELECT 1 FROM threads WHERE id = ?1)
+            OR (NOT ?6 AND NOT EXISTS (SELECT 1 FROM draft_guard.retired WHERE id = ?1))
          ON CONFLICT(draft_key) DO UPDATE SET
             text = excluded.text,
             version = excluded.version,
@@ -562,7 +591,7 @@ fn upsert_draft_row(
             version,
             refs,
             now_ms,
-            is_generated_thread_key(key) || deleted_custom_ids.contains(key)
+            is_generated_thread_key(key)
         ],
     )
 }
@@ -682,9 +711,6 @@ pub struct WorkbenchDb {
     schema_version: i64,
     attachments_dir: PathBuf,
     prompt_cache: std::cell::RefCell<VecDeque<PromptAnchorCache>>,
-    // Only non-generated keys need deletion history for saves still in
-    // this worker's queues. Never classify arbitrary temporary keys by prefix.
-    deleted_custom_ids: BTreeSet<String>,
 }
 
 /// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
@@ -730,7 +756,6 @@ impl WorkbenchDb {
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
-            deleted_custom_ids: BTreeSet::new(),
             attachments_dir,
         })
     }
@@ -747,13 +772,13 @@ impl WorkbenchDb {
         let mut conn = Connection::open(path)?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        init_draft_guard(&conn)?;
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
-            deleted_custom_ids: BTreeSet::new(),
             attachments_dir,
         })
     }
@@ -775,12 +800,12 @@ impl WorkbenchDb {
         let mut conn = Connection::open_in_memory()?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        init_draft_guard(&conn)?;
         Ok(Self {
             conn,
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
-            deleted_custom_ids: BTreeSet::new(),
             attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
     }
@@ -1404,7 +1429,6 @@ impl WorkbenchDb {
                 automation_run_id,
             ],
         )?;
-        self.deleted_custom_ids.remove(&thread.id);
         Ok(())
     }
 
@@ -2412,9 +2436,6 @@ impl WorkbenchDb {
         self.prompt_cache
             .get_mut()
             .retain(|entry| entry.thread_id != id);
-        if !id.is_empty() && !is_generated_thread_key(id) {
-            self.deleted_custom_ids.insert(id.to_owned());
-        }
     }
 
     pub(crate) fn purge_archived_thread_ids(&mut self) -> Result<Vec<String>, StoreError> {
@@ -2430,6 +2451,9 @@ impl WorkbenchDb {
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
+        for id in &deleted {
+            remember_deleted_draft_key(&tx, id)?;
+        }
         tx.commit()?;
         for id in &deleted {
             self.retire_thread_key(id);
@@ -4779,15 +4803,7 @@ impl WorkbenchDb {
             return Ok(deleted > 0);
         }
 
-        let changed = upsert_draft_row(
-            &tx,
-            &self.deleted_custom_ids,
-            key,
-            &payload.text,
-            version,
-            refs,
-            now_ms,
-        )?;
+        let changed = upsert_draft_row(&tx, key, &payload.text, version, refs, now_ms)?;
         if changed > 0 {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_key = ?1",
@@ -4984,15 +5000,7 @@ impl WorkbenchDb {
             )?;
             return Ok(deleted > 0);
         }
-        let changed = upsert_draft_row(
-            &self.conn,
-            &self.deleted_custom_ids,
-            key,
-            text,
-            version,
-            refs,
-            now_ms,
-        )?;
+        let changed = upsert_draft_row(&self.conn, key, text, version, refs, now_ms)?;
         Ok(changed > 0)
     }
 
@@ -12088,6 +12096,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&uncat_dir);
+    }
+
+    #[test]
+    fn wo147_custom_draft_guard_spills_without_forgetting_early_deletions() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now = unix_epoch_ms();
+        let project = db.open_or_create_project("/tmp/draft-guard", now).unwrap();
+        let mut thread = db
+            .create_thread(
+                &project.id,
+                "template",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let first = format!("custom-0-{}", "x".repeat(512));
+        for batch in 0..4 {
+            for i in 0..128 {
+                thread.id = format!("custom-{}-{}", batch * 128 + i, "x".repeat(512));
+                db.upsert_thread(&thread, now).unwrap();
+            }
+            db.conn()
+                .execute(
+                    "UPDATE threads SET archived_at_ms = ?1 WHERE id LIKE 'custom-%'",
+                    [now],
+                )
+                .unwrap();
+            assert_eq!(db.purge_all_archived_threads().unwrap(), 128);
+        }
+        let scalar = |sql: &str| {
+            db.conn()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(scalar("PRAGMA draft_guard.cache_size"), -128);
+        assert!(
+            scalar("PRAGMA draft_guard.page_count") * scalar("PRAGMA draft_guard.page_size")
+                > 128 * 1024
+        );
+        assert_eq!(scalar("SELECT COUNT(*) FROM draft_guard.retired"), 512);
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'retired'"),
+            0
+        );
+        let mode: String = db
+            .conn()
+            .query_row("PRAGMA draft_guard.journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_ne!(mode, "memory");
+        assert!(
+            !db.save_draft_versioned(Some(&first), "late", 1, "[]", now)
+                .unwrap()
+        );
+        thread.id = first.clone();
+        db.upsert_thread(&thread, now).unwrap();
+        assert!(
+            db.save_draft_versioned(Some(&first), "new", 2, "[]", now)
+                .unwrap()
+        );
+        assert_eq!(
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM draft_guard.retired", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            511
+        );
     }
 
     #[test]

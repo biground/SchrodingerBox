@@ -9239,6 +9239,235 @@ fn wo147_agy_idle_fallback_retries_after_unrelated_queued_frame() {
     let settled = only_agy_tool(&worker, &id);
     assert_eq!(settled.id, original.id);
     assert_eq!(settled.status, ToolStatus::Succeeded);
+    assert!(!worker.agy_wake_observers[&id].pending_completion);
     drop(server);
     worker.shutdown_all_agy();
+}
+
+#[test]
+fn wo147_agy_completion_and_eof_settle_delegation_and_watch_once() {
+    use std::io::Write as _;
+    for case in [
+        "completed",
+        "no_tool",
+        "tool_failure",
+        "output_only",
+        "session_info",
+        "native_running_at_eof",
+        "permission_before_eof",
+        "active",
+        "cancelled",
+        "failed",
+    ] {
+        let (mut worker, child, now) = agy_worker_with_active_turn();
+        let id = child.id;
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        let parent = worker
+            .db
+            .create_thread(
+                &child.workspace_id,
+                "parent",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let delegation = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("thread:{}", parent.id),
+                request_id: "eof-test".into(),
+                payload_hash: "eof-hash".into(),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: child.workspace_id,
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+        mark_dispatching(&mut worker.db, &delegation, Some(&id), now).unwrap();
+        mark_accepted(
+            &mut worker.db,
+            &delegation,
+            Some(&id),
+            &NativeAcceptanceEvidence::Agy {
+                session_id: "native-agy-final".into(),
+                prompt_rpc_id: 1,
+            },
+            now,
+        )
+        .unwrap();
+        let watch = worker
+            .register_watch_and_maybe_drain(
+                &RegisterWatchRequest {
+                    delegation_request_id: Some(delegation.clone()),
+                    target_thread_id: id.clone(),
+                    target_host_id: None,
+                    notify_thread_id: parent.id,
+                    timeout_ms: None,
+                },
+                now,
+            )
+            .unwrap()
+            .record()
+            .id
+            .clone();
+        let original_id = (case != "no_tool").then(|| {
+            worker.handle_agy_event(
+                id.clone(),
+                agy_tool_event(serde_json::json!({
+                    "sessionUpdate":"tool_call","toolCallId":"tc-bg-1","name":"run_command",
+                    "kind":"execute","status":"in_progress","rawInput":{"CommandLine":"echo hello"}
+                })),
+            );
+            only_agy_tool(&worker, &id).id
+        });
+        let (reader, mut server) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(reader, std::io::sink());
+        let events = client.clone_event_receiver();
+        assert_eq!(
+            client
+                .session_prompt_with_images_async("native-agy-final", "go", &[])
+                .unwrap(),
+            1
+        );
+        worker.agy_clients.insert(id.clone(), client);
+        let mut count = 1; // EOF
+        if case != "active" {
+            let frame = match case {
+                "failed" => {
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"failed"}})
+                }
+                "cancelled" => {
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}})
+                }
+                _ => serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}),
+            };
+            writeln!(server, "{frame}").unwrap();
+            count += 1;
+        }
+        if case == "permission_before_eof" {
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc":"2.0",
+                    "id":99,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"native-agy-final",
+                        "toolCall":{
+                            "toolCallId":"tc-bg-1",
+                            "title":"run_command",
+                            "kind":"execute",
+                            "rawInput":{"CommandLine":"echo hello"}
+                        },
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+                    }
+                })
+            )
+            .unwrap();
+            count += 1;
+        }
+        if matches!(case, "tool_failure" | "output_only" | "session_info") {
+            let update = if case == "tool_failure" {
+                serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1",
+                    "status":"failed","rawOutput":"real failure"})
+            } else if case == "output_only" {
+                serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"tc-bg-1",
+                    "rawOutput":"final output"})
+            } else {
+                serde_json::json!({"sessionUpdate":"session_info_update","title":"final title"})
+            };
+            writeln!(
+                server,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"native-agy-final","update":update}})
+            )
+            .unwrap();
+            count += 1;
+        }
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while events.len() < count {
+            assert!(Instant::now() < deadline, "{case} missing ACP frame");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..count {
+            let event = events.try_recv().unwrap();
+            if matches!(event, AgyEvent::TransportClosed { .. })
+                && !matches!(case, "active" | "failed" | "cancelled")
+            {
+                if case == "native_running_at_eof" {
+                    worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Running));
+                }
+                assert_eq!(
+                    get_watch(&worker.db, &watch).unwrap().unwrap().state,
+                    WatchState::Armed
+                );
+                assert_eq!(
+                    get_delegation(&worker.db, &delegation)
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    DelegationPhase::Accepted
+                );
+            }
+            worker.handle_agy_event(id.clone(), event);
+            worker.tick_agy_background_and_wake_observers(now + 1);
+        }
+        assert!(!worker.agy_clients.contains_key(&id));
+        assert!(!worker.agy_wake_observers.contains_key(&id));
+        let settled = get_watch(&worker.db, &watch).unwrap().unwrap();
+        let delegation = get_delegation(&worker.db, &delegation).unwrap().unwrap();
+        let (phase, outcome) = match case {
+            "active" | "failed" | "native_running_at_eof" | "permission_before_eof" => {
+                (DelegationPhase::Failed, WatchTerminalOutcome::Failed)
+            }
+            "cancelled" => (DelegationPhase::Cancelled, WatchTerminalOutcome::Cancelled),
+            _ => (DelegationPhase::Succeeded, WatchTerminalOutcome::Succeeded),
+        };
+        assert_eq!(delegation.phase, phase, "{case}");
+        assert_eq!(settled.state, WatchState::PendingDelivery, "{case}");
+        assert_eq!(settled.terminal_outcome, Some(outcome), "{case}");
+        if case == "permission_before_eof" {
+            assert!(worker.pending_agy_interactions.is_empty());
+        }
+        if let Some(original_id) = original_id {
+            let card = only_agy_tool(&worker, &id);
+            assert_eq!(card.id, original_id);
+            if matches!(case, "completed" | "output_only" | "session_info") {
+                assert_eq!(card.status, ToolStatus::Succeeded, "{case}");
+            } else {
+                assert_eq!(card.status, ToolStatus::Failed, "{case}");
+            }
+            if matches!(case, "tool_failure" | "output_only") {
+                let expected = if case == "tool_failure" {
+                    "real failure"
+                } else {
+                    "final output"
+                };
+                assert!(
+                    matches!(card.payload, ToolPayload::Command { output, .. } if output == expected)
+                );
+            }
+        }
+        let extra_outcome = if outcome == WatchTerminalOutcome::Failed {
+            WatchTerminalOutcome::Succeeded
+        } else {
+            WatchTerminalOutcome::Failed
+        };
+        worker.on_target_thread_terminal(&id, extra_outcome, None, now + 2);
+        assert_eq!(get_watch(&worker.db, &watch).unwrap().unwrap(), settled);
+        worker.shutdown_all_agy();
+    }
 }

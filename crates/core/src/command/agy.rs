@@ -1964,6 +1964,13 @@ impl CoreWorker {
         now: i64,
     ) {
         let reason = clean_diagnostic(&reason);
+        let had_pending_completion = self
+            .agy_wake_observers
+            .get(&local_tid)
+            .is_some_and(|obs| obs.pending_completion);
+        let settled_deferred_completion = self.finish_deferred_agy_completion(&local_tid, now);
+        let had_unsettled_deferred_completion =
+            had_pending_completion && !settled_deferred_completion;
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
@@ -2047,7 +2054,7 @@ impl CoreWorker {
             now,
         );
         self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
-        if had_active_agy_turn {
+        if had_active_agy_turn || had_unsettled_deferred_completion {
             self.record_delegation_terminal_for_child(
                 &local_tid,
                 DelegationPhase::Failed,
@@ -2543,7 +2550,19 @@ impl CoreWorker {
                         return;
                     }
 
-                    if !self.active_agy_turns.contains_key(&local_tid) {
+                    // A late output patch or terminal for a known foreground tool
+                    // belongs to the completed turn. It must neither arm a new wake
+                    // nor change the thread from Completed back to Running.
+                    let finishing_tool = self
+                        .agy_wake_observers
+                        .get(&local_tid)
+                        .is_some_and(|observer| observer.pending_completion)
+                        && (incoming.status.is_none() || !incoming.tool_status().is_running())
+                        && self
+                            .agy_inflight_tools_by_wire_id
+                            .get(&local_tid)
+                            .is_some_and(|tools| tools.contains_key(&incoming.tool_call_id));
+                    if !finishing_tool && !self.active_agy_turns.contains_key(&local_tid) {
                         self.agy_wake_observers
                             .entry(local_tid.clone())
                             .or_default()
@@ -2791,11 +2810,13 @@ impl CoreWorker {
                         }
                     }
                     if record.status.is_running() {
-                        self.update_agy_running_action_summary(
-                            &local_tid,
-                            merged_update.running_action_summary(),
-                            now,
-                        );
+                        if !finishing_tool || self.agy_tool_is_tracked(&local_tid, &record.id) {
+                            self.update_agy_running_action_summary(
+                                &local_tid,
+                                merged_update.running_action_summary(),
+                                now,
+                            );
+                        }
                         let running = self.agy_inflight_tools_by_wire_id.get(&local_tid);
                         if let Err(err) = state.offload(None, running) {
                             eprintln!("Failed to spool running agy tool: {err}");
@@ -3492,6 +3513,7 @@ impl CoreWorker {
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
+                let normal_end = finished_turn.is_some() && stop_reason == "end_turn" && !had_error;
                 if stop_reason == "end_turn"
                     && !had_error
                     && finished_turn
@@ -3528,6 +3550,9 @@ impl CoreWorker {
                         .is_some_and(AgyWakeObserver::is_observing);
 
                 if is_cancelled || had_error {
+                    if let Some(observer) = self.agy_wake_observers.get_mut(&local_tid) {
+                        observer.pending_completion = false;
+                    }
                     self.agy_inflight_tools_by_wire_id.remove(&local_tid);
                     self.settle_running_tools_for_thread(&local_tid, now);
                 } else if !has_active_bg_work && native_status == AgyNativeStatus::Idle {
@@ -3633,24 +3658,33 @@ impl CoreWorker {
                     );
                 } else if !has_active_bg_work && !has_pending_interactions {
                     let has_armed_watch = self.has_agy_target_watch(&local_tid);
-                    let gate_ready = !has_armed_watch
-                        || (native_status == AgyNativeStatus::Idle
-                            && !self.has_queued_agy_events(&local_tid));
-                    if gate_ready {
+                    let queued = self.has_queued_agy_events(&local_tid);
+                    if !has_armed_watch || (native_status == AgyNativeStatus::Idle && !queued) {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
                             DelegationPhase::Succeeded,
                             None,
                             now,
                         );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Succeeded,
+                            None,
+                            now,
+                        );
                     }
-                    // `on_target_thread_terminal` strictly checks agy Gate-4 (including `Idle`).
-                    self.on_target_thread_terminal(
-                        &local_tid,
-                        WatchTerminalOutcome::Succeeded,
-                        None,
-                        now,
-                    );
+                    // A watch can also be registered while the queue drains or while
+                    // an inflight foreground tool awaits native Idle confirmation.
+                    if normal_end
+                        && (queued
+                            || (has_armed_watch && self.has_agy_target_watch(&local_tid))
+                            || self.agy_inflight_tools_by_wire_id.contains_key(&local_tid))
+                    {
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .pending_completion = true;
+                    }
                 }
                 if prompt_was_compact || self.is_long_session_auto_compacting(&local_tid) {
                     let compact_ok = stop_reason == "end_turn" && !had_error && !is_cancelled;
@@ -3735,10 +3769,14 @@ impl CoreWorker {
                 && !retry_idle_tools
                 && !has_armed_watch
             {
-                self.agy_wake_observers
+                let observer = self
+                    .agy_wake_observers
                     .entry(local_tid.clone())
-                    .or_default()
-                    .mark_idle_poll(poll_now);
+                    .or_default();
+                if !self.agy_inflight_tools_by_wire_id.contains_key(&local_tid) {
+                    observer.pending_completion = false;
+                }
+                observer.mark_idle_poll(poll_now);
                 continue;
             }
 
@@ -4017,6 +4055,12 @@ impl CoreWorker {
                             None,
                             now,
                         );
+                    }
+                    if (!has_armed_watch || !self.has_agy_target_watch(&local_tid))
+                        && !self.agy_inflight_tools_by_wire_id.contains_key(&local_tid)
+                        && let Some(observer) = self.agy_wake_observers.get_mut(&local_tid)
+                    {
+                        observer.pending_completion = false;
                     }
                     self.drain_pending_watches_for_parent(&local_tid, now);
                     self.drain_thread_mailbox_on_idle(&local_tid, now);

@@ -34,7 +34,16 @@ impl PiConfigEvents {
     }
 
     pub(super) fn replay(self, worker: &mut CoreWorker, tid: &str) {
-        for event in self.deferred.into_iter().chain(self.model_change) {
+        if let Err(err) = self
+            .deferred
+            .replay(|event| worker.handle_pi_event(tid.to_owned(), event))
+        {
+            worker.emit(CoreEvent::Error {
+                operation: "PiConfigReplay".into(),
+                message: format!("Pi 配置期间的事件暂存读取失败：{err}"),
+            });
+        }
+        if let Some(event) = self.model_change {
             worker.handle_pi_event(tid.to_owned(), event);
         }
     }
