@@ -1223,18 +1223,21 @@ mod tests {
         assert!(driver.poll_tail_flush(&ui, 25));
         assert!(!driver.has_pending_stream());
 
-        let transcript = &ui.model.borrow().threads[0].transcript;
-        let assistant_text = match &transcript[1] {
-            TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
-            other => panic!("expected assistant message, got {other:?}"),
-        };
-        assert_eq!(assistant_text, "快照后第1段 快照后第2段");
-        assert!(transcript.iter().any(|item| matches!(
-            item,
-            TranscriptItem::ToolCall(rec)
-                if rec.id == "reason-after-snap"
-                    && matches!(&rec.payload, ToolPayload::Text { detail } if detail == "同批思考增量")
-        )));
+        {
+            let model = ui.model.borrow();
+            let transcript = &model.threads[0].transcript;
+            let assistant_text = match &transcript[1] {
+                TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
+                other => panic!("expected assistant message, got {other:?}"),
+            };
+            assert_eq!(assistant_text, "快照后第1段 快照后第2段");
+            assert!(transcript.iter().any(|item| matches!(
+                item,
+                TranscriptItem::ToolCall(rec)
+                    if rec.id == "reason-after-snap"
+                        && matches!(&rec.payload, ToolPayload::Text { detail } if detail == "同批思考增量")
+            )));
+        }
         assert_eq!(ui.metrics.borrow().last_applied, 14);
 
         // P2-10: Same-batch [InitialStateLoaded (old gen) -> Lagged (new gen)] must NOT let
