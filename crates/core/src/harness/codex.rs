@@ -2500,6 +2500,43 @@ pub enum CodexEvent {
 type PendingRpcMap = Arc<Mutex<HashMap<i64, Sender<Result<Value, HarnessError>>>>>;
 type PendingServerRequestMap = Arc<Mutex<HashMap<String, Value>>>;
 
+/// A submitted interrupt owns only its reply, never the client or its writer.
+/// Dropping it on timeout or shutdown unregisters the pending RPC.
+pub(crate) struct InterruptReply {
+    id: i64,
+    pending: PendingRpcMap,
+    rx: Receiver<Result<Value, HarnessError>>,
+}
+
+impl InterruptReply {
+    pub(crate) fn wait(&self, timeout: Duration) -> Option<Result<(), HarnessError>> {
+        if timeout.is_zero() {
+            return match self.rx.try_recv() {
+                Ok(result) => Some(result.map(|_| ())),
+                Err(flume::TryRecvError::Empty) => None,
+                Err(flume::TryRecvError::Disconnected) => {
+                    Some(Err(HarnessError::new("Codex interrupt transport closed")))
+                }
+            };
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(result) => Some(result.map(|_| ())),
+            Err(flume::RecvTimeoutError::Timeout) => None,
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                Some(Err(HarnessError::new("Codex interrupt transport closed")))
+            }
+        }
+    }
+}
+
+impl Drop for InterruptReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 enum WriterCommand {
     Line(String),
     Shutdown,
@@ -2819,6 +2856,7 @@ pub struct CodexClient {
     writer_tx: Option<Sender<WriterCommand>>,
     reply_tx: Option<Sender<String>>,
     event_rx: Receiver<CodexEvent>,
+    stop_reader: Option<Sender<()>>,
     pending: PendingRpcMap,
     pending_server_requests: PendingServerRequestMap,
     next_id: Arc<AtomicI64>,
@@ -2918,6 +2956,7 @@ impl CodexClient {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (reply_tx, reply_rx) = flume::bounded::<String>(DEFAULT_REPLY_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<CodexEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let (event_tx, stop_reader) = super::ReaderEvents::new(event_tx);
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicI64::new(1));
@@ -3040,6 +3079,7 @@ impl CodexClient {
             writer_tx: Some(writer_tx),
             reply_tx: Some(reply_tx),
             event_rx,
+            stop_reader: Some(stop_reader),
             pending,
             pending_server_requests,
             next_id,
@@ -3118,13 +3158,11 @@ impl CodexClient {
             .unwrap_or_default()
     }
 
-    /// Sends a JSON-RPC 2.0 request and waits up to `timeout` for its correlated response.
-    pub fn request(
+    fn enqueue_request(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> Result<Value, HarnessError> {
+    ) -> Result<(i64, Receiver<Result<Value, HarnessError>>), HarnessError> {
         let Some(ref tx) = self.writer_tx else {
             return Err(HarnessError::new("codex stdio client is shut down"));
         };
@@ -3156,6 +3194,33 @@ impl CodexClient {
             )));
         }
 
+        Ok((id, resp_rx))
+    }
+
+    pub(crate) fn enqueue_interrupt(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<InterruptReply, HarnessError> {
+        let (id, rx) = self.enqueue_request(
+            "turn/interrupt",
+            json!({ "threadId": thread_id, "turnId": turn_id }),
+        )?;
+        Ok(InterruptReply {
+            id,
+            pending: Arc::clone(&self.pending),
+            rx,
+        })
+    }
+
+    /// Sends a JSON-RPC 2.0 request and waits up to `timeout` for its correlated response.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
+        let (id, resp_rx) = self.enqueue_request(method, params)?;
         match resp_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(flume::RecvTimeoutError::Timeout) => {
@@ -3497,6 +3562,7 @@ impl CodexClient {
     /// Gracefully closes stdin, tears down the entire Windows Job Object process tree if needed,
     /// verifies zero surviving PIDs, and joins all stdio threads without risking writer join deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
+        drop(self.stop_reader.take());
         // R-008: Enqueue `Shutdown` first so any pending writes drain and a healthy child
         // receives stdin EOF promptly, but never block indefinitely on `writer_thread.join()`
         // before tearing down the Job Object (a wedged child that stops reading stdin can
@@ -3706,7 +3772,7 @@ fn run_reader_loop<R: Read>(
     pending: PendingRpcMap,
     pending_server_requests: PendingServerRequestMap,
     reply_tx: Sender<String>,
-    event_tx: Sender<CodexEvent>,
+    event_tx: super::ReaderEvents<CodexEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     server_request_handler: Option<ServerRequestHandler>,
 ) {
@@ -3716,6 +3782,9 @@ fn run_reader_loop<R: Read>(
 
     loop {
         line.clear();
+        if line.capacity() > 256 * 1024 {
+            line = String::new();
+        }
         match br.read_line(&mut line) {
             Ok(0) => {
                 close_reason = "stdout EOF".to_string();
@@ -3759,7 +3828,7 @@ fn run_reader_loop<R: Read>(
                     if let Ok(mut map) = pending_server_requests.lock() {
                         map.insert(req.request_key.clone(), req.request_id.clone());
                     }
-                    send_event_nonblocking(&event_tx, CodexEvent::ServerRequestReceived(req));
+                    event_tx.send(CodexEvent::ServerRequestReceived(req));
                 }
                 CodexServerRequestDispatch::DynamicToolCall(mut req) => {
                     req.connection_generation = connection_generation;
@@ -3768,16 +3837,8 @@ fn run_reader_loop<R: Read>(
                     if let Ok(mut map) = pending_server_requests.lock() {
                         map.insert(request_key.clone(), raw_id.clone());
                     }
-                    // Deliver critical dynamic tool invocations reliably (never drop via try_send).
-                    // If the consumer is completely stalled past the generous timeout, fail cleanly
-                    // with a structured `success: false` tool reply so the app-server never hangs.
-                    if event_tx
-                        .send_timeout(
-                            CodexEvent::DynamicToolCallRequested(req),
-                            SERVER_REPLY_SEND_TIMEOUT,
-                        )
-                        .is_err()
-                    {
+                    // Preserve the structured failure reply on disconnect/cancellation.
+                    if !event_tx.send(CodexEvent::DynamicToolCallRequested(req)) {
                         let still_pending = pending_server_requests
                             .lock()
                             .ok()
@@ -3803,15 +3864,12 @@ fn run_reader_loop<R: Read>(
                     thread_id,
                     reason,
                 } => {
-                    send_event_nonblocking(
-                        &event_tx,
-                        CodexEvent::ServerRequestRejected {
-                            request_id: request_id.clone(),
-                            thread_id,
-                            method,
-                            reason: reason.clone(),
-                        },
-                    );
+                    event_tx.send(CodexEvent::ServerRequestRejected {
+                        request_id: request_id.clone(),
+                        thread_id,
+                        method,
+                        reason: reason.clone(),
+                    });
                     let reply = ServerRequestResponse::Error {
                         code: JSONRPC_METHOD_NOT_FOUND,
                         message: reason,
@@ -3875,7 +3933,7 @@ fn run_reader_loop<R: Read>(
                 {
                     map.remove(request_key);
                 }
-                send_event_nonblocking(&event_tx, event);
+                event_tx.send(event);
             }
         }
     }
@@ -3895,26 +3953,26 @@ fn run_reader_loop<R: Read>(
     if let Ok(mut map) = pending_server_requests.lock() {
         map.clear();
     }
-    send_event_nonblocking(
-        &event_tx,
-        CodexEvent::TransportClosed {
-            reason: close_reason,
-            recent_stderr,
-        },
-    );
+    event_tx.send(CodexEvent::TransportClosed {
+        reason: close_reason,
+        recent_stderr,
+    });
 }
 
 fn send_reply_reliable(reply_tx: &Sender<String>, encoded: String) {
     let _ = reply_tx.send_timeout(encoded, SERVER_REPLY_SEND_TIMEOUT);
 }
 
-fn send_event_nonblocking(tx: &Sender<CodexEvent>, event: CodexEvent) {
-    match tx.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(ev)) => {
-            let _ = tx.send_timeout(ev, Duration::from_millis(100));
-        }
-        Err(TrySendError::Disconnected(_)) => {}
+impl super::ReaderEvent for CodexEvent {
+    fn can_drop_on_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentMessageDelta { .. }
+                | Self::ReasoningSummaryTextDelta { .. }
+                | Self::ReasoningTextDelta { .. }
+                | Self::CommandOutputDelta { .. }
+                | Self::FileChangeOutputDelta { .. }
+        )
     }
 }
 

@@ -22,6 +22,182 @@ struct AgyPossibleReply {
     filter: PredictionFilter,
 }
 
+fn recovered_diff_block(file: UnifiedDiffFile) -> serde_json::Value {
+    use crate::model::DiffLineKind;
+    let mut diff = String::new();
+    for hunk in file.hunks {
+        diff.push_str(&hunk.header);
+        diff.push('\n');
+        for line in hunk.lines {
+            diff.push(match line.kind {
+                DiffLineKind::Added => '+',
+                DiffLineKind::Removed => '-',
+                DiffLineKind::Context => ' ',
+            });
+            diff.push_str(&line.content);
+            diff.push('\n');
+        }
+    }
+    serde_json::json!({ "type": "diff", "path": file.path, "diff": diff })
+}
+
+impl ActiveAgyToolState {
+    // Tool cards are a lossy projection (e.g. ACP diff inputs and background
+    // markers). Keep the exact merge inputs off heap until the last possible
+    // follow-up. Completed cards and plans share a file owned by the turn.
+    // Large running cards share a separate file that can outlive the turn.
+    fn offload(
+        &mut self,
+        turn: Option<&mut ActiveAgyTurn>,
+        running: Option<&HashMap<String, Self>>,
+    ) -> std::io::Result<()> {
+        use std::io::{BufWriter, Seek, SeekFrom, Write};
+        let update = &mut self.update;
+        if update.args.is_none() && update.raw_output.is_none() && update.content.is_empty() {
+            return Ok(());
+        }
+        let payload = (&update.args, &update.raw_output, &update.content);
+        let (file, start, end) = if let Some(turn) = turn {
+            if turn.completed_tool_file.is_none() {
+                turn.completed_tool_file = Some(Arc::new(tempfile::tempfile()?));
+            }
+            let file = turn.completed_tool_file.as_ref().unwrap();
+            let mut writer = BufWriter::new(file.as_ref());
+            let start = writer.seek(SeekFrom::End(0))?;
+            serde_json::to_writer(&mut writer, &payload)?;
+            writer.flush()?;
+            (Arc::clone(file), start, writer.stream_position()?)
+        } else {
+            // Running cards may outlive many turns under Unknown. Their file
+            // belongs to the outstanding snapshots, not to any particular turn.
+            // The last outstanding tool releases it with no separate registry.
+            let mut spool = tempfile::spooled_tempfile(crate::model::STREAM_TOOL_PREVIEW_BYTES);
+            serde_json::to_writer(&mut spool, &payload)?;
+            if !spool.is_rolled() {
+                return Ok(());
+            }
+            let len = spool.stream_position()?;
+            if let Some(tools) = running
+                && let Some((file, _, _)) =
+                    tools.values().find_map(|tool| tool.saved_payload.as_ref())
+            {
+                // Reuse gaps left by replaced or completed tools. Only sibling
+                // ranges are live, as this wire ID was removed before merging.
+                let mut occupied: Vec<_> = tools
+                    .values()
+                    .filter_map(|tool| tool.saved_payload.as_ref())
+                    .map(|(_, offset, size)| (*offset, *size))
+                    .collect();
+                occupied.sort_unstable();
+                let mut start = 0;
+                for (offset, size) in occupied {
+                    if offset - start >= len {
+                        break;
+                    }
+                    start = offset + size;
+                }
+                let mut dest = file.as_ref();
+                dest.seek(SeekFrom::Start(start))?;
+                spool.rewind()?;
+                if std::io::copy(&mut spool, &mut dest)? != len {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                (Arc::clone(file), start, start + len)
+            } else {
+                (Arc::new(spool.into_file()?), 0, len)
+            }
+        };
+        self.saved_payload = Some((file, start, end - start));
+        self.saved_raw_output = update.raw_output.as_ref().is_some_and(|raw| !raw.is_null());
+        update.args = None;
+        update.raw_output = None;
+        update.content = Vec::new();
+        Ok(())
+    }
+
+    // A damaged scratch file must never swallow a terminal update. Reuse the
+    // SQLite projection when available and always process the incoming frame.
+    fn restore_for_merge(
+        &mut self,
+        db: &mut WorkbenchDb,
+        tid: &str,
+        now: i64,
+        patch: Option<&AgyToolCallUpdate>,
+    ) {
+        let Err(err) = self.restore_payload() else {
+            return;
+        };
+        let _ = db.append_journal_event(
+            Some(tid),
+            "agy.tool.snapshot_read_failed",
+            &serde_json::json!({
+                "tool_call_id": self.update.tool_call_id,
+                "item_id": self.item_id,
+                "error": err.to_string(),
+            })
+            .to_string(),
+            now,
+        );
+        if self.item_id.is_empty() {
+            // Plan tools have no transcript card. Keep the last displayed plan
+            // until the next frame supplies entries.
+            return;
+        }
+        let Ok(Some(card)) = db.recover_tool_card(tid, &self.item_id) else {
+            return;
+        };
+        let output = match card.payload {
+            ToolPayload::Command {
+                command,
+                cwd,
+                output,
+                ..
+            } => {
+                self.update.args = Some(serde_json::json!({
+                    "CommandLine": command, "Cwd": cwd, "toolSummary": card.summary
+                }));
+                output
+            }
+            ToolPayload::ReadResult { path, preview, .. } => {
+                self.update.args = Some(serde_json::json!({ "TargetFile": path }));
+                preview
+            }
+            ToolPayload::Text { detail } => detail,
+            ToolPayload::Diff { files } => {
+                // Restore ACP content so subsequent updates and confirmation
+                // still use the normal tool projection and merge rules.
+                if patch.is_none_or(|p| p.content.is_empty()) {
+                    self.update.content = files.into_iter().map(recovered_diff_block).collect();
+                }
+                return;
+            }
+        };
+        // SQLite stores the projected text. Restore its source field so
+        // merge_from can replace content and rawOutput independently.
+        if self.saved_raw_output {
+            self.update.raw_output = Some(serde_json::Value::String(output));
+        } else if !output.is_empty() && patch.is_none_or(|p| p.content.is_empty()) {
+            self.update
+                .content
+                .push(serde_json::json!({"type":"text", "text":output}));
+        }
+    }
+
+    fn restore_payload(&mut self) -> std::io::Result<()> {
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+        if let Some((file, start, len)) = self.saved_payload.take() {
+            let mut reader = file.as_ref();
+            reader.seek(SeekFrom::Start(start))?;
+            (
+                self.update.args,
+                self.update.raw_output,
+                self.update.content,
+            ) = serde_json::from_reader(BufReader::new(reader.take(len)))?;
+        }
+        Ok(())
+    }
+}
+
 impl ActiveAgyTurn {
     // ACP may omit the message ID on either the old tail or the new reply.
     // Defer on any open frame and preserve FIFO order until its owner's RPC
@@ -391,13 +567,16 @@ impl CoreWorker {
             });
         if spawn_res.is_err() {
             self.agy_usage_in_flight.remove(&thread_id);
+            self.agy_usage_generations.remove(&thread_id);
         }
     }
 
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
         if self.agy_clients.contains_key(local_tid) {
             self.agy_last_activity_at
-                .insert(local_tid.to_string(), Instant::now());
+                .entry(local_tid.to_string())
+                .or_insert_with(|| reclaim::SessionIdleTimer::new(Instant::now(), false))
+                .touch();
         }
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
     }
@@ -1126,7 +1305,16 @@ impl CoreWorker {
             .entry(local_tid.to_string())
             .or_default()
             .mark_active();
-        self.touch_agy_activity(local_tid);
+        self.agy_last_activity_at.insert(
+            local_tid.to_string(),
+            reclaim::SessionIdleTimer::new(
+                Instant::now(),
+                saved_meta
+                    .as_ref()
+                    .is_some_and(ThreadSummary::is_child_thread),
+            ),
+        );
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
 
         self.agy_background_trackers
             .entry(local_tid.to_string())
@@ -1554,6 +1742,7 @@ impl CoreWorker {
                         active_thought_item_id: None,
                         in_flight_thought: FilteredText::default(),
                         tools_by_wire_id: HashMap::new(),
+                        completed_tool_file: None,
                         confirmed_file_changes: Vec::new(),
                         prompt_is_compact: Self::is_compact_slash_prompt(content),
                         emitted_assistant_text: false,
@@ -1775,6 +1964,13 @@ impl CoreWorker {
         now: i64,
     ) {
         let reason = clean_diagnostic(&reason);
+        let had_pending_completion = self
+            .agy_wake_observers
+            .get(&local_tid)
+            .is_some_and(|obs| obs.pending_completion);
+        let settled_deferred_completion = self.finish_deferred_agy_completion(&local_tid, now);
+        let had_unsettled_deferred_completion =
+            had_pending_completion && !settled_deferred_completion;
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
@@ -1858,7 +2054,7 @@ impl CoreWorker {
             now,
         );
         self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
-        if had_active_agy_turn {
+        if had_active_agy_turn || had_unsettled_deferred_completion {
             self.record_delegation_terminal_for_child(
                 &local_tid,
                 DelegationPhase::Failed,
@@ -1946,12 +2142,13 @@ impl CoreWorker {
         }
     }
 
-    fn settle_idle_agy_tools(&mut self, local_tid: &str, now: i64) {
+    pub(super) fn settle_idle_agy_tools(&mut self, local_tid: &str, now: i64) {
         let Some(tools) = self.agy_inflight_tools_by_wire_id.remove(local_tid) else {
             return;
         };
         let fallback_cwd = self.agy_tool_fallback_cwd(local_tid, now);
-        for state in tools.into_values() {
+        for mut state in tools.into_values() {
+            state.restore_for_merge(&mut self.db, local_tid, now, None);
             let (mut record, _) = build_agy_tool_call_record(
                 &state.item_id,
                 &state.update,
@@ -2312,27 +2509,39 @@ impl CoreWorker {
                             .and_then(|t| t.tools_by_wire_id.get(&incoming.tool_call_id))
                             .is_some_and(|st| is_agy_plan_tool_call(&st.update));
                     if is_plan_tool {
-                        let merged_plan_tool =
-                            if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                                if let Some(existing) =
-                                    turn.tools_by_wire_id.get_mut(&incoming.tool_call_id)
-                                {
-                                    existing.update.merge_from(incoming);
-                                    existing.update.clone()
+                        let merged_plan_tool = if let Some(turn) =
+                            self.active_agy_turns.get_mut(&local_tid)
+                        {
+                            let wire_id = incoming.tool_call_id.clone();
+                            let mut state =
+                                if let Some(mut state) = turn.tools_by_wire_id.remove(&wire_id) {
+                                    state.restore_for_merge(
+                                        &mut self.db,
+                                        &local_tid,
+                                        now,
+                                        Some(&incoming),
+                                    );
+                                    state.update.merge_from(incoming);
+                                    state
                                 } else {
-                                    let wire_id = incoming.tool_call_id.clone();
-                                    let state = ActiveAgyToolState {
+                                    ActiveAgyToolState {
                                         item_id: String::new(),
-                                        update: incoming.clone(),
+                                        update: incoming,
+                                        saved_payload: None,
+                                        saved_raw_output: false,
                                         started_at: Instant::now(),
-                                    };
-                                    turn.tools_by_wire_id.insert(wire_id, state);
-                                    incoming
-                                }
-                            } else {
-                                incoming
-                            };
-                        if let Some(entries) = extract_agy_plan_from_tool_call(&merged_plan_tool) {
+                                    }
+                                };
+                            let entries = extract_agy_plan_from_tool_call(&state.update);
+                            if let Err(err) = state.offload(Some(turn), None) {
+                                eprintln!("Failed to spool agy plan: {err}");
+                            }
+                            turn.tools_by_wire_id.insert(wire_id, state);
+                            entries
+                        } else {
+                            extract_agy_plan_from_tool_call(&incoming)
+                        };
+                        if let Some(entries) = merged_plan_tool {
                             self.emit(CoreEvent::AgyPlanUpdated {
                                 thread_id: local_tid,
                                 plan: AgyPlanSnapshot { entries },
@@ -2341,7 +2550,19 @@ impl CoreWorker {
                         return;
                     }
 
-                    if !self.active_agy_turns.contains_key(&local_tid) {
+                    // A late output patch or terminal for a known foreground tool
+                    // belongs to the completed turn. It must neither arm a new wake
+                    // nor change the thread from Completed back to Running.
+                    let finishing_tool = self
+                        .agy_wake_observers
+                        .get(&local_tid)
+                        .is_some_and(|observer| observer.pending_completion)
+                        && (incoming.status.is_none() || !incoming.tool_status().is_running())
+                        && self
+                            .agy_inflight_tools_by_wire_id
+                            .get(&local_tid)
+                            .is_some_and(|tools| tools.contains_key(&incoming.tool_call_id));
+                    if !finishing_tool && !self.active_agy_turns.contains_key(&local_tid) {
                         self.agy_wake_observers
                             .entry(local_tid.clone())
                             .or_default()
@@ -2352,23 +2573,26 @@ impl CoreWorker {
 
                     let wire_id = incoming.tool_call_id.clone();
                     let fallback_cwd = self.agy_tool_fallback_cwd(&local_tid, now);
-                    let previous = self
+                    let running = self
                         .agy_inflight_tools_by_wire_id
                         .get_mut(&local_tid)
-                        .and_then(|tools| tools.remove(&wire_id))
-                        .or_else(|| {
-                            self.active_agy_turns
-                                .get_mut(&local_tid)?
-                                .tools_by_wire_id
-                                .remove(&wire_id)
-                        });
-                    let state = if let Some(mut existing) = previous {
+                        .and_then(|tools| tools.remove(&wire_id));
+                    let previous = running.or_else(|| {
+                        self.active_agy_turns
+                            .get_mut(&local_tid)?
+                            .tools_by_wire_id
+                            .remove(&wire_id)
+                    });
+                    let mut state = if let Some(mut existing) = previous {
+                        existing.restore_for_merge(&mut self.db, &local_tid, now, Some(&incoming));
                         existing.update.merge_from(incoming);
                         existing
                     } else {
                         ActiveAgyToolState {
                             item_id: self.next_notice_id("agy-tool"),
                             update: incoming,
+                            saved_payload: None,
+                            saved_raw_output: false,
                             started_at: Instant::now(),
                         }
                     };
@@ -2384,10 +2608,19 @@ impl CoreWorker {
 
                     // M3-03: Detect finite detached background tasks, `manage_task(kill)`,
                     // `invoke_subagent`, and `manage_subagents(kill)` on completed tools.
-                    let output_text = extract_tool_output_text(
-                        merged_update.raw_output.as_ref(),
-                        &merged_update.content,
-                    );
+                    // Command/read projections already own this exact text.
+                    let other_output;
+                    let output_text: &str = match &record.payload {
+                        ToolPayload::Command { output, .. } => output.as_str(),
+                        ToolPayload::ReadResult { preview, .. } => preview.as_str(),
+                        _ => {
+                            other_output = extract_tool_output_text(
+                                merged_update.raw_output.as_ref(),
+                                &merged_update.content,
+                            );
+                            &other_output
+                        }
+                    };
                     let native_sid = self.agy_session_ids.get(&local_tid).cloned();
                     let tool_succeeded = merged_update.tool_status().is_succeeded();
                     let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
@@ -2397,7 +2630,7 @@ impl CoreWorker {
                             merged_update.display_name(),
                             merged_update.kind.as_deref(),
                             merged_update.args.as_ref(),
-                            &output_text,
+                            output_text,
                             native_sid.as_deref(),
                         )
                     {
@@ -2417,7 +2650,7 @@ impl CoreWorker {
                             cwd,
                             is_command,
                             log_offset: 0,
-                            accumulated_output: output_text.clone(),
+                            accumulated_output: output_text.to_owned(),
                             started_at: state.started_at,
                         };
                         if self
@@ -2475,7 +2708,7 @@ impl CoreWorker {
                         && crate::harness::agy_background::is_manage_task_list_empty(
                             merged_update.display_name(),
                             merged_update.args.as_ref(),
-                            &output_text,
+                            output_text,
                         )
                     {
                         let cleared = self
@@ -2513,7 +2746,7 @@ impl CoreWorker {
                             merged_update.title.as_deref(),
                             merged_update.args.as_ref(),
                             merged_update.raw_output.as_ref(),
-                            &output_text,
+                            output_text,
                         )
                     {
                         let tracked_sub = TrackedSubagent {
@@ -2577,11 +2810,17 @@ impl CoreWorker {
                         }
                     }
                     if record.status.is_running() {
-                        self.update_agy_running_action_summary(
-                            &local_tid,
-                            merged_update.running_action_summary(),
-                            now,
-                        );
+                        if !finishing_tool || self.agy_tool_is_tracked(&local_tid, &record.id) {
+                            self.update_agy_running_action_summary(
+                                &local_tid,
+                                merged_update.running_action_summary(),
+                                now,
+                            );
+                        }
+                        let running = self.agy_inflight_tools_by_wire_id.get(&local_tid);
+                        if let Err(err) = state.offload(None, running) {
+                            eprintln!("Failed to spool running agy tool: {err}");
+                        }
                         self.agy_inflight_tools_by_wire_id
                             .entry(local_tid.clone())
                             .or_default()
@@ -2596,6 +2835,9 @@ impl CoreWorker {
                         }
                         // Keep same-turn follow-up output and permission links on the original card.
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            if let Err(err) = state.offload(Some(turn), None) {
+                                eprintln!("Failed to spool completed agy tool: {err}");
+                            }
                             turn.tools_by_wire_id.insert(wire_id, state);
                         }
                     }
@@ -3271,6 +3513,7 @@ impl CoreWorker {
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
+                let normal_end = finished_turn.is_some() && stop_reason == "end_turn" && !had_error;
                 if stop_reason == "end_turn"
                     && !had_error
                     && finished_turn
@@ -3307,10 +3550,22 @@ impl CoreWorker {
                         .is_some_and(AgyWakeObserver::is_observing);
 
                 if is_cancelled || had_error {
+                    if let Some(observer) = self.agy_wake_observers.get_mut(&local_tid) {
+                        observer.pending_completion = false;
+                    }
                     self.agy_inflight_tools_by_wire_id.remove(&local_tid);
                     self.settle_running_tools_for_thread(&local_tid, now);
                 } else if !has_active_bg_work && native_status == AgyNativeStatus::Idle {
-                    self.settle_idle_agy_tools(&local_tid, now);
+                    if self.has_queued_agy_events(&local_tid) {
+                        // A late tool update may already follow PromptCompleted.
+                        // Retry the Idle fallback once the driver drains the FIFO.
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .set_last_native_status(native_status);
+                    } else {
+                        self.settle_idle_agy_tools(&local_tid, now);
+                    }
                 }
 
                 let has_pending_interactions = self
@@ -3402,23 +3657,34 @@ impl CoreWorker {
                         now,
                     );
                 } else if !has_active_bg_work && !has_pending_interactions {
-                    let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
-                    let gate_ready = !has_armed_watch || native_status == AgyNativeStatus::Idle;
-                    if gate_ready {
+                    let has_armed_watch = self.has_agy_target_watch(&local_tid);
+                    let queued = self.has_queued_agy_events(&local_tid);
+                    if !has_armed_watch || (native_status == AgyNativeStatus::Idle && !queued) {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
                             DelegationPhase::Succeeded,
                             None,
                             now,
                         );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Succeeded,
+                            None,
+                            now,
+                        );
                     }
-                    // `on_target_thread_terminal` strictly checks agy Gate-4 (including `Idle`).
-                    self.on_target_thread_terminal(
-                        &local_tid,
-                        WatchTerminalOutcome::Succeeded,
-                        None,
-                        now,
-                    );
+                    // A watch can also be registered while the queue drains or while
+                    // an inflight foreground tool awaits native Idle confirmation.
+                    if normal_end
+                        && (queued
+                            || (has_armed_watch && self.has_agy_target_watch(&local_tid))
+                            || self.agy_inflight_tools_by_wire_id.contains_key(&local_tid))
+                    {
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .pending_completion = true;
+                    }
                 }
                 if prompt_was_compact || self.is_long_session_auto_compacting(&local_tid) {
                     let compact_ok = stop_reason == "end_turn" && !had_error && !is_cancelled;
@@ -3442,15 +3708,34 @@ impl CoreWorker {
         }
     }
 
+    // Idle is only a native snapshot. A queued ACP frame can still carry
+    // a tool failure, a permission request or a new background activity.
+    pub(super) fn has_queued_agy_events(&self, id: &str) -> bool {
+        self.agy_clients
+            .get(id)
+            .is_some_and(|client| !client.event_receiver().is_empty())
+    }
+
+    pub(super) fn has_agy_target_watch(&self, id: &str) -> bool {
+        self.has_remote_watch_for_target(id) || has_armed_watch_for_target(&self.db, id)
+    }
+
     pub(super) fn tick_agy_background_and_wake_observers(&mut self, now: i64) {
         if self.agy_clients.is_empty() {
             return;
         }
-        let poll_now = Instant::now();
         let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
         active_tids.sort();
+        self.poll_agy_observers(active_tids, false, now);
+    }
 
+    pub(super) fn poll_agy_observers(&mut self, active_tids: Vec<String>, force: bool, now: i64) {
+        let poll_now = Instant::now();
         for local_tid in active_tids {
+            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
+            if !has_active_fg && self.has_queued_agy_events(&local_tid) {
+                continue;
+            }
             let Some(native_sid) = self.agy_session_ids.get(&local_tid).cloned() else {
                 continue;
             };
@@ -3462,23 +3747,39 @@ impl CoreWorker {
                 .agy_wake_observers
                 .get(&local_tid)
                 .is_some_and(AgyWakeObserver::is_observing);
-            let last_native_running = self
+            let last_native = self
                 .agy_wake_observers
                 .get(&local_tid)
-                .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
-            let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
-            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
+                .map(AgyWakeObserver::last_native_status);
+            let retry_idle_tools = !has_active_fg
+                && last_native == Some(AgyNativeStatus::Idle)
+                && self.agy_inflight_tools_by_wire_id.contains_key(&local_tid);
+            if !force
+                && self
+                    .agy_wake_observers
+                    .get(&local_tid)
+                    .is_some_and(|obs| !obs.should_poll(self.agy_wake_poll_interval, poll_now))
+            {
                 continue;
             }
-            let due = self
-                .agy_wake_observers
-                .get(&local_tid)
-                .is_none_or(|obs| obs.should_poll(self.agy_wake_poll_interval, poll_now));
-            if !due {
+            let has_armed_watch = self.has_agy_target_watch(&local_tid);
+            if !has_local_bg
+                && !is_observing
+                && last_native != Some(AgyNativeStatus::Running)
+                && !retry_idle_tools
+                && !has_armed_watch
+            {
+                let observer = self
+                    .agy_wake_observers
+                    .entry(local_tid.clone())
+                    .or_default();
+                if !self.agy_inflight_tools_by_wire_id.contains_key(&local_tid) {
+                    observer.pending_completion = false;
+                }
+                observer.mark_idle_poll(poll_now);
                 continue;
             }
 
-            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
             let reader = Arc::clone(&self.agy_native_reader);
             let wake_window = self.agy_wake_expect_timeout;
 
@@ -3686,8 +3987,9 @@ impl CoreWorker {
 
             let bg_status = self.emit_agy_background_status(&local_tid, Some(outcome.native_status));
 
-            // 5. Reconcile thread run state between "后台监听中" and Completed once settled.
+            // 5. Recheck after native I/O before publishing completion.
             if !has_active_fg
+                && !self.has_queued_agy_events(&local_tid)
                 && let Ok(Some(meta)) = self.db.get_thread_metadata(&local_tid, now)
                 && !meta.has_pending_interactions()
             {
@@ -3734,6 +4036,12 @@ impl CoreWorker {
                     self.touch_agy_activity(&local_tid);
                 }
                 if !remaining_bg_work && outcome.native_status == AgyNativeStatus::Idle {
+                    if self.has_queued_agy_events(&local_tid) {
+                        continue;
+                    }
+                    if retry_idle_tools {
+                        self.settle_idle_agy_tools(&local_tid, now);
+                    }
                     if has_armed_watch {
                         self.record_delegation_terminal_for_child(
                             &local_tid,
@@ -3747,6 +4055,12 @@ impl CoreWorker {
                             None,
                             now,
                         );
+                    }
+                    if (!has_armed_watch || !self.has_agy_target_watch(&local_tid))
+                        && !self.agy_inflight_tools_by_wire_id.contains_key(&local_tid)
+                        && let Some(observer) = self.agy_wake_observers.get_mut(&local_tid)
+                    {
+                        observer.pending_completion = false;
                     }
                     self.drain_pending_watches_for_parent(&local_tid, now);
                     self.drain_thread_mailbox_on_idle(&local_tid, now);

@@ -2,7 +2,7 @@ use super::super::*;
 use super::agy::{FixedAgyStatus, agy_worker_with_active_turn};
 use crate::peer::{matches_remote_thread_index_filter, matches_remote_thread_view_filter};
 
-fn user_turn(
+pub(super) fn user_turn(
     harness: HarnessKind,
 ) -> (
     CoreWorker,
@@ -32,7 +32,7 @@ fn user_turn(
     (worker, thread, user, agy, now)
 }
 
-fn register_codex(worker: &mut CoreWorker, id: &str, prediction: TurnPrediction) {
+pub(super) fn register_codex(worker: &mut CoreWorker, id: &str, prediction: TurnPrediction) {
     worker
         .native_to_local_thread
         .insert("native".into(), id.to_owned());

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use flume::{Receiver, Sender, TrySendError};
+use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1510,6 +1510,7 @@ pub struct AgyClient {
     process: Option<ManagedProcessTree>,
     writer_tx: Option<Sender<WriterCommand>>,
     event_rx: Receiver<AgyEvent>,
+    stop_reader: Option<Sender<()>>,
     pending_rpc: PendingRpcMap,
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
@@ -1578,6 +1579,7 @@ impl AgyClient {
     {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<AgyEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let (event_tx, stop_reader) = super::ReaderEvents::new(event_tx);
         let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let in_flight_prompts: InFlightPromptMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
@@ -1658,6 +1660,7 @@ impl AgyClient {
             process,
             writer_tx: Some(writer_tx),
             event_rx,
+            stop_reader: Some(stop_reader),
             pending_rpc,
             in_flight_prompts,
             pending_server_requests,
@@ -2402,6 +2405,7 @@ impl AgyClient {
     /// Windows Job Object termination if needed, verifies zero surviving PIDs, and joins all
     /// stdio threads without risking writer join deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
+        drop(self.stop_reader.take());
         let _ = self.cancel_all_pending_server_requests();
         if let Some(tx) = self.writer_tx.take() {
             let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
@@ -2599,13 +2603,15 @@ fn encode_server_request_reply(
         .map_err(|err| HarnessError::new(format!("序列化 agy ACP 双向响应失败：{err}")))
 }
 
-fn push_event(tx: &Sender<AgyEvent>, event: AgyEvent) {
-    match tx.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(ev)) => {
-            let _ = tx.send_timeout(ev, Duration::from_millis(100));
-        }
-        Err(TrySendError::Disconnected(_)) => {}
+impl super::ReaderEvent for AgyEvent {
+    fn can_drop_on_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionUpdate {
+                update: AgySessionUpdate::AgentText { .. } | AgySessionUpdate::AgentThought { .. },
+                ..
+            }
+        )
     }
 }
 
@@ -2617,13 +2623,16 @@ fn run_reader_loop<R: Read>(
     pending_server_requests: PendingServerRequestMap,
     active_session_load_rpc_id: Arc<AtomicI64>,
     writer_tx: Sender<WriterCommand>,
-    event_tx: Sender<AgyEvent>,
+    event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
 ) {
     let mut br = BufReader::new(reader);
     let mut line = String::new();
     let close_reason = loop {
         line.clear();
+        if line.capacity() > 256 * 1024 {
+            line = String::new();
+        }
         match br.read_line(&mut line) {
             Ok(0) => break "agy ACP stdio 通道已关闭（EOF）".to_string(),
             Ok(_) => {
@@ -2662,13 +2671,10 @@ fn run_reader_loop<R: Read>(
         .lock()
         .map(|g| g.iter().cloned().collect())
         .unwrap_or_default();
-    push_event(
-        &event_tx,
-        AgyEvent::TransportClosed {
-            reason: close_reason,
-            recent_stderr,
-        },
-    );
+    event_tx.send(AgyEvent::TransportClosed {
+        reason: close_reason,
+        recent_stderr,
+    });
 }
 
 fn handle_inbound_frame(
@@ -2678,7 +2684,7 @@ fn handle_inbound_frame(
     pending_server_requests: &PendingServerRequestMap,
     active_session_load_rpc_id: &AtomicI64,
     writer_tx: &Sender<WriterCommand>,
-    event_tx: &Sender<AgyEvent>,
+    event_tx: &super::ReaderEvents<AgyEvent>,
 ) {
     let Some(obj) = value.as_object() else {
         return;
@@ -2742,7 +2748,7 @@ fn handle_inbound_frame(
                     error: Some(err),
                 },
             };
-            push_event(event_tx, event);
+            event_tx.send(event);
         }
         return;
     }
@@ -2768,7 +2774,7 @@ fn handle_inbound_frame(
                         },
                     );
                 }
-                push_event(event_tx, AgyEvent::PermissionRequested(Box::new(req)));
+                event_tx.send(AgyEvent::PermissionRequested(Box::new(req)));
             }
             "elicitation/create" => {
                 let req = parse_elicitation_request(raw_id, params);
@@ -2782,7 +2788,7 @@ fn handle_inbound_frame(
                         },
                     );
                 }
-                push_event(event_tx, AgyEvent::ElicitationRequested(Box::new(req)));
+                event_tx.send(AgyEvent::ElicitationRequested(Box::new(req)));
             }
             other => {
                 let reason = format!("未知或暂未支持的 agy ACP 双向请求方法 '{other}'");
@@ -2794,15 +2800,12 @@ fn handle_inbound_frame(
                 if let Ok(line) = encode_server_request_reply(raw_id, reply) {
                     let _ = writer_tx.send_timeout(WriterCommand::Line(line), Duration::from_secs(2));
                 }
-                push_event(
-                    event_tx,
-                    AgyEvent::ServerRequestRejected {
-                        request_id: raw_id.clone(),
-                        session_id: str_field(params, "sessionId"),
-                        method: other.to_string(),
-                        reason,
-                    },
-                );
+                event_tx.send(AgyEvent::ServerRequestRejected {
+                    request_id: raw_id.clone(),
+                    session_id: str_field(params, "sessionId"),
+                    method: other.to_string(),
+                    reason,
+                });
             }
         }
         return;
@@ -2819,10 +2822,7 @@ fn handle_inbound_frame(
             {
                 return;
             }
-            push_event(
-                event_tx,
-                AgyEvent::SessionUpdate { session_id, update },
-            );
+            event_tx.send(AgyEvent::SessionUpdate { session_id, update });
         }
     }
 }

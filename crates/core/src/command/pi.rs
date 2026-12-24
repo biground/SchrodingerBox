@@ -6,6 +6,49 @@ use crate::harness::pi::{
     PiContextUsage, PiIdleCheckOutcome, PiSessionState, PiSettlingTurn,
 };
 
+// The worker temporarily borrows the client while configuring it. Replay
+// reader events in FIFO order as soon as the session/turn is registered,
+// including on a rejected configuration. Refresh stats at the final revision.
+impl PiConfigEvents {
+    pub(super) fn set_model(
+        &mut self,
+        client: &PiClient,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<(), HarnessError> {
+        let model = client.set_model_with_events(provider, model_id, Some(&mut self.deferred))?;
+        self.model_change = Some(PiEvent::ModelChanged {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            model,
+        });
+        Ok(())
+    }
+
+    pub(super) fn set_thinking_level(
+        &mut self,
+        client: &PiClient,
+        level: &str,
+    ) -> Result<(), HarnessError> {
+        client.set_thinking_level_with_events(level, Some(&mut self.deferred))
+    }
+
+    pub(super) fn replay(self, worker: &mut CoreWorker, tid: &str) {
+        if let Err(err) = self
+            .deferred
+            .replay(|event| worker.handle_pi_event(tid.to_owned(), event))
+        {
+            worker.emit(CoreEvent::Error {
+                operation: "PiConfigReplay".into(),
+                message: format!("Pi 配置期间的事件暂存读取失败：{err}"),
+            });
+        }
+        if let Some(event) = self.model_change {
+            worker.handle_pi_event(tid.to_owned(), event);
+        }
+    }
+}
+
 impl CoreWorker {
     pub(super) fn next_pi_turn_token(&mut self) -> u64 {
         self.next_pi_turn_token = self.next_pi_turn_token.saturating_add(1);
@@ -15,7 +58,9 @@ impl CoreWorker {
     pub(super) fn touch_pi_activity(&mut self, local_tid: &str) {
         if self.pi_clients.contains_key(local_tid) {
             self.pi_last_activity_at
-                .insert(local_tid.to_string(), Instant::now());
+                .entry(local_tid.to_string())
+                .or_insert_with(|| reclaim::SessionIdleTimer::new(Instant::now(), false))
+                .touch();
         }
         self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
     }
@@ -143,6 +188,7 @@ impl CoreWorker {
                 resumed_session_id: None,
                 resume_latency_ms: None,
                 empty_config_restored: false,
+                config_events: PiConfigEvents::default(),
             });
         }
         if self
@@ -299,6 +345,7 @@ impl CoreWorker {
         // M2-03: empty (message-free) Pi sessions restart at global defaults in Pi; explicitly
         // restore persisted model & thinking level from JSONL v3 entries / SQLite metadata.
         let mut empty_config_restored = false;
+        let mut config_events = PiConfigEvents::default();
         let is_empty_session = pre_inspection
             .as_ref()
             .is_some_and(|(_, i)| i.is_empty_session)
@@ -341,7 +388,7 @@ impl CoreWorker {
                         && m.id.eq_ignore_ascii_case(model_id)
                 });
                 if !state_matches {
-                    if let Err(err) = client.set_model(provider, model_id) {
+                    if let Err(err) = config_events.set_model(&client, provider, model_id) {
                         let _ = client.shutdown(Duration::from_secs(2));
                         return Err(err);
                     }
@@ -354,7 +401,7 @@ impl CoreWorker {
                     .as_deref()
                     .is_some_and(|cur| cur.eq_ignore_ascii_case(level_str));
                 if !state_matches {
-                    if let Err(err) = client.set_thinking_level(level_str) {
+                    if let Err(err) = config_events.set_thinking_level(&client, level_str) {
                         let _ = client.shutdown(Duration::from_secs(2));
                         return Err(err);
                     }
@@ -435,7 +482,16 @@ impl CoreWorker {
             .entry(local_tid.to_string())
             .or_default()
             .mark_active();
-        self.touch_pi_activity(local_tid);
+        self.pi_last_activity_at.insert(
+            local_tid.to_string(),
+            reclaim::SessionIdleTimer::new(
+                Instant::now(),
+                saved_meta
+                    .as_ref()
+                    .is_some_and(ThreadSummary::is_child_thread),
+            ),
+        );
+        self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
         self.sample_and_emit_memory();
 
         if is_cold_resume
@@ -475,6 +531,7 @@ impl CoreWorker {
             resumed_session_id: if is_cold_resume { native_sid } else { None },
             resume_latency_ms,
             empty_config_restored,
+            config_events,
         })
     }
 
@@ -502,6 +559,7 @@ impl CoreWorker {
             Some(started_at),
         ) {
             Ok(outcome) => {
+                let mut config_events = outcome.config_events;
                 // On initial creation of an empty Pi session (not a cold resume), persist any
                 // thread-level model & thinking overrides into the native JSONL v3 file right away.
                 if !outcome.cold_resumed
@@ -511,9 +569,7 @@ impl CoreWorker {
                     if let Some(ref model_ref) = thread.model_id {
                         match split_pi_model_ref(model_ref, &self.pi_catalog) {
                             Some((provider, id)) => {
-                                if let Err(err) = client.set_model(&provider, &id) {
-                                    config_err = Some(err);
-                                }
+                                config_err = config_events.set_model(client, &provider, &id).err();
                             }
                             None => {
                                 config_err = Some(HarnessError::new(format!(
@@ -533,7 +589,9 @@ impl CoreWorker {
                             level,
                         ) {
                             Ok(wire_level) => {
-                                if let Err(err) = client.set_thinking_level(wire_level) {
+                                if let Err(err) =
+                                    config_events.set_thinking_level(client, wire_level)
+                                {
                                     config_err = Some(err);
                                 }
                             }
@@ -551,6 +609,7 @@ impl CoreWorker {
                         self.touch_pi_activity(&thread.id);
                     }
                 }
+                config_events.replay(self, &thread.id);
             }
             Err(err) => {
                 self.persist_and_emit_notice(
@@ -684,15 +743,13 @@ impl CoreWorker {
         let explicit_model = model_id.clone();
         let explicit_thinking = thinking_level;
 
+        let mut config_events = PiConfigEvents::default();
         let setup_res: Result<(), (HarnessError, bool)> = (|| {
             let ensured = self
                 .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
                 .map_err(|err| (err, false))?;
-            let refreshed_meta = self
-                .db
-                .get_thread_metadata(&thread.id, now)
-                .ok()
-                .flatten();
+            config_events = ensured.config_events;
+            let refreshed_meta = self.db.get_thread_metadata(&thread.id, now).ok().flatten();
             let effective_model = explicit_model
                 .clone()
                 .or_else(|| refreshed_meta.as_ref().and_then(|m| m.model_id.clone()))
@@ -741,7 +798,9 @@ impl CoreWorker {
                         false,
                     ));
                 };
-                let _ = client.set_model(&provider, &id).map_err(|err| (err, false))?;
+                config_events
+                    .set_model(client, &provider, &id)
+                    .map_err(|err| (err, false))?;
             }
             if should_apply_thinking && let Some(level) = effective_thinking {
                 let wire_level = validate_pi_thinking_level(
@@ -751,8 +810,8 @@ impl CoreWorker {
                     level,
                 )
                 .map_err(|err| (err, false))?;
-                client
-                    .set_thinking_level(wire_level)
+                config_events
+                    .set_thinking_level(client, wire_level)
                     .map_err(|err| (err, false))?;
             }
             let _ = (ensured.resumed_session_id, ensured.resume_latency_ms);
@@ -871,6 +930,7 @@ impl CoreWorker {
                 });
             }
         }
+        config_events.replay(self, &thread.id);
     }
 
     pub(super) fn update_pi_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
@@ -2364,7 +2424,7 @@ impl CoreWorker {
         if let Some(mut client) = self.pi_clients.remove(local_tid) {
             let _ = client.cancel_all_pending_extension_ui();
             if active_turn.is_some() {
-                let _ = client.abort();
+                let _ = client.enqueue_abort();
             }
             let _ = client.shutdown(Duration::from_secs(2));
             let _ = self.db.append_journal_event(

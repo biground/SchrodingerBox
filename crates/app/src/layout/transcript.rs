@@ -305,7 +305,7 @@ impl WorkbenchShell {
                     }
                     state
                 });
-                self._subscriptions.push(cx.subscribe_in(
+                let subscription = cx.subscribe_in(
                     &textarea_entity,
                     window,
                     move |this, state, event: &InputEvent, _, cx| {
@@ -320,8 +320,9 @@ impl WorkbenchShell {
                             cx.notify();
                         }
                     },
-                ));
-                self.question_textareas.insert(spec.key, textarea_entity);
+                );
+                self.question_textareas
+                    .insert(spec.key, (textarea_entity, subscription));
             } else {
                 let input_entity = cx.new(|cx| {
                     let mut state = InputState::new(window, cx)
@@ -332,7 +333,7 @@ impl WorkbenchShell {
                     }
                     state
                 });
-                self._subscriptions.push(cx.subscribe_in(
+                let subscription = cx.subscribe_in(
                     &input_entity,
                     window,
                     move |this, state, event: &InputEvent, _, cx| match event {
@@ -351,8 +352,9 @@ impl WorkbenchShell {
                         }
                         _ => {}
                     },
-                ));
-                self.question_inputs.insert(spec.key, input_entity);
+                );
+                self.question_inputs
+                    .insert(spec.key, (input_entity, subscription));
             }
         }
     }
@@ -2746,11 +2748,11 @@ impl WorkbenchShell {
                     let raw_text = self
                         .question_textareas
                         .get(&key)
-                        .map(|ta| ta.read(cx).value().to_string())
+                        .map(|(ta, _)| ta.read(cx).value().to_string())
                         .or_else(|| {
                             self.question_inputs
                                 .get(&key)
-                                .map(|inp| inp.read(cx).value().to_string())
+                                .map(|(inp, _)| inp.read(cx).value().to_string())
                         })
                         .unwrap_or_else(|| prompt.draft_free_text.clone());
                     let free_text = if prompt.allow_free_text && !raw_text.trim().is_empty() {
@@ -2856,11 +2858,11 @@ impl WorkbenchShell {
         let free_text = self
             .question_textareas
             .get(&interaction_id)
-            .map(|ta| ta.read(cx).value().to_string())
+            .map(|(ta, _)| ta.read(cx).value().to_string())
             .or_else(|| {
                 self.question_inputs
                     .get(&interaction_id)
-                    .map(|input| input.read(cx).value().to_string())
+                    .map(|(input, _)| input.read(cx).value().to_string())
             })
             .unwrap_or(draft_text);
 

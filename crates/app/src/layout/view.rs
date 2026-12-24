@@ -1055,11 +1055,11 @@ impl WorkbenchShell {
             || self
                 .question_inputs
                 .values()
-                .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+                .any(|(inp, _)| inp.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .question_textareas
                 .values()
-                .any(|ta| ta.read(cx).focus_handle(cx).is_focused(window))
+                .any(|(ta, _)| ta.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .right_files
                 .panel
@@ -3668,6 +3668,9 @@ impl Render for WorkbenchShell {
                 &theme,
                 cx,
             );
+            self.transcript
+                .text_views
+                .finish_frame(self.annotation_popover.as_ref(), cx);
             if can_show_floating_annotate {
                 self.transcript
                     .text_views

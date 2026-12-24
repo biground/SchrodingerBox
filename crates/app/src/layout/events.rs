@@ -24,13 +24,18 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let mut needs_notify = false;
+        let mut refresh_anchors = false;
         for raw_ev in batch {
             let Some(accepted) = self.event_seq_guard.accept(raw_ev) else {
                 continue;
             };
-            if self.apply_core_event(accepted.event, window, cx) {
+            if self.apply_core_event(accepted.event, &mut refresh_anchors, window, cx) {
                 needs_notify = true;
             }
+        }
+        // Final item and turn completion often arrive in the same UI batch.
+        if refresh_anchors && let Some(id) = self.store.active_thread_id.clone() {
+            self.request_thread_prompt_anchors(&id);
         }
         if needs_notify {
             cx.notify();
@@ -40,6 +45,7 @@ impl WorkbenchShell {
     fn apply_core_event(
         &mut self,
         event: CoreEvent,
+        refresh_anchors: &mut bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -96,7 +102,7 @@ impl WorkbenchShell {
             self.right_files.panel.pages.remove(id);
             self.right_files.panel.older.remove(id);
         }
-        let changed = self.apply_core_event_inner(event, window, cx);
+        let changed = self.apply_core_event_inner(event, refresh_anchors, window, cx);
 
         match post_sync {
             SettingsPostSync::None => {}
@@ -142,6 +148,7 @@ impl WorkbenchShell {
     fn apply_core_event_inner(
         &mut self,
         event: CoreEvent,
+        refresh_anchors: &mut bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -316,7 +323,7 @@ impl WorkbenchShell {
                 }
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
-                self.request_thread_prompt_anchors(&selected_tid);
+                *refresh_anchors = true;
                 true
             }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
@@ -350,7 +357,7 @@ impl WorkbenchShell {
                     self.question_textareas.clear();
                     self.reset_transcript_for_thread_switch(None, window, cx);
                     self.ensure_question_inputs_for_active_thread(window, cx);
-                    self.request_thread_prompt_anchors(&target_tid);
+                    *refresh_anchors = true;
                 } else if let Some(existing) =
                     self.store.threads.iter_mut().find(|t| t.id == target_tid)
                 {
@@ -520,7 +527,9 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
                 let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
-                self.store.apply_thread_prompt_anchors(thread_id, anchors);
+                if is_active {
+                    self.store.apply_thread_prompt_anchors(thread_id, anchors);
+                }
                 is_active
             }
             CoreEvent::PayloadChunkLoaded(slice) => {
@@ -735,7 +744,7 @@ impl WorkbenchShell {
                 if is_real_user_prompt
                     && self.store.active_thread_id.as_deref() == Some(target_thread_id.as_str())
                 {
-                    self.request_thread_prompt_anchors(&target_thread_id);
+                    *refresh_anchors = true;
                 }
                 true
             }
@@ -882,7 +891,7 @@ impl WorkbenchShell {
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 if is_active && affects_prompt_anchors {
-                    self.request_thread_prompt_anchors(&thread_id);
+                    *refresh_anchors = true;
                 }
                 true
             }
@@ -1061,7 +1070,7 @@ impl WorkbenchShell {
                 if state == ThreadRunState::Completed
                     && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
                 {
-                    self.request_thread_prompt_anchors(&thread_id);
+                    *refresh_anchors = true;
                 }
                 true
             }
@@ -1136,7 +1145,7 @@ impl WorkbenchShell {
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 if is_active && affects_prompt_anchors {
-                    self.request_thread_prompt_anchors(&thread_id);
+                    *refresh_anchors = true;
                 }
                 true
             }
@@ -2098,23 +2107,7 @@ impl WorkbenchShell {
                     })
                     .unwrap_or_else(|| "会话".to_string());
                 let child_count = archived_thread_ids.len().saturating_sub(1);
-                self.queued_messages.clear_threads(&archived_thread_ids);
-                for tid in &archived_thread_ids {
-                    self.store
-                        .apply_thread_long_session_enabled(tid.clone(), false);
-                }
-                let archived_keys: Vec<String> = archived_thread_ids
-                    .iter()
-                    .map(|id| crate::theme::local_thread_pref_key(id))
-                    .collect();
-                if let Some(ref held) = self.manual_unread_hold
-                    && archived_keys.iter().any(|k| k == held)
-                {
-                    self.manual_unread_hold = None;
-                }
-                for key in &archived_keys {
-                    self.last_turn_outcomes.remove(key);
-                }
+                let archived_keys = self.retire_local_threads(&archived_thread_ids, false, cx);
                 crate::theme::clear_threads_unread_preference(&archived_keys, cx);
                 crate::theme::retain_session_tabs_preference(
                     |k| !archived_keys.iter().any(|ak| ak == k),
@@ -2174,8 +2167,10 @@ impl WorkbenchShell {
             }
             CoreEvent::ArchivedThreadsPurged {
                 deleted_count,
+                deleted_thread_ids,
                 archived_threads,
             } => {
+                self.retire_local_threads(&deleted_thread_ids, true, cx);
                 self.store.apply_archived_threads_loaded(archived_threads);
                 if deleted_count > 0 {
                     self.show_toast(

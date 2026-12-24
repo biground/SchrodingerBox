@@ -1945,6 +1945,52 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn retire_local_threads(
+        &mut self,
+        ids: &[String],
+        deleted: bool,
+        cx: &Context<Self>,
+    ) -> Vec<String> {
+        self.queued_messages.clear_threads(ids);
+        let mut keys = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = crate::theme::local_thread_pref_key(id);
+            if self.manual_unread_hold.as_ref() == Some(&key) {
+                self.manual_unread_hold = None;
+            }
+            self.last_turn_outcomes.remove(&key);
+            self.predictions.remove(id);
+            self.expanded_agy_plan_threads.remove(id);
+            self.collapsed_parent_threads.remove(id);
+            self.annotation_shelf_collapsed.remove(id);
+            self.right_files.panel.pages.remove(id);
+            self.right_files.panel.older.remove(id);
+            // A reversible archive must not erase an ongoing side conversation
+            // or unsent text. Empty input entities and subscriptions can go.
+            if deleted
+                || self.btw_sessions.get(id).is_some_and(|session| {
+                    !session.has_active_session()
+                        && session.selected_harness.is_none()
+                        && session.editing_item_id.is_none()
+                        && session.follow_up_input.read(cx).value().is_empty()
+                        && session.queue_question_input.read(cx).value().is_empty()
+                        && session.item_question_input.read(cx).value().is_empty()
+                })
+            {
+                self.btw_sessions.remove(id);
+            }
+            if deleted {
+                self.btw_queues.remove(id);
+                self.confirmed_slash_commands.remove(&Some(id.clone()));
+                self.closed_this_run.remove(&key);
+                self.closed_tabs_stack.retain(|(closed, _)| closed != &key);
+                self.store.retire_deleted_thread(id);
+            }
+            keys.push(key);
+        }
+        keys
+    }
+
     /// Executes cascade archive after explicit user confirmation (`WO-007`).
     pub fn confirm_archive_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.archive_thread_confirm.take() else {
@@ -1959,19 +2005,7 @@ impl WorkbenchShell {
         }
         let now = workbench_core::store::unix_epoch_ms();
         let (archived_ids, switched) = self.store.archive_thread_local(&confirm.thread_id, now);
-        self.queued_messages.clear_threads(&archived_ids);
-        let archived_keys: Vec<String> = archived_ids
-            .iter()
-            .map(|id| crate::theme::local_thread_pref_key(id))
-            .collect();
-        if let Some(ref held) = self.manual_unread_hold
-            && archived_keys.iter().any(|k| k == held)
-        {
-            self.manual_unread_hold = None;
-        }
-        for key in &archived_keys {
-            self.last_turn_outcomes.remove(key);
-        }
+        let archived_keys = self.retire_local_threads(&archived_ids, false, cx);
         crate::theme::clear_threads_unread_preference(&archived_keys, cx);
         crate::theme::retain_session_tabs_preference(
             |k| !archived_keys.iter().any(|ak| ak == k),

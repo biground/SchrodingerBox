@@ -2,7 +2,7 @@
 //! cross-block / cross-message selection inspection, persistent `RangeHighlight` syncing,
 //! floating "添加批注" button & input popover, and cache eviction on thread switch (`V3-11`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{
@@ -1035,6 +1035,7 @@ fn force_full_reparse_text_view(
 
 /// Cached `TextViewState` and source-to-display offset map for one message in the active thread.
 pub struct CachedMessageTextView {
+    last_used: u64,
     pub state: Entity<TextViewState>,
     pub raw_content: String,
     pub linkified: AnchorLinkifiedMarkdown,
@@ -1339,6 +1340,8 @@ pub fn resolve_numbered_assistant_annotations(
     Vec::new()
 }
 
+const TEXT_VIEW_CAPACITY: usize = 64;
+
 /// Per-active-thread cache of `Entity<TextViewState>` instances.
 ///
 /// Strictly evicted whenever switching threads (in lockstep with
@@ -1348,6 +1351,8 @@ pub fn resolve_numbered_assistant_annotations(
 pub struct TranscriptTextViewCache {
     active_thread_id: Option<String>,
     entries: HashMap<String, CachedMessageTextView>,
+    clock: u64,
+    protected_items: HashSet<String>,
 }
 
 impl TranscriptTextViewCache {
@@ -1370,6 +1375,7 @@ impl TranscriptTextViewCache {
     pub fn evict_for_thread_switch(&mut self, next_thread_id: Option<String>) -> usize {
         let evicted = self.entries.len();
         self.entries.clear();
+        self.protected_items.clear();
         self.active_thread_id = next_thread_id;
         evicted
     }
@@ -1377,12 +1383,66 @@ impl TranscriptTextViewCache {
     /// Drops cached entries whose message IDs are no longer in `thread` (for example after resync).
     pub fn retain_thread_items(&mut self, thread: &ThreadSummary) {
         if self.active_thread_id.as_deref() != Some(thread.id.as_str()) {
-            self.entries.clear();
-            self.active_thread_id = Some(thread.id.clone());
+            self.evict_for_thread_switch(Some(thread.id.clone()));
             return;
         }
-        self.entries
-            .retain(|id, _| thread.transcript.iter().any(|item| item.id() == id.as_str()));
+        let mut remaining: HashSet<&str> = self.entries.keys().map(String::as_str).collect();
+        for item in thread.transcript.iter().rev() {
+            remaining.remove(item.id());
+            if remaining.is_empty() {
+                return;
+            }
+        }
+        let stale: Vec<_> = remaining.into_iter().map(str::to_owned).collect();
+        for id in stale {
+            self.entries.remove(&id);
+        }
+    }
+
+    // A long selection may temporarily exceed the budget. Never detach a view
+    // participating in a selection, live stream, annotation or search jump.
+    fn trim(&mut self, limit: usize, cx: &App) {
+        while self.entries.len() > limit {
+            let candidate = self
+                .entries
+                .iter()
+                .filter(|(id, entry)| {
+                    if self.protected_items.contains(*id) {
+                        return false;
+                    }
+                    let view = entry.state.read(cx);
+                    !view.is_selecting() && view.selected_source_range().is_none()
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(id, _)| id.clone());
+            let Some(id) = candidate else { break };
+            self.entries.remove(&id);
+        }
+    }
+
+    fn touch(&mut self, thread_id: &str, item_id: &str, cx: &App) {
+        if self.active_thread_id.as_deref() != Some(thread_id) {
+            self.evict_for_thread_switch(Some(thread_id.to_string()));
+        }
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(item_id) {
+            entry.last_used = self.clock;
+        } else {
+            self.trim(TEXT_VIEW_CAPACITY - 1, cx);
+        }
+    }
+
+    pub fn finish_frame(&mut self, popover: Option<&PendingAnnotationPopover>, cx: &App) {
+        if let Some(popover) = popover {
+            self.protected_items.insert(popover.target_item_id.clone());
+            self.protected_items.extend(
+                popover
+                    .extra_ranges
+                    .iter()
+                    .map(|span| span.target_item_id.clone()),
+            );
+        }
+        self.trim(TEXT_VIEW_CAPACITY, cx);
     }
 
     /// Appends a streaming delta directly via `TextViewState::push_str` without rebuilding the
@@ -1402,6 +1462,9 @@ impl TranscriptTextViewCache {
         entry.raw_content.push_str(delta);
         entry.linkified.display.push_str(delta);
         entry.is_streaming = true;
+        if !self.protected_items.contains(item_id) {
+            self.protected_items.insert(item_id.to_owned());
+        }
         if should_reparse_streaming_markdown_table(&entry.linkified.display, delta) {
             let next_display = entry.linkified.display.clone();
             entry.state.update(cx, |tv, cx| {
@@ -1424,10 +1487,7 @@ impl TranscriptTextViewCache {
         raw_content: &str,
         cx: &mut App,
     ) -> Entity<TextViewState> {
-        if self.active_thread_id.as_deref() != Some(thread_id) {
-            self.entries.clear();
-            self.active_thread_id = Some(thread_id.to_string());
-        }
+        self.touch(thread_id, item_id, cx);
 
         if let Some(entry) = self.entries.get_mut(item_id) {
             if entry.raw_content == raw_content && !entry.is_streaming && entry.user_markdown.is_some()
@@ -1460,6 +1520,7 @@ impl TranscriptTextViewCache {
         self.entries.insert(
             item_id.to_string(),
             CachedMessageTextView {
+                last_used: self.clock,
                 state: state.clone(),
                 raw_content: raw_content.to_string(),
                 linkified: AnchorLinkifiedMarkdown::unchanged(""),
@@ -1487,9 +1548,9 @@ impl TranscriptTextViewCache {
         anchor_max_index: usize,
         cx: &mut App,
     ) -> Entity<TextViewState> {
-        if self.active_thread_id.as_deref() != Some(thread_id) {
-            self.entries.clear();
-            self.active_thread_id = Some(thread_id.to_string());
+        self.touch(thread_id, item_id, cx);
+        if is_streaming && !self.protected_items.contains(item_id) {
+            self.protected_items.insert(item_id.to_owned());
         }
 
         if !is_streaming
@@ -1590,6 +1651,7 @@ impl TranscriptTextViewCache {
         self.entries.insert(
             item_id.to_string(),
             CachedMessageTextView {
+                last_used: self.clock,
                 state: state.clone(),
                 raw_content: raw_content.to_string(),
                 linkified,
@@ -1622,7 +1684,17 @@ impl TranscriptTextViewCache {
         type PendingHighlight = (Range<usize>, u8, Hsla);
         let mut by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
 
+        // Reconcile offscreen streams that finished without being rendered again.
+        self.protected_items.clear();
         for item in &thread.transcript {
+            if let TranscriptItem::AssistantMessage {
+                id,
+                is_streaming: true,
+                ..
+            } = item
+            {
+                self.protected_items.insert(id.clone());
+            }
             if let TranscriptItem::UserMessage { annotations, .. } = item {
                 for ann in annotations {
                     let is_focused = focused_annotation_id == Some(ann.id.as_str());
@@ -1663,6 +1735,12 @@ impl TranscriptTextViewCache {
                 .push((range, 3, theme.search_match_highlight()));
         }
 
+        for (id, highlights) in &by_item {
+            // Historical submitted annotations are reconstructed on demand.
+            if highlights.iter().any(|(_, kind, _)| *kind != 0) {
+                self.protected_items.insert((*id).to_owned());
+            }
+        }
         for (item_id, entry) in &mut self.entries {
             if entry.is_streaming {
                 if !entry.applied_highlight_sig.is_empty() {
@@ -2738,6 +2816,7 @@ mod tests {
 
             // 8. WO-015: Long Markdown table streaming across fragmented chunks + finalization.
             verify_wo_015_markdown_table_streaming_headless(cx);
+            verify_wo147_text_view_lru(&theme, cx);
 
             // 9. WO-013: Inline table rendering style + TableLightbox headless lifecycle.
             crate::thread::table::verify_wo_013_table_parsing_and_lightbox_headless(&theme, cx);
@@ -2747,6 +2826,46 @@ mod tests {
         });
 
         assert!(*verified.lock().unwrap(), "headless GPUI verification must execute");
+    }
+
+    fn verify_wo147_text_view_lru(theme: &GpuiTheme, cx: &mut App) {
+        let mut cache = TranscriptTextViewCache::default();
+        let selected = cache.ensure_user_message("t", "selected", "keep", cx);
+        selected.update(cx, |tv, cx| tv.select_all(cx));
+        cache.ensure_message("t", "stream", "partial", true, 0, cx);
+        cache.ensure_message("t", "draft", "note", false, 0, cx);
+        let ann = DraftAnnotation::new("a", "draft", 0..4, "note", "comment");
+        cache.sync_range_highlights(
+            &sample_thread(
+                "t",
+                vec![TranscriptItem::assistant("stream", "partial", "", true)],
+            ),
+            &[ann],
+            None,
+            None,
+            theme,
+            cx,
+        );
+        for i in 0..TEXT_VIEW_CAPACITY * 3 {
+            cache.ensure_user_message("t", &format!("m{i}"), "content", cx);
+            cache.ensure_user_message("t", "hot", "often", cx);
+        }
+        assert_eq!(cache.len(), TEXT_VIEW_CAPACITY);
+        assert!(cache.get("m0").is_none());
+        assert!(cache.get("hot").is_some());
+        assert!(cache.get("stream").is_some());
+        assert!(cache.get("draft").is_some());
+        assert_eq!(
+            cache.get("selected").unwrap().state.entity_id(),
+            selected.entity_id()
+        );
+        assert!(cache.push_stream_delta("stream", " tail", cx));
+        assert_eq!(cache.get("stream").unwrap().raw_content, "partial tail");
+        let reloaded = cache.ensure_user_message("t", "m0", "content", cx);
+        assert_eq!(
+            cache.get("m0").unwrap().state.entity_id(),
+            reloaded.entity_id()
+        );
     }
 
     fn verify_wo_013_user_message_linebreaks_headless(theme: &GpuiTheme, cx: &mut App) {

@@ -975,9 +975,19 @@ impl WorkbenchDb {
     /// Deletes a local thread and cascades its transcript items, attachments, blobs, and FTS5 rows
     /// via SQLite foreign-key cascade + `trg_transcript_items_after_delete` (`V3-16`).
     pub fn delete_thread(&mut self, thread_id: &str) -> Result<bool, StoreError> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        let tx = self.conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        if deleted > 0 {
+            super::remember_deleted_draft_key(&tx, thread_id)?;
+            tx.execute(
+                "DELETE FROM drafts WHERE draft_key = ?1",
+                params![thread_id],
+            )?;
+        }
+        tx.commit()?;
+        if deleted > 0 {
+            self.retire_thread_key(thread_id);
+        }
         Ok(deleted > 0)
     }
 }

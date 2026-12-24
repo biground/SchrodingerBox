@@ -11,7 +11,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -511,7 +511,8 @@ impl CoreEventReceiver {
 /// Handle to a running background [`CoreRuntime`] worker thread.
 pub struct CoreHandle {
     sender: CoreCommandSender,
-    receiver: CoreEventReceiver,
+    receiver: OnceLock<CoreEventReceiver>,
+    receiver_capacity: usize,
     control: ControlClient,
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     credentials: SessionCredentialRegistry,
@@ -528,7 +529,9 @@ impl CoreHandle {
     }
 
     pub fn receiver(&self) -> &CoreEventReceiver {
-        &self.receiver
+        self.receiver.get_or_init(|| CoreEventReceiver {
+            subscription: self.subscribe_events(self.receiver_capacity),
+        })
     }
 
     /// Returns the most recent mutually-exclusive per-engine memory breakdown sampled by
@@ -653,11 +656,11 @@ impl CoreHandle {
     }
 
     pub fn try_recv_event(&self) -> Option<SequencedEvent> {
-        self.receiver.try_recv()
+        self.receiver().try_recv()
     }
 
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<SequencedEvent> {
-        self.receiver.recv_timeout(timeout)
+        self.receiver().recv_timeout(timeout)
     }
 
     pub fn metrics(&self) -> RuntimeChannelMetrics {
@@ -919,7 +922,12 @@ impl CoreRuntime {
         let handle_pipe_name = control_pipe_name.clone();
         let worker_credentials = credentials.clone();
         let subscriptions = EventSubscriptionRegistry::<SequencedEvent>::new();
-        let primary_subscription = subscriptions.subscribe(ev_cap);
+        let receiver = OnceLock::new();
+        if config.primary_subscription {
+            receiver.get_or_init(|| CoreEventReceiver {
+                subscription: subscriptions.subscribe(ev_cap),
+            });
+        }
         let worker_subscriptions = subscriptions.clone();
         let shared = Arc::new(SharedChannelState::default());
         let worker_shared = Arc::clone(&shared);
@@ -963,9 +971,8 @@ impl CoreRuntime {
 
         CoreHandle {
             sender: CoreCommandSender::new(cmd_tx, cmd_cap, shared),
-            receiver: CoreEventReceiver {
-                subscription: primary_subscription,
-            },
+            receiver,
+            receiver_capacity: ev_cap,
             control,
             subscriptions,
             credentials,
@@ -1154,7 +1161,7 @@ struct ActiveCodexTurn {
     early_events: Vec<CodexEvent>,
     // Independent Markdown and prediction state per summary/content block.
     in_flight_reasoning: HashMap<String, BTreeMap<CodexReasoningBlock, FilteredText>>,
-    in_flight_tool_output: HashMap<String, String>,
+    in_flight_tool_output: HashMap<String, codex_events::ToolOutput>,
     pending_file_previews: HashMap<String, Vec<UnifiedDiffFile>>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
 }
@@ -1231,6 +1238,13 @@ struct PiEnsureOutcome {
     resumed_session_id: Option<String>,
     resume_latency_ms: Option<u64>,
     empty_config_restored: bool,
+    config_events: PiConfigEvents,
+}
+
+#[derive(Default)]
+struct PiConfigEvents {
+    deferred: crate::harness::pi::PiDeferredEvents,
+    model_change: Option<PiEvent>,
 }
 
 struct PendingPiInteraction {
@@ -1241,6 +1255,8 @@ struct PendingPiInteraction {
 struct ActiveAgyToolState {
     item_id: String,
     update: AgyToolCallUpdate,
+    saved_payload: Option<(Arc<std::fs::File>, u64, u64)>,
+    saved_raw_output: bool,
     started_at: Instant,
 }
 
@@ -1262,6 +1278,7 @@ struct ActiveAgyTurn {
     active_thought_item_id: Option<String>,
     in_flight_thought: FilteredText,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,
+    completed_tool_file: Option<Arc<std::fs::File>>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
     prompt_is_compact: bool,
     emitted_assistant_text: bool,
@@ -1308,6 +1325,15 @@ struct CodexPreparedThread {
     cold_resume_info: Option<(String, u64)>,
     newly_started: bool,
     reported_permission_mode: Option<String>,
+}
+
+struct PendingCodexInterrupt {
+    thread_id: String,
+    turn_id: String,
+    generation: u64,
+    watchdog: bool,
+    deadline: Instant,
+    reply: crate::harness::codex::InterruptReply,
 }
 
 enum WorkerAsyncResult {
@@ -1608,7 +1634,7 @@ struct CoreWorker {
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
     pending_agy_interactions: HashMap<String, PendingAgyInteraction>,
     agy_lifecycles: HashMap<String, ProcessLifecycleQueue<QueuedAgyPrompt>>,
-    agy_last_activity_at: HashMap<String, Instant>,
+    agy_last_activity_at: HashMap<String, reclaim::SessionIdleTimer>,
     agy_auto_reclaim_blocked_kinds: HashMap<String, Vec<ReclaimBlockerKind>>,
     agy_reclaim_done_rxs: HashMap<String, Receiver<AgyReclaimTeardownOutcome>>,
     agy_reclaim_workers: HashMap<String, JoinHandle<()>>,
@@ -1628,7 +1654,7 @@ struct CoreWorker {
     pi_aborted_turn_tokens: HashMap<String, VecDeque<(u64, bool)>>,
     pi_compacting_threads: HashSet<String>,
     pi_lifecycles: HashMap<String, ProcessLifecycleQueue<QueuedPiPrompt>>,
-    pi_last_activity_at: HashMap<String, Instant>,
+    pi_last_activity_at: HashMap<String, reclaim::SessionIdleTimer>,
     /// Tracks last auto-reclaim blocker signature per Pi thread so idle ticks don't spam identical events.
     pi_auto_reclaim_blocked_kinds: HashMap<String, Vec<ReclaimBlockerKind>>,
     pi_reclaim_done_rxs: HashMap<String, Receiver<PiReclaimTeardownOutcome>>,
@@ -1640,6 +1666,7 @@ struct CoreWorker {
     codex_hosted_threads: HashSet<String>,
     compacting_threads: HashSet<String>,
     interrupting_turns: HashMap<String, String>,
+    pending_codex_interrupts: Vec<PendingCodexInterrupt>,
     active_background_tasks: HashMap<String, HashSet<String>>,
     reclaim_done_rx: Option<Receiver<ReclaimTeardownOutcome>>,
     reclaim_worker: Option<JoinHandle<()>>,

@@ -127,6 +127,8 @@ pub enum CoreAgyMode {
 pub struct CoreRuntimeConfig {
     pub command_channel_capacity: usize,
     pub event_channel_capacity: usize,
+    /// Subscribe at startup for receiver() callers. Explicit-only UIs can opt out.
+    pub primary_subscription: bool,
     pub codex_mode: CoreCodexMode,
     pub pi_mode: CorePiMode,
     pub agy_mode: CoreAgyMode,
@@ -174,6 +176,7 @@ impl Default for CoreRuntimeConfig {
         Self {
             command_channel_capacity: DEFAULT_COMMAND_CHANNEL_CAPACITY,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
+            primary_subscription: true,
             codex_mode: CoreCodexMode::Disabled,
             pi_mode: CorePiMode::Disabled,
             agy_mode: CoreAgyMode::Disabled,
@@ -1447,6 +1450,7 @@ pub enum CoreEvent {
     /// All archived local threads were permanently deleted (`WO-118`).
     ArchivedThreadsPurged {
         deleted_count: usize,
+        deleted_thread_ids: Vec<String>,
         archived_threads: Vec<ArchivedThreadRecord>,
     },
     /// Result of a read-only local external session scan (`WO-006`).

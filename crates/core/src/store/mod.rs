@@ -35,20 +35,19 @@ use crate::model::{
     AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
     DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
     InitialStoreSnapshot, InteractionPayload, InteractionResolution, LongSessionPolicyConfig,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind,
-    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
-    PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo, ThreadPromptAnchor,
-    ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
-    TranscriptItem,
-    TranscriptPage, TurnMetrics, UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    build_prompt_anchors_from_items, compact_pinned_message_preview,
-    decode_draft_attachments_with_files_json, default_uncategorized_workspace_dir,
-    detect_unity_project, encode_draft_attachments_with_files_json, format_fork_thread_title,
-    is_draft_attachments_json_empty, is_uncategorized_workspace_id,
-    is_user_or_parent_prompt_item, normalize_agy_slash_commands, normalize_slash_command_name,
-    snap_to_char_boundary, validate_image_attachments_batch,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem,
+    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin,
+    ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary,
+    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME, UnifiedDiffFile, WorkspaceProject,
+    WorktreePolicy, append_prompt_anchor_item, attachments_dir_for_db_path,
+    compact_pinned_message_preview, decode_draft_attachments_with_files_json,
+    default_uncategorized_workspace_dir, detect_unity_project,
+    encode_draft_attachments_with_files_json, format_fork_thread_title,
+    is_draft_attachments_json_empty, is_uncategorized_workspace_id, is_user_or_parent_prompt_item,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -524,6 +523,79 @@ fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     format!("{prefix}-{now_ms:x}-{n}")
 }
 
+// Recognize next_unique_id("thr", ...) without retaining every deleted ID.
+// Imported and replayed threads may have arbitrary keys.
+fn is_generated_thread_key(key: &str) -> bool {
+    let Some((epoch, seq)) = key.strip_prefix("thr-").and_then(|id| id.split_once('-')) else {
+        return false;
+    };
+    let (Ok(timestamp), Ok(counter)) = (u64::from_str_radix(epoch, 16), seq.parse::<u64>()) else {
+        return false;
+    };
+    key == format!("thr-{timestamp:x}-{counter}")
+}
+
+// SaveDraft also accepts arbitrary provisional keys. Keep exact deletion
+// evidence for this worker's lifetime without retaining a heap set or
+// evicting an ID while a late save may still arrive. SQLite deletes the
+// anonymous database on close. Set FILE only while opening its pager,
+// then restore the workbench's normal in-memory temporary tables.
+fn init_draft_guard(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA temp_store = FILE;
+         ATTACH DATABASE '' AS draft_guard;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA draft_guard.cache_size = -128;
+         CREATE TABLE draft_guard.retired (id TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TEMP TRIGGER clear_retired_draft_key AFTER INSERT ON main.threads
+         BEGIN
+             DELETE FROM retired WHERE id = NEW.id;
+         END;",
+    )
+}
+
+fn remember_deleted_draft_key(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    if !id.is_empty() && !is_generated_thread_key(id) {
+        conn.execute(
+            "INSERT OR IGNORE INTO draft_guard.retired (id) VALUES (?1)",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+// A late ordinary or coalesced SaveDraft can follow a committed purge.
+// The guard and UPSERT are atomic. Archived threads still own their drafts.
+fn upsert_draft_row(
+    conn: &Connection,
+    key: &str,
+    text: &str,
+    version: i64,
+    refs: &str,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE EXISTS (SELECT 1 FROM threads WHERE id = ?1)
+            OR (NOT ?6 AND NOT EXISTS (SELECT 1 FROM draft_guard.retired WHERE id = ?1))
+         ON CONFLICT(draft_key) DO UPDATE SET
+            text = excluded.text,
+            version = excluded.version,
+            references_json = excluded.references_json,
+            updated_at_ms = excluded.updated_at_ms
+         WHERE excluded.version >= drafts.version",
+        params![
+            key,
+            text,
+            version,
+            refs,
+            now_ms,
+            is_generated_thread_key(key)
+        ],
+    )
+}
+
 fn clone_transcript_item_with_id(item: &TranscriptItem, new_id: String) -> TranscriptItem {
     match item {
         TranscriptItem::UserMessage {
@@ -622,12 +694,23 @@ fn validate_shared_workspace_id(raw: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_string())
 }
 
+// Keep only previews, never parsed transcript bodies. A small MRU covers
+// switching back and forth without retaining every session visited.
+struct PromptAnchorCache {
+    thread_id: String,
+    data_version: i64,
+    day: Option<(i32, u32, u32)>,
+    through: i64,
+    anchors: Vec<ThreadPromptAnchor>,
+}
+
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
 pub struct WorkbenchDb {
     conn: Connection,
     journal_mode: String,
     schema_version: i64,
     attachments_dir: PathBuf,
+    prompt_cache: std::cell::RefCell<VecDeque<PromptAnchorCache>>,
 }
 
 /// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
@@ -672,6 +755,7 @@ impl WorkbenchDb {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir,
         })
     }
@@ -688,11 +772,13 @@ impl WorkbenchDb {
         let mut conn = Connection::open(path)?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        init_draft_guard(&conn)?;
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir,
         })
     }
@@ -714,10 +800,12 @@ impl WorkbenchDb {
         let mut conn = Connection::open_in_memory()?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        init_draft_guard(&conn)?;
         Ok(Self {
             conn,
             journal_mode,
             schema_version,
+            prompt_cache: Default::default(),
             attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
     }
@@ -2270,6 +2358,9 @@ impl WorkbenchDb {
             ],
         )?;
         tx.commit()?;
+        self.prompt_cache
+            .borrow_mut()
+            .retain(|cached| !subtree_metas.iter().any(|meta| meta.id == cached.thread_id));
         Ok(subtree_metas)
     }
 
@@ -2338,14 +2429,35 @@ impl WorkbenchDb {
     ///
     /// Active threads (`archived_at_ms IS NULL`) are strictly untouched.
     pub fn purge_all_archived_threads(&mut self) -> Result<usize, StoreError> {
+        self.purge_archived_thread_ids().map(|ids| ids.len())
+    }
+
+    fn retire_thread_key(&mut self, id: &str) {
+        self.prompt_cache
+            .get_mut()
+            .retain(|entry| entry.thread_id != id);
+    }
+
+    pub(crate) fn purge_archived_thread_ids(&mut self) -> Result<Vec<String>, StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM drafts
              WHERE draft_key IN (SELECT id FROM threads WHERE archived_at_ms IS NOT NULL)",
             [],
         )?;
-        let deleted = tx.execute("DELETE FROM threads WHERE archived_at_ms IS NOT NULL", [])?;
+        let deleted = {
+            let mut stmt =
+                tx.prepare("DELETE FROM threads WHERE archived_at_ms IS NOT NULL RETURNING id")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for id in &deleted {
+            remember_deleted_draft_key(&tx, id)?;
+        }
         tx.commit()?;
+        for id in &deleted {
+            self.retire_thread_key(id);
+        }
         Ok(deleted)
     }
 
@@ -3275,6 +3387,7 @@ impl WorkbenchDb {
         )?;
 
         tx.commit()?;
+        self.invalidate_prompt_anchors_from(thread_id, from_item_seq);
         Ok(deleted)
     }
 
@@ -3537,6 +3650,7 @@ impl WorkbenchDb {
         )?;
         sync_transcript_fts_row(&tx, rowid, thread_id, item_seq, item)?;
         tx.commit()?;
+        self.invalidate_prompt_anchors_from(thread_id, item_seq);
         Ok(true)
     }
 
@@ -3633,6 +3747,9 @@ impl WorkbenchDb {
             params![now_ms, thread_id],
         )?;
         tx.commit()?;
+        if existing.is_some() {
+            self.invalidate_prompt_anchors_from(thread_id, item_seq);
+        }
 
         Ok((
             SequencedTranscriptItem {
@@ -3871,6 +3988,21 @@ impl WorkbenchDb {
         Ok(page)
     }
 
+    // Edits and rollback can change the last reply of the preceding prompt,
+    // including when a user message becomes a watch wake (or vice versa).
+    fn invalidate_prompt_anchors_from(&self, thread_id: &str, seq: i64) {
+        let mut cache = self.prompt_cache.borrow_mut();
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|e| e.thread_id == thread_id && e.through >= seq)
+        {
+            let before = entry.anchors.partition_point(|a| a.item_seq < seq);
+            let keep = before.saturating_sub(1);
+            entry.through = entry.anchors.get(keep).map_or(0, |a| a.item_seq - 1);
+            entry.anchors.truncate(keep);
+        }
+    }
+
     /// Lists all real user-prompt navigation anchors for `thread_id` across the entire persisted
     /// transcript (including unloaded history), strictly excluding `thread watch` wake messages
     /// and attaching the last non-empty assistant reply preview per turn (`WO-028`).
@@ -3879,31 +4011,43 @@ impl WorkbenchDb {
         thread_id: &str,
     ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
         let now_ms = current_epoch_ms();
+        let day = calendar_parts_for_epoch_ms(now_ms).map(|(y, m, d, _, _)| (y, m, d));
+        // Other connections (including import/maintenance) bypass local invalidation.
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let mut cache = self.prompt_cache.borrow_mut();
+        let mut entry = cache
+            .iter()
+            .position(|e| e.thread_id == thread_id)
+            .and_then(|index| cache.remove(index))
+            .filter(|e| e.day == day && e.data_version == data_version)
+            .unwrap_or_else(|| PromptAnchorCache {
+                thread_id: thread_id.to_owned(),
+                day,
+                data_version,
+                through: 0,
+                anchors: Vec::new(),
+            });
         let mut stmt = self.conn.prepare(
             "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
-             WHERE thread_id = ?1
+             WHERE thread_id = ?1 AND item_seq > ?2
                AND item_kind IN ('user', 'assistant')
              ORDER BY item_seq ASC",
         )?;
-        let rows = stmt.query_map(params![thread_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-
-        let mut parsed: Vec<(i64, TranscriptItem)> = Vec::new();
-        for row in rows {
-            let (item_seq, json, created_at_ms) = row?;
-            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
-            parsed.push((item_seq, item));
+        let mut rows = stmt.query(params![thread_id, entry.through])?;
+        while let Some(row) = rows.next()? {
+            let seq = row.get(0)?;
+            let json: String = row.get(1)?;
+            let item = parse_transcript_item_with_timestamp(&json, row.get(2)?, now_ms)?;
+            append_prompt_anchor_item(&mut entry.anchors, seq, &item);
+            entry.through = seq;
         }
-
-        Ok(build_prompt_anchors_from_items(
-            parsed.iter().map(|(seq, item)| (*seq, item)),
-        ))
+        let anchors = entry.anchors.clone();
+        cache.push_front(entry);
+        cache.truncate(4);
+        Ok(anchors)
     }
 
     /// Loads up to `limit` newer transcript items strictly following `after_seq` (`item_seq > after_seq`,
@@ -4403,6 +4547,52 @@ impl WorkbenchDb {
         })
     }
 
+    /// Recover the last persisted tool projection if a transient snapshot cannot be read.
+    pub(crate) fn recover_tool_card(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Option<crate::model::ToolCallRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.payload_json, b.content FROM transcript_items t
+                 LEFT JOIN payload_blobs b ON b.thread_id = t.thread_id AND b.item_id = t.item_id
+                 WHERE t.thread_id = ?1 AND t.item_id = ?2",
+                params![thread_id, item_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        let Some((json, blob)) = row else {
+            return Ok(None);
+        };
+        let TranscriptItem::ToolCall(mut card) = serde_json::from_str(&json)? else {
+            return Ok(None);
+        };
+        if let Some(full) = blob {
+            match &mut card.payload {
+                ToolPayload::Command { output, .. }
+                | ToolPayload::ReadResult {
+                    preview: output, ..
+                }
+                | ToolPayload::Text { detail: output } => {
+                    // A newer short output can supersede an old blob.
+                    if *output == truncate_inline_preview(&full, INLINE_PAYLOAD_PREVIEW_BYTES) {
+                        *output = full;
+                    }
+                }
+                ToolPayload::Diff { files } => {
+                    if let Ok(original) = serde_json::from_str::<Vec<UnifiedDiffFile>>(&full)
+                        && *files == inline_diff_preview(&original)
+                    {
+                        *files = original;
+                    }
+                }
+            }
+        }
+        Ok(Some(card))
+    }
+
     /// Stores a large command output or unified Diff out-of-line in `payload_blobs`.
     pub fn put_payload_blob(
         &mut self,
@@ -4613,17 +4803,7 @@ impl WorkbenchDb {
             return Ok(deleted > 0);
         }
 
-        let changed = tx.execute(
-            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(draft_key) DO UPDATE SET
-                text = excluded.text,
-                version = excluded.version,
-                references_json = excluded.references_json,
-                updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.version >= drafts.version",
-            params![key, payload.text, version, refs, now_ms],
-        )?;
+        let changed = upsert_draft_row(&tx, key, &payload.text, version, refs, now_ms)?;
         if changed > 0 {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_key = ?1",
@@ -4820,17 +5000,7 @@ impl WorkbenchDb {
             )?;
             return Ok(deleted > 0);
         }
-        let changed = self.conn.execute(
-            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(draft_key) DO UPDATE SET
-                text = excluded.text,
-                version = excluded.version,
-                references_json = excluded.references_json,
-                updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.version >= drafts.version",
-            params![key, text, version, refs, now_ms],
-        )?;
+        let changed = upsert_draft_row(&self.conn, key, text, version, refs, now_ms)?;
         Ok(changed > 0)
     }
 
@@ -6518,6 +6688,9 @@ impl WorkbenchDb {
         )?;
         tx.commit()?;
 
+        if let Some(first) = updated_items.iter().map(|(seq, _)| *seq).min() {
+            self.invalidate_prompt_anchors_from(thread_id, first);
+        }
         let updated_thread = self
             .get_thread_metadata(thread_id, now_ms)?
             .ok_or_else(|| StoreError::NotFound(thread_id.to_string()))?;
@@ -7136,6 +7309,27 @@ fn insert_transcript_item_in_tx(
     Ok(next_seq)
 }
 
+fn inline_diff_preview(files: &[UnifiedDiffFile]) -> Vec<UnifiedDiffFile> {
+    files
+        .iter()
+        .map(|f| UnifiedDiffFile {
+            path: f.path.clone(),
+            hunks: f
+                .hunks
+                .iter()
+                .take(1)
+                .map(|h| crate::model::DiffHunk {
+                    header: h.header.clone(),
+                    lines: h.lines.iter().take(12).cloned().collect(),
+                })
+                .collect(),
+            additions: f.additions,
+            deletions: f.deletions,
+            confirmed: f.confirmed,
+        })
+        .collect()
+}
+
 fn split_oversized_tool_payload(
     item: &TranscriptItem,
 ) -> (TranscriptItem, Option<(PayloadBlobKind, String)>) {
@@ -7193,24 +7387,7 @@ fn split_oversized_tool_payload(
             if serialized_len > INLINE_PAYLOAD_PREVIEW_BYTES {
                 let full_json = serde_json::to_string(files).unwrap_or_default();
                 let mut compact = rec.clone();
-                let preview_files: Vec<UnifiedDiffFile> = files
-                    .iter()
-                    .map(|f| UnifiedDiffFile {
-                        path: f.path.clone(),
-                        hunks: f
-                            .hunks
-                            .iter()
-                            .take(1)
-                            .map(|h| crate::model::DiffHunk {
-                                header: h.header.clone(),
-                                lines: h.lines.iter().take(12).cloned().collect(),
-                            })
-                            .collect(),
-                        additions: f.additions,
-                        deletions: f.deletions,
-                        confirmed: f.confirmed,
-                    })
-                    .collect();
+                let preview_files = inline_diff_preview(files);
                 compact.payload = ToolPayload::Diff {
                     files: preview_files,
                 };
@@ -10932,6 +11109,76 @@ mod tests {
     }
 
     #[test]
+    fn wo147_prompt_anchors_incrementally_refresh_edits_wakes_and_rollback() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let ws = db.open_or_create_project("anchors", 1).unwrap();
+        let tid = db
+            .create_thread(&ws.id, "rail", HarnessKind::Codex, None, None, None, 2)
+            .unwrap()
+            .id;
+        let prompt = TranscriptItem::user("a", "original", "10:00");
+        db.append_transcript_item(&tid, &prompt, 3).unwrap();
+        let first = db.list_thread_user_prompt_anchors(&tid).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(db.prompt_cache.borrow()[0].through, first[0].item_seq);
+        db.append_transcript_item(
+            &tid,
+            &TranscriptItem::user("wake", "[workbench thread watch] done", "10:01"),
+            4,
+        )
+        .unwrap();
+        let seq = db
+            .append_transcript_item(
+                &tid,
+                &TranscriptItem::assistant("b", "reply", "10:02", false),
+                5,
+            )
+            .unwrap();
+        // A malformed old row in this isolated fixture would fail a full rescan.
+        // Restore it before testing invalidation of the edited tail.
+        db.conn
+            .execute(
+                "UPDATE transcript_items SET payload_json = 'invalid' WHERE item_id = 'a'",
+                [],
+            )
+            .unwrap();
+        let second = db.list_thread_user_prompt_anchors(&tid).unwrap();
+        assert_eq!(db.prompt_cache.borrow()[0].through, seq);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].reply_preview.as_deref(), Some("reply"));
+        assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), second);
+        db.conn
+            .execute(
+                "UPDATE transcript_items SET payload_json = ?1 WHERE item_id = 'a'",
+                [serde_json::to_string(&prompt).unwrap()],
+            )
+            .unwrap();
+        db.upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("b", "edited", "10:02", false),
+            6,
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[0]
+                .reply_preview
+                .as_deref(),
+            Some("edited")
+        );
+        db.truncate_thread_transcript_from_seq(&tid, seq, 7)
+            .unwrap();
+        assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), first);
+        db.append_transcript_item(&tid, &TranscriptItem::user("reused", "new", "10:03"), 8)
+            .unwrap();
+        assert_eq!(
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[1].turn_index,
+            2
+        );
+        db.delete_thread(&tid).unwrap();
+        assert!(db.list_thread_user_prompt_anchors(&tid).unwrap().is_empty());
+    }
+
+    #[test]
     fn wo028_sqlite_list_prompt_anchors_and_load_until_seq() {
         let mut db = WorkbenchDb::open_in_memory().unwrap();
         let t0 = 1_767_000_000_000_i64;
@@ -11849,6 +12096,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&uncat_dir);
+    }
+
+    #[test]
+    fn wo147_custom_draft_guard_spills_without_forgetting_early_deletions() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now = unix_epoch_ms();
+        let project = db.open_or_create_project("/tmp/draft-guard", now).unwrap();
+        let mut thread = db
+            .create_thread(
+                &project.id,
+                "template",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let first = format!("custom-0-{}", "x".repeat(512));
+        for batch in 0..4 {
+            for i in 0..128 {
+                thread.id = format!("custom-{}-{}", batch * 128 + i, "x".repeat(512));
+                db.upsert_thread(&thread, now).unwrap();
+            }
+            db.conn()
+                .execute(
+                    "UPDATE threads SET archived_at_ms = ?1 WHERE id LIKE 'custom-%'",
+                    [now],
+                )
+                .unwrap();
+            assert_eq!(db.purge_all_archived_threads().unwrap(), 128);
+        }
+        let scalar = |sql: &str| {
+            db.conn()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(scalar("PRAGMA draft_guard.cache_size"), -128);
+        assert!(
+            scalar("PRAGMA draft_guard.page_count") * scalar("PRAGMA draft_guard.page_size")
+                > 128 * 1024
+        );
+        assert_eq!(scalar("SELECT COUNT(*) FROM draft_guard.retired"), 512);
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'retired'"),
+            0
+        );
+        let mode: String = db
+            .conn()
+            .query_row("PRAGMA draft_guard.journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_ne!(mode, "memory");
+        assert!(
+            !db.save_draft_versioned(Some(&first), "late", 1, "[]", now)
+                .unwrap()
+        );
+        thread.id = first.clone();
+        db.upsert_thread(&thread, now).unwrap();
+        assert!(
+            db.save_draft_versioned(Some(&first), "new", 2, "[]", now)
+                .unwrap()
+        );
+        assert_eq!(
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM draft_guard.retired", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            511
+        );
     }
 
     #[test]
