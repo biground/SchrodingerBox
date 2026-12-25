@@ -75,6 +75,21 @@ fn with_reactive_runtime<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Runs a test with `UiStore` + `FeatureCtx` mounted inside a root owner that has already exited
+/// `create_root`'s initial `begin_updates` batch (matching `composer/tests.rs` and `store/rows.rs`),
+/// so reactive `effect`s fire immediately on creation and on every subsequent signal write.
+fn with_mounted_test_ctx<R>(
+    model: WorkbenchStore,
+    f: impl FnOnce(Rc<UiStore>, FeatureCtx) -> R,
+) -> R {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, (ui, cx)) = create_root(|| make_feature_ctx(model));
+    let result = f(ui, cx);
+    owner.dispose();
+    result
+}
+
 fn temp_test_dir(tag: &str) -> PathBuf {
     let seq = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("wb-wo212-{tag}-{}-{seq}", std::process::id()));
@@ -1813,15 +1828,14 @@ fn wo213e_p1_04_btw_selection_single_consumer_enqueues_exact_old_message_and_nev
 
 #[test]
 fn wo213e_p1_08_scratchpad_debounced_flush_anchors_stable_owner_and_ignores_stale_revisions() {
-    with_reactive_runtime(|| {
-        let dir = temp_test_dir("p1-08-stable-owner");
-        let store_path = dir.join("scratchpad_notes.json");
+    let dir = temp_test_dir("p1-08-stable-owner");
+    let store_path = dir.join("scratchpad_notes.json");
 
-        let model = make_store_with_threads(
-            vec![make_thread("thr-p1-08", "防抖保存会话", "正文")],
-            Some("thr-p1-08"),
-        );
-        let (ui, cx) = make_feature_ctx(model);
+    let model = make_store_with_threads(
+        vec![make_thread("thr-p1-08", "防抖保存会话", "正文")],
+        Some("thr-p1-08"),
+    );
+    with_mounted_test_ctx(model, |ui, cx| {
         let ctrl = install_with_persistence(
             &cx,
             ScratchpadPersistence::with_file_path(store_path.clone()),
@@ -2292,12 +2306,11 @@ fn wo213e_p1_12_aux_palette_commands_execute_end_to_end() {
 
 #[test]
 fn wo213e_p1_15_fifty_btw_stream_deltas_never_rebuild_scratchpad_or_btw_structure() {
-    with_reactive_runtime(|| {
-        let model = make_store_with_threads(
-            vec![make_thread("thr-stream", "流式隔离会话", "上下文")],
-            Some("thr-stream"),
-        );
-        let (ui, cx) = make_feature_ctx(model);
+    let model = make_store_with_threads(
+        vec![make_thread("thr-stream", "流式隔离会话", "上下文")],
+        Some("thr-stream"),
+    );
+    with_mounted_test_ctx(model, |ui, cx| {
         let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
 
         let scope = BtwOwnerScope::from_store(&ui.model.borrow());
@@ -2327,38 +2340,43 @@ fn wo213e_p1_15_fifty_btw_stream_deltas_never_rebuild_scratchpad_or_btw_structur
         let scratchpad_sig = ctrl.borrow().scratchpad_rev;
 
         // Subscribe to the EXACT signal sets used by outer `/btw`, Scratchpad, and the active
-        // streaming text leaf.
-        {
-            let cnt = Rc::clone(&btw_structure_rebuilds);
-            let aux_rev = ui.signals.aux_rev;
-            effect(move || {
-                let _ = aux_rev.get();
-                let _ = btw_struct_sig.get();
-                cnt.set(cnt.get() + 1);
-            });
-        }
-        {
-            let cnt = Rc::clone(&scratchpad_rebuilds);
-            let theme_mode = ui.signals.theme_mode;
-            let overlay_rev = ui.signals.overlay_rev;
-            effect(move || {
-                let _ = scratchpad_sig.get();
-                let _ = theme_mode.get();
-                let _ = overlay_rev.get();
-                cnt.set(cnt.get() + 1);
-            });
-        }
-        {
-            let cnt = Rc::clone(&btw_stream_rebuilds);
-            let store_stream = ui.signals.btw_stream_rev;
-            effect(move || {
-                let _ = btw_stream_sig.get();
-                let _ = store_stream.get();
-                cnt.set(cnt.get() + 1);
-            });
-        }
+        // streaming text leaf inside a dedicated root whose initial update round completes on exit.
+        let (eff_owner, ()) = create_root(|| {
+            {
+                let cnt = Rc::clone(&btw_structure_rebuilds);
+                let aux_rev = ui.signals.aux_rev;
+                effect(move || {
+                    let _ = aux_rev.get();
+                    let _ = btw_struct_sig.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+            {
+                let cnt = Rc::clone(&scratchpad_rebuilds);
+                let theme_mode = ui.signals.theme_mode;
+                let overlay_rev = ui.signals.overlay_rev;
+                effect(move || {
+                    let _ = scratchpad_sig.get();
+                    let _ = theme_mode.get();
+                    let _ = overlay_rev.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+            {
+                let cnt = Rc::clone(&btw_stream_rebuilds);
+                let store_stream = ui.signals.btw_stream_rev;
+                effect(move || {
+                    let _ = btw_stream_sig.get();
+                    let _ = store_stream.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+        });
 
-        // Reset counters after initial effect execution.
+        // Verify all 3 reactive effects ran once on mount, then reset counters before streaming.
+        assert_eq!(btw_structure_rebuilds.get(), 1);
+        assert_eq!(scratchpad_rebuilds.get(), 1);
+        assert_eq!(btw_stream_rebuilds.get(), 1);
         btw_structure_rebuilds.set(0);
         scratchpad_rebuilds.set(0);
         btw_stream_rebuilds.set(0);
@@ -2408,7 +2426,7 @@ fn wo213e_p1_15_fifty_btw_stream_deltas_never_rebuild_scratchpad_or_btw_structur
             .expect("accumulated streaming content");
         assert!(accumulated.contains("片0") && accumulated.contains("片49"));
 
-        // Finishing the turn triggers exactly 1 structural /btw refresh and STILL 0 Scratchpad rebuilds!
+        // Finishing the turn triggers structural /btw refresh and STILL 0 Scratchpad rebuilds!
         dispatch_core_event_through_reducer(
             &ui,
             CoreEvent::BtwExplainFinished {
@@ -2420,5 +2438,7 @@ fn wo213e_p1_15_fifty_btw_stream_deltas_never_rebuild_scratchpad_or_btw_structur
         );
         assert!(btw_structure_rebuilds.get() >= 1);
         assert_eq!(scratchpad_rebuilds.get(), 0);
+
+        eff_owner.dispose();
     });
 }
