@@ -847,150 +847,153 @@ fn user_message_markdown_preserves_newlines_blank_lines_and_bidirectional_offset
 
 #[test]
 fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
+    let _prefs_lock = ScopedTranscriptPrefsTestLock::acquire();
     let rt = Runtime::default();
     let _entered = rt.enter();
-    let (owner, ()) =
-        create_root(|| {
-            // Edit guard: only local, non-archived, idle, non-optimistic, non-watch `agy` user messages.
-            assert!(can_show_user_message_edit_button(
-                "thr-1",
-                HarnessKind::Agy,
-                false,
-                false,
-                true,
-                "普通提问",
-            ));
-            assert!(!can_show_user_message_edit_button(
-                "thr-1",
-                HarnessKind::Codex,
-                false,
-                false,
-                true,
-                "普通提问",
-            ));
-            assert!(!can_show_user_message_edit_button(
-                "thr-1",
-                HarnessKind::Agy,
-                true,
-                false,
-                true,
-                "远端提问",
-            ));
-            assert!(!can_show_user_message_edit_button(
-                "thr-1",
-                HarnessKind::Agy,
-                false,
-                true,
-                true,
-                "归档提问",
-            ));
-            assert!(!can_show_user_message_edit_button(
-                "thr-1",
-                HarnessKind::Agy,
-                false,
-                false,
-                false,
-                "忙碌提问",
-            ));
+    let (owner, ()) = create_root(|| {
+        // Edit guard: only local, non-archived, idle, non-optimistic, non-watch `agy` user messages.
+        assert!(can_show_user_message_edit_button(
+            "thr-1",
+            HarnessKind::Agy,
+            false,
+            false,
+            true,
+            "普通提问",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-1",
+            HarnessKind::Codex,
+            false,
+            false,
+            true,
+            "普通提问",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-1",
+            HarnessKind::Agy,
+            true,
+            false,
+            true,
+            "远端提问",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-1",
+            HarnessKind::Agy,
+            false,
+            true,
+            true,
+            "归档提问",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-1",
+            HarnessKind::Agy,
+            false,
+            false,
+            false,
+            "忙碌提问",
+        ));
 
-            let mut model = WorkbenchStore::empty_state();
-            model.threads.push(make_thread(
-                "thr-agy",
-                HarnessKind::Agy,
-                ThreadRunState::Idle,
-                vec![
-                    TranscriptItem::user("u-1", "旧提问", "10:00"),
-                    TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
-                ],
-            ));
-            model.active_thread_id = Some("thr-agy".to_owned());
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-agy",
+            HarnessKind::Agy,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-1", "旧提问", "10:00"),
+                TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+            ],
+        ));
+        model.active_thread_id = Some("thr-agy".to_owned());
 
-            let ui = make_ui_store(model);
-            let dispatched = Rc::new(RefCell::new(Vec::new()));
-            let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
-            install_transcript_hooks(&cx);
-            let ctrl = ensure_controller(&cx);
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
 
-            let rev_before = ui.signals.overlay_rev.get_untracked();
-            ui.signals
-                .active_focus_region
-                .set(Some(ShellFocusRegion::Transcript));
-            assert!(ctrl.begin_inline_edit(
-                &ui,
-                "thr-agy".to_owned(),
-                "u-1".to_owned(),
-                "旧提问".to_owned(),
-            ));
-            if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
-                sess.draft_text.set("未提交修改".to_owned());
-            }
+        let rev_before = ui.signals.overlay_rev.get_untracked();
+        ui.signals
+            .active_focus_region
+            .set(Some(ShellFocusRegion::Transcript));
+        assert!(ctrl.begin_inline_edit(
+            &ui,
+            "thr-agy".to_owned(),
+            "u-1".to_owned(),
+            "旧提问".to_owned(),
+        ));
+        if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
+            sess.draft_text.set("未提交修改".to_owned());
+        }
+        assert!(ui.overlays.borrow().editing_user_message);
+        assert!(ui.signals.overlay_rev.get_untracked() > rev_before);
+
+        // P1-04: broadcasting DismissOverlay for unrelated overlays MUST preserve the inline
+        // edit session, unsaved text, and focus restore target completely intact!
+        for target in [
+            OverlayDismissTarget::NarrowSidebarDrawer,
+            OverlayDismissTarget::ComposerMenu,
+            OverlayDismissTarget::SlashMenu,
+            OverlayDismissTarget::MentionMenu,
+        ] {
+            let edit_rev_before = ctrl.edit_rev.get_untracked();
+            assert!(
+                !ui.intent_handlers
+                    .dispatch(&ui, &UiIntent::DismissOverlay(target)),
+                "transcript-207 must not consume unrelated DismissOverlay({target:?})"
+            );
+            crate::bridge::dispatch::handle_intent(&ui, UiIntent::DismissOverlay(target));
             assert!(ui.overlays.borrow().editing_user_message);
-            assert!(ui.signals.overlay_rev.get_untracked() > rev_before);
+            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before);
+            assert_eq!(
+                ui.signals.active_focus_region.get_untracked(),
+                Some(ShellFocusRegion::Transcript)
+            );
+            let sess = ctrl.edit_session.borrow();
+            let sess = sess
+                .as_ref()
+                .expect("inline edit session must survive unrelated DismissOverlay");
+            assert_eq!(sess.thread_id, "thr-agy");
+            assert_eq!(sess.item_id, "u-1");
+            assert_eq!(sess.draft_text.get_untracked(), "未提交修改");
+        }
 
-            // P1-04: broadcasting DismissOverlay for unrelated overlays MUST preserve the inline
-            // edit session, unsaved text, and focus restore target completely intact!
-            for target in [
-                OverlayDismissTarget::NarrowSidebarDrawer,
-                OverlayDismissTarget::ComposerMenu,
-                OverlayDismissTarget::SlashMenu,
-                OverlayDismissTarget::MentionMenu,
-            ] {
-                let edit_rev_before = ctrl.edit_rev.get_untracked();
-                assert!(
-                    !ui.intent_handlers
-                        .dispatch(&ui, &UiIntent::DismissOverlay(target)),
-                    "transcript-207 must not consume unrelated DismissOverlay({target:?})"
-                );
-                crate::bridge::dispatch::handle_intent(&ui, UiIntent::DismissOverlay(target));
-                assert!(ui.overlays.borrow().editing_user_message);
-                assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before);
-                assert_eq!(
-                    ui.signals.active_focus_region.get_untracked(),
-                    Some(ShellFocusRegion::Transcript)
-                );
-                let sess = ctrl.edit_session.borrow();
-                let sess = sess
-                    .as_ref()
-                    .expect("inline edit session must survive unrelated DismissOverlay");
-                assert_eq!(sess.thread_id, "thr-agy");
-                assert_eq!(sess.item_id, "u-1");
-                assert_eq!(sess.draft_text.get_untracked(), "未提交修改");
+        // Explicit `transcript/cancel_inline_edit` cancels cleanly ONCE (idempotent on repeat).
+        let edit_rev_before_cancel = ctrl.edit_rev.get_untracked();
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "cancel_inline_edit".to_owned(),
+                payload: None,
             }
+        ));
+        assert!(!ui.overlays.borrow().editing_user_message);
+        assert!(ctrl.edit_session.borrow().is_none());
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
+        assert!(!ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "cancel_inline_edit".to_owned(),
+                payload: None,
+            }
+        ));
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
 
-            // Explicit `transcript/cancel_inline_edit` cancels cleanly ONCE (idempotent on repeat).
-            let edit_rev_before_cancel = ctrl.edit_rev.get_untracked();
-            assert!(ui.intent_handlers.dispatch(
+        // Real session switch (via reducer + commit_dirty + observer) cancels cleanly ONCE.
+        assert!(ctrl.begin_inline_edit(
+            &ui,
+            "thr-agy".to_owned(),
+            "u-1".to_owned(),
+            "旧提问".to_owned(),
+        ));
+        let edit_rev_before_sw = ctrl.edit_rev.get_untracked();
+        {
+            let mut dirty = DirtyFlags::default();
+            let mut effects = Vec::new();
+            crate::bridge::reducer::reduce(
                 &ui,
-                &UiIntent::Custom {
-                    domain: "transcript",
-                    action: "cancel_inline_edit".to_owned(),
-                    payload: None,
-                }
-            ));
-            assert!(!ui.overlays.borrow().editing_user_message);
-            assert!(ctrl.edit_session.borrow().is_none());
-            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
-            assert!(!ui.intent_handlers.dispatch(
-                &ui,
-                &UiIntent::Custom {
-                    domain: "transcript",
-                    action: "cancel_inline_edit".to_owned(),
-                    payload: None,
-                }
-            ));
-            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
-
-            // Real session switch (`ThreadSelected` to another thread) also cancels cleanly ONCE.
-            assert!(ctrl.begin_inline_edit(
-                &ui,
-                "thr-agy".to_owned(),
-                "u-1".to_owned(),
-                "旧提问".to_owned(),
-            ));
-            let edit_rev_before_sw = ctrl.edit_rev.get_untracked();
-            ui.event_observers.notify(
-                &ui,
-                &CoreEvent::ThreadSelected {
+                CoreEvent::ThreadSelected {
                     thread: make_thread(
                         "thr-other",
                         HarnessKind::Codex,
@@ -1010,32 +1013,88 @@ fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
                     draft: None,
                     usage: None,
                 },
+                &mut dirty,
+                &mut effects,
             );
-            assert!(!ui.overlays.borrow().editing_user_message);
-            assert!(ctrl.edit_session.borrow().is_none());
-            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
-            assert!(!ctrl.cancel_inline_edit(&ui));
-            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
-
-            // Start again, modify draft, and submit -> dispatches `SubmitRollbackEdit`.
-            assert!(ctrl.begin_inline_edit(
-                &ui,
-                "thr-agy".to_owned(),
-                "u-1".to_owned(),
-                "旧提问".to_owned(),
-            ));
-            if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
-                sess.draft_text.set("新提问".to_owned());
+            ui.commit_dirty(&dirty);
+            for effect in effects {
+                crate::bridge::reducer::apply_ui_effect_immediate(&ui, effect);
             }
-            assert!(ctrl.submit_inline_edit(&cx));
-            assert!(dispatched.borrow().contains(&UiIntent::SubmitRollbackEdit(
-                RollbackEditPayload {
+        }
+        assert!(!ui.overlays.borrow().editing_user_message);
+        assert!(ctrl.edit_session.borrow().is_none());
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
+        assert!(!ctrl.cancel_inline_edit(&ui));
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
+
+        // Switch back to `thr-agy` so submit_inline_edit re-validates on active local Agy thread.
+        {
+            let mut dirty = DirtyFlags::default();
+            let mut effects = Vec::new();
+            crate::bridge::reducer::reduce(
+                &ui,
+                CoreEvent::ThreadSelected {
+                    thread: make_thread(
+                        "thr-agy",
+                        HarnessKind::Agy,
+                        ThreadRunState::Idle,
+                        vec![
+                            TranscriptItem::user("u-1", "旧提问", "10:00"),
+                            TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+                        ],
+                    ),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-agy".to_owned(),
+                        items: vec![
+                            SequencedTranscriptItem {
+                                item_seq: 10,
+                                item: TranscriptItem::user("u-1", "旧提问", "10:00"),
+                            },
+                            SequencedTranscriptItem {
+                                item_seq: 11,
+                                item: TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+                            },
+                        ],
+                        earliest_seq: Some(10),
+                        latest_seq: Some(11),
+                        total_items: 2,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+                &mut dirty,
+                &mut effects,
+            );
+            ui.commit_dirty(&dirty);
+            for effect in effects {
+                crate::bridge::reducer::apply_ui_effect_immediate(&ui, effect);
+            }
+        }
+
+        // Start again, modify draft, and submit -> dispatches `SubmitRollbackEdit`.
+        assert!(ctrl.begin_inline_edit(
+            &ui,
+            "thr-agy".to_owned(),
+            "u-1".to_owned(),
+            "旧提问".to_owned(),
+        ));
+        if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
+            sess.draft_text.set("新提问".to_owned());
+        }
+        assert!(ctrl.submit_inline_edit(&cx));
+        assert!(
+            dispatched
+                .borrow()
+                .contains(&UiIntent::SubmitRollbackEdit(RollbackEditPayload {
                     thread_id: "thr-agy".to_owned(),
                     item_id: "u-1".to_owned(),
                     new_content: "新提问".to_owned(),
-                }
-            )));
-        });
+                }))
+        );
+    });
     owner.dispose();
 }
 
@@ -3165,4 +3224,396 @@ fn r2_2_3_4_appended_detached_count_stale_approval_guard_and_turn_metrics_isolat
     assert!(ctrl.running_footer_rev.get_untracked() > rf_before);
     assert!(ctrl.pagination_rev.get_untracked() > pg_before);
     assert_eq!(ctrl.thread_meta_rev.get_untracked(), tm_before);
+}
+
+struct ScopedTranscriptPrefsTestLock {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: UiPreferences,
+}
+
+impl ScopedTranscriptPrefsTestLock {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for ScopedTranscriptPrefsTestLock {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
+#[test]
+fn r2_p1_03_inline_edit_and_composer_survive_background_remote_opened_and_stale_thread_selected() {
+    let _prefs_lock = ScopedTranscriptPrefsTestLock::acquire();
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.active_workspace_id = "ws-1".to_owned();
+        let agy_items = vec![
+            TranscriptItem::user("u-1", "旧提问", "10:00"),
+            TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+        ];
+        model.threads.push(make_thread(
+            "thr-agy",
+            HarnessKind::Agy,
+            ThreadRunState::Idle,
+            agy_items.clone(),
+        ));
+        model.threads.push(make_thread(
+            "thr-b",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            Vec::new(),
+        ));
+        model.active_thread_id = Some("thr-agy".to_owned());
+        model.paired_peers.push(PairedPeerRecord {
+            host_id: "host-r".to_owned(),
+            display_name: "Host R".to_owned(),
+            cert_sha256: "beef01".to_owned(),
+            endpoints: vec!["100.64.0.9:4443".to_owned()],
+            relay_url: None,
+            paired_at_ms: 1,
+            revoked: false,
+            updated_at_ms: 1,
+        });
+
+        let ui = make_ui_store(model);
+        ui.paired_peers_authoritative.set(true);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::composer::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let composer_rt = crate::features::composer::state::runtime_for_store(&ui);
+
+        // Mount transcript stream so Effect 1 (`last_active_origin_thread`) runs alongside observer.
+        let _mounted = mount_transcript_stream(cx.clone());
+
+        // Set authoritative selection to local Agy thread A (gen=2) while an older switched-away
+        // remote creation R (gen=1) is still in flight -> reducer marks `accept_active = false`.
+        *ui.latest_selection.borrow_mut() = Some(crate::store::LatestSelectionTarget::Thread {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-agy".to_owned(),
+            target_local_seq: None,
+            generation: 2,
+        });
+        *ui.pending_thread_create.borrow_mut() = Some(crate::store::PendingThreadCreate {
+            origin: crate::store::PendingCreateOrigin::Remote,
+            lifecycle: crate::store::PendingCreateLifecycle::AcceptedAwaitingReply {
+                command_id: 77,
+                accepted_at: Instant::now(),
+            },
+            selection_gen: 1,
+            prev_latest_selection: None,
+            host_id: Some("host-r".to_owned()),
+            shared_workspace_id: Some("sw-r".to_owned()),
+            workspace_id: "sw-r".to_owned(),
+            draft_key: "remote_new::host-r::sw-r".to_owned(),
+            origin_draft_key: "remote_new::host-r::sw-r".to_owned(),
+            draft_version: 1,
+            is_queued_submit: false,
+            created_at: Instant::now(),
+            preexisting_remote_thread_ids: HashSet::new(),
+            tainted_at_creation: false,
+            observed_tainted_remote_ids: HashSet::new(),
+        });
+
+        let replay = |ev: CoreEvent| {
+            let mut dirty = DirtyFlags::default();
+            let mut effects = Vec::new();
+            crate::bridge::reducer::reduce(&ui, ev, &mut dirty, &mut effects);
+            ui.commit_dirty(&dirty);
+            for effect in effects {
+                crate::bridge::reducer::apply_ui_effect_immediate(&ui, effect);
+            }
+        };
+
+        // Start inline edit on A with unsaved text `Y` + active focus + composer IME/slash state.
+        ui.signals
+            .active_focus_region
+            .set(Some(ShellFocusRegion::Transcript));
+        assert!(ctrl.begin_inline_edit(
+            &ui,
+            "thr-agy".to_owned(),
+            "u-1".to_owned(),
+            "旧提问".to_owned(),
+        ));
+        if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
+            sess.draft_text.set("未提交正文 Y".to_owned());
+        }
+        {
+            let mut st = composer_rt.state.borrow_mut();
+            st.composing = true;
+            st.composing_text = "nihao".to_owned();
+            st.slash_overlay.open = true;
+        }
+        let edit_rev_0 = ctrl.edit_rev.get_untracked();
+
+        // 1. Late background `RemoteThreadOpened` (released_switched_create, accept_active=false):
+        //    active thread remains A; inline edit, text Y, flag, focus, edit_rev, and composer IME
+        //    MUST ALL remain 100% intact!
+        replay(CoreEvent::RemoteThreadOpened {
+            host_id: "host-r".to_owned(),
+            thread: RemoteThreadSummary {
+                host_id: "host-r".to_owned(),
+                shared_workspace_id: "sw-r".to_owned(),
+                thread_id: "r-created".to_owned(),
+                title: "Remote R".to_owned(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.3-codex".to_owned()),
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".to_owned(),
+                updated_at_ms: 1_700_000_000_001,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+            },
+            snapshot: TranscriptPage {
+                thread_id: "r-created".to_owned(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            pending_interactions: Vec::new(),
+            subscription_id: 99,
+        });
+        assert_eq!(
+            ui.signals
+                .active_thread
+                .get_untracked()
+                .local_thread_id
+                .as_deref(),
+            Some("thr-agy")
+        );
+        assert!(
+            ui.signals
+                .active_thread
+                .get_untracked()
+                .remote_thread_id
+                .is_none()
+        );
+        assert!(ui.overlays.borrow().editing_user_message);
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_0);
+        assert_eq!(
+            ui.signals.active_focus_region.get_untracked(),
+            Some(ShellFocusRegion::Transcript)
+        );
+        assert_eq!(
+            ctrl.edit_session
+                .borrow()
+                .as_ref()
+                .map(|s| (s.thread_id.clone(), s.draft_text.get_untracked())),
+            Some(("thr-agy".to_owned(), "未提交正文 Y".to_owned()))
+        );
+        assert!(composer_rt.state.borrow().composing);
+        assert_eq!(composer_rt.state.borrow().composing_text, "nihao");
+        assert!(composer_rt.state.borrow().slash_overlay.open);
+
+        // 2. Late stale local `ThreadSelected(thr-b)` (latest_selection still points to `thr-agy`):
+        //    MUST preserve A, Y, editing flag, focus, edit_rev, and composer IME/slash!
+        replay(CoreEvent::ThreadSelected {
+            thread: make_thread(
+                "thr-b",
+                HarnessKind::Codex,
+                ThreadRunState::Idle,
+                Vec::new(),
+            ),
+            tail_page: TranscriptPage {
+                thread_id: "thr-b".to_owned(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        });
+        assert_eq!(
+            ui.signals
+                .active_thread
+                .get_untracked()
+                .local_thread_id
+                .as_deref(),
+            Some("thr-agy")
+        );
+        assert!(ui.overlays.borrow().editing_user_message);
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_0);
+        assert_eq!(
+            ctrl.edit_session
+                .borrow()
+                .as_ref()
+                .map(|s| s.draft_text.get_untracked()),
+            Some("未提交正文 Y".to_owned())
+        );
+        assert!(composer_rt.state.borrow().composing);
+        assert!(composer_rt.state.borrow().slash_overlay.open);
+
+        // 3. Same-thread refresh `ThreadSelected(thr-agy)` -> MUST preserve A, Y, edit_rev, IME!
+        replay(CoreEvent::ThreadSelected {
+            thread: make_thread(
+                "thr-agy",
+                HarnessKind::Agy,
+                ThreadRunState::Idle,
+                agy_items.clone(),
+            ),
+            tail_page: TranscriptPage {
+                thread_id: "thr-agy".to_owned(),
+                items: vec![
+                    SequencedTranscriptItem {
+                        item_seq: 10,
+                        item: TranscriptItem::user("u-1", "旧提问", "10:00"),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 11,
+                        item: TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+                    },
+                ],
+                earliest_seq: Some(10),
+                latest_seq: Some(11),
+                total_items: 2,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        });
+        assert!(ui.overlays.borrow().editing_user_message);
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_0);
+        assert_eq!(
+            ctrl.edit_session
+                .borrow()
+                .as_ref()
+                .map(|s| s.draft_text.get_untracked()),
+            Some("未提交正文 Y".to_owned())
+        );
+        assert!(composer_rt.state.borrow().composing);
+        assert!(composer_rt.state.borrow().slash_overlay.open);
+
+        // 4. Genuine switch to `thr-b` -> cancels inline edit EXACTLY ONCE and clears composer IME.
+        *ui.latest_selection.borrow_mut() = Some(crate::store::LatestSelectionTarget::Thread {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-b".to_owned(),
+            target_local_seq: None,
+            generation: 3,
+        });
+        replay(CoreEvent::ThreadSelected {
+            thread: make_thread(
+                "thr-b",
+                HarnessKind::Codex,
+                ThreadRunState::Idle,
+                Vec::new(),
+            ),
+            tail_page: TranscriptPage {
+                thread_id: "thr-b".to_owned(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        });
+        assert_eq!(
+            ui.signals
+                .active_thread
+                .get_untracked()
+                .local_thread_id
+                .as_deref(),
+            Some("thr-b")
+        );
+        assert!(!ui.overlays.borrow().editing_user_message);
+        assert!(ctrl.edit_session.borrow().is_none());
+        assert_eq!(
+            ctrl.edit_rev.get_untracked(),
+            edit_rev_0 + 1,
+            "genuine switch must finalize inline edit EXACTLY ONCE across Effect 1 + observer"
+        );
+        assert!(!composer_rt.state.borrow().composing);
+        assert!(composer_rt.state.borrow().composing_text.is_empty());
+        assert!(!composer_rt.state.borrow().slash_overlay.open);
+        assert!(!ctrl.cancel_inline_edit(&ui));
+        assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_0 + 1);
+
+        // 5. Switch back to `thr-agy`, start edit again, and explicitly cancel -> EXACTLY ONCE.
+        *ui.latest_selection.borrow_mut() = Some(crate::store::LatestSelectionTarget::Thread {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-agy".to_owned(),
+            target_local_seq: None,
+            generation: 4,
+        });
+        replay(CoreEvent::ThreadSelected {
+            thread: make_thread("thr-agy", HarnessKind::Agy, ThreadRunState::Idle, agy_items),
+            tail_page: TranscriptPage {
+                thread_id: "thr-agy".to_owned(),
+                items: vec![
+                    SequencedTranscriptItem {
+                        item_seq: 10,
+                        item: TranscriptItem::user("u-1", "旧提问", "10:00"),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 11,
+                        item: TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
+                    },
+                ],
+                earliest_seq: Some(10),
+                latest_seq: Some(11),
+                total_items: 2,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        });
+        assert!(ctrl.begin_inline_edit(
+            &ui,
+            "thr-agy".to_owned(),
+            "u-1".to_owned(),
+            "旧提问".to_owned(),
+        ));
+        let rev_before_explicit = ctrl.edit_rev.get_untracked();
+        assert!(ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "cancel_inline_edit".to_owned(),
+                payload: None,
+            }
+        ));
+        assert!(!ui.overlays.borrow().editing_user_message);
+        assert!(ctrl.edit_session.borrow().is_none());
+        assert_eq!(ctrl.edit_rev.get_untracked(), rev_before_explicit + 1);
+        assert!(!ui.intent_handlers.dispatch(
+            &ui,
+            &UiIntent::Custom {
+                domain: "transcript",
+                action: "cancel_inline_edit".to_owned(),
+                payload: None,
+            }
+        ));
+        assert_eq!(ctrl.edit_rev.get_untracked(), rev_before_explicit + 1);
+    });
+    owner.dispose();
 }

@@ -59,6 +59,28 @@ pub fn submit_with_preflight(
     payload: SendDraftPayload,
     source_queue_id: Option<u64>,
 ) -> ComposerSubmitDecision {
+    submit_with_preflight_inner(ui, runtime, payload, source_queue_id, false)
+}
+
+/// Auto-dequeue submission entry point marking async preflight snapshots with
+/// `from_auto_dequeue = true` so revalidation re-verifies full auto-dequeue eligibility
+/// (`WO-209c`, `R2-P1-02`).
+pub(crate) fn submit_with_preflight_auto_dequeue(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    payload: SendDraftPayload,
+    source_queue_id: u64,
+) -> ComposerSubmitDecision {
+    submit_with_preflight_inner(ui, runtime, payload, Some(source_queue_id), true)
+}
+
+fn submit_with_preflight_inner(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    payload: SendDraftPayload,
+    source_queue_id: Option<u64>,
+    from_auto_dequeue: bool,
+) -> ComposerSubmitDecision {
     if *ui.shutdown_closing.borrow() {
         return ComposerSubmitDecision::ShutdownSealed;
     }
@@ -67,7 +89,14 @@ pub fn submit_with_preflight(
 
     // Ordinary drafts without annotations never depend on `210` / `211`.
     if payload.annotations.is_empty() {
-        return dispatch_send_draft_checked(ui, runtime, owner, payload, source_queue_id);
+        return dispatch_send_draft_checked(
+            ui,
+            runtime,
+            owner,
+            payload,
+            source_queue_id,
+            from_auto_dequeue,
+        );
     }
 
     // Reconcile any existing stale lock against the payload's annotations; if any locked ID is
@@ -98,22 +127,40 @@ pub fn submit_with_preflight(
     let reviewer: Rc<dyn PreflightReviewPort> = Rc::clone(&*ui.preflight_review.borrow());
     let outcome = reviewer.review_before_submit(ui, &req);
 
-    apply_preflight_outcome(ui, runtime, owner, payload, source_queue_id, req, outcome)
+    apply_preflight_outcome(
+        ui,
+        runtime,
+        owner,
+        payload,
+        source_queue_id,
+        from_auto_dequeue,
+        req,
+        outcome,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_preflight_outcome(
     ui: &UiStore,
     runtime: &ComposerRuntime,
     owner: Option<String>,
     payload: SendDraftPayload,
     source_queue_id: Option<u64>,
+    from_auto_dequeue: bool,
     req: PreflightReviewRequest,
     outcome: PreflightReviewOutcome,
 ) -> ComposerSubmitDecision {
     match outcome {
         PreflightReviewOutcome::Ready => {
             let _ = ui.clear_pending_preflight_review();
-            dispatch_send_draft_checked(ui, runtime, owner, payload, source_queue_id)
+            dispatch_send_draft_checked(
+                ui,
+                runtime,
+                owner,
+                payload,
+                source_queue_id,
+                from_auto_dequeue,
+            )
         }
         PreflightReviewOutcome::NeedPage {
             request_id,
@@ -144,6 +191,7 @@ fn apply_preflight_outcome(
                     annotations: payload.annotations.clone(),
                     payload,
                     source_queue_id,
+                    from_auto_dequeue,
                     revalidated_once: false,
                 });
                 st.local_notice = Some((false, reason.clone()));
@@ -197,6 +245,7 @@ fn apply_preflight_outcome(
                     annotations: payload.annotations.clone(),
                     payload,
                     source_queue_id,
+                    from_auto_dequeue,
                     revalidated_once: false,
                 });
                 st.local_notice = Some((false, reason.clone()));
@@ -305,31 +354,44 @@ pub fn handle_preflight_revalidate_notice(
     };
 
     // Direct sends must verify owner, draft_version, and exact annotations haven't drifted.
-    // Queued sends (`P1-3`) MUST verify the queued item still exists in its owner's queue AND
-    // its payload has not been edited or removed while waiting for async preflight revalidation.
+    // Queued sends (`P1-3`, `WO-209c R2-P1-02`) MUST verify the queued item still exists in its
+    // owner's queue, its payload has not been edited or removed, AND the owner is neither paused
+    // nor stop-pending (and for auto-dequeue, still passes full `can_auto_dequeue_owner`).
     if let Some(qid) = snapshot.source_queue_id {
-        let queue_intact = {
+        let Some(owner_key) = snapshot.payload.thread_id.as_deref().map(|tid| {
+            super::queue::queue_owner_key(snapshot.payload.remote_host_id.as_deref(), tid)
+        }) else {
+            runtime.state.borrow_mut().pending_preflight_submit = None;
+            let _ = ui.clear_pending_preflight_review();
+            runtime.bump_local();
+            return None;
+        };
+        let (queue_intact, paused_or_stopping) = {
             let st = runtime.state.borrow();
-            snapshot
-                .payload
-                .thread_id
-                .as_deref()
-                .map(|tid| {
-                    let owner_key = super::queue::queue_owner_key(
-                        snapshot.payload.remote_host_id.as_deref(),
-                        tid,
-                    );
-                    st.queue
-                        .find_item(&owner_key, qid)
-                        .is_some_and(|item| item.payload == snapshot.payload)
-                })
-                .unwrap_or(false)
+            let intact = st
+                .queue
+                .find_item(&owner_key, qid)
+                .is_some_and(|item| item.payload == snapshot.payload);
+            let blocked_by_stop =
+                st.queue.is_paused(&owner_key) || st.stop_pending_threads.contains(&owner_key);
+            (intact, blocked_by_stop)
         };
         if !queue_intact {
             runtime.state.borrow_mut().pending_preflight_submit = None;
             let _ = ui.clear_pending_preflight_review();
             runtime.bump_local();
             return None;
+        }
+        if paused_or_stopping
+            || (snapshot.from_auto_dequeue
+                && !super::queue::can_auto_dequeue_owner(ui, runtime, &owner_key))
+        {
+            runtime.state.borrow_mut().pending_preflight_submit = None;
+            let _ = ui.clear_pending_preflight_review();
+            runtime.bump_local();
+            return Some(ComposerSubmitDecision::Blocked {
+                reason: "队列已暂停或正在停止，已保留排队消息".to_owned(),
+            });
         }
     } else {
         let (active_owner, current_version, current_annotations) = {
@@ -379,18 +441,34 @@ pub fn handle_preflight_revalidate_notice(
             {
                 let owner_key =
                     super::queue::queue_owner_key(snapshot.payload.remote_host_id.as_deref(), tid);
-                // Re-verify right before dispatch that the item was not removed/mutated (`P1-3`).
-                let still_same = runtime
-                    .state
-                    .borrow()
-                    .queue
-                    .find_item(&owner_key, qid)
-                    .is_some_and(|item| item.payload == snapshot.payload);
+                // Re-verify right before dispatch that the item was not removed/mutated (`P1-3`)
+                // AND the owner was not paused/stopped during review (`WO-209c`, `R2-P1-02`).
+                let (still_same, paused_or_stopping) = {
+                    let st = runtime.state.borrow();
+                    (
+                        st.queue
+                            .find_item(&owner_key, qid)
+                            .is_some_and(|item| item.payload == snapshot.payload),
+                        st.queue.is_paused(&owner_key)
+                            || st.stop_pending_threads.contains(&owner_key),
+                    )
+                };
                 if !still_same {
                     runtime.state.borrow_mut().pending_preflight_submit = None;
                     let _ = ui.clear_pending_preflight_review();
                     runtime.bump_local();
                     return None;
+                }
+                if paused_or_stopping
+                    || (snapshot.from_auto_dequeue
+                        && !super::queue::can_auto_dequeue_owner(ui, runtime, &owner_key))
+                {
+                    runtime.state.borrow_mut().pending_preflight_submit = None;
+                    let _ = ui.clear_pending_preflight_review();
+                    runtime.bump_local();
+                    return Some(ComposerSubmitDecision::Blocked {
+                        reason: "队列已暂停或正在停止，已保留排队消息".to_owned(),
+                    });
                 }
             }
             let _ = ui.clear_pending_preflight_review();
@@ -400,6 +478,7 @@ pub fn handle_preflight_revalidate_notice(
                 snapshot.owner,
                 snapshot.payload,
                 snapshot.source_queue_id,
+                snapshot.from_auto_dequeue,
             );
             Some(decision)
         }
@@ -493,6 +572,7 @@ fn dispatch_send_draft_checked(
     owner: Option<String>,
     payload: SendDraftPayload,
     source_queue_id: Option<u64>,
+    from_auto_dequeue: bool,
 ) -> ComposerSubmitDecision {
     let draft_key = payload.draft_key.clone();
     let draft_version = payload.draft_version;
@@ -513,6 +593,7 @@ fn dispatch_send_draft_checked(
 
     match receipt.map(|r| r.outcome) {
         Some(SubmitDispatchOutcome::Accepted | SubmitDispatchOutcome::QueuedBackpressure) => {
+            let mut queue_state_changed = source_queue_id.is_some();
             {
                 let mut st = runtime.state.borrow_mut();
                 st.pending_preflight_submit = None;
@@ -526,9 +607,18 @@ fn dispatch_send_draft_checked(
                 } else {
                     st.confirmed_slash_by_draft.remove(&draft_key);
                     st.clear_draft_config_overrides(&draft_key);
+                    // Explicit new turn on a thread clears prior user-stop pause (`WO-209c`, `R2-P1-02`).
+                    if let Some(ref tid) = thread_id {
+                        let owner_key = super::queue::queue_owner_key(host_id.as_deref(), tid);
+                        if st.queue.is_paused(&owner_key) {
+                            queue_state_changed = true;
+                        }
+                        st.queue.resume_owner(&owner_key);
+                        st.stop_pending_threads.remove(&owner_key);
+                    }
                 }
             }
-            if source_queue_id.is_some() {
+            if queue_state_changed {
                 runtime.bump_queue();
             }
             runtime.bump_local();
@@ -553,6 +643,7 @@ fn dispatch_send_draft_checked(
                             annotations,
                             payload: saved_payload,
                             source_queue_id,
+                            from_auto_dequeue,
                             revalidated_once: false,
                         });
                     }
@@ -572,6 +663,7 @@ fn dispatch_send_draft_checked(
                             annotations,
                             payload: saved_payload,
                             source_queue_id,
+                            from_auto_dequeue,
                             revalidated_once: false,
                         });
                     }

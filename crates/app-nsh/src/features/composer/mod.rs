@@ -55,8 +55,8 @@ use self::queue::{
 };
 use self::slash::{close_slash_menu, close_slash_template_modal};
 use self::state::{
-    ComposerRuntime, route_ghost_present_receipt_to_runtimes, runtime_for_store,
-    try_runtime_for_store_ref,
+    ComposerRuntime, ComposerState, route_ghost_present_receipt_to_runtimes, runtime_for_store,
+    snapshot_authoritative_composer_target, try_runtime_for_store_ref,
 };
 
 /// One-time root installation hook for WO-208 (`features/composer`).
@@ -119,6 +119,149 @@ pub fn install(cx: &FeatureCtx) {
     set_ghost_present_receipt_hook(Some(Arc::new(|receipt| {
         route_ghost_present_receipt_to_runtimes(receipt);
     })));
+
+    // 6. Authoritative target & draft-generation observer (`WO-209c`, `R2-P1-01`, `R2-P1-03`,
+    //    `R2-P2-02`): immediately clears stale dangerous-permission confirmation, permission
+    //    popover, and `store.overlays.dangerous_confirm_open` on `NewThread`, `WorkspaceOpened`,
+    //    `WorkspaceRemoved`, or real thread switch, while ignoring late/background events that
+    //    leave the authoritative target and generation unchanged.
+    let should_install_effect = {
+        let mut st = runtime.state.borrow_mut();
+        st.last_authoritative_target = Some(snapshot_authoritative_composer_target(&cx.store));
+        st.last_observed_draft_generation = cx.store.local_new_draft_generation();
+        if st.authoritative_target_effect_installed {
+            false
+        } else {
+            st.authoritative_target_effect_installed = true;
+            true
+        }
+    };
+    if should_install_effect {
+        let store_obs = Rc::clone(&cx.store);
+        let rt_obs = Rc::clone(&runtime);
+        cx.store.app_owner.run(move || {
+            effect(move || {
+                let _ = store_obs.signals.composer_rev.get();
+                let _ = store_obs.signals.active_thread.get();
+                let _ = store_obs.signals.transient_rev.get();
+                let _ = reconcile_composer_on_authoritative_target_change(&store_obs, &rt_obs);
+            });
+        });
+    }
+}
+
+/// Synchronizes composer-local transient state whenever the committed authoritative active target
+/// or `local_new_draft_generation` genuinely changes (`WO-209c`, `R2-P1-01`, `R2-P1-03`, `R2-P2-02`).
+///
+/// Strict no-op when neither the authoritative active target nor draft generation changed (e.g.,
+/// late background `RemoteThreadOpened` with `accept_active = false`, stale `ThreadSelected`, or
+/// same-thread refresh).
+pub(crate) fn reconcile_composer_on_authoritative_target_change(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+) -> bool {
+    let current_target = snapshot_authoritative_composer_target(ui);
+    let current_gen = ui.local_new_draft_generation();
+    let (target_changed, gen_changed, overlay_touched) = {
+        let Ok(mut st) = runtime.state.try_borrow_mut() else {
+            return false;
+        };
+        let target_changed = st
+            .last_authoritative_target
+            .as_ref()
+            .is_some_and(|prev| prev != &current_target);
+        let gen_changed = st.last_observed_draft_generation != current_gen;
+        st.last_authoritative_target = Some(current_target);
+        st.last_observed_draft_generation = current_gen;
+        if !target_changed && !gen_changed {
+            return false;
+        }
+        let mut overlay_touched = false;
+        if st.pending_dangerous_permission.take().is_some() {
+            overlay_touched = true;
+        }
+        if matches!(st.open_popover, Some(ComposerPopoverKind::Permission)) {
+            st.open_popover = None;
+            overlay_touched = true;
+        }
+        if target_changed {
+            st.invalidate_ghost_on_owner_or_draft_change();
+            if st.slash_overlay.open || st.slash_overlay.trigger.is_some() {
+                st.slash_overlay.open = false;
+                st.slash_overlay.trigger = None;
+                overlay_touched = true;
+            }
+            if st.mention_overlay.open || st.mention_overlay.trigger.is_some() {
+                st.mention_overlay.open = false;
+                st.mention_overlay.trigger = None;
+                overlay_touched = true;
+            }
+            if st.composing || !st.composing_text.is_empty() {
+                st.composing = false;
+                st.composing_text.clear();
+                overlay_touched = true;
+            }
+        }
+        (target_changed, gen_changed, overlay_touched)
+    };
+    if target_changed {
+        let _ = ui.clear_staged_local_codex_permission();
+        runtime.bump_ghost();
+    }
+    if overlay_touched || target_changed || gen_changed {
+        runtime.bump_overlay_local(ui);
+        runtime.bump_local();
+    }
+    target_changed || gen_changed
+}
+
+fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> bool {
+    if let Some(inner) = operation
+        .strip_prefix("StopRemoteThread(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((host_id, thread_id)) = inner.split_once('/')
+    {
+        let owner_key = queue::queue_owner_key(Some(host_id), thread_id);
+        let removed = st.stop_pending_threads.remove(&owner_key);
+        st.queue.pause_owner(&owner_key);
+        return removed;
+    }
+    if operation == "StopRemoteThread" {
+        let remote_keys: Vec<String> = st
+            .stop_pending_threads
+            .iter()
+            .filter(|k| k.starts_with("remote::"))
+            .cloned()
+            .collect();
+        for key in &remote_keys {
+            st.stop_pending_threads.remove(key);
+            st.queue.pause_owner(key);
+        }
+        return !remote_keys.is_empty();
+    }
+    if let Some(tid) = operation
+        .strip_prefix("StopTurn(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let owner_key = queue::queue_owner_key(None, tid);
+        let removed = st.stop_pending_threads.remove(&owner_key);
+        st.queue.pause_owner(&owner_key);
+        return removed;
+    }
+    if operation == "StopTurn" {
+        let local_keys: Vec<String> = st
+            .stop_pending_threads
+            .iter()
+            .filter(|k| !k.starts_with("remote::"))
+            .cloned()
+            .collect();
+        for key in &local_keys {
+            st.stop_pending_threads.remove(key);
+            st.queue.pause_owner(key);
+        }
+        return !local_keys.is_empty();
+    }
+    false
 }
 
 /// Mounts the floating optical composer dock slot ONCE into `shell/layout.rs`.
@@ -132,6 +275,7 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
     let mut needs_prediction_refresh = false;
     let mut needs_overlay_bump = false;
     let mut needs_queue_bump = false;
+    let mut check_authoritative_target = false;
 
     // 1. Feed prediction cache lifecycle (strictly non-streaming events).
     {
@@ -159,24 +303,26 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             CoreEvent::ThreadSelected { .. }
             | CoreEvent::ThreadCreated { .. }
             | CoreEvent::RemoteThreadOpened { .. }
-            | CoreEvent::RemoteThreadClosed { .. } => {
-                // P1-4, P2-R2-1 & WO-209b P0-01: synchronously invalidate stale ghost plan/tracker,
-                // close slash/mention/permission overlays, clear pending dangerous permission
-                // confirmation & staged local Codex permission, and reset IME composing state.
-                st.invalidate_ghost_on_owner_or_draft_change();
-                st.slash_overlay.open = false;
-                st.slash_overlay.trigger = None;
-                st.mention_overlay.open = false;
-                st.mention_overlay.trigger = None;
-                st.pending_dangerous_permission = None;
-                st.composing = false;
-                st.composing_text.clear();
+            | CoreEvent::RemoteThreadClosed { .. }
+            | CoreEvent::WorkspaceRemoved { .. }
+            | CoreEvent::InitialStateLoaded(_) => {
+                // WO-209c / R2-P1-01 & R2-P1-03: reconcile strictly against the committed
+                // authoritative active target & `local_new_draft_generation` after releasing the
+                // state borrow so background/stale replies (`accept_active = false`, stale
+                // `ThreadSelected`) NEVER wipe live IME, overlays, or staged permissions!
+                check_authoritative_target = true;
+            }
+            CoreEvent::WorkspaceOpened { .. } => {
+                // WO-209c / R2-P1-01 & R2-P2-02: authoritative workspace activation always
+                // invalidates pending dangerous-permission UI & permission popover.
+                if st.pending_dangerous_permission.take().is_some() {
+                    needs_overlay_bump = true;
+                }
                 if matches!(st.open_popover, Some(ComposerPopoverKind::Permission)) {
                     st.open_popover = None;
+                    needs_overlay_bump = true;
                 }
-                let _ = ui.clear_staged_local_codex_permission();
-                needs_ghost_bump = true;
-                needs_overlay_bump = true;
+                check_authoritative_target = true;
                 needs_local_bump = true;
             }
             CoreEvent::ThreadConfigUpdated { thread_id, .. } => {
@@ -198,6 +344,7 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             } => {
                 for tid in archived_thread_ids {
                     st.queue.clear_owner(tid);
+                    st.stop_pending_threads.remove(tid);
                     st.confirmed_slash_by_draft.remove(tid);
                     st.stale_locks.remove(tid);
                     st.clear_draft_config_overrides(tid);
@@ -207,8 +354,10 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 needs_ghost_bump = true;
             }
             CoreEvent::PairedPeerRemoved { host_id, .. } => {
+                let prefix = format!("remote::{}::", host_id.trim());
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
+                st.stop_pending_threads.retain(|k| !k.starts_with(&prefix));
                 st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
@@ -216,15 +365,38 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             CoreEvent::PairedPeerRevocationUpdated {
                 host_id, revoked, ..
             } if *revoked => {
+                let prefix = format!("remote::{}::", host_id.trim());
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
+                st.stop_pending_threads.retain(|k| !k.starts_with(&prefix));
                 st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
             }
             CoreEvent::TurnStopped { updated_thread, .. } => {
-                st.stop_pending_threads.remove(&updated_thread.id);
+                // WO-209c / R2-P1-02: clear stop-pending spinner ONLY; KEEP queue paused until
+                // explicit user resume / immediate send / send all / new turn!
+                let owner_key = queue::queue_owner_key(None, &updated_thread.id);
+                st.stop_pending_threads.remove(&owner_key);
+                st.queue.pause_owner(&owner_key);
                 needs_local_bump = true;
+                needs_queue_bump = true;
+            }
+            CoreEvent::RemoteThreadStopped { host_id, thread_id } => {
+                // WO-209c / R2-P1-02: clear stop-pending spinner ONLY; KEEP remote queue paused!
+                let owner_key = queue::queue_owner_key(Some(host_id), thread_id);
+                st.stop_pending_threads.remove(&owner_key);
+                st.queue.pause_owner(&owner_key);
+                needs_local_bump = true;
+                needs_queue_bump = true;
+            }
+            CoreEvent::Error { operation, .. } => {
+                // WO-209c / R2-P1-02: stop failure/error clears stop-pending spinner while
+                // strictly keeping the target queue paused so pending items never auto-send.
+                if clear_stop_pending_on_stop_error(&mut st, operation) {
+                    needs_local_bump = true;
+                    needs_queue_bump = true;
+                }
             }
             CoreEvent::ThreadStateUpdated { .. } | CoreEvent::RemoteThreadUpdated { .. } => {
                 needs_local_bump = true;
@@ -256,6 +428,10 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             }
             _ => {}
         }
+    }
+
+    if check_authoritative_target {
+        let _ = reconcile_composer_on_authoritative_target_change(ui, runtime);
     }
 
     // 2. Drain ALL per-event thread transitions (`Prep-A`: never rely on single-slot `last_thread_transition`).

@@ -38,16 +38,16 @@ use workbench_core::model::{
     FilePathAttachment, HarnessKind, PeerConnectionStatus, PendingInteractionKind,
     RemoteHostSidebarState, SequencedTranscriptItem, SlashPromptTemplate, ThinkingLevel,
     ThreadReference, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics,
-    WorkbenchStore,
+    UNCATEGORIZED_WORKSPACE_ID, WorkbenchStore, WorkspaceProject, WorktreePolicy,
 };
 use workbench_core::peer::{
     PairedPeerRecord, PeerCapabilities, RemoteCapabilitiesResponse, RemotePendingInteraction,
-    RemoteThreadSummary,
+    RemoteThreadSummary, RemoteThreadViewUpdate,
 };
 use workbench_core::theme::ThemeMode;
 
 use crate::bridge::dispatch::handle_intent;
-use crate::bridge::reducer::reduce as reduce_core_event;
+use crate::bridge::reducer::{apply_ui_effect_immediate, reduce as reduce_core_event};
 use crate::contracts::{
     DIFF_ANNOTATION_TARGET_PREFIX, DraftMutation, DraftSubmitSource, FeatureCtx, GhostPresentKey,
     GhostPresentReceipt, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
@@ -56,6 +56,9 @@ use crate::contracts::{
 };
 use crate::features::build_feature_ports;
 use crate::platform_open::LocalDateTime;
+use crate::shell::esc_stack::{
+    EscStackState, MainWindowEscAction, decide_main_window_esc_from_state,
+};
 use crate::store::{
     DirtyFlags, PendingCreateLifecycle, PendingCreateOrigin, PendingThreadCreate,
     SubmitDispatchOutcome, ThreadTransitionRecord, UiStore, UnresolvedExpiredRemoteCreate,
@@ -69,8 +72,8 @@ use super::attachments::{
 use super::dock::{
     COMPOSER_PLACEHOLDER_DEFAULT, COMPOSER_PLACEHOLDER_QUEUED, COMPOSER_PLACEHOLDER_RUNNING,
     ComposerSubmitMode, DockCapKind, build_composer_placeholder, compute_dock_cap_state,
-    format_elapsed_stopwatch, handle_composer_selection_change, handle_composer_text_change,
-    handle_secondary_enter_action, snapshot_active_composer_target,
+    dispatch_stop_active_turn, format_elapsed_stopwatch, handle_composer_selection_change,
+    handle_composer_text_change, handle_secondary_enter_action, snapshot_active_composer_target,
     trigger_composer_submit_with_mode,
 };
 use super::install;
@@ -91,7 +94,7 @@ use super::preflight::{ComposerSubmitDecision, submit_with_preflight};
 use super::queue::{
     dispatch_all_queued_for_owner, dispatch_queued_item_now, edit_queued_item_in_composer,
     edit_queued_item_in_composer_with_expected_version, process_pending_thread_transitions,
-    remove_queued_item_for_composer,
+    queue_owner_key, remove_queued_item_for_composer, resume_queue_for_owner,
 };
 use super::slash::{
     ConfirmedSlashCommand, ConfirmedSlashKind, accept_slash_item, confirm_delete_slash_template,
@@ -2104,6 +2107,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
 #[test]
 fn ghost_tab_rejects_cross_thread_switch_draft_rev_drift_layout_bump_and_routes_present_receipt_hook()
  {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let thr_a = make_thread("thr-a", ThreadRunState::Idle);
     let thr_b = make_thread("thr-b", ThreadRunState::Idle);
     TestHarness::run(
@@ -2223,7 +2227,7 @@ fn ghost_tab_rejects_cross_thread_switch_draft_rev_drift_layout_bump_and_routes_
                 1,
             ));
 
-            // P1-4: CoreEvent::ThreadSelected synchronously clears active_ghost_plan.
+            // P1-4: real authoritative CoreEvent::ThreadSelected synchronously clears active_ghost_plan.
             rt.state.borrow_mut().active_ghost_plan = Some(plan);
             let switch_event = CoreEvent::ThreadSelected {
                 thread: thr_b,
@@ -2240,9 +2244,7 @@ fn ghost_tab_rejects_cross_thread_switch_draft_rev_drift_layout_bump_and_routes_
                 draft: None,
                 usage: None,
             };
-            h.cx.store
-                .event_observers
-                .notify(&h.cx.store, &switch_event);
+            replay_core_event(&h.cx.store, switch_event);
             assert!(
                 rt.state.borrow().active_ghost_plan.is_none(),
                 "ThreadSelected must synchronously invalidate active_ghost_plan"
@@ -2610,6 +2612,7 @@ fn update_thread_config_preserves_unmodified_field_for_model_thinking_and_single
 #[test]
 fn draft_saved_preserves_presented_ghost_next_prompts_refreshes_plan_and_thread_switch_clears_store_overlays()
  {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let thr_a = make_thread("thr-a", ThreadRunState::Idle);
     let thr_b = make_thread("thr-b", ThreadRunState::Idle);
     let mut model = store_with_threads(vec![thr_a.clone(), thr_b.clone()], Some("thr-a"));
@@ -2796,9 +2799,7 @@ fn draft_saved_preserves_presented_ghost_next_prompts_refreshes_plan_and_thread_
             draft: None,
             usage: None,
         };
-        h.cx.store
-            .event_observers
-            .notify(&h.cx.store, &switch_event);
+        replay_core_event(&h.cx.store, switch_event);
         assert!(!rt.state.borrow().slash_overlay.open);
         assert!(!rt.state.borrow().mention_overlay.open);
         assert!(
@@ -3998,6 +3999,702 @@ fn p1_05_parent_rejection_preserves_slash_overrides_and_queued_items_end_to_end(
                 .get("thr-1")
                 .map(String::as_str),
             Some("gpt-5.3-codex")
+        );
+    });
+}
+
+// =========================================================================
+// 12. WO-209c F-Wave2A Round 2 Closure Regressions (R2-P1-01/02, R2-P2-01/02)
+// =========================================================================
+
+struct ScopedPrefsTestLock {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: UiPreferences,
+}
+
+impl ScopedPrefsTestLock {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for ScopedPrefsTestLock {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
+fn replay_core_event(ui: &UiStore, event: CoreEvent) {
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce_core_event(ui, event, &mut dirty, &mut effects);
+    ui.commit_dirty(&dirty);
+    for effect in effects {
+        apply_ui_effect_immediate(ui, effect);
+    }
+}
+
+fn replay_core_event_batch(ui: &UiStore, events: Vec<CoreEvent>) {
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    for event in events {
+        reduce_core_event(ui, event, &mut dirty, &mut effects);
+    }
+    ui.commit_dirty(&dirty);
+    for effect in effects {
+        apply_ui_effect_immediate(ui, effect);
+    }
+}
+
+fn make_workspace_project(id: &str, name: &str, path: &str) -> WorkspaceProject {
+    WorkspaceProject {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        path: path.to_owned(),
+        short_badge: "WS".to_owned(),
+        last_active_label: "刚刚".to_owned(),
+        worktree_policy: WorktreePolicy::Allow,
+        is_unity_project: false,
+    }
+}
+
+struct SequencePreflightReviewer {
+    outcomes: RefCell<VecDeque<PreflightReviewOutcome>>,
+}
+
+impl PreflightReviewPort for SequencePreflightReviewer {
+    fn review_before_submit(
+        &self,
+        _store: &UiStore,
+        req: &PreflightReviewRequest,
+    ) -> PreflightReviewOutcome {
+        match self.outcomes.borrow_mut().pop_front() {
+            Some(PreflightReviewOutcome::Loading { .. }) => PreflightReviewOutcome::Loading {
+                request_id: req.request_id,
+            },
+            Some(other) => other,
+            None => PreflightReviewOutcome::Ready,
+        }
+    }
+}
+
+#[test]
+fn r2_p1_01_and_r2_p2_02_workspace_switch_invalidates_staged_permission_and_pending_confirm_without_new_thread()
+ {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
+    let ws_a = make_workspace_project("ws-a", "Project A", "/tmp/ws-a");
+    let ws_b = make_workspace_project("ws-b", "Project B", "/tmp/ws-b");
+    let ws_uncat = make_workspace_project(UNCATEGORIZED_WORKSPACE_ID, "未分类", "/tmp/uncat");
+    let all_projects = vec![ws_a.clone(), ws_b.clone(), ws_uncat.clone()];
+
+    let mut store = WorkbenchStore::empty_state();
+    store.workspaces = all_projects.clone();
+    store.active_workspace_id = "ws-a".to_owned();
+    store.selected_new_thread_harness = HarnessKind::Codex;
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Confirm Full Access on local Codex new draft A (NEVER calling `UiIntent::NewThread`!).
+        let gen_before_a = h.cx.store.local_new_draft_generation();
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(rt.state.borrow().pending_dangerous_permission.is_some());
+        assert!(h.cx.store.overlays.borrow().dangerous_confirm_open);
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_some()
+        );
+        assert!(h.take_commands().is_empty());
+
+        // Also open another pending dangerous confirm & permission popover before switching to B.
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(rt.state.borrow().pending_dangerous_permission.is_some());
+        assert!(h.cx.store.overlays.borrow().dangerous_confirm_open);
+
+        // 2. Real sidebar OpenWorkspace(B) -> reducer WorkspaceOpened(B) (NO `NewThread`!).
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(UiCommand::OpenWorkspace {
+            path: "/tmp/ws-b".to_owned(),
+        })));
+        let cmds = h.take_commands();
+        assert_eq!(
+            cmds,
+            vec![UiCommand::OpenWorkspace {
+                path: "/tmp/ws-b".to_owned(),
+            }]
+        );
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::WorkspaceOpened {
+                project: ws_b.clone(),
+                projects: all_projects.clone(),
+            },
+        );
+        assert_eq!(h.cx.store.model.borrow().active_workspace_id, "ws-b");
+        assert!(
+            h.cx.store.local_new_draft_generation() > gen_before_a,
+            "WorkspaceOpened(B) must advance local_new_draft_generation"
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none(),
+            "leaving A via WorkspaceOpened(B) must immediately clear staged_local_codex_permission"
+        );
+        assert!(
+            rt.state.borrow().pending_dangerous_permission.is_none(),
+            "leaving A must immediately clear pending_dangerous_permission"
+        );
+        assert!(
+            !h.cx.store.overlays.borrow().dangerous_confirm_open,
+            "leaving A must immediately clear store.overlays.dangerous_confirm_open"
+        );
+        assert!(!confirm_pending_dangerous_permission(&h.cx, &rt));
+
+        // 3. Also verify "未分类" (`OpenUncategorizedWorkspace`) clears pending confirm & staged auth.
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_some()
+        );
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::OpenUncategorizedWorkspace,
+        )));
+        assert_eq!(
+            h.take_commands(),
+            vec![UiCommand::OpenUncategorizedWorkspace]
+        );
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::WorkspaceOpened {
+                project: ws_uncat.clone(),
+                projects: all_projects.clone(),
+            },
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().active_workspace_id,
+            UNCATEGORIZED_WORKSPACE_ID
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+
+        // 4. Return to workspace A via `WorkspaceOpened(A)` WITHOUT re-authorizing and submit:
+        //    the command immediately preceding SubmitPrompt MUST be `mode_id: None`!
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(UiCommand::OpenWorkspace {
+            path: "/tmp/ws-a".to_owned(),
+        })));
+        let _ = h.take_commands();
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::WorkspaceOpened {
+                project: ws_a.clone(),
+                projects: all_projects.clone(),
+            },
+        );
+        assert_eq!(h.cx.store.model.borrow().active_workspace_id, "ws-a");
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+        let mut p_return_a = make_payload(None, "", 1, "returned to A without re-auth", Vec::new());
+        p_return_a.workspace_id = "ws-a".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_return_a, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission { mode_id: None },
+            "returning to A after leaving MUST NOT resurrect prior Full Access authorization"
+        );
+        assert!(matches!(
+            &cmds[1],
+            UiCommand::SubmitPrompt { workspace_id, .. } if workspace_id == "ws-a"
+        ));
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 5. Explicitly re-authorizing A allows EXACTLY ONE `Some(CODEX_MODE_FULL_ACCESS)`.
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        let mut p_reauth_a = make_payload(None, "", 2, "explicitly re-authorized A", Vec::new());
+        p_reauth_a.workspace_id = "ws-a".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_reauth_a, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission {
+                mode_id: Some(CODEX_MODE_FULL_ACCESS.to_owned()),
+            }
+        );
+        assert!(matches!(
+            &cmds[1],
+            UiCommand::SubmitPrompt { workspace_id, .. } if workspace_id == "ws-a"
+        ));
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+
+        // 6. Removing active workspace A falls back to `ws-uncategorized` and invalidates auth + modal.
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(rt.state.borrow().pending_dangerous_permission.is_some());
+        assert!(h.cx.store.overlays.borrow().dangerous_confirm_open);
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::WorkspaceRemoved {
+                project_id: "ws-a".to_owned(),
+                migrated_threads: 0,
+                projects: vec![ws_b.clone(), ws_uncat.clone()],
+                shared_workspaces: Vec::new(),
+            },
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().active_workspace_id,
+            UNCATEGORIZED_WORKSPACE_ID
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+        assert!(rt.state.borrow().pending_dangerous_permission.is_none());
+        assert!(!h.cx.store.overlays.borrow().dangerous_confirm_open);
+
+        // 7. R2-P2-02: explicit `UiIntent::NewThread` synchronously clears pending confirm &
+        //    `overlays.dangerous_confirm_open` so the very first Esc is NOT swallowed.
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(rt.state.borrow().pending_dangerous_permission.is_some());
+        assert!(h.cx.store.overlays.borrow().dangerous_confirm_open);
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-b".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(rt.state.borrow().pending_dangerous_permission.is_none());
+        assert!(!h.cx.store.overlays.borrow().dangerous_confirm_open);
+        let esc_after_switch = decide_main_window_esc_from_state(EscStackState {
+            dangerous_confirm_open: h.cx.store.overlays.borrow().dangerous_confirm_open,
+            composer_menu_open: h.cx.store.overlays.borrow().composer_menu_open,
+            ..EscStackState::default()
+        });
+        assert_ne!(
+            esc_after_switch,
+            MainWindowEscAction::CancelDangerousConfirm
+        );
+    });
+}
+
+#[test]
+fn r2_p1_02_stop_click_pauses_immediately_blocks_pre_ack_completed_and_async_preflight_resume() {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
+    let running = ThreadRunState::Running {
+        action_summary: "running".to_owned(),
+    };
+    let mut store = store_with_threads(
+        vec![
+            make_thread("thr-local-stop", running.clone()),
+            make_thread("thr-other-ok", running.clone()),
+            make_thread("thr-async-stop", running.clone()),
+        ],
+        Some("thr-local-stop"),
+    );
+    store.paired_peers.push(PairedPeerRecord {
+        host_id: "host-p".to_owned(),
+        display_name: "Peer P".to_owned(),
+        cert_sha256: "abc123".to_owned(),
+        endpoints: vec!["100.64.0.2:4443".to_owned()],
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    });
+    let r_target_summary = make_remote_summary("host-p", "sw-p", "r-target", running.clone(), 0);
+    store.remote_host_states.insert(
+        "host-p".to_owned(),
+        RemoteHostSidebarState {
+            status: PeerConnectionStatus::Online,
+            threads: vec![r_target_summary.clone()],
+            ..RemoteHostSidebarState::default()
+        },
+    );
+    store.apply_remote_thread_opened_with_pending(
+        "host-p".to_owned(),
+        r_target_summary,
+        TranscriptPage {
+            thread_id: "r-target".to_owned(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        Vec::new(),
+        1,
+    );
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+        h.cx.store.paired_peers_authoritative.set(true);
+
+        // Enqueue [X1, X2] on active remote `r-target`, [Other1] on unrelated `thr-other-ok`,
+        // and [LocalX] on `thr-local-stop`.
+        let r_target_key = queue_owner_key(Some("host-p"), "r-target");
+        for msg in ["remote-X1", "remote-X2"] {
+            let mut p = make_payload(Some("r-target"), &r_target_key, 1, msg, Vec::new());
+            p.remote_host_id = Some("host-p".to_owned());
+            p.remote_shared_workspace_id = Some("sw-p".to_owned());
+            h.cx.dispatch(UiIntent::QueueDraft(p));
+        }
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-other-ok"),
+            "thr-other-ok",
+            1,
+            "other-ok",
+            Vec::new(),
+        )));
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-local-stop"),
+            "thr-local-stop",
+            1,
+            "local-X",
+            Vec::new(),
+        )));
+        let _ = h.take_commands();
+        let orig_remote_items = rt.state.borrow().queue.items_for(&r_target_key);
+        assert_eq!(orig_remote_items.len(), 2);
+
+        // 1. User clicks Stop on remote `r-target`: MUST synchronously mark stop_pending + pause!
+        dispatch_stop_active_turn(
+            &h.cx,
+            &rt,
+            Some("host-p".to_owned()),
+            Some("r-target".to_owned()),
+        );
+        assert!(
+            rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains(&r_target_key)
+        );
+        assert!(rt.state.borrow().queue.is_paused(&r_target_key));
+        assert_eq!(
+            h.take_commands(),
+            vec![UiCommand::StopRemoteThread {
+                host_id: "host-p".to_owned(),
+                thread_id: "r-target".to_owned(),
+            }]
+        );
+
+        // 2. Batch 1: BOTH `r-target` (was_user_stop=false!) and unrelated `thr-other-ok`
+        //    transition Running -> Completed BEFORE `RemoteThreadStopped` arrives.
+        replay_core_event_batch(
+            &h.cx.store,
+            vec![
+                CoreEvent::RemoteThreadUpdated {
+                    host_id: "host-p".to_owned(),
+                    thread_id: "r-target".to_owned(),
+                    update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        turn_metrics: TurnMetrics::empty(),
+                    },
+                    latest_seq: Some(2),
+                },
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: "thr-other-ok".to_owned(),
+                    state: ThreadRunState::Completed,
+                    turn_metrics: TurnMetrics::empty(),
+                },
+            ],
+        );
+        let cmds = h.take_commands();
+        assert_eq!(
+            cmds.len(),
+            1,
+            "ONLY unrelated thr-other-ok may auto-send; stopped r-target MUST emit zero sends"
+        );
+        assert!(matches!(
+            &cmds[0],
+            UiCommand::SubmitPrompt {
+                thread_id: Some(tid),
+                content,
+                ..
+            } if tid == "thr-other-ok" && content == "other-ok"
+        ));
+        assert_eq!(
+            rt.state.borrow().queue.items_for(&r_target_key),
+            orig_remote_items,
+            "stopped r-target queue order and payloads must remain field-for-field unchanged"
+        );
+        assert_eq!(rt.state.borrow().queue.len_for("thr-other-ok"), 0);
+
+        // 3. Batch 2: `RemoteThreadStopped` arrives later -> clears stop_pending spinner ONLY,
+        //    strictly KEEPS `r-target` paused with zero sends.
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::RemoteThreadStopped {
+                host_id: "host-p".to_owned(),
+                thread_id: "r-target".to_owned(),
+            },
+        );
+        assert!(
+            !rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains(&r_target_key)
+        );
+        assert!(rt.state.borrow().queue.is_paused(&r_target_key));
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            rt.state.borrow().queue.items_for(&r_target_key),
+            orig_remote_items
+        );
+
+        // 4. Local stop click -> Batch 1 Completed (was_user_stop=false) -> Batch 2 StopTurn Error:
+        //    spinner clears on error, queue REMAINS paused, zero sends, explicit resume unlocks.
+        let orig_local_items = rt.state.borrow().queue.items_for("thr-local-stop");
+        dispatch_stop_active_turn(&h.cx, &rt, None, Some("thr-local-stop".to_owned()));
+        assert!(
+            rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains("thr-local-stop")
+        );
+        assert!(rt.state.borrow().queue.is_paused("thr-local-stop"));
+        assert_eq!(
+            h.take_commands(),
+            vec![UiCommand::StopTurn {
+                thread_id: "thr-local-stop".to_owned(),
+            }]
+        );
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::ThreadStateUpdated {
+                thread_id: "thr-local-stop".to_owned(),
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::empty(),
+            },
+        );
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            rt.state.borrow().queue.items_for("thr-local-stop"),
+            orig_local_items
+        );
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::Error {
+                operation: "StopTurn".to_owned(),
+                message: "stop rpc timed out".to_owned(),
+            },
+        );
+        assert!(
+            !rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains("thr-local-stop")
+        );
+        assert!(
+            rt.state.borrow().queue.is_paused("thr-local-stop"),
+            "stop error must keep queue paused until explicit user resume"
+        );
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            rt.state.borrow().queue.items_for("thr-local-stop"),
+            orig_local_items
+        );
+        assert!(resume_queue_for_owner(&rt, "thr-local-stop"));
+        assert!(!rt.state.borrow().queue.is_paused("thr-local-stop"));
+
+        // 5. Async preflight revalidation refuses auto-send if owner became paused while Loading.
+        h.cx.register_preflight_reviewer(
+            PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            Rc::new(SequencePreflightReviewer {
+                outcomes: RefCell::new(VecDeque::from([
+                    PreflightReviewOutcome::Loading { request_id: 0 },
+                    PreflightReviewOutcome::Ready,
+                ])),
+            }),
+        );
+        let ann = DraftAnnotation::new("ann-async-1", "m-1", 0..4, "code", "note");
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-async-stop"),
+            "thr-async-stop",
+            1,
+            "annotated queued follow-up",
+            vec![ann],
+        )));
+        let _ = h.take_commands();
+        let orig_async_items = rt.state.borrow().queue.items_for("thr-async-stop");
+        assert_eq!(orig_async_items.len(), 1);
+
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::ThreadStateUpdated {
+                thread_id: "thr-async-stop".to_owned(),
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::empty(),
+            },
+        );
+        assert!(h.take_commands().is_empty());
+        let pending_req_id = rt
+            .state
+            .borrow()
+            .pending_preflight_submit
+            .as_ref()
+            .expect("auto-dequeue entered async Loading preflight")
+            .request_id;
+
+        // User pauses/stops target before PreflightRevalidateNotice arrives.
+        dispatch_stop_active_turn(&h.cx, &rt, None, Some("thr-async-stop".to_owned()));
+        let _ = h.take_commands();
+
+        h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+            request_id: pending_req_id,
+            draft_key: "thr-async-stop".to_owned(),
+            draft_version: 1,
+            source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+        });
+        assert!(
+            h.take_commands().is_empty(),
+            "async preflight revalidation must NOT auto-send while owner is paused/stop_pending"
+        );
+        assert_eq!(
+            rt.state.borrow().queue.items_for("thr-async-stop"),
+            orig_async_items,
+            "refused async preflight auto-send must preserve queue head intact"
+        );
+        assert!(rt.state.borrow().pending_preflight_submit.is_none());
+    });
+}
+
+#[test]
+fn r2_p2_01_auto_dequeue_on_completed_preserves_queue_head_payload_and_order_on_channel_disconnect()
+{
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
+    let running = ThreadRunState::Running {
+        action_summary: "working".to_owned(),
+    };
+    let store = store_with_threads(
+        vec![make_thread("thr-auto-disc", running)],
+        Some("thr-auto-disc"),
+    );
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        let mut p1 = make_payload(
+            Some("thr-auto-disc"),
+            "thr-auto-disc",
+            1,
+            "first queued message",
+            Vec::new(),
+        );
+        p1.files.push(FilePathAttachment {
+            path: "/tmp/a.rs".to_owned(),
+            is_dir: false,
+        });
+        let p2 = make_payload(
+            Some("thr-auto-disc"),
+            "thr-auto-disc",
+            2,
+            "second queued message",
+            Vec::new(),
+        );
+        h.cx.dispatch(UiIntent::QueueDraft(p1));
+        h.cx.dispatch(UiIntent::QueueDraft(p2));
+        let _ = h.take_commands();
+        let before_items = rt.state.borrow().queue.items_for("thr-auto-disc");
+        assert_eq!(before_items.len(), 2);
+
+        let attempts = Rc::new(RefCell::new(0usize));
+        let attempts_cl = Rc::clone(&attempts);
+        *h.cx.store.command_sink.borrow_mut() = Some(Rc::new(move |_cmd: UiCommand| {
+            *attempts_cl.borrow_mut() += 1;
+            Err(CommandSendError::Disconnected)
+        }));
+
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::ThreadStateUpdated {
+                thread_id: "thr-auto-disc".to_owned(),
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::empty(),
+            },
+        );
+
+        assert_eq!(
+            *attempts.borrow(),
+            1,
+            "auto-dequeue must attempt exactly once without duplicate dispatch"
+        );
+        let after_items = rt.state.borrow().queue.items_for("thr-auto-disc");
+        assert_eq!(
+            after_items, before_items,
+            "disconnected auto-dequeue must preserve head ID, full payload, and exact queue order"
         );
     });
 }

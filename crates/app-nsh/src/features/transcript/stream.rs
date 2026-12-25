@@ -265,6 +265,32 @@ impl TranscriptController {
         }
     }
 
+    /// Cancels an active local inline edit ONLY when the committed authoritative active target
+    /// (`ui.signals.active_thread`) is genuinely no longer that local thread (`WO-209c`, `R2-P1-03`).
+    ///
+    /// Late/background `RemoteThreadOpened` (e.g. `released_switched_create` where reducer sets
+    /// `accept_active = false`), stale `ThreadSelected`, and same-thread refreshes all leave
+    /// `active_thread` on `editing.thread_id`, so this method preserves the edit session untouched.
+    fn cancel_inline_edit_if_active_target_left(&self, ui: &UiStore) -> bool {
+        let editing_tid = self
+            .edit_session
+            .borrow()
+            .as_ref()
+            .map(|s| s.thread_id.clone());
+        let Some(editing_tid) = editing_tid else {
+            return false;
+        };
+        let active = ui.signals.active_thread.get_untracked();
+        let still_on_editing_local = active.remote_host_id.is_none()
+            && active.remote_thread_id.is_none()
+            && active.local_thread_id.as_deref() == Some(editing_tid.as_str());
+        if still_on_editing_local {
+            false
+        } else {
+            self.cancel_inline_edit(ui)
+        }
+    }
+
     pub fn submit_inline_edit(&self, cx: &FeatureCtx) -> bool {
         let session = self.edit_session.borrow().clone();
         let Some(session) = session else {
@@ -883,16 +909,11 @@ impl TranscriptController {
                 Self::bump(self.pagination_rev);
                 Self::bump(self.thread_meta_rev);
             }
-            CoreEvent::ThreadSelected { thread, .. } => {
-                // P1-04: cancel inline edit only on genuine switch to another session.
-                if self
-                    .edit_session
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.thread_id != thread.id)
-                {
-                    let _ = self.cancel_inline_edit(ui);
-                }
+            CoreEvent::ThreadSelected { .. } => {
+                // WO-209c / R2-P1-03: cancel inline edit ONLY if committed authoritative
+                // `signals.active_thread` genuinely left the edited local thread (never on stale
+                // late `ThreadSelected` or same-thread refresh).
+                let _ = self.cancel_inline_edit_if_active_target_left(ui);
                 Self::bump(self.projection_rev);
                 Self::bump(self.banner_rev);
                 Self::bump(self.running_footer_rev);
@@ -901,11 +922,20 @@ impl TranscriptController {
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
             }
+            CoreEvent::ThreadCreated { .. } => {
+                // WO-209c / R2-P1-03: cancel inline edit ONLY if committed authoritative
+                // `signals.active_thread` genuinely switched away to the newly created thread.
+                let _ = self.cancel_inline_edit_if_active_target_left(ui);
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+            }
             CoreEvent::RemoteThreadOpened { .. } => {
-                // P1-04: switching to a remote thread invalidates any local inline edit once.
-                if self.edit_session.borrow().is_some() {
-                    let _ = self.cancel_inline_edit(ui);
-                }
+                // WO-209c / R2-P1-03: background/stale `RemoteThreadOpened` (`accept_active=false`)
+                // leaves `signals.active_thread` on the local edited thread and MUST preserve edit.
+                let _ = self.cancel_inline_edit_if_active_target_left(ui);
                 Self::bump(self.projection_rev);
                 Self::bump(self.banner_rev);
                 Self::bump(self.running_footer_rev);

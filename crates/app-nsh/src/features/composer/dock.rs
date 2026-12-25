@@ -50,7 +50,7 @@ use super::prediction::{
 use super::preflight::submit_with_preflight;
 use super::queue::{
     dispatch_all_queued_for_owner, dispatch_queued_item_now, edit_queued_item_in_composer,
-    queue_owner_key, remove_queued_item_for_composer,
+    queue_owner_key, remove_queued_item_for_composer, resume_queue_for_owner,
 };
 use super::slash::{
     accept_slash_item, close_slash_menu, move_slash_selection, render_slash_popover,
@@ -1609,10 +1609,19 @@ fn render_top_shelf_and_chips(
         .map(|tid| queue_owner_key(target.remote_host_id.as_deref(), tid))
         .unwrap_or_default();
 
-    let (queued_items, queue_expanded, plan_expanded, confirmed_slash, local_notice, elapsed_secs) = {
+    let (
+        queued_items,
+        queue_expanded,
+        queue_paused,
+        plan_expanded,
+        confirmed_slash,
+        local_notice,
+        elapsed_secs,
+    ) = {
         let mut st = runtime.state.borrow_mut();
         let items = st.queue.items_for(&owner_key);
         let q_exp = st.queue.is_drawer_expanded(&owner_key);
+        let q_paused = !owner_key.is_empty() && st.queue.is_paused(&owner_key);
         let p_exp = target
             .thread_id
             .as_deref()
@@ -1632,7 +1641,7 @@ fn render_top_shelf_and_chips(
             st.running_started_at.remove(&owner_key);
             0
         };
-        (items, q_exp, p_exp, slash, notice, elapsed)
+        (items, q_exp, q_paused, p_exp, slash, notice, elapsed)
     };
 
     let plan_opt = target
@@ -1670,8 +1679,11 @@ fn render_top_shelf_and_chips(
     } {
         let cx_pending = cx.clone();
         let cx_stop = cx.clone();
+        let rt_stop = Rc::clone(runtime);
         let rt_qtoggle = Rc::clone(runtime);
+        let rt_qresume = Rc::clone(runtime);
         let q_owner_toggle = owner_key.clone();
+        let q_owner_resume = owner_key.clone();
         let stop_tid = target.thread_id.clone();
         let stop_host = target.remote_host_id.clone();
 
@@ -1757,6 +1769,28 @@ fn render_top_shelf_and_chips(
                                     ),
                             )
                         })
+                        .when(queue_paused && !queued_items.is_empty(), |r| {
+                            r.child(
+                                view()
+                                    .test_id("btn-dock-queue-resume")
+                                    .px(px(10.))
+                                    .h(px(28.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .on_press(move || {
+                                        let _ =
+                                            resume_queue_for_owner(&rt_qresume, &q_owner_resume);
+                                    })
+                                    .child(
+                                        text("恢复队列").text_size(ui_font).text_color(theme.brand),
+                                    ),
+                            )
+                        })
                         .when(dock_cap.show_stop, |r| {
                             r.child(
                                 view()
@@ -1773,6 +1807,7 @@ fn render_top_shelf_and_chips(
                                     .on_press(move || {
                                         dispatch_stop_active_turn(
                                             &cx_stop,
+                                            &rt_stop,
                                             stop_host.clone(),
                                             stop_tid.clone(),
                                         );
@@ -2117,6 +2152,7 @@ fn render_bottom_toolbar(
     let cx_primary = cx.clone();
     let rt_primary = Rc::clone(runtime);
     let cx_stop_btn = cx.clone();
+    let rt_stop_btn = Rc::clone(runtime);
     let stop_tid = target.thread_id.clone();
     let stop_host = target.remote_host_id.clone();
 
@@ -2138,7 +2174,12 @@ fn render_bottom_toolbar(
                 .items_center()
                 .justify_center()
                 .on_press(move || {
-                    dispatch_stop_active_turn(&cx_stop_btn, stop_host.clone(), stop_tid.clone());
+                    dispatch_stop_active_turn(
+                        &cx_stop_btn,
+                        &rt_stop_btn,
+                        stop_host.clone(),
+                        stop_tid.clone(),
+                    );
                 })
                 .child(text("■").text_size(ui_font).text_color(theme.brand_fg)),
             theme,
@@ -2318,15 +2359,37 @@ fn render_bottom_toolbar(
         .into_element()
 }
 
-fn dispatch_stop_active_turn(
+/// Shared stop-button handler for BOTH `btn-dock-cap-stop` and `btn-composer-primary-stop`
+/// (`WO-209c`, `R2-P1-02`).
+///
+/// Synchronously records `stop_pending` AND pauses automatic follow-up dequeue for the exact
+/// local/remote owner key BEFORE dispatching `StopTurn` / `StopRemoteThread`, eliminating the
+/// window where a natural `Running -> Completed` push arrives ahead of the stop ack.
+pub fn dispatch_stop_active_turn(
     cx: &FeatureCtx,
+    runtime: &ComposerRuntime,
     remote_host_id: Option<String>,
     thread_id: Option<String>,
 ) {
-    let Some(tid) = thread_id else {
+    let Some(tid) = thread_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
         return;
     };
-    if let Some(host_id) = remote_host_id {
+    let host_clean = remote_host_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let owner_key = queue_owner_key(host_clean.as_deref(), &tid);
+    {
+        let mut st = runtime.state.borrow_mut();
+        st.stop_pending_threads.insert(owner_key.clone());
+        st.queue.pause_owner(&owner_key);
+    }
+    runtime.bump_queue();
+    runtime.bump_local();
+
+    if let Some(host_id) = host_clean {
         cx.dispatch(UiIntent::DispatchCore(Box::new(
             UiCommand::StopRemoteThread {
                 host_id,
