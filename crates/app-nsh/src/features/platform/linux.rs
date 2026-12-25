@@ -47,6 +47,10 @@ pub struct LinuxSurfaceProfile {
     pub pipeline_label: &'static str,
 }
 
+fn non_empty(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Detects the active Linux display server from explicit `WAYLAND_DISPLAY`, `DISPLAY`, and
 /// `XDG_SESSION_TYPE` environment values (pure and deterministic for unit testing).
 pub fn detect_display_server(
@@ -54,7 +58,6 @@ pub fn detect_display_server(
     x11_display: Option<&str>,
     xdg_session_type: Option<&str>,
 ) -> LinuxDisplayServer {
-    let non_empty = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty());
     if non_empty(wayland_display).is_some()
         || non_empty(xdg_session_type).is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
     {
