@@ -1445,6 +1445,13 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
         TranscriptItem::UserMessage { content, .. }
             if content.contains(&child_thread.id) && content.contains("succeeded")
     ));
+    // Wait until async Codex `turn/start` for the formal wake is accepted on the mock transport.
+    assert!(wait_for_thread_running(
+        &handle,
+        &mut guard,
+        &parent_thread.id,
+        Duration::from_secs(3)
+    ));
 
     assert_eq!(
         mock.prompt_count_matching(

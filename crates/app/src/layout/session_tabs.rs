@@ -2802,47 +2802,20 @@ mod tests {
     #[test]
     fn wo_151_session_tabs_project_and_seed_watching_supervisor() {
         let mut store = WorkbenchStore::empty_state();
-        let ws = workbench_core::model::WorkspaceProject::from_local_path("ws-tabs-151", r"D:\tabs-151");
+        let ws = WorkspaceProject::from_local_path("ws-1", r"D:\tabs-151");
         store.workspaces = vec![ws.clone()];
         store.active_workspace_id = ws.id.clone();
 
-        let parent = ThreadSummary {
-            id: "thr-watch-parent".into(),
-            workspace_id: ws.id.clone(),
-            title: "主监督".into(),
-            harness: HarnessKind::Codex,
-            native_session_id: None,
-            model_id: None,
-            thinking_level: None,
-            updated_label: "刚刚".into(),
-            updated_at_ms: 10_000,
-            state: ThreadRunState::Completed,
-            turn_metrics: Default::default(),
-            transcript: Vec::new(),
-            transcript_loaded: false,
-            transcript_total_items: 0,
-            transcript_oldest_seq: None,
-            transcript_has_more: false,
-            pending_interactions: Vec::new(),
-            turn_changes: Vec::new(),
-            turn_changes_confirmed: false,
-            has_unread_changes: false,
-            parent_thread_id: None,
-            delegation_request_id: None,
-            delegation_phase: None,
-            permission_mode: None,
-        };
-        let child = ThreadSummary {
-            id: "thr-watch-child".into(),
-            parent_thread_id: Some("thr-watch-parent".into()),
-            title: "子任务".into(),
-            state: ThreadRunState::Running {
+        let parent = make_local_thread("thr-watch-parent", None, 10_000, ThreadRunState::Completed);
+        let child = make_local_thread(
+            "thr-watch-child",
+            Some("thr-watch-parent"),
+            10_001,
+            ThreadRunState::Running {
                 action_summary: "running".into(),
             },
-            updated_at_ms: 10_001,
-            ..parent.clone()
-        };
-        store.threads = vec![parent.clone(), child];
+        );
+        store.threads = vec![parent, child];
         store.apply_thread_watch_count_updated("thr-watch-parent".into(), 1);
 
         let mut prefs = UiPreferences::default();
