@@ -5,7 +5,9 @@
 use std::ops::Range;
 
 use nsh_base::{Affinity, SourceMap, TextViewRange};
-use nsh_core::prelude::{Bounds, Points, Signal, TextSelectionEndpoint, TextSelectionEvent};
+use nsh_core::prelude::{
+    Bounds, Points, Signal, TextSelectionEndpoint, TextSelectionEvent, untracked,
+};
 use workbench_core::model::{DraftAnnotation, TranscriptItem};
 
 use crate::store::RowKey;
@@ -984,11 +986,11 @@ pub struct RevealHandle {
 
 impl RevealHandle {
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.try_get_untracked().unwrap_or(true)
+        untracked(|| self.cancelled.try_get()).unwrap_or(true)
     }
 
     pub fn cancel(&self) {
-        if self.cancelled.try_get_untracked() == Some(false) {
+        if untracked(|| self.cancelled.try_get()) == Some(false) {
             self.cancelled.set(true);
         }
     }

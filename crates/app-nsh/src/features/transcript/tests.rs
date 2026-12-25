@@ -25,20 +25,21 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use nsh_base::{TableScrollContext, TextViewAnnotations};
+use nsh_base::{Affinity, TableScrollContext, TextViewAnnotations};
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::harness::pi::PI_NOT_SIGNED_IN_PREFIX;
+use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
     ActiveRemoteThreadState, ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard,
-    InteractionPayload, RemoteThreadSummary, ScrollAnchorState, SequencedTranscriptItem,
-    ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
-    TranscriptPage, TurnMetrics, WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX,
-    WorkbenchStore,
+    InteractionPayload, ScrollAnchorState, SequencedTranscriptItem, ThreadRunState, ThreadSummary,
+    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX, WorkbenchStore,
 };
 use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::peer::rpc::RemoteThreadSummary;
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
@@ -54,7 +55,6 @@ use crate::features::build_feature_ports;
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
 use crate::theme::{UiPreferences, current_theme};
-use crate::window::WindowChromeMode;
 
 use super::coords::{
     OuterTranscriptSelection, TranscriptViewportSnapshot, format_user_message_markdown,
@@ -690,8 +690,8 @@ fn turn_process_auto_folds_when_final_reply_arrives_and_keeps_pending_interactio
         TranscriptItem::user("u-1", "请检查", "10:00"),
         make_tool_call(
             "r-1",
-            "reasoning",
-            ToolCategory::Reasoning,
+            "read_file",
+            ToolCategory::Read,
             ToolStatus::Succeeded,
         ),
         make_tool_call("c-1", "shell", ToolCategory::Exec, ToolStatus::Succeeded),
@@ -808,16 +808,22 @@ fn user_message_markdown_preserves_newlines_blank_lines_and_bidirectional_offset
     // Bidirectional byte offset round-trip for prose bytes.
     let probe = raw.find("第三段").unwrap();
     let display_off = formatted.raw_to_display_offset(probe);
-    assert_eq!(formatted.display_to_raw_offset(display_off), probe);
+    assert_eq!(
+        formatted.display_to_raw_offset(display_off, raw.len()),
+        probe
+    );
 
     // UTF-8 <-> UTF-16 conversion handles surrogate pairs (emoji 🚀 = 2 UTF-16 code units).
     let emoji_byte = raw.find('🚀').unwrap();
     let u16_start = utf8_byte_to_utf16_unit(raw, emoji_byte);
     let u16_end = utf8_byte_to_utf16_unit(raw, emoji_byte + '🚀'.len_utf8());
     assert_eq!(u16_end - u16_start, 2);
-    assert_eq!(utf16_unit_to_utf8_byte(raw, u16_start), emoji_byte);
     assert_eq!(
-        utf16_unit_to_utf8_byte(raw, u16_end),
+        utf16_unit_to_utf8_byte(raw, u16_start, Affinity::Downstream),
+        emoji_byte
+    );
+    assert_eq!(
+        utf16_unit_to_utf8_byte(raw, u16_end, Affinity::Upstream),
         emoji_byte + '🚀'.len_utf8()
     );
 }

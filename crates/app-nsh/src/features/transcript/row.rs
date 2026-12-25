@@ -1038,7 +1038,7 @@ pub fn build_annotated_message_view(
             .on_link_press(move |event: &TextViewLinkPressEvent| {
                 let _ = dispatch_transcript_link(&lcx, event.url.as_ref(), allow_anchor_links);
             })
-            .on_image_press(move |image: &nsh_base::Image| {
+            .on_image_press(move |image: &nsh_base::text_view::Image| {
                 lb(LightboxOpenRequest {
                     row_key: rk.clone(),
                     kind: LightboxTargetKind::Image,

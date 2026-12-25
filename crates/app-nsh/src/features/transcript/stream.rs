@@ -152,7 +152,7 @@ impl TranscriptController {
     }
 
     fn bump(sig: Signal<u64>) {
-        if let Some(cur) = sig.try_get_untracked() {
+        if let Some(cur) = untracked(|| sig.try_get()) {
             sig.set(cur.saturating_add(1));
         }
     }
@@ -1431,7 +1431,7 @@ fn render_active_transcript_view(
                     TranscriptController::bump(ctrl_sc.pagination_rev);
                 }
             })
-            .on_scroll_drag_start(move |_| {
+            .on_scroll_drag_start(move |_: &Point<Points>| {
                 ctrl_drag.cancel_active_reveal(&ui_drag);
             });
     }
