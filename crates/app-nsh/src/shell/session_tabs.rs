@@ -89,27 +89,54 @@ impl SessionTabsState {
         self.tabs.len() != before
     }
 
-    /// Opens or focuses `tab_key` in the tab strip (respecting [`MAX_SESSION_TABS`]).
-    pub fn open_tab(&mut self, tab_key: impl Into<String>) {
+    /// Opens or focuses `tab_key` using the single authoritative rule shared with
+    /// [`UiPreferences::open_session_tab`] (`R2-06`):
+    /// - Existing tab -> activates in place without reordering;
+    /// - New tab -> appends to tail up to [`MAX_SESSION_TABS`] (64);
+    /// - When already at [`MAX_SESSION_TABS`], rejects the 65th tab without mutating `tabs` or
+    ///   corrupting `active_tab` (`returns false`).
+    pub fn open_tab(&mut self, tab_key: impl Into<String>) -> bool {
         let key = tab_key.into();
-        if key.is_empty() || key == DRAFT_TAB_KEY {
-            return;
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed == DRAFT_TAB_KEY {
+            return false;
         }
-        if !self.tabs.iter().any(|existing| existing == &key) {
-            self.tabs.insert(0, key.clone());
-            if self.tabs.len() > MAX_SESSION_TABS {
-                self.tabs.truncate(MAX_SESSION_TABS);
-            }
+        let cleaned = trimmed.to_owned();
+        if self.tabs.iter().any(|existing| existing == &cleaned) {
+            self.active_tab = Some(cleaned);
+            return true;
         }
-        self.active_tab = Some(key);
+        if self.tabs.len() >= MAX_SESSION_TABS {
+            return false;
+        }
+        self.tabs.push(cleaned.clone());
+        self.active_tab = Some(cleaned);
+        true
     }
 
-    /// Marks `tab_key` active if present (or opens it).
-    pub fn set_active(&mut self, tab_key: &str) {
-        if !self.tabs.iter().any(|k| k == tab_key) && tab_key != DRAFT_TAB_KEY {
-            self.open_tab(tab_key.to_owned());
-        } else {
+    /// Marks `tab_key` active if present (or opens it when under [`MAX_SESSION_TABS`]).
+    pub fn set_active(&mut self, tab_key: &str) -> bool {
+        if tab_key == DRAFT_TAB_KEY {
             self.active_tab = Some(tab_key.to_owned());
+            return true;
+        }
+        if self.tabs.iter().any(|k| k == tab_key) {
+            self.active_tab = Some(tab_key.to_owned());
+            return true;
+        }
+        self.open_tab(tab_key.to_owned())
+    }
+
+    /// Pushes `tab_key` onto the bounded closed-tab undo stack (deduplicated).
+    pub fn record_closed_for_undo(&mut self, tab_key: String) {
+        if tab_key.is_empty() || tab_key == DRAFT_TAB_KEY {
+            return;
+        }
+        self.closed_stack.retain(|k| k != &tab_key);
+        self.closed_stack.push(tab_key);
+        if self.closed_stack.len() > CLOSED_TABS_UNDO_CAP {
+            let overflow = self.closed_stack.len() - CLOSED_TABS_UNDO_CAP;
+            self.closed_stack.drain(0..overflow);
         }
     }
 
@@ -117,12 +144,7 @@ impl SessionTabsState {
     pub fn close_tab(&mut self, tab_key: &str) -> Option<String> {
         let pos = self.tabs.iter().position(|k| k == tab_key)?;
         let removed = self.tabs.remove(pos);
-        self.closed_stack.retain(|k| k != &removed);
-        self.closed_stack.push(removed);
-        if self.closed_stack.len() > CLOSED_TABS_UNDO_CAP {
-            let overflow = self.closed_stack.len() - CLOSED_TABS_UNDO_CAP;
-            self.closed_stack.drain(0..overflow);
-        }
+        self.record_closed_for_undo(removed);
         if self.active_tab.as_deref() == Some(tab_key) {
             let next = if pos < self.tabs.len() {
                 self.tabs.get(pos).cloned()
@@ -134,11 +156,18 @@ impl SessionTabsState {
         self.active_tab.clone()
     }
 
-    /// Restores the most recently closed tab (`Ctrl+Shift+T`).
+    /// Restores the most recently closed tab (`Ctrl+Shift+T`) while obeying [`MAX_SESSION_TABS`].
     pub fn reopen_last_closed(&mut self) -> Option<String> {
+        let candidate = self.closed_stack.last()?.clone();
+        if !self.tabs.iter().any(|k| k == &candidate) && self.tabs.len() >= MAX_SESSION_TABS {
+            return None;
+        }
         let restored = self.closed_stack.pop()?;
-        self.open_tab(restored.clone());
-        Some(restored)
+        if self.open_tab(restored.clone()) {
+            Some(restored)
+        } else {
+            None
+        }
     }
 
     /// Cycles active tab forward (`reverse == false`) or backward (`reverse == true`).
@@ -209,16 +238,16 @@ mod tests {
     #[test]
     fn session_tabs_cycle_jump_close_undo_and_dropdown_navigation() {
         let mut state = SessionTabsState::default();
-        state.open_tab("local:t1");
-        state.open_tab("local:t2");
-        state.open_tab("local:t3");
-        // Most recently opened is at index 0.
-        assert_eq!(state.tabs, vec!["local:t3", "local:t2", "local:t1"]);
+        assert!(state.open_tab("local:t1"));
+        assert!(state.open_tab("local:t2"));
+        assert!(state.open_tab("local:t3"));
+        // Unified authoritative order matches `UiPreferences`: tail-append.
+        assert_eq!(state.tabs, vec!["local:t1", "local:t2", "local:t3"]);
         assert_eq!(state.active_tab.as_deref(), Some("local:t3"));
 
-        assert_eq!(state.cycle_tab(false).as_deref(), Some("local:t2"));
+        assert_eq!(state.cycle_tab(false).as_deref(), Some("local:t1"));
         assert_eq!(state.cycle_tab(true).as_deref(), Some("local:t3"));
-        assert_eq!(state.jump_to_shortcut(3).as_deref(), Some("local:t1"));
+        assert_eq!(state.jump_to_shortcut(1).as_deref(), Some("local:t1"));
 
         let next = state.close_tab("local:t1");
         assert_eq!(next.as_deref(), Some("local:t2"));
@@ -226,7 +255,19 @@ mod tests {
 
         let restored = state.reopen_last_closed();
         assert_eq!(restored.as_deref(), Some("local:t1"));
+        assert_eq!(state.tabs, vec!["local:t2", "local:t3", "local:t1"]);
         assert_eq!(state.active_tab.as_deref(), Some("local:t1"));
+
+        // 64 -> 65 cap matches `UiPreferences::open_session_tab` strictly.
+        let mut capped = SessionTabsState::default();
+        for i in 0..MAX_SESSION_TABS {
+            assert!(capped.open_tab(format!("local:cap-{i}")));
+        }
+        assert_eq!(capped.tabs.len(), MAX_SESSION_TABS);
+        let active_before = capped.active_tab.clone();
+        assert!(!capped.open_tab("local:cap-64"));
+        assert_eq!(capped.tabs.len(), MAX_SESSION_TABS);
+        assert_eq!(capped.active_tab, active_before);
 
         state.menu = Some(SessionTabMenuState::ChildDropdown {
             tab_key: "local:t1".to_owned(),

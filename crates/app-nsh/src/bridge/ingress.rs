@@ -78,6 +78,28 @@ pub fn build_startup_commands(prefs: &UiPreferences) -> Vec<UiCommand> {
     cmds
 }
 
+/// Builds the full live-boot startup command sequence aligned with GPUI `crates/app/src/layout/mod.rs:1561-1594`
+/// (`R2-06`): syncs configured harness defaults, loads initial state & hydrated tabs/pins,
+/// loads archived thread metadata, and requests initial memory telemetry unless polling is disabled.
+pub fn build_startup_commands_with_options(
+    prefs: &UiPreferences,
+    automation_disable_polling: bool,
+) -> Vec<UiCommand> {
+    let mut cmds = Vec::with_capacity(7);
+    let harness_defaults = prefs.to_core_harness_defaults();
+    if !harness_defaults.is_empty() {
+        cmds.push(UiCommand::SyncAllHarnessDefaults {
+            defaults: harness_defaults,
+        });
+    }
+    cmds.extend(build_startup_commands(prefs));
+    cmds.push(UiCommand::ListArchivedThreads);
+    if !automation_disable_polling {
+        cmds.push(UiCommand::SampleMemoryTelemetry);
+    }
+    cmds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,8 @@
 //!   ONLY a snapshot matching the current target may lift active-thread isolation (`F4`).
 //! - Snapshot errors, disconnections, or timeouts exit isolation cleanly with a visible error.
 
+use std::time::{Duration, Instant};
+
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
 use workbench_core::model::{DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE};
 use workbench_core::peer::RemoteThreadViewUpdate;
@@ -19,6 +21,9 @@ use workbench_core::peer::RemoteThreadViewUpdate;
 use crate::theme::UiPreferences;
 
 use super::ingress::collect_local_hydration_ids;
+
+/// Bounded per-stage timeout for runtime recovery phases before emitting `RecoveryTimeout` (`R2-05`).
+pub const RECOVERY_STAGE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Per-subscription bridge metrics required by `WO-200 §6.3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +118,14 @@ impl SequenceTracker {
     }
 }
 
+/// Logical phase of a recovery command carried verbatim across backpressure retries (`R2-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryPhase {
+    InitialSnapshot,
+    PinnedHydration,
+    ActiveThreadReload,
+}
+
 /// Identifies the logical recovery step owned by a [`RecoveryCommand`] (`F4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryTarget {
@@ -122,12 +135,51 @@ pub enum RecoveryTarget {
     RemoteThread { host_id: String, thread_id: String },
 }
 
-/// Generation-tagged recovery command validated before queueing and before dispatch (`F4`).
+impl RecoveryTarget {
+    pub const fn phase(&self) -> RecoveryPhase {
+        match self {
+            Self::InitialSnapshot => RecoveryPhase::InitialSnapshot,
+            Self::PinnedHydration => RecoveryPhase::PinnedHydration,
+            Self::LocalThread(_) | Self::RemoteThread { .. } => RecoveryPhase::ActiveThreadReload,
+        }
+    }
+}
+
+/// Recovery metadata retained on queued/backpressured commands until Core accepts them (`R2-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCommandMeta {
+    pub generation: u64,
+    pub phase: RecoveryPhase,
+    pub target: RecoveryTarget,
+}
+
+/// Generation-tagged recovery command validated before queueing, across backpressure retries,
+/// and immediately prior to dispatch (`F4`, `R2-05`).
 #[derive(Debug, Clone)]
 pub struct RecoveryCommand {
     pub generation: u64,
     pub target: RecoveryTarget,
     pub command: UiCommand,
+}
+
+impl RecoveryCommand {
+    pub fn meta(&self) -> RecoveryCommandMeta {
+        RecoveryCommandMeta {
+            generation: self.generation,
+            phase: self.target.phase(),
+            target: self.target.clone(),
+        }
+    }
+}
+
+/// Classification performed strictly BEFORE `reduce()` or stream binding (`R2-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryEventDisposition {
+    /// Proceed with normal `reduce()` and subsequent coordinator stage progression.
+    Accept,
+    /// Stale snapshot / mismatched target from an earlier generation: drop BEFORE `reduce()`
+    /// and NEVER advance the active recovery generation or rebind streams.
+    DropStale,
 }
 
 /// Active single-flight recovery stage following a `SubscriberFrame::Lagged` or forward gap.
@@ -149,7 +201,7 @@ pub enum RecoveryStage {
     },
 }
 
-/// Deterministic domain-isolated single-flight recovery coordinator (`WO-200 §6.3`, `P1-4`, `F4`).
+/// Deterministic domain-isolated single-flight recovery coordinator (`WO-200 §6.3`, `P1-4`, `F4`, `R2-05`).
 #[derive(Debug, Clone)]
 pub struct RecoveryCoordinator {
     pub generation: u64,
@@ -164,6 +216,24 @@ pub struct RecoveryCoordinator {
     isolated_remote_thread: Option<(String, String)>,
     pending_local_thread: Option<String>,
     pending_remote_thread: Option<(String, String, Option<String>)>,
+    /// Whether the active stage's command has been confirmed accepted by Core (`R2-05`).
+    current_stage_command_accepted: bool,
+    /// Number of superseded `InitialStateLoaded` responses still in flight from earlier generations.
+    stale_initial_to_drain: usize,
+    /// Number of superseded `PinnedThreadsHydrated` responses still in flight from earlier generations.
+    stale_hydrate_to_drain: usize,
+    /// Superseded local `SelectThread` responses still in flight from earlier generations/targets.
+    stale_local_to_drain: Vec<String>,
+    /// Superseded remote `OpenRemoteThread` responses still in flight from earlier generations/targets.
+    stale_remote_to_drain: Vec<(String, String)>,
+    /// Bounded per-stage timeout deadline (`R2-05`).
+    stage_deadline: Option<Instant>,
+    /// Configurable per-stage timeout duration (defaults to [`RECOVERY_STAGE_TIMEOUT`]).
+    stage_timeout: Duration,
+    /// Timestamp when the active recovery cycle began (`R2-P2-04`).
+    recovery_started_at: Option<Instant>,
+    /// Start timestamp of the most recently completed recovery cycle (`R2-P2-04`).
+    last_finished_recovery_started_at: Option<Instant>,
 }
 
 impl Default for RecoveryCoordinator {
@@ -178,6 +248,15 @@ impl Default for RecoveryCoordinator {
             isolated_remote_thread: None,
             pending_local_thread: None,
             pending_remote_thread: None,
+            current_stage_command_accepted: false,
+            stale_initial_to_drain: 0,
+            stale_hydrate_to_drain: 0,
+            stale_local_to_drain: Vec::new(),
+            stale_remote_to_drain: Vec::new(),
+            stage_deadline: None,
+            stage_timeout: RECOVERY_STAGE_TIMEOUT,
+            recovery_started_at: None,
+            last_finished_recovery_started_at: None,
         }
     }
 }
@@ -191,29 +270,63 @@ impl RecoveryCoordinator {
         self.generation
     }
 
-    /// Validates that `cmd` still matches the active recovery `generation` and `stage` (`F4`).
-    pub fn is_command_valid(&self, cmd: &RecoveryCommand) -> bool {
-        if cmd.generation != self.generation {
+    pub fn stage_deadline(&self) -> Option<Instant> {
+        self.stage_deadline
+    }
+
+    pub fn stage_timeout(&self) -> Duration {
+        self.stage_timeout
+    }
+
+    pub fn recovery_started_at(&self) -> Option<Instant> {
+        self.recovery_started_at
+    }
+
+    pub fn last_finished_recovery_started_at(&self) -> Option<Instant> {
+        self.last_finished_recovery_started_at
+    }
+
+    /// Overrides the per-stage recovery timeout (primarily for deterministic timeout tests).
+    pub fn set_stage_timeout(&mut self, timeout: Duration) {
+        self.stage_timeout = timeout;
+    }
+
+    /// Returns currently isolated targets `(local_thread, remote_host_and_thread)` so failure
+    /// exits can keep unaligned threads marked `NeedsPageReload` (`R2-05`).
+    pub fn isolated_targets(&self) -> (Option<String>, Option<(String, String)>) {
+        (
+            self.isolated_local_thread.clone(),
+            self.isolated_remote_thread.clone(),
+        )
+    }
+
+    /// Validates that `meta` still matches the active recovery `generation`, `phase`, and `target`
+    /// (`F4`, `R2-05`: checked before dispatch AND before every backpressure retry).
+    pub fn is_meta_valid(&self, meta: &RecoveryCommandMeta) -> bool {
+        if meta.generation != self.generation {
             return false;
         }
-        match (&self.stage, &cmd.target) {
+        match (&self.stage, &meta.phase, &meta.target) {
             (
                 RecoveryStage::AwaitingInitialState { generation, .. },
+                RecoveryPhase::InitialSnapshot,
                 RecoveryTarget::InitialSnapshot,
-            ) => *generation == cmd.generation,
+            ) => *generation == meta.generation,
             (
                 RecoveryStage::AwaitingPinnedHydration { generation, .. },
+                RecoveryPhase::PinnedHydration,
                 RecoveryTarget::PinnedHydration,
-            ) => *generation == cmd.generation,
+            ) => *generation == meta.generation,
             (
                 RecoveryStage::AwaitingActiveThreadReload {
                     generation,
                     target_local_thread,
                     ..
                 },
+                RecoveryPhase::ActiveThreadReload,
                 RecoveryTarget::LocalThread(tid),
             ) => {
-                *generation == cmd.generation
+                *generation == meta.generation
                     && target_local_thread.as_deref() == Some(tid.as_str())
             }
             (
@@ -222,9 +335,10 @@ impl RecoveryCoordinator {
                     target_remote,
                     ..
                 },
+                RecoveryPhase::ActiveThreadReload,
                 RecoveryTarget::RemoteThread { host_id, thread_id },
             ) => {
-                *generation == cmd.generation
+                *generation == meta.generation
                     && target_remote
                         .as_ref()
                         .is_some_and(|(h, t, _)| h == host_id && t == thread_id)
@@ -233,7 +347,49 @@ impl RecoveryCoordinator {
         }
     }
 
-    /// Immediately updates the recovery reload target when the user switches sessions mid-recovery (`F4`).
+    /// Validates that `cmd` still matches the active recovery `generation` and `stage` (`F4`).
+    pub fn is_command_valid(&self, cmd: &RecoveryCommand) -> bool {
+        self.is_meta_valid(&cmd.meta())
+    }
+
+    /// Records that `CoreRuntime` accepted a recovery command matching the current stage (`R2-05`).
+    /// Enables exact single-flight stale-response draining if a newer `Lagged` supersedes it.
+    pub fn record_command_accepted(&mut self, meta: &RecoveryCommandMeta) {
+        if self.is_meta_valid(meta) {
+            self.current_stage_command_accepted = true;
+        }
+    }
+
+    fn note_superseded_in_flight(&mut self) {
+        if !self.current_stage_command_accepted {
+            return;
+        }
+        self.current_stage_command_accepted = false;
+        match &self.stage {
+            RecoveryStage::Idle => {}
+            RecoveryStage::AwaitingInitialState { .. } => {
+                self.stale_initial_to_drain = self.stale_initial_to_drain.saturating_add(1);
+            }
+            RecoveryStage::AwaitingPinnedHydration { .. } => {
+                self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_add(1);
+            }
+            RecoveryStage::AwaitingActiveThreadReload {
+                target_local_thread,
+                target_remote,
+                ..
+            } => {
+                if let Some(tid) = target_local_thread {
+                    self.stale_local_to_drain.push(tid.clone());
+                }
+                if let Some((h, t, _)) = target_remote {
+                    self.stale_remote_to_drain.push((h.clone(), t.clone()));
+                }
+            }
+        }
+    }
+
+    /// Immediately updates the recovery reload target when the user switches sessions (or enters
+    /// blank `NewThread`) mid-recovery (`F4`, `R2-05`).
     pub fn update_user_target(
         &mut self,
         local_thread: Option<String>,
@@ -241,6 +397,12 @@ impl RecoveryCoordinator {
     ) {
         if !self.is_recovering() {
             return;
+        }
+        let target_changed = self.pending_local_thread != local_thread
+            || self.pending_remote_thread != remote_thread;
+        if target_changed && matches!(self.stage, RecoveryStage::AwaitingActiveThreadReload { .. })
+        {
+            self.note_superseded_in_flight();
         }
         self.pending_local_thread = local_thread.clone();
         self.pending_remote_thread = remote_thread.clone();
@@ -254,8 +416,86 @@ impl RecoveryCoordinator {
             ..
         } = &mut self.stage
         {
+            // R2-05: navigating to blank `NewThread` `(None, None)` cancels stale thread reload.
+            if local_thread.is_none() && remote_thread.is_none() {
+                self.finish_recovery();
+                return;
+            }
             *target_local_thread = local_thread;
             *target_remote = remote_thread;
+            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+        }
+    }
+
+    /// Validates an incoming snapshot / open event **strictly BEFORE `reduce()` or stream binding**
+    /// (`R2-05`). Stale responses from earlier recovery generations or superseded targets are
+    /// drained here without mutating `WorkbenchStore` or advancing the active recovery stage.
+    pub fn classify_incoming_event(&mut self, event: &CoreEvent) -> RecoveryEventDisposition {
+        // P2-02: never swallow normal responses outside an active recovery cycle.
+        if !self.is_recovering() {
+            return RecoveryEventDisposition::Accept;
+        }
+        match event {
+            CoreEvent::InitialStateLoaded(_) => {
+                if self.stale_initial_to_drain > 0 {
+                    self.stale_initial_to_drain -= 1;
+                    return RecoveryEventDisposition::DropStale;
+                }
+                RecoveryEventDisposition::Accept
+            }
+            CoreEvent::PinnedThreadsHydrated { .. } => {
+                if self.stale_hydrate_to_drain > 0 {
+                    self.stale_hydrate_to_drain -= 1;
+                    return RecoveryEventDisposition::DropStale;
+                }
+                RecoveryEventDisposition::Accept
+            }
+            CoreEvent::ThreadSelected { thread, .. } => {
+                if let Some(pos) = self
+                    .stale_local_to_drain
+                    .iter()
+                    .position(|id| id == &thread.id)
+                {
+                    self.stale_local_to_drain.remove(pos);
+                    return RecoveryEventDisposition::DropStale;
+                }
+                if let RecoveryStage::AwaitingActiveThreadReload {
+                    target_local_thread,
+                    target_remote,
+                    ..
+                } = &self.stage
+                {
+                    let matches_expected = target_remote.is_none()
+                        && target_local_thread.as_deref() == Some(thread.id.as_str());
+                    if !matches_expected {
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                }
+                RecoveryEventDisposition::Accept
+            }
+            CoreEvent::RemoteThreadOpened {
+                host_id, thread, ..
+            } => {
+                if let Some(pos) = self
+                    .stale_remote_to_drain
+                    .iter()
+                    .position(|(h, t)| h == host_id && t == &thread.thread_id)
+                {
+                    self.stale_remote_to_drain.remove(pos);
+                    return RecoveryEventDisposition::DropStale;
+                }
+                if let RecoveryStage::AwaitingActiveThreadReload { target_remote, .. } = &self.stage
+                {
+                    let matches_expected = target_remote
+                        .as_ref()
+                        .is_some_and(|(h, t, _)| h == host_id && t == &thread.thread_id);
+                    if !matches_expected {
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                }
+                RecoveryEventDisposition::Accept
+            }
+            _ => RecoveryEventDisposition::Accept,
         }
     }
 
@@ -331,6 +571,25 @@ impl RecoveryCoordinator {
         active_remote_thread: Option<(String, String, Option<String>)>,
         metrics: &mut PumpMetrics,
     ) -> RecoveryCommand {
+        self.begin_resync_at(
+            missed_from_seq,
+            active_local_thread,
+            active_remote_thread,
+            metrics,
+            Instant::now(),
+        )
+    }
+
+    /// Starts a new recovery generation anchored at `now` so stage deadlines are deterministic (`R2-05`).
+    pub fn begin_resync_at(
+        &mut self,
+        missed_from_seq: Option<u64>,
+        active_local_thread: Option<String>,
+        active_remote_thread: Option<(String, String, Option<String>)>,
+        metrics: &mut PumpMetrics,
+        now: Instant,
+    ) -> RecoveryCommand {
+        self.note_superseded_in_flight();
         self.generation = self.generation.saturating_add(1);
         metrics.resync_generation = self.generation;
         self.last_missed_from_seq = missed_from_seq;
@@ -342,6 +601,9 @@ impl RecoveryCoordinator {
             .map(|(h, t, _)| (h.clone(), t.clone()));
         self.pending_local_thread = active_local_thread;
         self.pending_remote_thread = active_remote_thread;
+        self.current_stage_command_accepted = false;
+        self.recovery_started_at = Some(now);
+        self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
             generation: self.generation,
             missed_from_seq,
@@ -373,8 +635,10 @@ impl RecoveryCoordinator {
             return None;
         }
         self.initial_domain_isolated = false;
+        self.current_stage_command_accepted = false;
         let hydrate_ids = collect_local_hydration_ids(prefs);
         if !hydrate_ids.is_empty() {
+            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingPinnedHydration {
                 generation,
                 missed_from_seq,
@@ -402,11 +666,14 @@ impl RecoveryCoordinator {
         if generation != expected_generation || generation != self.generation {
             return None;
         }
+        self.current_stage_command_accepted = false;
         self.advance_to_active_thread_reload(generation)
     }
 
     fn advance_to_active_thread_reload(&mut self, generation: u64) -> Option<RecoveryCommand> {
+        self.current_stage_command_accepted = false;
         if let Some((host_id, thread_id, shared_ws)) = self.pending_remote_thread.clone() {
+            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
                 generation,
                 target_local_thread: None,
@@ -428,6 +695,7 @@ impl RecoveryCoordinator {
             });
         }
         if let Some(thread_id) = self.pending_local_thread.clone() {
+            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
                 generation,
                 target_local_thread: Some(thread_id.clone()),
@@ -482,22 +750,74 @@ impl RecoveryCoordinator {
         }
     }
 
-    /// Exits isolation on snapshot/hydration/reload failure or disconnect with a visible error (`F4`).
+    /// Checks whether the active recovery stage has exceeded its bounded deadline and, if so,
+    /// exits isolation via `RecoveryTimeout` (`R2-05`).
+    pub fn check_stage_timeout(&mut self, now: Instant) -> Option<String> {
+        if !self.is_recovering() {
+            return None;
+        }
+        let deadline = self.stage_deadline?;
+        if now < deadline {
+            return None;
+        }
+        let stage_label = match &self.stage {
+            RecoveryStage::Idle => return None,
+            RecoveryStage::AwaitingInitialState { .. } => "等待初始快照超时",
+            RecoveryStage::AwaitingPinnedHydration { .. } => "等待置顶/标签补页超时",
+            RecoveryStage::AwaitingActiveThreadReload { .. } => "等待活动会话重载超时",
+        };
+        self.on_recovery_failure("RecoveryTimeout", stage_label)
+    }
+
+    /// Exits isolation on snapshot/hydration/reload failure, real Core remote error formats
+    /// (`OpenRemoteThread(host/tid)`, `RemoteThreadStream(host/tid)`), backpressure exhaustion,
+    /// disconnect, or stage timeout (`F4`, `R2-05`).
+    ///
+    /// Unrelated host/thread errors NEVER prematurely lift isolation for the active recovery target.
     pub fn on_recovery_failure(&mut self, operation: &str, message: &str) -> Option<String> {
         if !self.is_recovering() {
             return None;
         }
-        let is_recovery_op = matches!(
-            operation,
-            "LoadInitialState"
-                | "HydratePinnedThreads"
-                | "SelectThread"
-                | "SelectThreadAtSeq"
-                | "OpenRemoteThread"
-                | "RecoveryTimeout"
-                | "CoreDisconnected"
-        );
-        if !is_recovery_op {
+        let (base_op, target_arg) = parse_operation_and_target(operation);
+
+        let matches_stage = match base_op {
+            "RecoveryTimeout" | "CoreDisconnected" | "RecoveryRetryExhausted" => true,
+            "LoadInitialState" => matches!(self.stage, RecoveryStage::AwaitingInitialState { .. }),
+            "HydratePinnedThreads" => {
+                matches!(self.stage, RecoveryStage::AwaitingPinnedHydration { .. })
+            }
+            "SelectThread" | "SelectThreadAtSeq" => {
+                if let RecoveryStage::AwaitingActiveThreadReload {
+                    target_local_thread: Some(expected_local),
+                    ..
+                } = &self.stage
+                {
+                    target_arg.is_none_or(|arg| arg == expected_local)
+                } else {
+                    false
+                }
+            }
+            "OpenRemoteThread" | "RemoteThreadStream" => {
+                if let RecoveryStage::AwaitingActiveThreadReload {
+                    target_remote: Some((exp_host, exp_tid, _)),
+                    ..
+                } = &self.stage
+                {
+                    match target_arg {
+                        Some(arg) => {
+                            let expected_pair = format!("{exp_host}/{exp_tid}");
+                            arg == expected_pair
+                        }
+                        None => true,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if !matches_stage {
             return None;
         }
         let err = format!("同步恢复失败（{operation}）：{message}");
@@ -513,5 +833,26 @@ impl RecoveryCoordinator {
         self.isolated_remote_thread = None;
         self.pending_local_thread = None;
         self.pending_remote_thread = None;
+        self.current_stage_command_accepted = false;
+        self.last_finished_recovery_started_at = self.recovery_started_at.take();
+        self.stage_deadline = None;
+        // P2-02: always clear stale drain counters on recovery completion/failure so an
+        // unreturned earlier response can never swallow a subsequent valid snapshot or open.
+        self.stale_initial_to_drain = 0;
+        self.stale_hydrate_to_drain = 0;
+        self.stale_local_to_drain.clear();
+        self.stale_remote_to_drain.clear();
     }
+}
+
+/// Parses Core error operation strings such as `"OpenRemoteThread(peer-a/thr-1)"` or
+/// `"RemoteThreadStream(peer-a/thr-1)"` into `("OpenRemoteThread", Some("peer-a/thr-1"))` (`R2-05`).
+pub fn parse_operation_and_target(operation: &str) -> (&str, Option<&str>) {
+    let trimmed = operation.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return (prefix.trim(), Some(inner.trim()));
+    }
+    (trimmed, None)
 }

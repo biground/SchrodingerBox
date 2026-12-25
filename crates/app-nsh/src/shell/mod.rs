@@ -26,8 +26,8 @@ use workbench_core::model::WorkbenchStore;
 use workbench_core::process::LifecycleMode;
 
 use crate::bridge::{
-    begin_graceful_quit, dispatch_core_command, flush_all_dirty_drafts, handle_intent,
-    install_core_pump, spawn_tray_pump,
+    begin_forced_app_quit_fallback, begin_graceful_quit, dispatch_core_command,
+    flush_all_dirty_drafts, handle_intent, install_core_pump, spawn_tray_pump,
 };
 use crate::config::APP_WINDOW_TITLE;
 use crate::contracts::{
@@ -49,8 +49,10 @@ pub use esc_stack::{
 };
 pub use layout::{
     COLD_START_AUTO_OPEN_RIGHT_MIN_WIDTH, DOCK_MIN_WIDTH, DRAWER_WIDTH, HeaderPlan, MIN_CANVAS,
-    RAIL_WIDTH, ShellMetrics, TREE_WIDTH, compute_header_plan, compute_shell_metrics,
+    NARROW_DRAWER_BREAKPOINT, RAIL_WIDTH, ShellMetrics, TREE_WIDTH, close_right_panel_with_intent,
+    compute_header_plan, compute_shell_metrics, open_right_panel_with_intent,
     render_workbench_shell, shell_sidebar_max_width, should_auto_open_right_on_cold_start,
+    sync_viewport_resize,
 };
 pub use overlays::{main_shell_toast_top_offset_px, render_global_overlays};
 pub use session_tabs::{
@@ -174,6 +176,9 @@ pub fn intent_for_esc_action(action: MainWindowEscAction) -> Option<UiIntent> {
         MainWindowEscAction::CloseResponsiveDrawer => Some(UiIntent::DismissOverlay(
             OverlayDismissTarget::ResponsiveDrawer,
         )),
+        MainWindowEscAction::CloseNarrowSidebarDrawer => Some(UiIntent::DismissOverlay(
+            OverlayDismissTarget::NarrowSidebarDrawer,
+        )),
         MainWindowEscAction::DismissToast => Some(UiIntent::DismissToast),
         MainWindowEscAction::ClearTextSelection => Some(UiIntent::ClearSelection),
     }
@@ -188,6 +193,37 @@ pub fn should_poll_topbar_memory(ui: &UiStore) -> bool {
         && !ui.signals.main_window_hidden.get_untracked()
         && ui.signals.workbench_window_active.get_untracked()
         && !ui.signals.monitor_live_enabled.get_untracked()
+}
+
+/// Shared production `workbench` window `on_open_change` close handler (`R2-01`, `P2-13`).
+///
+/// Used directly by both [`render_app_root`] and the real-root `R2-01` regression tests so
+/// closing behavior in `BackgroundHost` (flush dirty drafts + hide to tray) vs `DesktopCoupled`
+/// / explicit exit (controlled graceful quit) stays under a single verified implementation.
+pub(crate) fn handle_workbench_window_open_change(ui: &UiStore, open: bool) {
+    if open {
+        return;
+    }
+    let bg = ui.signals.background_host_mode.get_untracked();
+    let explicit_exit = *ui.explicit_exit_requested.borrow();
+    if bg && !explicit_exit {
+        // F3: flush dirty drafts on hide-to-tray while keeping pump & Core alive.
+        let _ = flush_all_dirty_drafts(ui);
+        // F1: update signals ONLY — App root's tray effect updates tray under root owner.
+        batch(|| {
+            ui.signals.workbench_open.set(false);
+            ui.signals.workbench_window_active.set(false);
+            ui.signals.main_window_hidden.set(true);
+            ui.signals.settings_open.set(false);
+        });
+    } else {
+        batch(|| {
+            ui.signals.workbench_open.set(false);
+            ui.signals.workbench_window_active.set(false);
+            ui.signals.settings_open.set(false);
+        });
+        begin_graceful_quit(ui, true);
+    }
 }
 
 /// Renders the root NSH desktop shell declaring both visible top-level windows
@@ -278,31 +314,35 @@ pub fn render_app_root() -> AnyElement {
     };
     *ui.restore_workbench_hook.borrow_mut() = Some(Rc::clone(&restore_workbench));
 
-    // F1: SOLE authoritative tray & quit-mode synchronizer owned strictly by the App root owner.
-    // Subscribes reactively to `(background_host_mode, main_window_hidden, shutdown_closing)` so
-    // window close callbacks / dispatch / reducer / tray pump NEVER register competing tray closures
-    // under a doomed window branch owner!
+    // R2-01: enforce `QuitMode::Explicit` immediately at startup before any window mounts so
+    // NSH `flush_windows` NEVER emits an automatic `DesktopCommand::Quit` on last-window close.
+    sync_quit_mode_for_lifecycle(lifecycle_mode);
+
+    // F1 / R2-01: SOLE authoritative tray & quit-mode synchronizer owned strictly by the App
+    // root owner. Subscribes reactively to `(background_host_mode, main_window_hidden,
+    // tray_withdrawn_for_shutdown)` so tray withdrawal occurs ONLY after draft confirmation or
+    // explicit failure recording, while `QuitMode::Explicit` stays pinned throughout lifecycle.
     {
         let bg_sig = ui.signals.background_host_mode;
         let hidden_sig = ui.signals.main_window_hidden;
-        let closing_sig = ui.signals.shutdown_closing;
+        let tray_withdrawn_sig = ui.signals.tray_withdrawn_for_shutdown;
         let tx_root = tray_tx;
         effect(move || {
             let bg = bg_sig.get();
             let hidden = hidden_sig.get();
-            let closing = closing_sig.get();
-            if closing {
-                if nsh_core::element::try_os().is_some() {
-                    set_tray(None);
-                }
-                return;
-            }
+            let tray_withdrawn = tray_withdrawn_sig.get();
             let mode = if bg {
                 LifecycleMode::BackgroundHost
             } else {
                 LifecycleMode::DesktopCoupled
             };
             sync_quit_mode_for_lifecycle(mode);
+            if tray_withdrawn {
+                if nsh_core::element::try_os().is_some() {
+                    set_tray(None);
+                }
+                return;
+            }
             sync_nsh_tray(mode, hidden, tx_root.clone());
         });
     }
@@ -340,14 +380,14 @@ pub fn render_app_root() -> AnyElement {
         });
     }
 
-    // Fallback cleanup when the OS forces termination without `on_quit_request`.
+    // Fallback cleanup when the OS forces termination without `on_quit_request` (`R2-01`).
+    // Performs bounded best-effort teardown and NEVER re-runs `shutdown_core()` if graceful exit
+    // already executed it.
     {
         let ui_quit = Rc::downgrade(&ui);
         on_app_quit(move || {
             if let Some(store) = ui_quit.upgrade() {
-                begin_graceful_quit(&store, false);
-                store.dispose_dynamic_rows();
-                store.clear_runtime_hooks();
+                begin_forced_app_quit_fallback(&store);
             }
             async {}
         });
@@ -381,27 +421,8 @@ pub fn render_app_root() -> AnyElement {
             move |change| {
                 if !change.open {
                     *win_slot.borrow_mut() = None;
-                    let bg = ui_close.signals.background_host_mode.get_untracked();
-                    let explicit_exit = *ui_close.explicit_exit_requested.borrow();
-                    if bg && !explicit_exit {
-                        // F3: flush dirty drafts on hide-to-tray while keeping pump & Core alive.
-                        let _ = flush_all_dirty_drafts(&ui_close);
-                        // F1: update signals ONLY — App root's tray effect updates tray under root owner.
-                        batch(|| {
-                            ui_close.signals.workbench_open.set(false);
-                            ui_close.signals.workbench_window_active.set(false);
-                            ui_close.signals.main_window_hidden.set(true);
-                            ui_close.signals.settings_open.set(false);
-                        });
-                    } else {
-                        batch(|| {
-                            ui_close.signals.workbench_open.set(false);
-                            ui_close.signals.workbench_window_active.set(false);
-                            ui_close.signals.settings_open.set(false);
-                        });
-                        begin_graceful_quit(&ui_close, true);
-                    }
                 }
+                handle_workbench_window_open_change(&ui_close, change.open);
             }
         })
         .content(move || {
@@ -409,17 +430,12 @@ pub fn render_app_root() -> AnyElement {
             *workbench_win_slot.borrow_mut() = Some(win.clone());
             win.focus();
 
-            // Sync viewport size into fine-grained signals only when bounds change.
+            // Sync viewport size AND real right-panel / narrow-sidebar visibility on resize (`Prep-C`).
             let ui_bounds = Rc::clone(&ui_wb_content);
             win.on_bounds_change(move |bounds| {
                 let w = bounds.size.width.0;
                 let h = bounds.size.height.0;
-                if w > 0.0 && h > 0.0 {
-                    batch(|| {
-                        ui_bounds.signals.viewport_width.set(w);
-                        ui_bounds.signals.viewport_height.set(h);
-                    });
-                }
+                sync_viewport_resize(&ui_bounds, w, h);
             });
 
             // Sync real window active & maximized state into topbar / telemetry signals (`F6`/`§5`).
@@ -608,6 +624,8 @@ fn install_workbench_window_shortcuts(cx: FeatureCtx) {
                 cx_c.dispatch(UiIntent::NewThread {
                     workspace_id: None,
                     harness: None,
+                    host_id: None,
+                    shared_workspace_id: None,
                 });
             }
         });
@@ -789,14 +807,22 @@ fn install_workbench_window_shortcuts(cx: FeatureCtx) {
     {
         let cx_esc = cx;
         on_key_with("escape", opts, move |_| {
-            let drawer_open = cx_esc.store.signals.right_panel_open.get_untracked()
-                && cx_esc.store.signals.viewport_width.get_untracked() < DOCK_MIN_WIDTH;
+            let vw = cx_esc.store.signals.viewport_width.get_untracked();
+            let drawer_open =
+                cx_esc.store.signals.right_panel_open.get_untracked() && vw < DOCK_MIN_WIDTH;
+            let narrow_sidebar_open = cx_esc
+                .store
+                .signals
+                .narrow_sidebar_drawer_open
+                .get_untracked()
+                && vw < NARROW_DRAWER_BREAKPOINT;
             let toast_visible = cx_esc.store.toast.borrow().is_visible();
-            let esc_state = cx_esc
+            let mut esc_state = cx_esc
                 .store
                 .overlays
                 .borrow()
                 .to_esc_stack_state(drawer_open, toast_visible);
+            esc_state.narrow_sidebar_drawer_open = narrow_sidebar_open;
             let action = decide_main_window_esc_from_state(esc_state);
             if let Some(intent) = intent_for_esc_action(action) {
                 cx_esc.dispatch(intent);
@@ -833,6 +859,7 @@ mod tests {
             MainWindowEscAction::ClosePeerManagerModal,
             MainWindowEscAction::DismissAnnotationPopover,
             MainWindowEscAction::CloseResponsiveDrawer,
+            MainWindowEscAction::CloseNarrowSidebarDrawer,
             MainWindowEscAction::DismissToast,
             MainWindowEscAction::ClearTextSelection,
         ];

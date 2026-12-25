@@ -20,7 +20,7 @@ use crate::store::{RowKey, UiStore};
 use crate::window::SettingsSection;
 
 use super::intent::UiIntent;
-use super::viewport::apply_table_viewport_hook;
+use super::viewport::apply_table_viewport_hook_with_context;
 
 /// Identifies which visible top-level NSH window owns a mounted feature tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,6 +179,278 @@ pub trait PreflightReviewPort {
         ui: &UiStore,
         request: &PreflightReviewRequest,
     ) -> PreflightReviewOutcome;
+}
+
+/// Target item ID prefix identifying Diff annotations owned by `211` (`Prep-B`, GPUI parity).
+pub const DIFF_ANNOTATION_TARGET_PREFIX: &str = "workbench-diff-v1|";
+
+/// Standard named slot for `210` (`features/message_extras`) message annotation preflight reviews.
+pub const PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS: &str = "message_annotations";
+
+/// Standard named slot for `211` (`features/workspace`) Diff annotation preflight reviews.
+pub const PREFLIGHT_SLOT_DIFF_ANNOTATIONS: &str = "diff_annotations";
+
+/// Legacy default slot used by [`FeatureCtx::set_preflight_reviewer`] compatibility forwarding.
+pub const PREFLIGHT_SLOT_LEGACY_DEFAULT: &str = "default";
+
+/// Returns `true` when `annotation` targets a Git/Diff anchor managed by `211`.
+pub fn is_diff_annotation(annotation: &DraftAnnotation) -> bool {
+    annotation
+        .target_item_id
+        .starts_with(DIFF_ANNOTATION_TARGET_PREFIX)
+}
+
+/// Deterministic merge of two [`PreflightReviewOutcome`] results using priority:
+/// `Blocked > StaleLocked > NeedPage > Loading > Ready` (`Prep-B`).
+///
+/// When both outcomes are `StaleLocked`, all `stale_annotation_ids` are merged in order without
+/// duplicates and both reasons are preserved.
+pub fn merge_preflight_outcomes(
+    lhs: PreflightReviewOutcome,
+    rhs: PreflightReviewOutcome,
+) -> PreflightReviewOutcome {
+    use PreflightReviewOutcome as O;
+    match (lhs, rhs) {
+        (O::Blocked { reason: r1 }, O::Blocked { reason: r2 }) => O::Blocked {
+            reason: if r1 == r2 { r1 } else { format!("{r1}；{r2}") },
+        },
+        (b @ O::Blocked { .. }, _) | (_, b @ O::Blocked { .. }) => b,
+        (
+            O::StaleLocked {
+                request_id,
+                mut stale_annotation_ids,
+                reason: r1,
+            },
+            O::StaleLocked {
+                stale_annotation_ids: ids2,
+                reason: r2,
+                ..
+            },
+        ) => {
+            for id in ids2 {
+                if !stale_annotation_ids.contains(&id) {
+                    stale_annotation_ids.push(id);
+                }
+            }
+            O::StaleLocked {
+                request_id,
+                stale_annotation_ids,
+                reason: if r1 == r2 { r1 } else { format!("{r1}；{r2}") },
+            }
+        }
+        (s @ O::StaleLocked { .. }, _) | (_, s @ O::StaleLocked { .. }) => s,
+        (n @ O::NeedPage { .. }, _) | (_, n @ O::NeedPage { .. }) => n,
+        (l @ O::Loading { .. }, _) | (_, l @ O::Loading { .. }) => l,
+        (O::Ready, O::Ready) => O::Ready,
+    }
+}
+
+/// Composable multi-slot [`PreflightReviewPort`] allowing `210` (message annotations) and `211`
+/// (Diff annotations) to register independently without overwriting each other (`Prep-B`).
+///
+/// - Empty `annotations` -> [`PreflightReviewOutcome::Ready`].
+/// - Non-empty `annotations` with missing required category reviewer -> fail-closed `Blocked`.
+/// - Multiple registered slots merge deterministically: `Blocked > StaleLocked > NeedPage > Loading > Ready`.
+#[derive(Default)]
+pub struct CompositePreflightReviewPort {
+    slots: RefCell<Vec<(&'static str, Rc<dyn PreflightReviewPort>)>>,
+}
+
+impl CompositePreflightReviewPort {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers (or replaces) the named reviewer `slot` without disturbing any other slot.
+    pub fn register(&self, slot: &'static str, reviewer: Rc<dyn PreflightReviewPort>) {
+        let mut list = self.slots.borrow_mut();
+        if let Some((_, existing)) = list.iter_mut().find(|(s, _)| *s == slot) {
+            *existing = reviewer;
+        } else {
+            list.push((slot, reviewer));
+        }
+    }
+
+    /// Removes a previously registered reviewer `slot`.
+    pub fn unregister(&self, slot: &str) -> bool {
+        let mut list = self.slots.borrow_mut();
+        let before = list.len();
+        list.retain(|(s, _)| *s != slot);
+        list.len() != before
+    }
+
+    pub fn has_slot(&self, slot: &str) -> bool {
+        self.slots.borrow().iter().any(|(s, _)| *s == slot)
+    }
+
+    pub fn slot_names(&self) -> Vec<&'static str> {
+        self.slots.borrow().iter().map(|(s, _)| *s).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.borrow().is_empty()
+    }
+}
+
+impl PreflightReviewPort for CompositePreflightReviewPort {
+    fn review_before_submit(
+        &self,
+        ui: &UiStore,
+        request: &PreflightReviewRequest,
+    ) -> PreflightReviewOutcome {
+        if request.annotations.is_empty() {
+            return PreflightReviewOutcome::Ready;
+        }
+        let snapshot: Vec<(&'static str, Rc<dyn PreflightReviewPort>)> = self
+            .slots
+            .borrow()
+            .iter()
+            .map(|(s, r)| (*s, Rc::clone(r)))
+            .collect();
+        if snapshot.is_empty() {
+            return DefaultPreflightReviewPort.review_before_submit(ui, request);
+        }
+
+        let has_legacy = snapshot
+            .iter()
+            .any(|(s, _)| *s == PREFLIGHT_SLOT_LEGACY_DEFAULT);
+        let has_diff_ann = request.annotations.iter().any(is_diff_annotation);
+        let has_msg_ann = request.annotations.iter().any(|a| !is_diff_annotation(a));
+        let has_diff_slot = has_legacy
+            || snapshot
+                .iter()
+                .any(|(s, _)| *s == PREFLIGHT_SLOT_DIFF_ANNOTATIONS);
+        let has_msg_slot = has_legacy
+            || snapshot
+                .iter()
+                .any(|(s, _)| *s == PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS);
+
+        if has_diff_ann && !has_diff_slot {
+            return PreflightReviewOutcome::Blocked {
+                reason: "当前草稿包含 Diff 批注，Diff 发前复查器尚未就绪，已阻止发送并保留完整草稿"
+                    .to_owned(),
+            };
+        }
+        if has_msg_ann && !has_msg_slot {
+            return PreflightReviewOutcome::Blocked {
+                reason: "当前草稿包含消息批注，消息发前复查器尚未就绪，已阻止发送并保留完整草稿"
+                    .to_owned(),
+            };
+        }
+
+        let mut merged = PreflightReviewOutcome::Ready;
+        for (slot, reviewer) in snapshot {
+            let outcome = match slot {
+                PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS => {
+                    let msg_anns: Vec<DraftAnnotation> = request
+                        .annotations
+                        .iter()
+                        .filter(|a| !is_diff_annotation(a))
+                        .cloned()
+                        .collect();
+                    if msg_anns.is_empty() {
+                        continue;
+                    }
+                    let scoped = PreflightReviewRequest {
+                        annotations: msg_anns,
+                        ..request.clone()
+                    };
+                    reviewer.review_before_submit(ui, &scoped)
+                }
+                PREFLIGHT_SLOT_DIFF_ANNOTATIONS => {
+                    let diff_anns: Vec<DraftAnnotation> = request
+                        .annotations
+                        .iter()
+                        .filter(|a| is_diff_annotation(a))
+                        .cloned()
+                        .collect();
+                    if diff_anns.is_empty() {
+                        continue;
+                    }
+                    let scoped = PreflightReviewRequest {
+                        annotations: diff_anns,
+                        ..request.clone()
+                    };
+                    reviewer.review_before_submit(ui, &scoped)
+                }
+                _ => reviewer.review_before_submit(ui, request),
+            };
+            merged = merge_preflight_outcomes(merged, outcome);
+        }
+        merged
+    }
+}
+
+/// Async revalidation notice emitted by `210` (after page load) or `211` (after background disk
+/// diff verification) so `208` can revalidate a pending send snapshot once without treating
+/// `Loading` as success (`Prep-B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightRevalidateNotice {
+    pub request_id: u64,
+    pub draft_key: String,
+    pub draft_version: u64,
+    pub source_slot: &'static str,
+}
+
+/// Listener registered by `208` to receive [`PreflightRevalidateNotice`] callbacks (`Prep-B`).
+pub type PreflightRevalidateListener = Rc<dyn Fn(&UiStore, &PreflightRevalidateNotice)>;
+
+/// Shared registry decoupling `210`/`211` async review completion from `208`'s pending-send queue
+/// without requiring any Stage 2 edits to parent files (`Prep-B`).
+#[derive(Default)]
+pub struct PreflightRevalidateRegistry {
+    listeners: RefCell<Vec<(&'static str, PreflightRevalidateListener)>>,
+}
+
+impl PreflightRevalidateRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &self,
+        name: &'static str,
+        listener: impl Fn(&UiStore, &PreflightRevalidateNotice) + 'static,
+    ) {
+        let mut list = self.listeners.borrow_mut();
+        if let Some((_, existing)) = list.iter_mut().find(|(n, _)| *n == name) {
+            *existing = Rc::new(listener);
+        } else {
+            list.push((name, Rc::new(listener)));
+        }
+    }
+
+    pub fn unregister(&self, name: &str) -> bool {
+        let mut list = self.listeners.borrow_mut();
+        let before = list.len();
+        list.retain(|(n, _)| *n != name);
+        list.len() != before
+    }
+
+    /// Notifies all registered listeners without holding any `RefCell` borrow across calls.
+    pub fn notify(&self, ui: &UiStore, notice: &PreflightRevalidateNotice) {
+        let snapshot: Vec<PreflightRevalidateListener> = self
+            .listeners
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        for cb in snapshot {
+            cb(ui, notice);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.listeners.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.listeners.borrow().is_empty()
+    }
 }
 
 /// Safe fail-closed default [`PreflightReviewPort`] active until `210`/`211` register live reviewers:
@@ -498,13 +770,18 @@ pub enum LightboxTargetKind {
     Table,
 }
 
-/// Thin adapter composing `nsh-base`'s `TableScrollHook` signature with `216`'s
-/// [`apply_table_viewport_hook`] (`F5` / `AUDIT_REPORT.md §一.2`).
-pub fn wrap_table_scroll_with_viewport_hook(
-    scroll: Scroll,
-    _ctx: TableScrollContext,
-) -> AnyElement {
-    apply_table_viewport_hook(scroll).into_element()
+/// Adapter composing `nsh-base`'s `TableScrollHook` signature with `216`'s
+/// [`apply_table_viewport_hook_with_context`] while preserving full [`TableScrollContext`]
+/// (table `block_key`, `content_width`, `viewport_width`, and `scroll_ref`; `F5`, `Prep-C`).
+pub fn wrap_table_scroll_with_viewport_hook(scroll: Scroll, ctx: TableScrollContext) -> AnyElement {
+    apply_table_viewport_hook_with_context(scroll, ctx).into_element()
+}
+
+/// Full-window unclipped narrow-screen (`640–759 DIP`) sidebar overlay slot registered by `206`
+/// during `install(cx)` so sessions, search, and Peer panels remain reachable past the 56 DIP
+/// clipped rail without modifying `shell/**` (`Prep-C`).
+pub trait NarrowSidebarOverlayPort {
+    fn render_narrow_sidebar_overlay(&self, cx: &FeatureCtx) -> Option<AnyElement>;
 }
 
 /// Shared `207 -> 210` message host context frozen before Wave 2A (`F5`).
@@ -525,12 +802,14 @@ pub struct MessageHostContext {
     pub reveal_cancelled: Signal<bool>,
 }
 
-/// Shared host context passed from `shell/layout.rs` / `207` into `210`'s Prompt Anchor Rail (`F5`).
+/// Shared host context passed from `shell/layout.rs` / `207` into `210`'s Prompt Anchor Rail (`F5`, `Prep-C`).
 #[derive(Clone)]
 pub struct PromptRailHostContext {
     pub viewport_width: f32,
     pub main_width: f32,
-    pub scroll_to_anchor: Rc<dyn Fn(String, Option<i64>)>,
+    /// Target-preserving jump callback carrying `(CardTargetContext, target_seq)` so remote
+    /// prompt anchors route strictly to their real `(host_id, shared_workspace_id, thread_id)`.
+    pub scroll_to_anchor: Rc<dyn Fn(CardTargetContext, Option<i64>)>,
 }
 
 /// Port provided by `209` (`features/cards`) and consumed by `207` (`features/transcript`)
@@ -631,11 +910,51 @@ impl FeatureCtx {
         self.ports.intent_handlers.register(name, handler);
     }
 
-    /// Installs a custom [`PreflightReviewPort`] implementation (`210`/`211`, call inside `install(cx)`).
+    /// Registers a named composable [`PreflightReviewPort`] slot (`210` ->
+    /// [`PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`], `211` -> [`PREFLIGHT_SLOT_DIFF_ANNOTATIONS`])
+    /// without overwriting sibling slots (`Prep-B`).
+    pub fn register_preflight_reviewer(
+        &self,
+        slot: &'static str,
+        reviewer: Rc<dyn PreflightReviewPort>,
+    ) {
+        self.store
+            .composite_preflight_review
+            .register(slot, reviewer);
+        let composite: Rc<dyn PreflightReviewPort> =
+            Rc::clone(&self.store.composite_preflight_review) as Rc<dyn PreflightReviewPort>;
+        *self.ports.preflight_review.borrow_mut() = Rc::clone(&composite);
+        *self.store.preflight_review.borrow_mut() = composite;
+    }
+
+    /// Removes a previously registered named preflight reviewer slot (`Prep-B`).
+    pub fn unregister_preflight_reviewer(&self, slot: &str) -> bool {
+        self.store.composite_preflight_review.unregister(slot)
+    }
+
+    /// Compatibility wrapper forwarding to [`Self::register_preflight_reviewer`] under
+    /// [`PREFLIGHT_SLOT_LEGACY_DEFAULT`]. Prefer [`Self::register_preflight_reviewer`] in `210`/`211`.
     pub fn set_preflight_reviewer(&self, reviewer: Rc<dyn PreflightReviewPort>) {
-        *self.ports.preflight_review.borrow_mut() = reviewer;
-        *self.store.preflight_review.borrow_mut() =
-            Rc::clone(&*self.ports.preflight_review.borrow());
+        self.register_preflight_reviewer(PREFLIGHT_SLOT_LEGACY_DEFAULT, reviewer);
+    }
+
+    /// Registers a listener (`208`) notified when `210`/`211` finish async review prerequisites (`Prep-B`).
+    pub fn register_preflight_revalidate_listener(
+        &self,
+        name: &'static str,
+        listener: impl Fn(&UiStore, &PreflightRevalidateNotice) + 'static,
+    ) {
+        self.store.preflight_revalidate.register(name, listener);
+    }
+
+    /// Notifies registered listeners (`208`) to revalidate a pending submission snapshot once (`Prep-B`).
+    pub fn notify_preflight_revalidate(&self, notice: PreflightRevalidateNotice) {
+        self.store.preflight_revalidate.notify(&self.store, &notice);
+    }
+
+    /// Registers (or clears) the unclipped full-window narrow-screen sidebar overlay port (`206`, `Prep-C`).
+    pub fn set_narrow_sidebar_overlay(&self, port: Option<Rc<dyn NarrowSidebarOverlayPort>>) {
+        *self.store.narrow_sidebar_overlay.borrow_mut() = port;
     }
 
     /// Registers a Settings window `Esc`/`mod+w` close interceptor (`214`, call inside `install(cx)`).

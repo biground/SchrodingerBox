@@ -7,6 +7,8 @@
 //!   scope binding so same-batch `RemoteThreadOpened + Delta` never drops tokens (`P1-2`).
 //! - Any non-matching event (`Upsert`, `TurnStopped`, switch, lag, quit) flushes all buffers first.
 
+use std::time::Instant;
+
 use workbench_core::model::{StreamBatchFlush, StreamDeltaBatcher};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
@@ -38,6 +40,8 @@ pub struct LocalStreamFlush {
     pub merged_chunks: usize,
     pub min_seq: u64,
     pub max_seq: u64,
+    /// Exact receive timestamp of the earliest frame in THIS coalesced segment (`R2-07`).
+    pub first_received_at: Option<Instant>,
 }
 
 impl LocalStreamFlush {
@@ -62,6 +66,8 @@ pub struct RemoteStreamFlush {
     pub merged_chunks: usize,
     pub min_seq: u64,
     pub max_seq: u64,
+    /// Exact receive timestamp of the earliest frame in THIS coalesced segment (`R2-07`).
+    pub first_received_at: Option<Instant>,
 }
 
 impl RemoteStreamFlush {
@@ -97,6 +103,7 @@ pub struct LocalStreamCoalescer {
     pending_kind: Option<StreamDeltaKind>,
     pending_min_seq: Option<u64>,
     pending_max_seq: Option<u64>,
+    pending_first_received_at: Option<Instant>,
 }
 
 impl Default for LocalStreamCoalescer {
@@ -115,6 +122,7 @@ impl LocalStreamCoalescer {
             pending_kind: None,
             pending_min_seq: None,
             pending_max_seq: None,
+            pending_first_received_at: None,
         }
     }
 
@@ -144,6 +152,23 @@ impl LocalStreamCoalescer {
         delta: &str,
         now_ms: u64,
     ) -> Vec<LocalStreamFlush> {
+        self.push_delta_at(seq, thread_id, item_id, kind, delta, now_ms, Instant::now())
+    }
+
+    /// Buffers a local streaming delta carrying its exact dequeue `received_at` (`R2-07`).
+    /// When switching segments (e.g., A flushes and B starts a new pending segment), the new
+    /// segment ALWAYS records B's own `received_at` and never inherits A's earlier timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_delta_at(
+        &mut self,
+        seq: u64,
+        thread_id: &str,
+        item_id: &str,
+        kind: StreamDeltaKind,
+        delta: &str,
+        now_ms: u64,
+        received_at: Instant,
+    ) -> Vec<LocalStreamFlush> {
         if delta.is_empty() {
             return Vec::new();
         }
@@ -158,6 +183,7 @@ impl LocalStreamCoalescer {
         let prev_min = self.pending_min_seq;
         let prev_max = self.pending_max_seq;
         let prev_kind = self.pending_kind.unwrap_or(kind);
+        let prev_received_at = self.pending_first_received_at;
         let flushes = self.batcher.push_delta(thread_id, item_id, delta, now_ms);
 
         match flushes.len() {
@@ -165,10 +191,13 @@ impl LocalStreamCoalescer {
                 self.pending_kind = Some(kind);
                 self.pending_min_seq = Some(prev_min.unwrap_or(seq));
                 self.pending_max_seq = Some(seq);
+                self.pending_first_received_at = Some(prev_received_at.unwrap_or(received_at));
             }
             1 => {
                 let f = flushes.into_iter().next().expect("1 flush");
                 if self.batcher.has_pending() {
+                    // Segment switch: `f` is the flushed prior segment A, while the new delta B
+                    // starts a fresh pending segment carrying B's own `received_at` (`R2-07`).
                     emitted.push(LocalStreamFlush {
                         thread_id: f.thread_id,
                         item_id: f.item_id,
@@ -177,10 +206,12 @@ impl LocalStreamCoalescer {
                         merged_chunks: f.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: prev_max.unwrap_or(seq),
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                     self.pending_kind = Some(kind);
                     self.pending_min_seq = Some(seq);
                     self.pending_max_seq = Some(seq);
+                    self.pending_first_received_at = Some(received_at);
                 } else {
                     emitted.push(LocalStreamFlush {
                         thread_id: f.thread_id,
@@ -190,10 +221,12 @@ impl LocalStreamCoalescer {
                         merged_chunks: f.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: seq,
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                     self.pending_kind = None;
                     self.pending_min_seq = None;
                     self.pending_max_seq = None;
+                    self.pending_first_received_at = None;
                 }
             }
             _ => {
@@ -207,6 +240,7 @@ impl LocalStreamCoalescer {
                         merged_chunks: first.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: prev_max.unwrap_or(seq),
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                 }
                 for rest in iter {
@@ -218,11 +252,13 @@ impl LocalStreamCoalescer {
                         merged_chunks: rest.merged_chunks,
                         min_seq: seq,
                         max_seq: seq,
+                        first_received_at: Some(received_at),
                     });
                 }
                 self.pending_kind = None;
                 self.pending_min_seq = None;
                 self.pending_max_seq = None;
+                self.pending_first_received_at = None;
             }
         }
         emitted
@@ -234,6 +270,7 @@ impl LocalStreamCoalescer {
         let kind = self.pending_kind.take()?;
         let min_seq = self.pending_min_seq.take().unwrap_or(0);
         let max_seq = self.pending_max_seq.take().unwrap_or(min_seq);
+        let first_received_at = self.pending_first_received_at.take();
         Some(LocalStreamFlush {
             thread_id: flush.thread_id,
             item_id: flush.item_id,
@@ -242,6 +279,7 @@ impl LocalStreamCoalescer {
             merged_chunks: flush.merged_chunks,
             min_seq,
             max_seq,
+            first_received_at,
         })
     }
 
@@ -251,6 +289,7 @@ impl LocalStreamCoalescer {
         let kind = self.pending_kind.take()?;
         let min_seq = self.pending_min_seq.take().unwrap_or(0);
         let max_seq = self.pending_max_seq.take().unwrap_or(min_seq);
+        let first_received_at = self.pending_first_received_at.take();
         Some(LocalStreamFlush {
             thread_id: flush.thread_id,
             item_id: flush.item_id,
@@ -259,6 +298,7 @@ impl LocalStreamCoalescer {
             merged_chunks: flush.merged_chunks,
             min_seq,
             max_seq,
+            first_received_at,
         })
     }
 }
@@ -274,6 +314,7 @@ pub struct RemoteStreamBatchState {
     pending_kind: Option<StreamDeltaKind>,
     pending_min_seq: Option<u64>,
     pending_max_seq: Option<u64>,
+    pending_first_received_at: Option<Instant>,
 }
 
 impl Default for RemoteStreamBatchState {
@@ -287,6 +328,7 @@ impl Default for RemoteStreamBatchState {
             pending_kind: None,
             pending_min_seq: None,
             pending_max_seq: None,
+            pending_first_received_at: None,
         }
     }
 }
@@ -350,6 +392,32 @@ impl RemoteStreamBatchState {
         delta: &str,
         now_ms: u64,
     ) -> Vec<RemoteStreamFlush> {
+        self.push_delta_at(
+            seq,
+            host_id,
+            thread_id,
+            item_id,
+            kind,
+            delta,
+            now_ms,
+            Instant::now(),
+        )
+    }
+
+    /// Lazily binds/switches `(host_id, thread_id)` and buffers `delta` with its exact dequeue
+    /// `received_at`, resetting segment timestamps on every segment switch (`R2-07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_delta_at(
+        &mut self,
+        seq: u64,
+        host_id: &str,
+        thread_id: &str,
+        item_id: &str,
+        kind: StreamDeltaKind,
+        delta: &str,
+        now_ms: u64,
+        received_at: Instant,
+    ) -> Vec<RemoteStreamFlush> {
         if delta.is_empty() {
             return Vec::new();
         }
@@ -367,6 +435,7 @@ impl RemoteStreamBatchState {
         let prev_min = self.pending_min_seq;
         let prev_max = self.pending_max_seq;
         let prev_kind = self.pending_kind.unwrap_or(kind);
+        let prev_received_at = self.pending_first_received_at;
         let flushes = self.batcher.push_delta(thread_id, item_id, delta, now_ms);
 
         match flushes.len() {
@@ -374,6 +443,7 @@ impl RemoteStreamBatchState {
                 self.pending_kind = Some(kind);
                 self.pending_min_seq = Some(prev_min.unwrap_or(seq));
                 self.pending_max_seq = Some(seq);
+                self.pending_first_received_at = Some(prev_received_at.unwrap_or(received_at));
             }
             1 => {
                 let f = flushes.into_iter().next().expect("1 flush");
@@ -387,10 +457,12 @@ impl RemoteStreamBatchState {
                         merged_chunks: f.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: prev_max.unwrap_or(seq),
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                     self.pending_kind = Some(kind);
                     self.pending_min_seq = Some(seq);
                     self.pending_max_seq = Some(seq);
+                    self.pending_first_received_at = Some(received_at);
                 } else {
                     emitted.push(RemoteStreamFlush {
                         host_id: host_id.to_owned(),
@@ -401,10 +473,12 @@ impl RemoteStreamBatchState {
                         merged_chunks: f.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: seq,
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                     self.pending_kind = None;
                     self.pending_min_seq = None;
                     self.pending_max_seq = None;
+                    self.pending_first_received_at = None;
                 }
             }
             _ => {
@@ -419,6 +493,7 @@ impl RemoteStreamBatchState {
                         merged_chunks: first.merged_chunks,
                         min_seq: prev_min.unwrap_or(seq),
                         max_seq: prev_max.unwrap_or(seq),
+                        first_received_at: prev_received_at.or(Some(received_at)),
                     });
                 }
                 for rest in iter {
@@ -431,11 +506,13 @@ impl RemoteStreamBatchState {
                         merged_chunks: rest.merged_chunks,
                         min_seq: seq,
                         max_seq: seq,
+                        first_received_at: Some(received_at),
                     });
                 }
                 self.pending_kind = None;
                 self.pending_min_seq = None;
                 self.pending_max_seq = None;
+                self.pending_first_received_at = None;
             }
         }
         emitted
@@ -446,6 +523,7 @@ impl RemoteStreamBatchState {
         let kind = self.pending_kind.take()?;
         let min_seq = self.pending_min_seq.take().unwrap_or(0);
         let max_seq = self.pending_max_seq.take().unwrap_or(min_seq);
+        let first_received_at = self.pending_first_received_at.take();
         let (host_id, _) = self.scope.as_ref()?.clone();
         Some(RemoteStreamFlush {
             host_id,
@@ -456,6 +534,7 @@ impl RemoteStreamBatchState {
             merged_chunks: flush.merged_chunks,
             min_seq,
             max_seq,
+            first_received_at,
         })
     }
 
@@ -464,6 +543,7 @@ impl RemoteStreamBatchState {
         let kind = self.pending_kind.take()?;
         let min_seq = self.pending_min_seq.take().unwrap_or(0);
         let max_seq = self.pending_max_seq.take().unwrap_or(min_seq);
+        let first_received_at = self.pending_first_received_at.take();
         let (host_id, _) = self.scope.as_ref()?.clone();
         Some(RemoteStreamFlush {
             host_id,
@@ -474,6 +554,7 @@ impl RemoteStreamBatchState {
             merged_chunks: flush.merged_chunks,
             min_seq,
             max_seq,
+            first_received_at,
         })
     }
 }

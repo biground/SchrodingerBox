@@ -54,6 +54,44 @@ impl DraftSubmitSource {
     }
 }
 
+/// Explicit draft mutation target distinguishing "current active composer owner" from an
+/// explicit local blank new-thread draft (`""` in `DraftPayload::draft_key`, `None` in
+/// `WorkbenchStore`) (`R2-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftTarget {
+    /// Resolve to the currently active composer owner (`model.active_composer_draft_key()`).
+    Current,
+    /// Explicitly target the local blank new-thread draft (`None` in `WorkbenchStore`);
+    /// NEVER falls back to `active_thread_id` even if the user switched threads.
+    LocalNewThread,
+    /// Explicitly target a named draft owner key (`thread_id`, `remote::<host>::<tid>`, or
+    /// `remote_new::<host>::<shared_workspace_id>`).
+    Thread(String),
+}
+
+impl DraftTarget {
+    /// Maps an optional wire/intent `target_owner` string to an explicit [`DraftTarget`]:
+    /// - `None` => [`Self::Current`]
+    /// - `Some("")` => [`Self::LocalNewThread`] (never falls back to active thread!)
+    /// - `Some(non_empty)` => [`Self::Thread`]
+    pub fn from_target_owner(target_owner: Option<&str>) -> Self {
+        match target_owner {
+            None => Self::Current,
+            Some("") => Self::LocalNewThread,
+            Some(owner) => Self::Thread(owner.to_owned()),
+        }
+    }
+
+    /// Converts this target back into the `target_owner` representation used by [`UiIntent::MutateDraft`].
+    pub fn into_target_owner(self) -> Option<String> {
+        match self {
+            Self::Current => None,
+            Self::LocalNewThread => Some(String::new()),
+            Self::Thread(owner) => Some(owner),
+        }
+    }
+}
+
 /// Typed single-writer composer draft mutations routed exclusively through `205` (`F2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftMutation {
@@ -232,6 +270,7 @@ pub enum OverlayDismissTarget {
     PeerManagerModal,
     AnnotationPopover,
     ResponsiveDrawer,
+    NarrowSidebarDrawer,
 }
 
 /// Typed action attached to an active Toast button so clicking never hardcodes one behavior.
@@ -264,10 +303,12 @@ pub enum UiIntent {
         thread_id: String,
         target_seq: Option<i64>,
     },
-    /// Enters or creates a new thread draft in `workspace_id` with optional harness override.
+    /// Enters or creates a new local or remote thread draft (`R2-03`).
     NewThread {
         workspace_id: Option<String>,
         harness: Option<HarnessKind>,
+        host_id: Option<String>,
+        shared_workspace_id: Option<String>,
     },
     /// Runs a consumer-scoped thread search (`Sidebar` vs `Palette`, `F4`).
     SearchThreads {
@@ -295,8 +336,9 @@ pub enum UiIntent {
     OpenNewThreadMenu,
     /// Opens the local workspace picker menu / folder chooser (`Ctrl+O`).
     OpenWorkspacePicker,
-    /// Applies a typed single-writer draft mutation to `target_owner` (or active composer owner)
-    /// and dispatches `SaveDraft` (`F2`).
+    /// Applies a typed single-writer draft mutation to `target_owner` (`None` = current active
+    /// composer owner, `Some("")` = explicit local blank new-thread draft, `Some(key)` = named
+    /// owner) and dispatches `SaveDraft` (`F2`, `R2-03`).
     MutateDraft {
         target_owner: Option<String>,
         expected_version: Option<u64>,

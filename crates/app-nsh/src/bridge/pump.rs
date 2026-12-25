@@ -22,14 +22,22 @@ use workbench_core::control::{EventSubscription, SubscriberFrame};
 use workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
 use workbench_core::peer::RemoteThreadViewUpdate;
 
-use crate::contracts::{LatencyFlushKind, RenderLatencySample, UiIntent, record_render_latency};
-use crate::store::{DirtyFlags, UiStore};
+use crate::contracts::{
+    LatencyContentKey, LatencyFlushKind, LatencyPresentState, RenderLatencySample, UiIntent,
+    lookup_replay_enqueued_at, record_render_latency,
+};
+use crate::store::{DirtyFlags, LatestSelectionTarget, Origin, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 use crate::window::TrayCommand;
 
-use super::dispatch::{dispatch_core_command, handle_intent, retry_backpressured_commands};
-use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands};
-use super::recovery::{RecoveryCommand, RecoveryCoordinator, SeqCheck, SequenceTracker};
+use super::dispatch::{
+    check_pending_thread_create_timeout, dispatch_core_command, dispatch_recovery_command,
+    handle_intent, release_ambiguous_pending_create_after_recovery, retry_backpressured_commands,
+};
+use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands_with_options};
+use super::recovery::{
+    RecoveryCommand, RecoveryCoordinator, RecoveryEventDisposition, SeqCheck, SequenceTracker,
+};
 use super::reducer::{
     EffectRequest, StreamFlushOutcome, apply_local_stream_flush, apply_remote_stream_flush,
     apply_ui_effect_immediate, reduce,
@@ -54,8 +62,6 @@ pub struct PumpDriver {
     pub stopped: bool,
     epoch_start: Instant,
     tail_timer_generation: u64,
-    local_first_received_at: Option<Instant>,
-    remote_first_received_at: Option<Instant>,
 }
 
 impl Default for PumpDriver {
@@ -74,9 +80,37 @@ impl PumpDriver {
             stopped: false,
             epoch_start: Instant::now(),
             tail_timer_generation: 0,
-            local_first_received_at: None,
-            remote_first_received_at: None,
         }
+    }
+
+    /// Applies any user target change buffered during a transient `RefCell` borrow conflict (`R2-05`).
+    pub fn flush_pending_recovery_target(&mut self, ui: &UiStore) {
+        if let Some((local, remote)) = ui.pending_recovery_target.borrow_mut().take() {
+            self.recovery.update_user_target(local, remote);
+        }
+    }
+
+    /// Evaluates the active recovery stage's bounded deadline (`R2-05`). If timed out, lifts
+    /// isolation, marks unaligned targets `NeedsPageReload`, sets `recovery_error`, and shows Toast.
+    pub fn check_recovery_timeout(&mut self, ui: &UiStore, now: Instant) -> Option<String> {
+        let isolated = self.recovery.isolated_targets();
+        let err = self.recovery.check_stage_timeout(now)?;
+        let mut dirty = DirtyFlags::default();
+        mark_isolated_targets_needs_reload(ui, isolated, &mut dirty);
+        ui.signals.recovery_error.set(Some(err.clone()));
+        let id = ui.toast.borrow_mut().show_deduped(
+            "recovery-stage-timeout",
+            ToastTone::Error,
+            err.clone(),
+            TOAST_DEFAULT_DURATION,
+            now,
+        );
+        ui.signals.toast_action.set(None);
+        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        dirty.app = true;
+        dirty.toast = true;
+        ui.commit_dirty(&dirty);
+        Some(err)
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -112,9 +146,8 @@ impl PumpDriver {
     }
 
     /// Processes incoming [`SubscriberFrame`] items frame-by-frame while enforcing `max_frames`
-    /// and `budget` **including reduction time** (`F8`). Any frames remaining once the budget is
-    /// exhausted are returned untouched in `outcome.unprocessed_frames` so the caller preserves
-    /// them at the front of the local FIFO and yields to the engine.
+    /// and `budget` **including reduction time** (`F8`, `R2-07`). Any frames remaining once the
+    /// budget is exhausted are returned untouched in `outcome.unprocessed_frames`.
     pub fn process_frames_with_budget(
         &mut self,
         ui: &UiStore,
@@ -123,6 +156,26 @@ impl PumpDriver {
         max_frames: usize,
         budget: Duration,
     ) -> PumpStepOutcome {
+        let now = Instant::now();
+        let stamped = frames.into_iter().map(|f| (f, now)).collect();
+        self.process_stamped_frames_with_budget(ui, stamped, now_ms, max_frames, budget)
+    }
+
+    /// Processes pre-stamped `(frame, received_at)` tuples carrying exact dequeue timestamps
+    /// (`R2-07`), setting `outcome.hit_budget = true` whenever either `max_frames` OR `budget` is
+    /// reached so the pump loop yields even when local `overflow` is empty!
+    pub fn process_stamped_frames_with_budget(
+        &mut self,
+        ui: &UiStore,
+        frames: Vec<(SubscriberFrame<SequencedEvent>, Instant)>,
+        now_ms: u64,
+        max_frames: usize,
+        budget: Duration,
+    ) -> PumpStepOutcome {
+        self.flush_pending_recovery_target(ui);
+        let mut entered_recovery = self.recovery.is_recovering();
+        let recovery_started_at = self.recovery.recovery_started_at();
+
         let mut dirty = DirtyFlags::default();
         let mut effects = Vec::new();
         let mut outcome = PumpStepOutcome::default();
@@ -130,13 +183,13 @@ impl PumpDriver {
         let mut processed = 0usize;
         let mut iter = frames.into_iter();
 
-        while let Some(frame) = iter.next() {
+        while let Some((frame, frame_received_at)) = iter.next() {
             if self.stopped {
                 break;
             }
-            let frame_received_at = Instant::now();
             match frame {
                 SubscriberFrame::Lagged { missed_from_seq } => {
+                    entered_recovery = true;
                     // 1. Flush all already-received buffered deltas BEFORE entering recovery.
                     self.flush_all_streams_with_kind(
                         ui,
@@ -145,14 +198,11 @@ impl PumpDriver {
                         &mut dirty,
                     );
                     if let Some(rem_flush) = self.remote_stream.clear() {
-                        let received_at = self
-                            .remote_first_received_at
-                            .take()
-                            .unwrap_or(frame_received_at);
+                        let recv = rem_flush.first_received_at.unwrap_or(frame_received_at);
                         self.commit_remote_flushes(
                             ui,
                             vec![rem_flush],
-                            received_at,
+                            recv,
                             LatencyFlushKind::Boundary,
                             &mut dirty,
                         );
@@ -167,8 +217,12 @@ impl PumpDriver {
                         metrics.pending_bytes = 0;
                     }
 
-                    // 3. Start a new generation and IMMEDIATELY discard any stale-generation
-                    //    recovery commands accumulated earlier in this same batch (`F4`).
+                    // 3. Re-arm hydration guard for this recovery cycle (`R2-06`).
+                    let prefs_snapshot = ui.preferences.get_untracked();
+                    let _ = ui.arm_hydration_guard(&prefs_snapshot);
+
+                    // 4. Start a new generation using latest user intent (`R2-05`) and discard
+                    //    any stale-generation recovery commands from earlier in this batch (`F4`).
                     let (active_local, active_remote) = active_reload_targets(ui);
                     let rcmd = {
                         let mut metrics = ui.metrics.borrow_mut();
@@ -195,7 +249,11 @@ impl PumpDriver {
                         SeqCheck::RejectedDuplicateOrOutOfOrder => {
                             processed += 1;
                             if processed >= max_frames || turn_start.elapsed() >= budget {
-                                outcome.unprocessed_frames.extend(iter);
+                                outcome.hit_budget = true;
+                                for (rem_frame, rem_ts) in iter {
+                                    outcome.unprocessed_frames.push(rem_frame.clone());
+                                    outcome.unprocessed_stamped_frames.push((rem_frame, rem_ts));
+                                }
                                 break;
                             }
                             continue;
@@ -211,6 +269,8 @@ impl PumpDriver {
                                 &mut dirty,
                             );
                             if !self.recovery.is_recovering() {
+                                let prefs_snapshot = ui.preferences.get_untracked();
+                                let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 let (active_local, active_remote) = active_reload_targets(ui);
                                 let rcmd = {
                                     let mut metrics = ui.metrics.borrow_mut();
@@ -235,7 +295,11 @@ impl PumpDriver {
                             metrics.isolated_during_recovery.saturating_add(1);
                         processed += 1;
                         if processed >= max_frames || turn_start.elapsed() >= budget {
-                            outcome.unprocessed_frames.extend(iter);
+                            outcome.hit_budget = true;
+                            for (rem_frame, rem_ts) in iter {
+                                outcome.unprocessed_frames.push(rem_frame.clone());
+                                outcome.unprocessed_stamped_frames.push((rem_frame, rem_ts));
+                            }
                             break;
                         }
                         continue;
@@ -256,10 +320,15 @@ impl PumpDriver {
 
             processed += 1;
             if processed >= max_frames || turn_start.elapsed() >= budget {
-                outcome.unprocessed_frames.extend(iter);
+                outcome.hit_budget = true;
+                for (rem_frame, rem_ts) in iter {
+                    outcome.unprocessed_frames.push(rem_frame.clone());
+                    outcome.unprocessed_stamped_frames.push((rem_frame, rem_ts));
+                }
                 break;
             }
         }
+        outcome.processed_frames = processed;
 
         // Prune any recovery commands invalidated by a later generation in this same batch (`F4`).
         outcome
@@ -285,7 +354,7 @@ impl PumpDriver {
                 EffectRequest::RebindRemoteStreamScope { host_id, thread_id } => {
                     if let Some(prev) = self.remote_stream.ensure_scope(&host_id, &thread_id) {
                         let mut late_dirty = DirtyFlags::default();
-                        let recv = self.remote_first_received_at.take().unwrap_or(turn_start);
+                        let recv = prev.first_received_at.unwrap_or(turn_start);
                         self.commit_remote_flushes(
                             ui,
                             vec![prev],
@@ -299,7 +368,7 @@ impl PumpDriver {
                 EffectRequest::ClearRemoteStreamScope => {
                     if let Some(prev) = self.remote_stream.clear() {
                         let mut late_dirty = DirtyFlags::default();
-                        let recv = self.remote_first_received_at.take().unwrap_or(turn_start);
+                        let recv = prev.first_received_at.unwrap_or(turn_start);
                         self.commit_remote_flushes(
                             ui,
                             vec![prev],
@@ -321,6 +390,20 @@ impl PumpDriver {
                 }
             }
         }
+
+        // P2-09 / R2-P2-04: if a Lagged recovery cycle just completed back to Idle, release any
+        // unresolved `PendingThreadCreate` created at or before `recovery_started_at` (leaving
+        // creations submitted *during* recovery untouched!).
+        if entered_recovery
+            && !self.recovery.is_recovering()
+            && let Some(started_at) = self
+                .recovery
+                .last_finished_recovery_started_at()
+                .or(recovery_started_at)
+        {
+            let _ = release_ambiguous_pending_create_after_recovery(ui, started_at);
+        }
+        let _ = check_pending_thread_create_timeout(ui, Instant::now());
 
         outcome
     }
@@ -354,20 +437,19 @@ impl PumpDriver {
                     received_at,
                     dirty,
                 );
-                let earliest = self.local_first_received_at.unwrap_or(received_at);
-                let flushes = self.local_stream.push_delta(
+                let flushes = self.local_stream.push_delta_at(
                     seq,
                     &thread_id,
                     &item_id,
                     StreamDeltaKind::AssistantText,
                     &delta,
                     now_ms,
+                    received_at,
                 );
-                self.update_local_received_watermark(received_at);
                 self.commit_local_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -394,15 +476,19 @@ impl PumpDriver {
                 } else {
                     StreamDeltaKind::ReasoningDetail
                 };
-                let earliest = self.local_first_received_at.unwrap_or(received_at);
-                let flushes = self
-                    .local_stream
-                    .push_delta(seq, &thread_id, &item_id, kind, &delta, now_ms);
-                self.update_local_received_watermark(received_at);
+                let flushes = self.local_stream.push_delta_at(
+                    seq,
+                    &thread_id,
+                    &item_id,
+                    kind,
+                    &delta,
+                    now_ms,
+                    received_at,
+                );
                 self.commit_local_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -423,20 +509,19 @@ impl PumpDriver {
                     received_at,
                     dirty,
                 );
-                let earliest = self.local_first_received_at.unwrap_or(received_at);
-                let flushes = self.local_stream.push_delta(
+                let flushes = self.local_stream.push_delta_at(
                     seq,
                     &thread_id,
                     &item_id,
                     StreamDeltaKind::ToolOutput,
                     &delta,
                     now_ms,
+                    received_at,
                 );
-                self.update_local_received_watermark(received_at);
                 self.commit_local_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -458,8 +543,7 @@ impl PumpDriver {
                     received_at,
                     dirty,
                 );
-                let earliest = self.remote_first_received_at.unwrap_or(received_at);
-                let flushes = self.remote_stream.push_delta(
+                let flushes = self.remote_stream.push_delta_at(
                     seq,
                     &host_id,
                     &thread_id,
@@ -467,12 +551,12 @@ impl PumpDriver {
                     StreamDeltaKind::AssistantText,
                     &delta,
                     now_ms,
+                    received_at,
                 );
-                self.update_remote_received_watermark(received_at);
                 self.commit_remote_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -504,15 +588,20 @@ impl PumpDriver {
                 } else {
                     StreamDeltaKind::ReasoningDetail
                 };
-                let earliest = self.remote_first_received_at.unwrap_or(received_at);
-                let flushes = self
-                    .remote_stream
-                    .push_delta(seq, &host_id, &thread_id, &item_id, kind, &delta, now_ms);
-                self.update_remote_received_watermark(received_at);
+                let flushes = self.remote_stream.push_delta_at(
+                    seq,
+                    &host_id,
+                    &thread_id,
+                    &item_id,
+                    kind,
+                    &delta,
+                    now_ms,
+                    received_at,
+                );
                 self.commit_remote_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -534,8 +623,7 @@ impl PumpDriver {
                     received_at,
                     dirty,
                 );
-                let earliest = self.remote_first_received_at.unwrap_or(received_at);
-                let flushes = self.remote_stream.push_delta(
+                let flushes = self.remote_stream.push_delta_at(
                     seq,
                     &host_id,
                     &thread_id,
@@ -543,12 +631,12 @@ impl PumpDriver {
                     StreamDeltaKind::ToolOutput,
                     &delta,
                     now_ms,
+                    received_at,
                 );
-                self.update_remote_received_watermark(received_at);
                 self.commit_remote_flushes(
                     ui,
                     flushes,
-                    earliest,
+                    received_at,
                     LatencyFlushKind::Coalesced,
                     dirty,
                 );
@@ -561,12 +649,18 @@ impl PumpDriver {
                     received_at,
                     dirty,
                 );
-                let opened_remote_scope = match &other {
-                    CoreEvent::RemoteThreadOpened {
-                        host_id, thread, ..
-                    } => Some((host_id.clone(), thread.thread_id.clone())),
-                    _ => None,
-                };
+
+                // R2-05: classify snapshot / open ownership in RecoveryCoordinator STRICTLY BEFORE
+                // calling `reduce()` or binding remote stream so stale-generation snapshots can
+                // NEVER mutate `WorkbenchStore` or advance the active generation!
+                if self.recovery.classify_incoming_event(&other)
+                    == RecoveryEventDisposition::DropStale
+                {
+                    let mut metrics = ui.metrics.borrow_mut();
+                    self.tracker.mark_applied(seq, &mut metrics);
+                    return;
+                }
+
                 let recovery_advance = match &other {
                     CoreEvent::InitialStateLoaded(_) => Some(InBandRecoveryAdvance::InitialState),
                     CoreEvent::PinnedThreadsHydrated { .. } => {
@@ -592,11 +686,23 @@ impl PumpDriver {
                     }
                     _ => None,
                 };
+                let effects_before = effects.len();
                 reduce(ui, other, dirty, effects);
-                if let Some((host_id, thread_id)) = opened_remote_scope
+
+                // R2-03 / R2-05: bind `remote_stream` immediately in the same batch ONLY when
+                // `reduce()` actually accepted `RemoteThreadOpened` (emitted `RebindRemoteStreamScope`),
+                // NEVER for a stale/rejected open!
+                let accepted_remote_scope = effects[effects_before..].iter().find_map(|eff| {
+                    if let EffectRequest::RebindRemoteStreamScope { host_id, thread_id } = eff {
+                        Some((host_id.clone(), thread_id.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((host_id, thread_id)) = accepted_remote_scope
                     && let Some(prev) = self.remote_stream.bind_scope(host_id, thread_id)
                 {
-                    let recv = self.remote_first_received_at.take().unwrap_or(received_at);
+                    let recv = prev.first_received_at.unwrap_or(received_at);
                     self.commit_remote_flushes(
                         ui,
                         vec![prev],
@@ -605,6 +711,7 @@ impl PumpDriver {
                         dirty,
                     );
                 }
+
                 if let Some(advance) = recovery_advance {
                     let frame_gen = self.recovery.current_generation();
                     match advance {
@@ -614,6 +721,9 @@ impl PumpDriver {
                                 .recovery
                                 .on_initial_state_loaded(frame_gen, &prefs_snapshot)
                             {
+                                if matches!(rcmd.command, UiCommand::HydratePinnedThreads { .. }) {
+                                    let _ = ui.arm_hydration_guard(&prefs_snapshot);
+                                }
                                 outcome.recovery_commands.push(rcmd);
                             }
                             ui.signals.recovery_error.set(None);
@@ -635,9 +745,11 @@ impl PumpDriver {
                             }
                         }
                         InBandRecoveryAdvance::Failure { operation, message } => {
+                            let isolated = self.recovery.isolated_targets();
                             if let Some(err) =
                                 self.recovery.on_recovery_failure(&operation, &message)
                             {
+                                mark_isolated_targets_needs_reload(ui, isolated, dirty);
                                 ui.signals.recovery_error.set(Some(err));
                                 dirty.app = true;
                             }
@@ -650,31 +762,11 @@ impl PumpDriver {
         }
     }
 
-    fn update_local_received_watermark(&mut self, received_at: Instant) {
-        if self.local_stream.has_pending() {
-            if self.local_first_received_at.is_none() {
-                self.local_first_received_at = Some(received_at);
-            }
-        } else {
-            self.local_first_received_at = None;
-        }
-    }
-
-    fn update_remote_received_watermark(&mut self, received_at: Instant) {
-        if self.remote_stream.has_pending() {
-            if self.remote_first_received_at.is_none() {
-                self.remote_first_received_at = Some(received_at);
-            }
-        } else {
-            self.remote_first_received_at = None;
-        }
-    }
-
     fn commit_local_flushes(
         &mut self,
         ui: &UiStore,
         flushes: Vec<super::stream::LocalStreamFlush>,
-        received_at: Instant,
+        fallback_received_at: Instant,
         flush_kind: LatencyFlushKind,
         dirty: &mut DirtyFlags,
     ) {
@@ -682,6 +774,7 @@ impl PumpDriver {
             match apply_local_stream_flush(ui, &flush, dirty) {
                 StreamFlushOutcome::Applied => {
                     let reduced_at = Instant::now();
+                    let received_at = flush.first_received_at.unwrap_or(fallback_received_at);
                     {
                         let mut metrics = ui.metrics.borrow_mut();
                         metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
@@ -691,10 +784,16 @@ impl PumpDriver {
                         min_seq: flush.min_seq,
                         seq: flush.max_seq,
                         received_at,
-                        enqueued_at: received_at,
+                        enqueued_at: lookup_replay_enqueued_at(flush.min_seq),
                         reduced_at,
                         presented_at: None,
+                        present_state: LatencyPresentState::Unshown,
                         window_id: "workbench",
+                        content: LatencyContentKey {
+                            host_id: None,
+                            thread_id: flush.thread_id,
+                            item_id: Some(flush.item_id),
+                        },
                         merged_chunks: flush.merged_chunks,
                         flush_kind,
                     });
@@ -710,7 +809,7 @@ impl PumpDriver {
         &mut self,
         ui: &UiStore,
         flushes: Vec<super::stream::RemoteStreamFlush>,
-        received_at: Instant,
+        fallback_received_at: Instant,
         flush_kind: LatencyFlushKind,
         dirty: &mut DirtyFlags,
     ) {
@@ -718,6 +817,7 @@ impl PumpDriver {
             match apply_remote_stream_flush(ui, &flush, dirty) {
                 StreamFlushOutcome::Applied => {
                     let reduced_at = Instant::now();
+                    let received_at = flush.first_received_at.unwrap_or(fallback_received_at);
                     {
                         let mut metrics = ui.metrics.borrow_mut();
                         metrics.committed_chunks = metrics.committed_chunks.saturating_add(1);
@@ -727,10 +827,16 @@ impl PumpDriver {
                         min_seq: flush.min_seq,
                         seq: flush.max_seq,
                         received_at,
-                        enqueued_at: received_at,
+                        enqueued_at: lookup_replay_enqueued_at(flush.min_seq),
                         reduced_at,
                         presented_at: None,
+                        present_state: LatencyPresentState::Unshown,
                         window_id: "workbench",
+                        content: LatencyContentKey {
+                            host_id: Some(flush.host_id),
+                            thread_id: flush.thread_id,
+                            item_id: Some(flush.item_id),
+                        },
                         merged_chunks: flush.merged_chunks,
                         flush_kind,
                     });
@@ -750,10 +856,7 @@ impl PumpDriver {
         dirty: &mut DirtyFlags,
     ) {
         if let Some(flush) = self.local_stream.flush_now() {
-            let received_at = self
-                .local_first_received_at
-                .take()
-                .unwrap_or(fallback_received_at);
+            let received_at = flush.first_received_at.unwrap_or(fallback_received_at);
             self.commit_local_flushes(ui, vec![flush], received_at, flush_kind, dirty);
         }
     }
@@ -766,10 +869,7 @@ impl PumpDriver {
         dirty: &mut DirtyFlags,
     ) {
         if let Some(flush) = self.remote_stream.flush_now() {
-            let received_at = self
-                .remote_first_received_at
-                .take()
-                .unwrap_or(fallback_received_at);
+            let received_at = flush.first_received_at.unwrap_or(fallback_received_at);
             self.commit_remote_flushes(ui, vec![flush], received_at, flush_kind, dirty);
         }
     }
@@ -797,7 +897,7 @@ impl PumpDriver {
         let mut flushed = false;
         let now = Instant::now();
         if let Some(local) = self.local_stream.poll_flush(now_ms) {
-            let received_at = self.local_first_received_at.take().unwrap_or(now);
+            let received_at = local.first_received_at.unwrap_or(now);
             let before_chunks = ui.metrics.borrow().committed_chunks;
             self.commit_local_flushes(
                 ui,
@@ -809,7 +909,7 @@ impl PumpDriver {
             flushed |= ui.metrics.borrow().committed_chunks > before_chunks || !dirty.is_empty();
         }
         if let Some(remote) = self.remote_stream.poll_flush(now_ms) {
-            let received_at = self.remote_first_received_at.take().unwrap_or(now);
+            let received_at = remote.first_received_at.unwrap_or(now);
             let before_chunks = ui.metrics.borrow().committed_chunks;
             self.commit_remote_flushes(
                 ui,
@@ -845,9 +945,44 @@ enum InBandRecoveryAdvance {
     },
 }
 
+fn mark_isolated_targets_needs_reload(
+    ui: &UiStore,
+    isolated: (Option<String>, Option<(String, String)>),
+    dirty: &mut DirtyFlags,
+) {
+    if let Some(local_tid) = isolated.0
+        && ui.mark_thread_needs_page_reload(Origin::Local, local_tid)
+    {
+        dirty.needs_page_reload = true;
+    }
+    if let Some((host, tid)) = isolated.1
+        && ui.mark_thread_needs_page_reload(Origin::Remote { host }, tid)
+    {
+        dirty.needs_page_reload = true;
+    }
+}
+
+/// Resolves the authoritative reload target prioritizing the user's latest intent (`latest_selection`,
+/// including `NewThread` empty state and remote targets) ahead of any older loaded model (`R2-05`).
 fn active_reload_targets(
     ui: &UiStore,
 ) -> (Option<String>, Option<(String, String, Option<String>)>) {
+    if let Some(sel) = ui.latest_selection.borrow().clone() {
+        return match sel {
+            LatestSelectionTarget::NewThread { .. } => (None, None),
+            LatestSelectionTarget::Thread {
+                host_id: Some(host_id),
+                shared_workspace_id,
+                thread_id,
+                ..
+            } => (None, Some((host_id, thread_id, shared_workspace_id))),
+            LatestSelectionTarget::Thread {
+                host_id: None,
+                thread_id,
+                ..
+            } => (Some(thread_id), None),
+        };
+    }
     let model = ui.model.borrow();
     let remote = model.active_remote_thread.as_ref().map(|r| {
         (
@@ -859,8 +994,8 @@ fn active_reload_targets(
     (model.active_thread_id.clone(), remote)
 }
 
-/// Commands, generation-tagged recovery commands, resync flags, and budget-overflow frames
-/// emitted by one [`PumpDriver::process_frames_with_budget`] step (`F4`, `F8`).
+/// Commands, generation-tagged recovery commands, resync flags, explicit budget-hit signal, and
+/// budget-overflow frames emitted by one [`PumpDriver::process_stamped_frames_with_budget`] step (`F4`, `F8`, `R2-07`).
 #[derive(Debug, Default)]
 pub struct PumpStepOutcome {
     pub needs_ack_resync: bool,
@@ -868,36 +1003,55 @@ pub struct PumpStepOutcome {
     pub recovery_commands: Vec<RecoveryCommand>,
     pub commands: Vec<UiCommand>,
     pub unprocessed_frames: Vec<SubscriberFrame<SequencedEvent>>,
+    pub unprocessed_stamped_frames: Vec<(SubscriberFrame<SequencedEvent>, Instant)>,
+    pub processed_frames: usize,
+    /// `true` whenever the turn hit either `max_frames` (128) OR `budget` (2 ms) (`R2-07`).
+    pub hit_budget: bool,
 }
 
-/// Evaluates the one-shot initial-snapshot startup watchdog (`F4`).
+/// Returns `true` when the production pump loop must explicitly yield to the NSH engine (`R2-07`).
 ///
-/// - If `initial_state_loaded` is already `true` or shutdown has started -> no-op.
-/// - If `core.is_running()` is `false` -> records explicit startup failure + Toast.
-/// - If `core.is_running()` is `true` -> dispatches a single bounded `LoadInitialState` retry.
+/// Yields both when local `overflow` is non-empty AND when `outcome.hit_budget` is `true`
+/// (covering exact 128-frame fast bursts or final-item timeouts where `overflow` is empty!).
+pub const fn should_yield_after_pump_step(overflow_len: usize, outcome: &PumpStepOutcome) -> bool {
+    overflow_len > 0 || outcome.hit_budget
+}
+
+/// Evaluates the bounded initial-snapshot startup watchdog (`F4`, `R2-05`).
+///
+/// - If `initial_state_loaded` is already `true` or shutdown has started -> no-op (`false`).
+/// - If `core.is_running()` is `false` -> records explicit startup failure + Toast (`false`).
+/// - First timeout with `core.is_running() == true` -> dispatches ONE bounded `LoadInitialState`
+///   retry and marks `startup_retry_dispatched = true` (`true`).
+/// - Second timeout after retry still got no snapshot -> surfaces retryable timeout error (`false`).
 pub fn evaluate_initial_snapshot_watchdog(ui: &UiStore) -> bool {
     if *ui.initial_state_loaded.borrow() || *ui.shutdown_closing.borrow() {
         return false;
     }
-    let core_alive = ui.core.as_ref().is_some_and(|c| c.is_running());
+    let core_alive = ui.core.as_ref().is_some_and(|c| c.is_running()) || {
+        #[cfg(test)]
+        {
+            ui.command_sink.borrow().is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
     if !core_alive {
         let msg = "后台核心启动失败或已提前退出，未能加载初始状态".to_owned();
-        ui.transient.borrow_mut().startup_error = Some(msg.clone());
-        ui.signals.recovery_error.set(Some(msg.clone()));
-        let id = ui.toast.borrow_mut().show_deduped(
-            "startup-initial-snapshot-failed",
-            ToastTone::Error,
-            msg,
-            TOAST_DEFAULT_DURATION,
-            Instant::now(),
-        );
-        ui.signals.toast_action.set(None);
-        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
-        let mut dirty = DirtyFlags::default();
-        dirty.app = true;
-        dirty.transient = true;
-        dirty.toast = true;
-        ui.commit_dirty(&dirty);
+        record_startup_watchdog_error(ui, "startup-initial-snapshot-failed", msg);
+        return false;
+    }
+    let already_retried = {
+        let mut retried = ui.startup_retry_dispatched.borrow_mut();
+        let prev = *retried;
+        *retried = true;
+        prev
+    };
+    if already_retried {
+        let msg = "启动重试后仍未收到初始状态快照，请检查后台核心或点击重试".to_owned();
+        record_startup_watchdog_error(ui, "startup-initial-snapshot-timeout", msg);
         return false;
     }
     let _ = dispatch_core_command(
@@ -909,22 +1063,51 @@ pub fn evaluate_initial_snapshot_watchdog(ui: &UiStore) -> bool {
     true
 }
 
+fn record_startup_watchdog_error(ui: &UiStore, dedup_key: &str, msg: String) {
+    ui.transient.borrow_mut().startup_error = Some(msg.clone());
+    ui.signals.recovery_error.set(Some(msg.clone()));
+    let id = ui.toast.borrow_mut().show_deduped(
+        dedup_key,
+        ToastTone::Error,
+        msg,
+        TOAST_DEFAULT_DURATION,
+        Instant::now(),
+    );
+    ui.signals.toast_action.set(None);
+    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    let mut dirty = DirtyFlags::default();
+    dirty.app = true;
+    dirty.transient = true;
+    dirty.toast = true;
+    ui.commit_dirty(&dirty);
+}
+
 /// Installs the live [`CoreIngress`] startup handshake, spawns the single-consumer NSH async
-/// event pump, and arms the one-shot initial-snapshot timeout watchdog under `ui.app_owner`.
+/// event pump, and arms the bounded two-stage initial-snapshot watchdog under `ui.app_owner`.
 pub fn install_core_pump(ingress: CoreIngress, ui: Rc<UiStore>) {
     let prefs = ui.preferences.get_untracked();
-    for cmd in build_startup_commands(&prefs) {
+    let disable_polling = *ui.automation_disable_polling.borrow();
+    for cmd in build_startup_commands_with_options(&prefs, disable_polling) {
         let _ = dispatch_core_command(&ui, cmd);
     }
     spawn_event_pump(ingress.events, Rc::clone(&ui));
 
-    // One-shot initial-snapshot timeout watchdog (`F4`): runs strictly under App root owner.
+    // Bounded initial-snapshot watchdog (`F4`, `R2-05`): retries once at 6 s, then surfaces a
+    // retryable timeout error at 12 s if Core still never replies.
     let ui_weak = Rc::downgrade(&ui);
     ui.app_owner.run(|| {
         spawn(async move {
             timer(INITIAL_SNAPSHOT_TIMEOUT).await;
-            if let Some(ui_live) = ui_weak.upgrade() {
-                let _ = evaluate_initial_snapshot_watchdog(&ui_live);
+            let retry_dispatched = if let Some(ui_live) = ui_weak.upgrade() {
+                evaluate_initial_snapshot_watchdog(&ui_live)
+            } else {
+                false
+            };
+            if retry_dispatched {
+                timer(INITIAL_SNAPSHOT_TIMEOUT).await;
+                if let Some(ui_live) = ui_weak.upgrade() {
+                    let _ = evaluate_initial_snapshot_watchdog(&ui_live);
+                }
             }
         });
     });
@@ -936,6 +1119,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
     let tail_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
     let retry_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
     let toast_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let recovery_timeout_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
 
     // Register synchronous flush hook using `Weak<UiStore>` and `try_borrow_mut` to prevent
     // reference cycles and re-entrant `PumpDriver` borrow panics during shutdown (`F3`).
@@ -955,12 +1139,55 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
     }
 
     // Register recovery target update hook using `Weak<UiStore>` so user thread switches during
-    // active recovery refresh the expected reload target immediately (`F4`).
+    // active recovery refresh the expected reload target immediately (or remain buffered in
+    // `pending_recovery_target` if `PumpDriver` is momentarily borrowed; `F4`, `R2-05`).
     {
         let drv_target = Rc::clone(&driver);
+        let ui_weak = Rc::downgrade(&ui);
         *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, remote| {
             if let Ok(mut drv) = drv_target.try_borrow_mut() {
                 drv.recovery.update_user_target(local, remote);
+                if let Some(ui_live) = ui_weak.upgrade() {
+                    *ui_live.pending_recovery_target.borrow_mut() = None;
+                }
+            }
+        }));
+    }
+
+    // R2-05: register recovery metadata validator, accept tracker, and failure hook so queued
+    // backpressure retries always respect generation/phase/target and report exhaustion/disconnect.
+    {
+        let drv_val = Rc::clone(&driver);
+        *ui.recovery_validator_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            drv_val
+                .try_borrow()
+                .is_ok_and(|drv| drv.recovery.is_meta_valid(meta))
+        }));
+    }
+    {
+        let drv_acc = Rc::clone(&driver);
+        *ui.recovery_accepted_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            if let Ok(mut drv) = drv_acc.try_borrow_mut() {
+                drv.recovery.record_command_accepted(meta);
+            }
+        }));
+    }
+    {
+        let drv_fail = Rc::clone(&driver);
+        let ui_weak = Rc::downgrade(&ui);
+        *ui.recovery_failure_hook.borrow_mut() = Some(Rc::new(move |operation, message| {
+            let Some(ui_live) = ui_weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut drv) = drv_fail.try_borrow_mut() {
+                let isolated = drv.recovery.isolated_targets();
+                if let Some(err) = drv.recovery.on_recovery_failure(operation, message) {
+                    let mut dirty = DirtyFlags::default();
+                    mark_isolated_targets_needs_reload(&ui_live, isolated, &mut dirty);
+                    ui_live.signals.recovery_error.set(Some(err));
+                    dirty.app = true;
+                    ui_live.commit_dirty(&dirty);
+                }
             }
         }));
     }
@@ -1017,56 +1244,67 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
     let tail_loop = Rc::clone(&tail_task);
     let retry_loop = Rc::clone(&retry_task);
     let toast_loop = Rc::clone(&toast_task);
+    let recovery_timeout_loop = Rc::clone(&recovery_timeout_task);
     let ui_loop = Rc::clone(&ui);
 
     ui.app_owner.run(|| {
         spawn(async move {
-            let mut overflow: VecDeque<SubscriberFrame<SequencedEvent>> = VecDeque::new();
+            let mut overflow: VecDeque<(SubscriberFrame<SequencedEvent>, Instant)> =
+                VecDeque::new();
 
             loop {
                 if driver_loop.borrow().stopped {
                     break;
                 }
 
-                // 1. Sleep strictly on `rx.recv_async().await` when idle (zero polling).
+                // 1. Sleep strictly on `rx.recv_async().await` when idle (zero polling); stamp
+                //    exact dequeue `Instant` immediately upon receiving each frame (`R2-07`).
                 let first = if let Some(front) = overflow.pop_front() {
                     front
                 } else {
                     match rx.recv_async().await {
-                        Some(frame) => frame,
+                        Some(frame) => (frame, Instant::now()),
                         None => {
-                            let err = driver_loop
-                                .borrow_mut()
-                                .recovery
-                                .on_recovery_failure("CoreDisconnected", "事件通道已关闭");
+                            let (isolated, err) = {
+                                let mut drv = driver_loop.borrow_mut();
+                                let iso = drv.recovery.isolated_targets();
+                                let err = drv
+                                    .recovery
+                                    .on_recovery_failure("CoreDisconnected", "事件通道已关闭");
+                                (iso, err)
+                            };
                             if let Some(msg) = err {
+                                let mut dirty = DirtyFlags::default();
+                                mark_isolated_targets_needs_reload(&ui_loop, isolated, &mut dirty);
                                 ui_loop.signals.recovery_error.set(Some(msg));
+                                dirty.app = true;
+                                ui_loop.commit_dirty(&dirty);
                             }
                             break;
                         }
                     }
                 };
 
-                // 2. Pull up to `PUMP_MAX_BATCH_FRAMES` frames; reduction budget is enforced
-                //    jointly inside `process_frames_with_budget` (`F8`).
+                // 2. Pull up to `PUMP_MAX_BATCH_FRAMES` frames carrying exact dequeue timestamps.
                 let mut batch_frames = Vec::with_capacity(32);
                 batch_frames.push(first);
                 while batch_frames.len() < PUMP_MAX_BATCH_FRAMES {
                     if let Some(front) = overflow.pop_front() {
                         batch_frames.push(front);
                     } else if let Some(next) = rx.try_recv() {
-                        batch_frames.push(next);
+                        batch_frames.push((next, Instant::now()));
                     } else {
                         break;
                     }
                 }
 
                 // 3. Process batch under short RefCell borrow enforcing BOTH frame & 2ms
-                //    reduction budget (`F8`). Push any unprocessed frames back to FIFO front!
-                let outcome = {
+                //    reduction budget (`F8`, `R2-07`). Preserve original dequeue timestamps on
+                //    unprocessed frames pushed back to FIFO front!
+                let mut outcome = {
                     let mut drv = driver_loop.borrow_mut();
                     let now_ms = drv.now_ms();
-                    drv.process_frames_with_budget(
+                    drv.process_stamped_frames_with_budget(
                         &ui_loop,
                         batch_frames,
                         now_ms,
@@ -1074,47 +1312,54 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                         PUMP_BATCH_BUDGET,
                     )
                 };
-                if !outcome.unprocessed_frames.is_empty() {
-                    for frame in outcome.unprocessed_frames.into_iter().rev() {
-                        overflow.push_front(frame);
+                let unprocessed = std::mem::take(&mut outcome.unprocessed_stamped_frames);
+                if !unprocessed.is_empty() {
+                    for stamped in unprocessed.into_iter().rev() {
+                        overflow.push_front(stamped);
                     }
                 }
+                let need_yield = should_yield_after_pump_step(overflow.len(), &outcome);
 
                 // 4. Execute `ack_resync()` strictly BEFORE post-ack recovery commands, and
-                //    re-validate generation & target immediately prior to dispatch (`F4`).
+                //    dispatch recovery commands with full `RecoveryCommandMeta` (`F4`, `R2-05`).
                 if outcome.needs_ack_resync {
                     rx.ack_resync();
                     for rcmd in outcome.post_ack_commands {
                         if driver_loop.borrow().recovery.is_command_valid(&rcmd) {
-                            let _ = dispatch_core_command(&ui_loop, rcmd.command);
+                            let _ = dispatch_recovery_command(&ui_loop, rcmd);
                         }
                     }
                 }
                 for rcmd in outcome.recovery_commands {
                     if driver_loop.borrow().recovery.is_command_valid(&rcmd) {
-                        let _ = dispatch_core_command(&ui_loop, rcmd.command);
+                        let _ = dispatch_recovery_command(&ui_loop, rcmd);
                     }
                 }
                 for cmd in outcome.commands {
                     let _ = dispatch_core_command(&ui_loop, cmd);
                 }
 
-                // 5. Retry any backpressured commands on pump turns and arm bounded timer (`P1-6`).
-                if !ui_loop.pending_backpressure.borrow().is_empty() {
+                // 5. Arm/cancel bounded per-stage runtime recovery timeout (`R2-05`).
+                sync_recovery_timeout_timer(&driver_loop, &recovery_timeout_loop, &ui_loop);
+
+                // 6. Retry any backpressured commands on pump turns and arm bounded timer (`P1-6`, `R2-02`, `P2-03`).
+                if !*ui_loop.transport_disconnected.borrow()
+                    && !ui_loop.pending_backpressure.borrow().is_empty()
+                {
                     let _ = retry_backpressured_commands(&ui_loop);
                     arm_backpressure_retry_if_needed(&retry_loop, &ui_loop);
                 }
 
-                // 6. Arm single tail flush timer when buffered text exists (never pushed back per token).
+                // 7. Arm single tail flush timer when buffered text exists (never pushed back per token).
                 arm_tail_timer_if_needed(&driver_loop, &tail_loop, &ui_loop);
 
                 if driver_loop.borrow().stopped {
                     break;
                 }
 
-                // 7. Yield briefly via timer (never RAF, so hidden windows keep draining) when
-                //    overflow remains or channel already has queued frames (`F8`).
-                if !overflow.is_empty() {
+                // 8. Explicitly yield via timer (never RAF, so hidden windows keep draining)
+                //    whenever overflow remains OR the 128-frame / 2ms budget was hit (`R2-07`).
+                if need_yield {
                     timer(PUMP_YIELD_DELAY).await;
                 }
             }
@@ -1128,6 +1373,9 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
             if let Some(task) = toast_loop.borrow_mut().take() {
                 task.cancel();
             }
+            if let Some(task) = recovery_timeout_loop.borrow_mut().take() {
+                task.cancel();
+            }
             let mut dirty = DirtyFlags::default();
             driver_loop
                 .borrow_mut()
@@ -1137,11 +1385,79 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
     });
 }
 
+fn sync_recovery_timeout_timer(
+    driver: &Rc<RefCell<PumpDriver>>,
+    timeout_task: &Rc<RefCell<Option<Spawned<()>>>>,
+    ui: &Rc<UiStore>,
+) {
+    if let Some(prev) = timeout_task.borrow_mut().take() {
+        prev.cancel();
+    }
+    let initial_deadline = driver.borrow().recovery.stage_deadline();
+    let Some(mut deadline) = initial_deadline else {
+        return;
+    };
+    let drv_c = Rc::clone(driver);
+    let slot_c = Rc::clone(timeout_task);
+    let ui_weak = Rc::downgrade(ui);
+    let spawned = ui.app_owner.run(|| {
+        spawn(async move {
+            loop {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                timer(wait).await;
+                let Some(ui_live) = ui_weak.upgrade() else {
+                    break;
+                };
+                if *ui_live.shutdown_closing.borrow() {
+                    break;
+                }
+                let next_deadline = if let Ok(mut drv) = drv_c.try_borrow_mut() {
+                    if drv
+                        .check_recovery_timeout(&ui_live, Instant::now())
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        // P2-10: if the timer woke slightly early (`now < deadline`) while still
+                        // recovering, reschedule for the remaining duration (min 1ms) so
+                        // `RecoveryTimeout` is never silently lost!
+                        drv.recovery.stage_deadline()
+                    }
+                } else {
+                    Some(Instant::now() + Duration::from_millis(1))
+                };
+                match next_deadline {
+                    Some(rem_deadline) => deadline = rem_deadline,
+                    None => break,
+                }
+            }
+            let _ = slot_c.borrow_mut().take();
+        })
+    });
+    *timeout_task.borrow_mut() = Some(spawned);
+}
+
 fn arm_backpressure_retry_if_needed(
     retry_task: &Rc<RefCell<Option<Spawned<()>>>>,
     ui: &Rc<UiStore>,
 ) {
-    if ui.pending_backpressure.borrow().is_empty() || retry_task.borrow().is_some() {
+    // R2-02 / P2-03: stop timer spinning when transport is disconnected OR all remaining entries
+    // are blocked behind a waiting-manual head.
+    if *ui.transport_disconnected.borrow() {
+        if let Some(prev) = retry_task.borrow_mut().take() {
+            prev.cancel();
+        }
+        return;
+    }
+    let manual_blocked = !ui.exhausted_backpressure.borrow().is_empty();
+    let has_auto_retryable = ui
+        .pending_backpressure
+        .borrow()
+        .iter()
+        .any(|e| e.idempotent || !manual_blocked);
+    if !has_auto_retryable || retry_task.borrow().is_some() {
         return;
     }
     let slot_c = Rc::clone(retry_task);
@@ -1154,11 +1470,20 @@ fn arm_backpressure_retry_if_needed(
                 let Some(ui_live) = ui_weak.upgrade() else {
                     break;
                 };
-                if *ui_live.shutdown_closing.borrow() {
+                if *ui_live.shutdown_closing.borrow() || *ui_live.transport_disconnected.borrow() {
                     break;
                 }
                 let _ = retry_backpressured_commands(&ui_live);
-                if ui_live.pending_backpressure.borrow().is_empty() {
+                if *ui_live.transport_disconnected.borrow() {
+                    break;
+                }
+                let still_manual_blocked = !ui_live.exhausted_backpressure.borrow().is_empty();
+                let still_auto_retryable = ui_live
+                    .pending_backpressure
+                    .borrow()
+                    .iter()
+                    .any(|e| e.idempotent || !still_manual_blocked);
+                if !still_auto_retryable {
                     break;
                 }
             }

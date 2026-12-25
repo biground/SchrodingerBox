@@ -9,13 +9,13 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 use workbench_core::layout::{
-    LayoutMetrics, LayoutState, MAIN_CONTENT_DEFAULT_WIDTH, MAIN_CONTENT_MIN_WIDTH, MAIN_MIN_WIDTH,
-    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot,
+    DrawerSide, LayoutMetrics, LayoutState, MAIN_CONTENT_DEFAULT_WIDTH, MAIN_CONTENT_MIN_WIDTH,
+    MAIN_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot,
     effective_main_content_width, effective_sidebar_width, main_content_resizable,
 };
 use workbench_core::theme::ThemeMode;
 
-use crate::contracts::{FeatureCtx, PromptRailHostContext, UiIntent};
+use crate::contracts::{CardTargetContext, FeatureCtx, PromptRailHostContext, UiIntent};
 use crate::features;
 use crate::theme::{
     GlassRole, current_theme, glass, set_main_content_width_preference,
@@ -36,6 +36,7 @@ pub const TREE_WIDTH: f32 = 248.0;
 pub const RAIL_WIDTH: f32 = 56.0;
 pub const MIN_CANVAS: f32 = 720.0 + 2.0 * 32.0; // 784.0 DIP
 pub const DOCK_MIN_WIDTH: f32 = RAIL_WIDTH + MIN_CANVAS + DRAWER_WIDTH; // 1280.0 DIP
+pub const NARROW_DRAWER_BREAKPOINT: f32 = 760.0;
 pub const COLD_START_AUTO_OPEN_RIGHT_MIN_WIDTH: f32 = 1560.0;
 
 /// Alias clarifying shell-level responsive metrics returned by [`compute_shell_metrics`].
@@ -57,10 +58,17 @@ pub fn shell_sidebar_max_width(vw: f32, docked_right_width: f32) -> f32 {
 /// Computes exact three-column responsive shell geometry matching `A/layout/view.rs:90-135`.
 pub fn compute_shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> ShellMetrics {
     let mut frame = layout.metrics(vw, vh);
-    // F7 / P1-1: keep wide viewports closed when `right_panel_user_open == None` (no CLI/user
-    // override and cold-start auto-open has not triggered), rather than letting `LayoutState`
-    // default-open at >= 1200 DIP.
-    if !frame.is_drawer_mode && layout.right_panel_user_open.is_none() {
+    // Prep-C: preserve explicit user right-panel intent consistently across `< 760` drawer mode
+    // and `>= 760` breakpoints so resizing `680 -> 760 -> 1280` (and reverse) never desynchronizes
+    // visibility from `signals.right_panel_open`, while keeping `None` closed until cold-start
+    // auto-open (`vw >= 1560 && has_pending`) triggers (`F7 / P1-1`).
+    if frame.is_drawer_mode {
+        frame.right_panel_visible = match layout.right_panel_user_open {
+            Some(true) => layout.active_drawer != Some(DrawerSide::Left),
+            Some(false) => false,
+            None => layout.active_drawer == Some(DrawerSide::Right),
+        };
+    } else if layout.right_panel_user_open.is_none() {
         frame.right_panel_visible = false;
     }
     frame.controls_slot = WindowControlsSlot::SystemTitlebar;
@@ -99,6 +107,66 @@ pub fn compute_shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> ShellMet
         effective_main_content_width(layout.main_content_desired_width, frame.main_width);
     frame.main_content_resizable = main_content_resizable(frame.main_width);
     frame
+}
+
+/// Opens the right inspector panel while preserving explicit user open intent across ALL
+/// viewport breakpoints (`680 <-> 760 <-> 1280`, `Prep-C`).
+pub fn open_right_panel_with_intent(layout: &mut LayoutState, vw: f32, vh: f32) -> bool {
+    layout.right_panel_narrow_suppressed = false;
+    layout.right_panel_user_open = Some(true);
+    layout.active_drawer = Some(DrawerSide::Right);
+    compute_shell_metrics(layout, vw, vh).right_panel_visible
+}
+
+/// Closes the right inspector panel while preserving explicit user close intent across ALL
+/// viewport breakpoints (`680 <-> 760 <-> 1280`, `Prep-C`).
+pub fn close_right_panel_with_intent(layout: &mut LayoutState, vw: f32, vh: f32) -> bool {
+    layout.right_panel_narrow_suppressed = false;
+    layout.right_panel_user_open = Some(false);
+    if layout.active_drawer == Some(DrawerSide::Right) {
+        layout.active_drawer = None;
+    }
+    compute_shell_metrics(layout, vw, vh).right_panel_visible
+}
+
+/// Synchronizes viewport resize into `UiStore`, keeping `signals.right_panel_open` and
+/// `signals.narrow_sidebar_drawer_open` strictly aligned with real [`compute_shell_metrics`]
+/// so `F6` and `Esc` never read stale visibility flags (`Prep-C`).
+pub fn sync_viewport_resize(ui: &crate::store::UiStore, vw: f32, vh: f32) {
+    if vw <= 0.0 || vh <= 0.0 {
+        return;
+    }
+    let right_visible = {
+        let mut layout = ui.layout.borrow_mut();
+        if vw < NARROW_DRAWER_BREAKPOINT {
+            if layout.right_panel_user_open == Some(true)
+                && layout.active_drawer != Some(DrawerSide::Left)
+            {
+                layout.active_drawer = Some(DrawerSide::Right);
+            } else if layout.right_panel_user_open == Some(false)
+                && layout.active_drawer == Some(DrawerSide::Right)
+            {
+                layout.active_drawer = None;
+            }
+        } else if layout.active_drawer == Some(DrawerSide::Right)
+            && layout.right_panel_user_open.is_none()
+        {
+            layout.right_panel_user_open = Some(true);
+        }
+        compute_shell_metrics(&layout, vw, vh).right_panel_visible
+    };
+    let close_narrow_sidebar =
+        vw >= NARROW_DRAWER_BREAKPOINT && ui.signals.narrow_sidebar_drawer_open.get_untracked();
+    batch(|| {
+        ui.signals.viewport_width.set(vw);
+        ui.signals.viewport_height.set(vh);
+        if ui.signals.right_panel_open.get_untracked() != right_visible {
+            ui.signals.right_panel_open.set(right_visible);
+        }
+        if close_narrow_sidebar {
+            ui.signals.narrow_sidebar_drawer_open.set(false);
+        }
+    });
 }
 
 /// Returns `true` when cold-start should auto-open the right panel (`vw >= 1560` and pending
@@ -244,11 +312,11 @@ pub fn render_workbench_shell(cx: FeatureCtx) -> AnyElement {
             let host = PromptRailHostContext {
                 viewport_width: vw,
                 main_width: metrics.main_width,
-                scroll_to_anchor: Rc::new(move |thread_id, seq| {
+                scroll_to_anchor: Rc::new(move |target: CardTargetContext, seq: Option<i64>| {
                     cx_jump.dispatch(UiIntent::SelectThread {
-                        host_id: None,
-                        shared_workspace_id: None,
-                        thread_id,
+                        host_id: target.host_id,
+                        shared_workspace_id: target.shared_workspace_id,
+                        thread_id: target.thread_id,
                         target_seq: seq,
                     });
                 }),
@@ -682,5 +750,31 @@ mod tests {
             true,
             Some(false)
         ));
+    }
+
+    #[test]
+    fn right_drawer_preserves_explicit_intent_across_680_760_1280_and_reverse_resize() {
+        let mut layout = LayoutState::new(WindowChromeMode::Custom);
+        // Open explicitly in narrow 680 DIP drawer mode.
+        assert!(open_right_panel_with_intent(&mut layout, 680.0, 600.0));
+        let m680 = compute_shell_metrics(&layout, 680.0, 600.0);
+        assert!(m680.right_panel_visible && m680.right_panel_is_drawer);
+
+        // Widen 680 -> 760 -> 1280: stays visible and transitions cleanly to docked at 1280.
+        let m760 = compute_shell_metrics(&layout, 760.0, 680.0);
+        assert!(m760.right_panel_visible && m760.right_panel_is_drawer);
+        let m1280 = compute_shell_metrics(&layout, 1280.0, 800.0);
+        assert!(m1280.right_panel_visible && !m1280.right_panel_is_drawer);
+
+        // Shrink 1280 -> 760 -> 680: stays visible as overlay drawer across every breakpoint.
+        let m760_back = compute_shell_metrics(&layout, 760.0, 680.0);
+        assert!(m760_back.right_panel_visible && m760_back.right_panel_is_drawer);
+        let m680_back = compute_shell_metrics(&layout, 680.0, 600.0);
+        assert!(m680_back.right_panel_visible && m680_back.right_panel_is_drawer);
+
+        // Close explicitly at 680 -> stays closed at 760 and 1280.
+        assert!(!close_right_panel_with_intent(&mut layout, 680.0, 600.0));
+        assert!(!compute_shell_metrics(&layout, 760.0, 680.0).right_panel_visible);
+        assert!(!compute_shell_metrics(&layout, 1280.0, 800.0).right_panel_visible);
     }
 }
