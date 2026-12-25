@@ -4989,7 +4989,7 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
                 interaction_id: "ia-a".to_owned(),
                 resolved: true,
                 already_resolved: false,
-                resolution: Some(InteractionResolution::Approved { for_session: false }),
+                resolution: Some(InteractionResolution::Approved { note: None }),
                 state: ThreadRunState::Idle,
                 pending_interactions: vec![both_pending[1].clone()],
             },
