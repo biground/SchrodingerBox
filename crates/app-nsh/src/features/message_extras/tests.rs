@@ -5094,7 +5094,7 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
         submit_source: DraftSubmitSource::Direct,
     };
     let submit_req_id = match submit_with_preflight(&ui, &composer_rt, payload, None) {
-        ComposerSubmitDecision::AwaitingPage { request_id } => request_id,
+        ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
         other => panic!("expected AwaitingPage from 208+210 preflight, got {other:?}"),
     };
     assert_eq!(extras_ctrl.pending_preflights.borrow().len(), 1);
@@ -5123,7 +5123,7 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
         &cx,
         &extras_ctrl,
         &rail_host,
-        CardTargetContext::remote("peer-e03", "sw-e03", "thr-e03"),
+        CardTargetContext::remote("peer-e03", Some("sw-e03".to_owned()), "thr-e03"),
         &unloaded_anchor,
         false,
     ));
