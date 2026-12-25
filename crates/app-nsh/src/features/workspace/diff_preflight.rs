@@ -561,16 +561,74 @@ struct InFlightPreflightEntry {
     queue_item_id: Option<String>,
 }
 
-fn normalize_root_for_compare(raw: &str) -> Option<String> {
+/// Pure in-memory lexical path normalization for UI-thread hot paths (`P2-2`: zero filesystem
+/// syscalls such as `std::fs::canonicalize`).
+///
+/// Strips Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), normalizes separators to `/`, folds `.`
+/// and `..` segments, and applies ASCII lowercase folding on Windows.
+pub(crate) fn normalize_root_lexical(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let resolved = std::fs::canonicalize(trimmed)
-        .map(strip_windows_verbatim_prefix)
-        .unwrap_or_else(|_| strip_windows_verbatim_prefix(PathBuf::from(trimmed)));
-    let mut norm = resolved.to_string_lossy().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') && !norm.ends_with(":/") {
+
+    let stripped = strip_windows_verbatim_prefix(PathBuf::from(trimmed));
+    let mut s = stripped.to_string_lossy().replace('\\', "/");
+    if let Some(unc_rest) = s
+        .strip_prefix("//?/UNC/")
+        .or_else(|| s.strip_prefix("//?/unc/"))
+    {
+        s = format!("//{unc_rest}");
+    } else if let Some(verb_rest) = s.strip_prefix("//?/") {
+        s = verb_rest.to_owned();
+    }
+
+    let (prefix, rest, is_absolute) = if let Some(after_unc) = s.strip_prefix("//") {
+        let mut parts = after_unc.splitn(3, '/');
+        let host = parts.next().filter(|p| !p.is_empty())?;
+        let share = parts.next().filter(|p| !p.is_empty())?;
+        let tail = parts.next().unwrap_or("");
+        (format!("//{host}/{share}/"), tail, true)
+    } else if s.as_bytes().len() >= 2
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+    {
+        let drive = &s[..2];
+        let after_colon = &s[2..];
+        let tail = after_colon.strip_prefix('/').unwrap_or(after_colon);
+        (format!("{drive}/"), tail, true)
+    } else if let Some(tail) = s.strip_prefix('/') {
+        ("/".to_owned(), tail, true)
+    } else {
+        (String::new(), s.as_str(), false)
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() && !is_absolute {
+                    return None;
+                }
+            }
+            normal => stack.push(normal),
+        }
+    }
+
+    let mut norm = if stack.is_empty() {
+        if prefix.is_empty() {
+            return None;
+        }
+        prefix
+    } else {
+        format!("{prefix}{}", stack.join("/"))
+    };
+    while norm.len() > 1
+        && norm.ends_with('/')
+        && !norm.ends_with(":/")
+        && !(norm.starts_with("//") && norm.matches('/').count() <= 4)
+    {
         norm.pop();
     }
     if cfg!(windows) {
@@ -579,25 +637,33 @@ fn normalize_root_for_compare(raw: &str) -> Option<String> {
     Some(norm)
 }
 
-fn normalized_path_is_ancestor_or_eq(ancestor: &str, child: &str) -> bool {
-    if ancestor == child {
-        return true;
+/// Returns `true` strictly when `child` is a proper subdirectory inside `parent` (NEVER equal,
+/// NEVER reversed, NEVER sibling prefix like `/repo` vs `/repo-other`).
+fn normalized_path_is_strict_child_of(child: &str, parent: &str) -> bool {
+    if child == parent {
+        return false;
     }
-    let prefix = ancestor.trim_end_matches('/');
-    child
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('/'))
+    if parent.ends_with('/') {
+        child.starts_with(parent) && child.len() > parent.len()
+    } else {
+        child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    }
 }
 
-fn resolve_trusted_worktree_roots(ui: &UiStore, thread_id: &str) -> Vec<String> {
+/// Resolves the single authoritative trusted local root for `thread_id` (`P2-1`):
+/// - When the thread is bound to a worktree (`thread_worktree_for`), that worktree root is the
+///   SOLE authoritative root (the pre-migration workspace root is NEVER accepted alongside it).
+/// - Otherwise falls back to the thread's bound `WorkspaceProject.path`.
+/// - Returns `None` when neither exists or the path is blank (handled fail-closed!).
+fn resolve_authoritative_worktree_root(ui: &UiStore, thread_id: &str) -> Option<String> {
     let model = ui.model.borrow();
-    let mut roots = Vec::new();
-    if let Some(wt) = model.thread_worktree_for(thread_id)
-        && !wt.path.trim().is_empty()
-    {
-        roots.push(wt.path.clone());
+    if let Some(wt) = model.thread_worktree_for(thread_id) {
+        let trimmed = wt.path.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
-    if let Some(thread) = model
+    let thread = model
         .threads
         .iter()
         .find(|t| t.id == thread_id)
@@ -606,33 +672,54 @@ fn resolve_trusted_worktree_roots(ui: &UiStore, thread_id: &str) -> Vec<String> 
                 .viewing_archived_thread
                 .as_ref()
                 .filter(|t| t.id == thread_id)
-        })
-        && let Some(ws) = model
-            .workspaces
-            .iter()
-            .find(|w| w.id == thread.workspace_id)
-        && !ws.path.trim().is_empty()
-        && !roots.iter().any(|existing| existing == &ws.path)
-    {
-        roots.push(ws.path.clone());
-    }
-    roots
+        })?;
+    let ws = model
+        .workspaces
+        .iter()
+        .find(|w| w.id == thread.workspace_id)?;
+    let trimmed = ws.path.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn anchor_root_matches_trusted_roots(anchor_root: &str, trusted_roots: &[String]) -> bool {
-    if trusted_roots.is_empty() {
-        return true;
-    }
-    let Some(norm_anchor) = normalize_root_for_compare(anchor_root) else {
+/// Pure lexical root containment check (`P2-1` & `P2-2`):
+/// - Fail-closed when `authoritative_root` is `None`;
+/// - Allows ONLY `anchor_root == authoritative_root` OR `anchor_root` strictly inside
+///   `authoritative_root` (NEVER allows ancestor roots like `D:/` or parent directories!).
+fn anchor_root_matches_authoritative_root(
+    anchor_root: &str,
+    authoritative_root: Option<&str>,
+) -> bool {
+    let Some(auth) = authoritative_root else {
         return false;
     };
-    trusted_roots.iter().any(|trusted| {
-        normalize_root_for_compare(trusted).is_some_and(|norm_trusted| {
-            // Allow exact match OR worktree being a subdirectory inside the git toplevel root.
-            norm_anchor == norm_trusted
-                || normalized_path_is_ancestor_or_eq(&norm_anchor, &norm_trusted)
-        })
-    })
+    let (Some(norm_anchor), Some(norm_auth)) = (
+        normalize_root_lexical(anchor_root),
+        normalize_root_lexical(auth),
+    ) else {
+        return false;
+    };
+    norm_anchor == norm_auth || normalized_path_is_strict_child_of(&norm_anchor, &norm_auth)
+}
+
+/// Background-only disk canonicalization check (`P2-2`): call exclusively inside `blocking`
+/// tasks to catch symlink escapes on disk without ever touching the filesystem on the UI thread.
+fn verify_anchor_root_disk_canonical_blocking(anchor_root: &str, authoritative_root: &str) -> bool {
+    if !anchor_root_matches_authoritative_root(anchor_root, Some(authoritative_root)) {
+        return false;
+    }
+    if let (Ok(canon_anchor), Ok(canon_auth)) = (
+        std::fs::canonicalize(anchor_root),
+        std::fs::canonicalize(authoritative_root),
+    ) {
+        let anchor_str = strip_windows_verbatim_prefix(canon_anchor)
+            .to_string_lossy()
+            .into_owned();
+        let auth_str = strip_windows_verbatim_prefix(canon_auth)
+            .to_string_lossy()
+            .into_owned();
+        return anchor_root_matches_authoritative_root(&anchor_str, Some(&auth_str));
+    }
+    true
 }
 
 /// Execution mode for [`DiffPreflightReviewer`].
@@ -879,7 +966,9 @@ impl DiffPreflightCoordinator {
     }
 
     /// Validates structural soundness, thread ownership, AND rebinds/checks each anchor's
-    /// encoded `root` against the active thread's trusted local workspace/worktree root (`P2-08`).
+    /// encoded `root` against the active thread's single authoritative local workspace/worktree
+    /// root using pure in-memory lexical normalization (`P2-08`, `P2-1`, `P2-2`: fail-closed on
+    /// missing root, zero filesystem syscalls on UI thread).
     pub fn validate_structural_with_store(
         ui: &UiStore,
         request: &PreflightReviewRequest,
@@ -895,19 +984,22 @@ impl DiffPreflightCoordinator {
             .or_else(|| {
                 (!request.draft_key.trim().is_empty()).then_some(request.draft_key.as_str())
             });
-        if let Some(tid) = expected_thread {
-            let trusted_roots = resolve_trusted_worktree_roots(ui, tid);
-            if !trusted_roots.is_empty() {
-                for (ann_id, anchor) in &decoded {
-                    if !anchor_root_matches_trusted_roots(&anchor.root, &trusted_roots) {
-                        return Err(PreflightReviewOutcome::Blocked {
-                            reason: format!(
-                                "Diff 批注（{ann_id}）记录的工作区根（{}）与当前可信工作区根不匹配，请重新绑定或移除后再发送",
-                                anchor.root
-                            ),
-                        });
-                    }
-                }
+        let authoritative_root =
+            expected_thread.and_then(|tid| resolve_authoritative_worktree_root(ui, tid));
+        if authoritative_root.is_none() {
+            return Err(PreflightReviewOutcome::Blocked {
+                reason: "当前会话未绑定有效的本地工作区根，无法校验 Diff 批注，请绑定工作区或移除批注后再发送".to_owned(),
+            });
+        }
+        for (ann_id, anchor) in &decoded {
+            if !anchor_root_matches_authoritative_root(&anchor.root, authoritative_root.as_deref())
+            {
+                return Err(PreflightReviewOutcome::Blocked {
+                    reason: format!(
+                        "Diff 批注（{ann_id}）记录的工作区根（{}）与当前可信工作区根不匹配，请重新绑定或移除后再发送",
+                        anchor.root
+                    ),
+                });
             }
         }
         Ok(decoded)
@@ -1569,6 +1661,15 @@ impl PreflightReviewPort for DiffPreflightReviewer {
             && let Some(ui_weak) = self.ui_weak.borrow().clone()
             && let Some(ui_rc_owner) = ui_weak.upgrade()
         {
+            let expected_thread = request
+                .thread_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!request.draft_key.trim().is_empty()).then_some(request.draft_key.as_str())
+                });
+            let authoritative_root_bg =
+                expected_thread.and_then(|tid| resolve_authoritative_worktree_root(ui, tid));
             let stable_owner = self
                 .coordinator
                 .task_owner
@@ -1594,6 +1695,27 @@ impl PreflightReviewPort for DiffPreflightReviewer {
                         ui_weak.clone(),
                     );
                     let batch_res = blocking(move || {
+                        // P2-2: disk-level `canonicalize` symlink/boundary recheck runs strictly
+                        // inside background `blocking`, never on the UI thread!
+                        if let Some(ref auth_root) = authoritative_root_bg {
+                            for (ann_id, anchor) in &decoded {
+                                if !verify_anchor_root_disk_canonical_blocking(
+                                    &anchor.root,
+                                    auth_root,
+                                ) {
+                                    return DiffPreflightBatchResult {
+                                        outcome: PreflightReviewOutcome::Blocked {
+                                            reason: format!(
+                                                "Diff 批注（{ann_id}）记录的工作区根（{}）经磁盘规范化核验越出当前可信工作区根，请重新绑定或移除后再发送",
+                                                anchor.root
+                                            ),
+                                        },
+                                        rebind_candidates: BTreeMap::new(),
+                                        stale_annotation_ids: Vec::new(),
+                                    };
+                                }
+                            }
+                        }
                         DiffPreflightCoordinator::evaluate_anchors(
                             verifier.as_ref(),
                             req_id,

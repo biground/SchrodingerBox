@@ -241,6 +241,18 @@ impl PreflightReviewPort for StubMessagePreflightPort {
     }
 }
 
+fn make_test_workspace(id: &str, name: &str, path: &str) -> WorkspaceProject {
+    WorkspaceProject {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        path: path.to_owned(),
+        short_badge: "WS".to_owned(),
+        last_active_label: "刚刚".to_owned(),
+        worktree_policy: WorktreePolicy::default(),
+        is_unity_project: false,
+    }
+}
+
 fn make_diff_anchor(thread: &str, path: &str, number: u32, original: &str) -> DiffAnchor {
     DiffAnchor {
         thread: thread.to_owned(),
@@ -677,6 +689,9 @@ fn preflight_diff_slot_works_when_panel_closed_preserves_sibling_slot_and_reject
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-1", "Repo", "D:/repo"));
         model
             .threads
             .push(make_basic_thread("thr-pf", "ws-1", "预检会话"));
@@ -1336,6 +1351,9 @@ fn preflight_ready_cache_invalidates_on_git_epoch_turn_changes_and_ttl_expiry() 
     let (owner, ()) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
         model
+            .workspaces
+            .push(make_test_workspace("ws-1", "Repo", "D:/repo"));
+        model
             .threads
             .push(make_basic_thread("thr-pf-cache", "ws-1", "预检缓存失效"));
         model.active_thread_id = Some("thr-pf-cache".to_owned());
@@ -1918,6 +1936,210 @@ fn html_preview_validates_workspace_bounds_bounds_skeleton_read_and_never_caches
 }
 
 #[test]
+fn r213c_p2_1_and_p2_2_strict_authoritative_root_rejects_ancestors_worktree_migration_and_empty_roots()
+ {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-main", "MainRepo", "D:/parent/repo"));
+        model
+            .workspaces
+            .push(make_test_workspace("ws-empty-path", "Blank", "   "));
+        model
+            .threads
+            .push(make_basic_thread("thr-main", "ws-main", "主工作区线程"));
+        model.threads.push(make_basic_thread(
+            "thr-orphan",
+            "ws-missing",
+            "无工作区线程",
+        ));
+        model.threads.push(make_basic_thread(
+            "thr-blank-ws",
+            "ws-empty-path",
+            "空路径工作区线程",
+        ));
+        model.active_thread_id = Some("thr-main".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(model, aux, cards);
+
+        let coord = Rc::new(DiffPreflightCoordinator::new(
+            Arc::new(StubDiffVerifier::new(BTreeMap::new())),
+            DiffPreflightExecutionMode::Sync,
+        ));
+        let reviewer = Rc::new(DiffPreflightReviewer::new(
+            Rc::clone(&coord),
+            Some(&cx.store),
+        ));
+
+        let make_req = |req_id: u64, tid: &str, root: &str| PreflightReviewRequest {
+            request_id: req_id,
+            draft_key: tid.to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some(tid.to_owned()),
+            annotations: vec![
+                DiffAnchor {
+                    thread: tid.to_owned(),
+                    root: root.to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    base: "abcdef1234".to_owned(),
+                    group: GitGroup::Unstaged,
+                    old: false,
+                    number: 1,
+                    original: "fn a()".to_owned(),
+                    stale: false,
+                }
+                .annotation(format!("ann-{req_id}"), "note".to_owned()),
+            ],
+        };
+
+        // 1. P2-1 (a): Ancestor roots (drive root `D:/`, parent dir `D:/parent`, traversal
+        //    `D:/parent/repo/..`) MUST ALL be rejected as `Blocked`!
+        for (id, bad_root) in [
+            (9101, "D:/"),
+            (9102, "D:/parent"),
+            (9103, "D:/parent/repo/.."),
+            (9104, "D:/parent/repo-other"),
+        ] {
+            assert!(
+                matches!(
+                    reviewer.review_before_submit(&cx.store, &make_req(id, "thr-main", bad_root)),
+                    PreflightReviewOutcome::Blocked { .. }
+                ),
+                "ancestor/escape root `{bad_root}` must be blocked"
+            );
+        }
+
+        // Exact match (with lexical `.`/`..` & Windows verbatim prefix) and strict subdirectory
+        // under authoritative root are allowed purely in memory (zero disk canonicalize, P2-2).
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9105, "thr-main", r"\\?\D:\parent\repo\.\sub\.."),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9106, "thr-main", "D:/parent/repo/crates/subpkg"),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+
+        // 2. P2-1 (b): After migrating/binding the thread to a worktree, the worktree root becomes
+        //    the SOLE authoritative root — the pre-migration workspace root MUST be rejected!
+        cx.store.model.borrow_mut().set_thread_worktree(
+            "thr-main".to_owned(),
+            ThreadWorktreeInfo {
+                path: "D:/worktrees/thr-main-wt".to_owned(),
+                branch: "wo/wt".to_owned(),
+                base_ref: Some("main".to_owned()),
+            },
+        );
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9107, "thr-main", "D:/parent/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9108, "thr-main", "D:/worktrees/thr-main-wt"),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+
+        // 3. P2-1 (c): Empty / unresolved trusted root MUST fail closed (`Blocked`), NEVER pass!
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9109, "thr-orphan", "D:/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9110, "thr-blank-ws", "D:/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+    });
+    owner.dispose();
+}
+
+#[test]
+fn r213c_p2_3_rejection_reason_draft_preserved_on_disconnect_and_sent_on_retry() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(WorkbenchStore::empty_state(), aux, cards);
+
+        // Route `cx.emit` through real `bridge::dispatch::handle_intent` so `Disconnected` and
+        // `Accepted` receipts exercise the exact production state machine.
+        let store_for_emit = Rc::clone(&cx.store);
+        let cx_real = FeatureCtx {
+            store: Rc::clone(&cx.store),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&store_for_emit, intent);
+            }),
+            ports: Rc::clone(&cx.ports),
+            window_scope: cx.window_scope,
+        };
+        install(&cx_real);
+        let ctl = controller_for_store(&cx_real.store);
+
+        let key = PendingTarget {
+            remote: false,
+            host: "local".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-rej".to_owned(),
+            interaction: "int-rej".to_owned(),
+        };
+        ctl.set_pending_reason_draft_for(key.clone(), "命令会覆盖生产配置，请先备份".to_owned());
+
+        // 1. No live transport -> `bridge::dispatch::handle_intent` records `Disconnected` receipt.
+        //    Submission returns `false` AND MUST preserve the user's rejection note draft!
+        assert!(!try_submit_pending_approval(&cx_real, &ctl, &key, false));
+        assert_eq!(
+            ctl.pending_reason_draft_for(&key),
+            "命令会覆盖生产配置，请先备份"
+        );
+        assert!(matches!(
+            cx_real
+                .store
+                .interaction_submission_state(&key.to_shared_interaction_key()),
+            Some(SharedSubmissionState::Failed(_))
+        ));
+
+        // 2. Restore live transport -> retry sends the exact original rejection note AND clears
+        //    the draft only once accepted!
+        let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        let sent_cb = Rc::clone(&sent_cmds);
+        *cx_real.store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            sent_cb.borrow_mut().push(cmd);
+            Ok(workbench_core::command::SendDisposition::Queued)
+        }));
+
+        assert!(try_submit_pending_approval(&cx_real, &ctl, &key, false));
+        assert_eq!(ctl.pending_reason_draft_for(&key), "");
+        assert!(sent_cmds.borrow().iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::ResolveApproval {
+                thread_id,
+                interaction_id,
+                approved: false,
+                note: Some(note),
+            } if thread_id == "thr-rej"
+                && interaction_id == "int-rej"
+                && note == "命令会覆盖生产配置，请先备份"
+        )));
+    });
+    owner.dispose();
+}
+
+#[test]
 fn remote_root_non_403_error_stops_infinite_retry_until_manual_refresh() {
     let rt = Runtime::default();
     let _entered = rt.enter();
@@ -2219,6 +2441,9 @@ fn p1_01_queued_item_async_diff_preflight_succeeds_after_live_draft_cleared_and_
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-1", "Repo", "D:/repo"));
         model
             .threads
             .push(make_basic_thread("thr-q", "ws-1", "队列预检会话"));
@@ -2617,6 +2842,9 @@ fn p1_08_stable_owner_and_drop_guards_clear_git_html_and_preflight_waiting_state
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-1", "Repo", "D:/repo"));
         model
             .threads
             .push(make_basic_thread("thr-guard", "ws-1", "守卫测试会话"));
@@ -3332,6 +3560,210 @@ fn p2_05_p2_07_and_p2_08_single_writer_mark_read_html_precheck_trusted_root_and_
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn r213c_p2_1_and_p2_2_strict_authoritative_root_rejects_ancestors_worktree_migration_and_empty_roots()
+ {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-main", "MainRepo", "D:/parent/repo"));
+        model
+            .workspaces
+            .push(make_test_workspace("ws-empty-path", "Blank", "   "));
+        model
+            .threads
+            .push(make_basic_thread("thr-main", "ws-main", "主工作区线程"));
+        model.threads.push(make_basic_thread(
+            "thr-orphan",
+            "ws-missing",
+            "无工作区线程",
+        ));
+        model.threads.push(make_basic_thread(
+            "thr-blank-ws",
+            "ws-empty-path",
+            "空路径工作区线程",
+        ));
+        model.active_thread_id = Some("thr-main".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(model, aux, cards);
+
+        let coord = Rc::new(DiffPreflightCoordinator::new(
+            Arc::new(StubDiffVerifier::new(BTreeMap::new())),
+            DiffPreflightExecutionMode::Sync,
+        ));
+        let reviewer = Rc::new(DiffPreflightReviewer::new(
+            Rc::clone(&coord),
+            Some(&cx.store),
+        ));
+
+        let make_req = |req_id: u64, tid: &str, root: &str| PreflightReviewRequest {
+            request_id: req_id,
+            draft_key: tid.to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some(tid.to_owned()),
+            annotations: vec![
+                DiffAnchor {
+                    thread: tid.to_owned(),
+                    root: root.to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    base: "abcdef1234".to_owned(),
+                    group: GitGroup::Unstaged,
+                    old: false,
+                    number: 1,
+                    original: "fn a()".to_owned(),
+                    stale: false,
+                }
+                .annotation(format!("ann-{req_id}"), "note".to_owned()),
+            ],
+        };
+
+        // 1. P2-1 (a): Ancestor roots (drive root `D:/`, parent dir `D:/parent`, traversal
+        //    `D:/parent/repo/..`) MUST ALL be rejected as `Blocked`!
+        for (id, bad_root) in [
+            (9101, "D:/"),
+            (9102, "D:/parent"),
+            (9103, "D:/parent/repo/.."),
+            (9104, "D:/parent/repo-other"),
+        ] {
+            assert!(
+                matches!(
+                    reviewer.review_before_submit(&cx.store, &make_req(id, "thr-main", bad_root)),
+                    PreflightReviewOutcome::Blocked { .. }
+                ),
+                "ancestor/escape root `{bad_root}` must be blocked"
+            );
+        }
+
+        // Exact match (with lexical `.`/`..` & Windows verbatim prefix) and strict subdirectory
+        // under authoritative root are allowed purely in memory (zero disk canonicalize, P2-2).
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9105, "thr-main", r"\\?\D:\parent\repo\.\sub\.."),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9106, "thr-main", "D:/parent/repo/crates/subpkg"),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+
+        // 2. P2-1 (b): After migrating/binding the thread to a worktree, the worktree root becomes
+        //    the SOLE authoritative root — the pre-migration workspace root MUST be rejected!
+        cx.store.model.borrow_mut().set_thread_worktree(
+            "thr-main".to_owned(),
+            ThreadWorktreeInfo {
+                path: "D:/worktrees/thr-main-wt".to_owned(),
+                branch: "wo/wt".to_owned(),
+                base_ref: Some("main".to_owned()),
+            },
+        );
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9107, "thr-main", "D:/parent/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+        assert_eq!(
+            reviewer.review_before_submit(
+                &cx.store,
+                &make_req(9108, "thr-main", "D:/worktrees/thr-main-wt"),
+            ),
+            PreflightReviewOutcome::Ready
+        );
+
+        // 3. P2-1 (c): Empty / unresolved trusted root MUST fail closed (`Blocked`), NEVER pass!
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9109, "thr-orphan", "D:/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &make_req(9110, "thr-blank-ws", "D:/repo")),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+    });
+    owner.dispose();
+}
+
+#[test]
+fn r213c_p2_3_rejection_reason_draft_preserved_on_disconnect_and_sent_on_retry() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(WorkbenchStore::empty_state(), aux, cards);
+
+        // Route `cx.emit` through real `bridge::dispatch::handle_intent` so `Disconnected` and
+        // `Accepted` receipts exercise the exact production state machine.
+        let store_for_emit = Rc::clone(&cx.store);
+        let cx_real = FeatureCtx {
+            store: Rc::clone(&cx.store),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&store_for_emit, intent);
+            }),
+            ports: Rc::clone(&cx.ports),
+            window_scope: cx.window_scope,
+        };
+        install(&cx_real);
+        let ctl = controller_for_store(&cx_real.store);
+
+        let key = PendingTarget {
+            remote: false,
+            host: "local".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-rej".to_owned(),
+            interaction: "int-rej".to_owned(),
+        };
+        ctl.set_pending_reason_draft_for(key.clone(), "命令会覆盖生产配置，请先备份".to_owned());
+
+        // 1. No live transport -> `bridge::dispatch::handle_intent` records `Disconnected` receipt.
+        //    Submission returns `false` AND MUST preserve the user's rejection note draft!
+        assert!(!try_submit_pending_approval(&cx_real, &ctl, &key, false));
+        assert_eq!(
+            ctl.pending_reason_draft_for(&key),
+            "命令会覆盖生产配置，请先备份"
+        );
+        assert!(matches!(
+            cx_real
+                .store
+                .interaction_submission_state(&key.to_shared_interaction_key()),
+            Some(SharedSubmissionState::Failed(_))
+        ));
+
+        // 2. Restore live transport -> retry sends the exact original rejection note AND clears
+        //    the draft only once accepted!
+        let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        let sent_cb = Rc::clone(&sent_cmds);
+        *cx_real.store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            sent_cb.borrow_mut().push(cmd);
+            Ok(workbench_core::command::SendDisposition::Queued)
+        }));
+
+        assert!(try_submit_pending_approval(&cx_real, &ctl, &key, false));
+        assert_eq!(ctl.pending_reason_draft_for(&key), "");
+        assert!(sent_cmds.borrow().iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::ResolveApproval {
+                thread_id,
+                interaction_id,
+                approved: false,
+                note: Some(note),
+            } if thread_id == "thr-rej"
+                && interaction_id == "int-rej"
+                && note == "命令会覆盖生产配置，请先备份"
+        )));
     });
     owner.dispose();
 }

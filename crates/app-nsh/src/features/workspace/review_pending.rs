@@ -201,10 +201,14 @@ pub fn try_submit_pending_approval(
     }
 
     // P2-9: approval NEVER carries a rejection reason note.
+    // P2-3: read draft non-destructively BEFORE dispatch; consume it ONLY once submission is
+    // accepted/queued so failed/disconnected retries retain the user's rejection note verbatim.
     let note = if approved {
         None
     } else {
-        ctl.take_pending_reason_note_for(key)
+        let raw = ctl.pending_reason_draft_for(key);
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
 
     let prev_receipt_seq = cx.store.transient.borrow().approval_dispatch_seq;
@@ -233,6 +237,9 @@ pub fn try_submit_pending_approval(
     if let Some(receipt) = latest_receipt {
         match receipt.outcome {
             ApprovalDispatchOutcome::Accepted | ApprovalDispatchOutcome::QueuedBackpressure => {
+                if !approved {
+                    let _ = ctl.take_pending_reason_note_for(key);
+                }
                 show_workspace_toast(
                     &cx.store,
                     if approved {
@@ -289,6 +296,9 @@ pub fn try_submit_pending_approval(
         return false;
     }
 
+    if !approved {
+        let _ = ctl.take_pending_reason_note_for(key);
+    }
     let _ = cx.store.begin_interaction_submission(shared_key);
     show_workspace_toast(
         &cx.store,
