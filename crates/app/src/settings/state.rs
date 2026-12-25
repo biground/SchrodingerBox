@@ -1024,16 +1024,8 @@ impl SettingsSnapshot {
                 }
             }
             SettingsEvent::QuotaBackcalcUpdated(samples) => {
-                let mut updated = false;
-                for (key, sample) in samples {
-                    if (!sample.is_empty() || !self.quota_backcalc_samples.contains_key(&key))
-                        && self.quota_backcalc_samples.get(&key) != Some(&sample)
-                    {
-                        self.quota_backcalc_samples.insert(key, sample);
-                        updated = true;
-                    }
-                }
-                if updated {
+                if self.quota_backcalc_samples != samples {
+                    self.quota_backcalc_samples = samples;
                     out.changed = true;
                 }
             }
@@ -2583,6 +2575,7 @@ mod tests {
         let persisted_sample = QuotaWindowUsageSample {
             cost_micros: 1_500_000,
             tokens: 450_000,
+            reset_at_ms: Some(1_798_268_000_000),
         };
         store.apply_codex_rate_limits_updated(Some(codex_rl.clone()));
         store.apply_quota_backcalc_updated(BTreeMap::from([(
@@ -2598,30 +2591,17 @@ mod tests {
             Some(&persisted_sample)
         );
 
-        // Forwarding an empty 0/0 sample for an already-populated key must NEVER wipe it.
-        let empty_ev = CoreEvent::QuotaBackcalcUpdated(BTreeMap::from([(
-            "codex:primary".to_string(),
-            QuotaWindowUsageSample::default(),
-        )]));
-        assert!(should_forward_core_event(&empty_ev));
-        let mapped_empty = filter_core_event_for_settings(&empty_ev, &store, ThemeMode::Dark)
-            .expect("QuotaBackcalcUpdated must forward to Settings");
-        let empty_res = snap.apply_event(mapped_empty);
-        assert!(!empty_res.changed);
-        assert_eq!(
-            snap.quota_backcalc_samples.get("codex:primary"),
-            Some(&persisted_sample)
-        );
-
-        // Forwarding a non-empty update updates cleanly.
+        // Forwarding an upgraded sample updates cleanly.
         let upgraded = QuotaWindowUsageSample {
             cost_micros: 2_250_000,
             tokens: 620_000,
+            reset_at_ms: Some(1_798_268_000_000),
         };
         let next_ev = CoreEvent::QuotaBackcalcUpdated(BTreeMap::from([(
             "codex:primary".to_string(),
             upgraded,
         )]));
+        assert!(should_forward_core_event(&next_ev));
         let mapped_next = filter_core_event_for_settings(&next_ev, &store, ThemeMode::Dark)
             .expect("QuotaBackcalcUpdated forwards upgraded sample");
         assert!(snap.apply_event(mapped_next).changed);
@@ -2629,5 +2609,12 @@ mod tests {
             snap.quota_backcalc_samples.get("codex:primary"),
             Some(&upgraded)
         );
+
+        // Forwarding an authoritative empty map after window rollover MUST clear stale entries!
+        let rolled_clear_ev = CoreEvent::QuotaBackcalcUpdated(BTreeMap::new());
+        let mapped_clear = filter_core_event_for_settings(&rolled_clear_ev, &store, ThemeMode::Dark)
+            .expect("QuotaBackcalcUpdated forwards rolled-over empty map");
+        assert!(snap.apply_event(mapped_clear).changed);
+        assert!(snap.quota_backcalc_samples.is_empty());
     }
 }

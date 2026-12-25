@@ -510,6 +510,7 @@ fn query_quota_samples_in_conn(
             QuotaWindowUsageSample {
                 cost_micros,
                 tokens,
+                reset_at_ms: spec.reset_at_ms,
             },
         );
     }
@@ -611,24 +612,11 @@ impl UsageState {
         cx.notify();
     }
 
-    pub(crate) fn merge_persisted_quota_samples(
+    pub(crate) fn replace_persisted_quota_samples(
         &mut self,
         samples: &BTreeMap<String, QuotaWindowUsageSample>,
     ) {
-        for (key, sample) in samples {
-            if !sample.is_empty() {
-                let merged = match self.quota_samples.get(key).copied() {
-                    Some(prev) if !prev.is_empty() => QuotaWindowUsageSample {
-                        cost_micros: prev.cost_micros.max(sample.cost_micros),
-                        tokens: prev.tokens.max(sample.tokens),
-                    },
-                    _ => *sample,
-                };
-                self.quota_samples.insert(key.clone(), merged);
-            } else if !self.quota_samples.contains_key(key) {
-                self.quota_samples.insert(key.clone(), *sample);
-            }
-        }
+        self.quota_samples = samples.clone();
     }
 
     pub(crate) fn requery_with_quota(
@@ -690,21 +678,18 @@ impl UsageState {
                         state.report = Some(Arc::new(report));
                         let mut to_persist = BTreeMap::new();
                         for (key, sample) in quota_samples {
-                            if !sample.is_empty() {
-                                let prev = state.quota_samples.get(&key).copied();
-                                let merged = match prev {
-                                    Some(p) if !p.is_empty() => QuotaWindowUsageSample {
-                                        cost_micros: p.cost_micros.max(sample.cost_micros),
-                                        tokens: p.tokens.max(sample.tokens),
-                                    },
-                                    _ => sample,
-                                };
-                                state.quota_samples.insert(key.clone(), merged);
-                                if prev != Some(merged) {
-                                    to_persist.insert(key, merged);
+                            let prev = state.quota_samples.get(&key).copied();
+                            let next = QuotaWindowUsageSample::merge_local_query(prev, sample);
+                            match next {
+                                Some(v) => {
+                                    state.quota_samples.insert(key.clone(), v);
                                 }
-                            } else if !state.quota_samples.contains_key(&key) {
-                                state.quota_samples.insert(key, sample);
+                                None => {
+                                    state.quota_samples.remove(&key);
+                                }
+                            }
+                            if next != prev {
+                                to_persist.insert(key, sample);
                             }
                         }
                         if !to_persist.is_empty() {

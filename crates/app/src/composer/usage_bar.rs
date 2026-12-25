@@ -397,6 +397,7 @@ pub struct QuotaBackcalcWindowSpec {
     pub model_family: QuotaModelFamily,
     pub start_ms: i64,
     pub end_ms: i64,
+    pub reset_at_ms: Option<i64>,
 }
 
 const QUOTA_FIVE_HOUR_MS: i64 = 5 * 3_600_000;
@@ -595,6 +596,7 @@ pub fn build_agy_quota_backcalc_specs(
                 model_family: QuotaModelFamily::from_group_name(bucket.group_name.as_deref()),
                 start_ms,
                 end_ms,
+                reset_at_ms,
             }
         })
         .collect()
@@ -626,6 +628,7 @@ pub fn build_codex_quota_backcalc_specs(
             model_family: QuotaModelFamily::All,
             start_ms,
             end_ms,
+            reset_at_ms,
         });
     }
     specs
@@ -3940,6 +3943,7 @@ mod tests {
         let sample = QuotaWindowUsageSample {
             cost_micros: 2_000_000,
             tokens: 1_000,
+            reset_at_ms: None,
         };
         assert_eq!(card.balance_at(NOW_MS - 1).percent(), Some(0.));
         assert!(card.balance_at(NOW_MS - 1).estimate(&sample).is_some());
@@ -4562,8 +4566,12 @@ mod tests {
             .unwrap();
         db.record_live_quota_backcalc_delta(
             &[
-                (backcalc_key.clone(), Some(now + 18_000_000)),
-                (codex_quota_backcalc_key("primary"), Some(now + 18_000_000)),
+                (backcalc_key.clone(), Some(now + 18_000_000), Some(now)),
+                (
+                    codex_quota_backcalc_key("primary"),
+                    Some(now + 18_000_000),
+                    Some(now),
+                ),
             ],
             4_000_000, // $4.00 at 40% used => ~$10.00 estimated window total
             800_000,

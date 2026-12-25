@@ -778,6 +778,9 @@ pub struct PiTokenUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Optional reasoning/thinking output token subset within `output_tokens` (`WO-152`).
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// Native USD cost reported by Pi converted to micro-USD (`1_000_000 = $1.00`), if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros: Option<u64>,
@@ -1266,6 +1269,10 @@ pub enum PiEvent {
         message_id: String,
         content: Option<String>,
     },
+    /// Streaming tool-call argument token chunk emitted during `message_update` (`WO-152`).
+    ToolCallDelta,
+    /// End of a streaming tool-call block inside `message_update` (`WO-152`).
+    ToolCallStreamEnd,
     MessageEnd {
         message_id: String,
         stop_reason: Option<String>,
@@ -3141,6 +3148,12 @@ fn handle_inbound_frame(
                         str_field(evt, "content").or_else(|| str_field(evt, "thinking"));
                     push_event(event_tx, PiEvent::ThinkingEnd { message_id, content });
                 }
+                "toolcall_start" | "toolcall_delta" | "tool_call_start" | "tool_call_delta" => {
+                    push_event(event_tx, PiEvent::ToolCallDelta);
+                }
+                "toolcall_end" | "tool_call_end" => {
+                    push_event(event_tx, PiEvent::ToolCallStreamEnd);
+                }
                 "error" => {
                     let msg = evt
                         .get("error")
@@ -3618,12 +3631,20 @@ pub(crate) fn parse_pi_token_usage(val: &Value) -> Option<PiTokenUsage> {
         .or_else(|| u64_field(val, "cache_write"))
         .or_else(|| u64_field(val, "cacheWriteTokens"))
         .unwrap_or(0);
+    let reasoning_tokens = u64_field(val, "reasoning")
+        .or_else(|| u64_field(val, "thinking"))
+        .or_else(|| u64_field(val, "reasoningTokens"))
+        .or_else(|| u64_field(val, "reasoning_tokens"))
+        .or_else(|| u64_field(val, "thinkingTokens"))
+        .or_else(|| u64_field(val, "thinking_tokens"))
+        .unwrap_or(0);
     let cost_micros = val.get("cost").and_then(usd_value_to_micros);
     let parsed = PiTokenUsage {
         input_tokens,
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        reasoning_tokens,
         cost_micros,
     };
     (!parsed.is_zero()).then_some(parsed)
@@ -5797,6 +5818,7 @@ mod tests {
             "output": 500,
             "cacheRead": 3_500,
             "cacheWrite": 200,
+            "reasoningTokens": 150,
             "cost": { "total": 0.0425 }
         }))
         .expect("camelCase usage parsed");
@@ -5804,6 +5826,7 @@ mod tests {
         assert_eq!(camel.output_tokens, 500);
         assert_eq!(camel.cache_read_tokens, 3_500);
         assert_eq!(camel.cache_write_tokens, 200);
+        assert_eq!(camel.reasoning_tokens, 150);
         assert_eq!(camel.cost_micros, Some(42_500));
         assert_eq!(camel.total_input_tokens(), 11_700);
         assert_eq!(camel.total_tokens(), 12_200);
@@ -5823,7 +5846,7 @@ mod tests {
         assert_eq!(snake.cache_read_tokens, 4_000);
         assert_eq!(snake.cost_micros, Some(125_000));
 
-        // Wire roundtrip: `turn_end` structured usage + `get_session_stats` cumulative totals/cost.
+        // Wire roundtrip: `toolcall_delta`/`toolcall_end`, `turn_end` structured usage, & `get_session_stats`.
         let (c2s_read, c2s_write) = std::io::pipe().unwrap();
         let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
         let srv = thread::spawn(move || {
@@ -5838,6 +5861,22 @@ mod tests {
                         s2c_write,
                         "{}",
                         json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": { "type": "toolcall_delta", "delta": "{\"path\":\"a\"}" }
+                        })
+                    );
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": { "type": "toolcall_end" }
+                        })
+                    );
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
                             "type": "turn_end",
                             "message": {
                                 "role": "assistant",
@@ -5846,6 +5885,7 @@ mod tests {
                                     "output": 400,
                                     "cacheRead": 2_000,
                                     "cacheWrite": 100,
+                                    "reasoning": 100,
                                     "cost": { "total": 0.031 }
                                 }
                             }
@@ -5887,13 +5927,17 @@ mod tests {
         assert_eq!(su.output_tokens, 400);
         assert_eq!(su.cost_micros, Some(31_000));
 
+        let mut saw_toolcall_delta = false;
+        let mut saw_toolcall_end = false;
         let mut saw_turn_end = false;
-        for _ in 0..4 {
+        for _ in 0..8 {
             let ev = client
                 .event_receiver()
                 .recv_timeout(Duration::from_secs(2))
                 .expect("pi inbound event");
             match ev {
+                PiEvent::ToolCallDelta => saw_toolcall_delta = true,
+                PiEvent::ToolCallStreamEnd => saw_toolcall_end = true,
                 PiEvent::MessageEnd { .. } => {}
                 PiEvent::TurnEnd {
                     usage_tokens,
@@ -5903,13 +5947,16 @@ mod tests {
                     let parsed = usage.expect("structured TurnEnd usage");
                     assert_eq!(parsed.output_tokens, 400);
                     assert_eq!(parsed.cache_read_tokens, 2_000);
+                    assert_eq!(parsed.reasoning_tokens, 100);
                     assert_eq!(parsed.cost_micros, Some(31_000));
                     saw_turn_end = true;
                     break;
                 }
-                other => panic!("expected PiEvent::MessageEnd or PiEvent::TurnEnd, got {other:?}"),
+                other => panic!("unexpected pi event: {other:?}"),
             }
         }
+        assert!(saw_toolcall_delta, "must emit PiEvent::ToolCallDelta");
+        assert!(saw_toolcall_end, "must emit PiEvent::ToolCallStreamEnd");
         assert!(saw_turn_end, "must receive PiEvent::TurnEnd after MessageEnd");
 
         let _ = client.shutdown(Duration::from_secs(2));

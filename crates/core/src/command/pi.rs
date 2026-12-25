@@ -841,14 +841,17 @@ impl CoreWorker {
                     context_window_tokens: thread.turn_metrics.context_window_tokens,
                 };
                 let initial_summary = "Pi 正在思考与执行…".to_string();
+                let now_inst = Instant::now();
                 self.active_pi_turns.insert(
                     thread.id.clone(),
                     ActivePiTurn {
                         turn_token,
                         agent_started: false,
                         model_id: effective_model,
-                        started_at: Instant::now(),
+                        started_at: now_inst,
+                        turn_started_at: now_inst,
                         first_output_at: None,
+                        last_turn_ttft_ms: None,
                         stream_meter: StreamGenerationMeter::new(),
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
@@ -1118,14 +1121,17 @@ impl CoreWorker {
                     let metrics = meta
                         .map(|m| m.turn_metrics)
                         .unwrap_or_else(TurnMetrics::empty);
+                    let now_inst = Instant::now();
                     self.active_pi_turns.insert(
                         local_tid.clone(),
                         ActivePiTurn {
                             turn_token,
                             agent_started: true,
                             model_id,
-                            started_at: Instant::now(),
+                            started_at: now_inst,
+                            turn_started_at: now_inst,
                             first_output_at: None,
+                            last_turn_ttft_ms: None,
                             stream_meter: StreamGenerationMeter::new(),
                             last_elapsed_secs: 0,
                             last_action_summary: "Pi 正在执行回合…".to_string(),
@@ -1281,6 +1287,27 @@ impl CoreWorker {
                             item: seq_item,
                         });
                     }
+                }
+            }
+            PiEvent::ToolCallDelta => {
+                if self.is_stale_pi_stream_event(&local_tid) {
+                    return;
+                }
+                self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
+                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    let now_inst = Instant::now();
+                    turn.first_output_at.get_or_insert(now_inst);
+                    turn.stream_meter.on_text_delta(now_inst);
+                }
+            }
+            PiEvent::ToolCallStreamEnd => {
+                if self.is_stale_pi_stream_event(&local_tid) {
+                    return;
+                }
+                self.touch_pi_activity(&local_tid);
+                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
                 }
             }
             PiEvent::MessageEnd {
@@ -1460,7 +1487,15 @@ impl CoreWorker {
                 let prev_state = self
                     .active_pi_turns
                     .get_mut(&local_tid)
-                    .and_then(|t| t.in_flight_tools.remove(&tool_call_id));
+                    .and_then(|t| {
+                        let removed = t.in_flight_tools.remove(&tool_call_id);
+                        if t.in_flight_tools.is_empty() {
+                            // Tool execution finished: next LLM request begins from here (`WO-152`).
+                            t.turn_started_at = Instant::now();
+                            t.first_output_at = None;
+                        }
+                        removed
+                    });
                 let (effective_name, args, fallback_out, duration_ms) = match prev_state {
                     Some(st) => (
                         if tool_name.is_empty() {
@@ -1637,8 +1672,27 @@ impl CoreWorker {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                // WO-152: ALWAYS consume/reset the active stream window and per-turn TTFT baseline
+                // on TurnEnd regardless of whether `usage` is present or zero, preventing cross-turn
+                // window/reasoning flag contamination into subsequent tool-loop turns.
+                let (window, turn_ttft_ms, turn_model_id) =
+                    if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                        let now_inst = Instant::now();
+                        let win = turn.stream_meter.take_window(now_inst);
+                        let ttft = turn.first_output_at.map(|t| {
+                            t.saturating_duration_since(turn.turn_started_at).as_millis() as u64
+                        });
+                        if let Some(ms) = ttft {
+                            turn.last_turn_ttft_ms = Some(ms);
+                        }
+                        turn.first_output_at = None;
+                        turn.turn_started_at = now_inst;
+                        (Some(win), ttft, turn.model_id.clone())
+                    } else {
+                        (None, None, None)
+                    };
                 if let Some(u) = usage.filter(|u| !u.is_zero()) {
-                    self.apply_pi_turn_usage(&local_tid, u, now);
+                    self.apply_pi_turn_usage(&local_tid, u, window, turn_ttft_ms, turn_model_id, now);
                 }
                 if usage_tokens.is_some_and(|t| t > 0)
                     && let Some(client) = self.pi_clients.get(&local_tid)
@@ -2093,18 +2147,15 @@ impl CoreWorker {
 
     /// Commits one Pi turn's incremental token usage, cache hit rate, cost, and active-streaming
     /// TPS (`StreamGenerationMeter`, strictly excluding tool execution & approval wait) to SQLite (`WO-152`).
-    fn apply_pi_turn_usage(&mut self, local_tid: &str, usage: PiTokenUsage, now: i64) {
-        let now_inst = Instant::now();
-        let (window, turn_ttft_ms, turn_model_id) =
-            if let Some(turn) = self.active_pi_turns.get_mut(local_tid) {
-                let win = turn.stream_meter.take_window(now_inst);
-                let ttft = turn
-                    .first_output_at
-                    .map(|t| t.saturating_duration_since(turn.started_at).as_millis() as u64);
-                (Some(win), ttft, turn.model_id.clone())
-            } else {
-                (None, None, None)
-            };
+    fn apply_pi_turn_usage(
+        &mut self,
+        local_tid: &str,
+        usage: PiTokenUsage,
+        window: Option<crate::model::StreamGenerationWindow>,
+        turn_ttft_ms: Option<u64>,
+        turn_model_id: Option<String>,
+        now: i64,
+    ) {
         let model_id = turn_model_id.or_else(|| {
             self.db
                 .get_thread_metadata(local_tid, now)
@@ -2155,7 +2206,8 @@ impl CoreWorker {
             && req_out > 0
             && win.duration_ms > 0
         {
-            let eff_out = win.effective_output_tokens(req_out, None);
+            let reasoning_opt = (usage.reasoning_tokens > 0).then_some(usage.reasoning_tokens);
+            let eff_out = win.effective_output_tokens(req_out, reasoning_opt);
             if eff_out > 0 {
                 snap.record_output_speed_sample(eff_out, win.duration_ms);
             }
@@ -2332,7 +2384,8 @@ impl CoreWorker {
             turn_duration_ms = Some(turn.started_at.elapsed().as_millis() as u64);
             turn_ttft_ms = turn
                 .first_output_at
-                .map(|t| t.saturating_duration_since(turn.started_at).as_millis() as u64);
+                .map(|t| t.saturating_duration_since(turn.turn_started_at).as_millis() as u64)
+                .or(turn.last_turn_ttft_ms);
             metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
 
             for (think_id, think_text) in turn.in_flight_thinking {

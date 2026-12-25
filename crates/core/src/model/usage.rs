@@ -7,11 +7,18 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+/// Minimum forward shift in quota window reset timestamp (ms) treated as a new rolled-over window (`WO-152`).
+pub const QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS: i64 = 60_000;
+
 /// Local usage cost & token aggregate observed inside one quota window (`WO-101`, `WO-152`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct QuotaWindowUsageSample {
     pub cost_micros: u64,
     pub tokens: u64,
+    /// Target quota window reset timestamp (Unix ms) this sample belongs to, enabling window-aware
+    /// merging and automatic reset when a 5h / weekly quota window rolls over (`WO-152`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
 }
 
 impl QuotaWindowUsageSample {
@@ -21,6 +28,50 @@ impl QuotaWindowUsageSample {
 
     pub fn is_empty(self) -> bool {
         self.cost_micros == 0 && self.tokens == 0
+    }
+
+    /// Returns `true` when `new_reset_ms` advances beyond `old_reset_ms` by more than
+    /// [`QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS`], indicating a brand-new quota window.
+    pub fn is_window_rolled_over(old_reset_ms: Option<i64>, new_reset_ms: Option<i64>) -> bool {
+        matches!(
+            (old_reset_ms, new_reset_ms),
+            (Some(old_r), Some(new_r))
+                if new_r > old_r.saturating_add(QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS)
+        )
+    }
+
+    /// Window-aware merge for a UI/local ledger query result against a previously cached sample:
+    /// - If the quota window rolled over (`new_reset_ms > old_reset_ms + 60s`), discards the old
+    ///   window's larger total and returns `Some(incoming)` when non-empty or `None` when empty.
+    /// - If the previous cached sample lacked `reset_at_ms` while `incoming` belongs to a dated
+    ///   window, adopts `incoming` rather than leaking an undated older max into the new window.
+    /// - Within the same window, keeps `prev` when `incoming` is empty (`0 / 0`), otherwise takes
+    ///   `max(prev, incoming)` so live turn deltas and ledger scans never regress.
+    pub fn merge_local_query(prev: Option<Self>, incoming: Self) -> Option<Self> {
+        match prev {
+            Some(p) if !p.is_empty() => {
+                if Self::is_window_rolled_over(p.reset_at_ms, incoming.reset_at_ms) {
+                    return (!incoming.is_empty()).then_some(incoming);
+                }
+                if p.reset_at_ms.is_none() && incoming.reset_at_ms.is_some() {
+                    return (!incoming.is_empty()).then_some(incoming);
+                }
+                if incoming.is_empty() {
+                    Some(Self {
+                        cost_micros: p.cost_micros,
+                        tokens: p.tokens,
+                        reset_at_ms: incoming.reset_at_ms.or(p.reset_at_ms),
+                    })
+                } else {
+                    Some(Self {
+                        cost_micros: p.cost_micros.max(incoming.cost_micros),
+                        tokens: p.tokens.max(incoming.tokens),
+                        reset_at_ms: incoming.reset_at_ms.or(p.reset_at_ms),
+                    })
+                }
+            }
+            _ => (!incoming.is_empty()).then_some(incoming),
+        }
     }
 }
 
@@ -876,5 +927,75 @@ mod tests {
         assert_eq!(restored.session_output_tokens_per_sec_x10, Some(800));
         assert_eq!(restored.session_timed_output_tokens, Some(800));
         assert_eq!(restored.session_timed_output_ms, Some(10_000));
+    }
+
+    #[test]
+    fn wo152_r1_quota_window_sample_merge_resets_on_rollover_and_preserves_same_window() {
+        let r1 = 1_798_200_000_000_i64;
+        let r2 = r1 + 5 * 3_600_000;
+        let old = QuotaWindowUsageSample {
+            cost_micros: 8_000_000,
+            tokens: 1_000_000,
+            reset_at_ms: Some(r1),
+        };
+
+        // Same window + empty 0/0 incoming preserves previous non-empty sample.
+        assert_eq!(
+            QuotaWindowUsageSample::merge_local_query(
+                Some(old),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r1),
+                }
+            ),
+            Some(old)
+        );
+
+        // Same window + higher incoming upgrades monotonically.
+        let higher = QuotaWindowUsageSample {
+            cost_micros: 9_500_000,
+            tokens: 1_200_000,
+            reset_at_ms: Some(r1),
+        };
+        assert_eq!(
+            QuotaWindowUsageSample::merge_local_query(Some(old), higher),
+            Some(higher)
+        );
+
+        // Rolled-over window with smaller new-window spend MUST NOT stick to old $8.00 max!
+        let new_small = QuotaWindowUsageSample {
+            cost_micros: 250_000,
+            tokens: 40_000,
+            reset_at_ms: Some(r2),
+        };
+        assert_eq!(
+            QuotaWindowUsageSample::merge_local_query(Some(old), new_small),
+            Some(new_small)
+        );
+
+        // Rolled-over window with empty $0.00 spend MUST return None to evict stale key!
+        assert_eq!(
+            QuotaWindowUsageSample::merge_local_query(
+                Some(old),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r2),
+                }
+            ),
+            None
+        );
+
+        // Undated stale cached value MUST NOT leak into a freshly dated window!
+        let undated = QuotaWindowUsageSample {
+            cost_micros: 7_000_000,
+            tokens: 900_000,
+            reset_at_ms: None,
+        };
+        assert_eq!(
+            QuotaWindowUsageSample::merge_local_query(Some(undated), new_small),
+            Some(new_small)
+        );
     }
 }

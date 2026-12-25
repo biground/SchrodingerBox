@@ -1227,7 +1227,11 @@ struct ActivePiTurn {
     agent_started: bool,
     model_id: Option<String>,
     started_at: Instant,
+    /// Per-LLM-turn request start baseline refreshed on `ToolExecutionEnd` / `TurnEnd` (`WO-152`).
+    turn_started_at: Instant,
     first_output_at: Option<Instant>,
+    /// Last per-turn TTFT measured before `first_output_at` resets on `TurnEnd` (`WO-152`).
+    last_turn_ttft_ms: Option<u64>,
     stream_meter: StreamGenerationMeter,
     last_elapsed_secs: u64,
     last_action_summary: String,
@@ -1822,33 +1826,46 @@ impl CoreWorker {
         }
     }
 
-    fn collect_active_quota_window_resets(&self) -> BTreeMap<String, i64> {
-        let mut resets = BTreeMap::new();
+    fn collect_active_quota_window_bounds(
+        &self,
+        now: i64,
+    ) -> BTreeMap<String, (Option<i64>, Option<i64>)> {
+        const FIVE_HOUR_MS: i64 = 5 * 3_600_000;
+        const WEEKLY_MS: i64 = 7 * 86_400_000;
+        let mut bounds = BTreeMap::new();
         if let Some(ref snap) = self.agy_quota {
             for bucket in &snap.buckets {
-                if let Some(reset_ms) = bucket
+                let dur_ms = match bucket.period {
+                    QuotaPeriodKind::FiveHour | QuotaPeriodKind::Unknown => FIVE_HOUR_MS,
+                    QuotaPeriodKind::Weekly => WEEKLY_MS,
+                };
+                let reset_ms = bucket
                     .reset_time
                     .as_deref()
-                    .and_then(crate::harness::local_sessions::parse_timestamp_to_ms)
-                {
-                    resets.insert(core_agy_quota_backcalc_key(bucket), reset_ms);
-                }
+                    .and_then(crate::harness::local_sessions::parse_timestamp_to_ms);
+                let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                bounds.insert(core_agy_quota_backcalc_key(bucket), (reset_ms, Some(start_ms)));
             }
         }
         if let Some(snap) = self.shared.current_codex_rate_limits() {
-            for (role, win) in [
-                ("primary", snap.primary.as_ref()),
-                ("secondary", snap.secondary.as_ref()),
+            for (role, win, fallback_ms) in [
+                ("primary", snap.primary.as_ref(), FIVE_HOUR_MS),
+                ("secondary", snap.secondary.as_ref(), WEEKLY_MS),
             ] {
-                if let Some(reset_ms) = win
-                    .and_then(|w| w.resets_at)
-                    .and_then(normalize_codex_reset_epoch_ms)
-                {
-                    resets.insert(core_codex_quota_backcalc_key(role), reset_ms);
-                }
+                let Some(win) = win else {
+                    continue;
+                };
+                let dur_ms = win
+                    .window_duration_mins
+                    .filter(|&m| m > 0)
+                    .map(|m| (m as i64).saturating_mul(60_000))
+                    .unwrap_or(fallback_ms);
+                let reset_ms = win.resets_at.and_then(normalize_codex_reset_epoch_ms);
+                let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                bounds.insert(core_codex_quota_backcalc_key(role), (reset_ms, Some(start_ms)));
             }
         }
-        resets
+        bounds
     }
 
     pub(super) fn handle_save_quota_backcalc_samples(
@@ -1860,10 +1877,10 @@ impl CoreWorker {
             return;
         }
         let prev = self.shared.current_quota_backcalc_samples();
-        let resets = self.collect_active_quota_window_resets();
-        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&samples, &resets, now) {
+        let bounds = self.collect_active_quota_window_bounds(now);
+        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&samples, &bounds, now) {
             self.shared.replace_quota_backcalc_samples(merged.clone());
-            if !merged.is_empty() && merged != prev {
+            if merged != prev {
                 self.emit(CoreEvent::QuotaBackcalcUpdated(merged));
             }
         }
@@ -1877,16 +1894,18 @@ impl CoreWorker {
         delta_tokens: u64,
         now: i64,
     ) {
+        const FIVE_HOUR_MS: i64 = 5 * 3_600_000;
+        const WEEKLY_MS: i64 = 7 * 86_400_000;
         if delta_cost_micros == 0 && delta_tokens == 0 {
             return;
         }
-        let mut windows: Vec<(String, Option<i64>)> = Vec::new();
+        let mut windows: Vec<(String, Option<i64>, Option<i64>)> = Vec::new();
         match harness {
             HarnessKind::Codex => {
                 if let Some(snap) = self.shared.current_codex_rate_limits() {
-                    for (role, win_opt) in [
-                        ("primary", snap.primary.as_ref()),
-                        ("secondary", snap.secondary.as_ref()),
+                    for (role, win_opt, fallback_ms) in [
+                        ("primary", snap.primary.as_ref(), FIVE_HOUR_MS),
+                        ("secondary", snap.secondary.as_ref(), WEEKLY_MS),
                     ] {
                         let Some(win) = win_opt else {
                             continue;
@@ -1895,7 +1914,13 @@ impl CoreWorker {
                         if reset_ms.is_some_and(|r| r <= now) {
                             continue;
                         }
-                        windows.push((core_codex_quota_backcalc_key(role), reset_ms));
+                        let dur_ms = win
+                            .window_duration_mins
+                            .filter(|&m| m > 0)
+                            .map(|m| (m as i64).saturating_mul(60_000))
+                            .unwrap_or(fallback_ms);
+                        let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                        windows.push((core_codex_quota_backcalc_key(role), reset_ms, Some(start_ms)));
                     }
                 }
             }
@@ -1910,7 +1935,19 @@ impl CoreWorker {
                             continue;
                         }
                         if agy_group_matches_model(bucket.group_name.as_deref(), model_id) {
-                            windows.push((core_agy_quota_backcalc_key(bucket), reset_ms));
+                            let dur_ms = match bucket.period {
+                                QuotaPeriodKind::FiveHour | QuotaPeriodKind::Unknown => {
+                                    FIVE_HOUR_MS
+                                }
+                                QuotaPeriodKind::Weekly => WEEKLY_MS,
+                            };
+                            let (start_ms, _) =
+                                resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                            windows.push((
+                                core_agy_quota_backcalc_key(bucket),
+                                reset_ms,
+                                Some(start_ms),
+                            ));
                         }
                     }
                 }
@@ -1926,7 +1963,7 @@ impl CoreWorker {
                 .record_live_quota_backcalc_delta(&windows, delta_cost_micros, delta_tokens, now)
         {
             self.shared.replace_quota_backcalc_samples(updated.clone());
-            if !updated.is_empty() && updated != prev {
+            if updated != prev {
                 self.emit(CoreEvent::QuotaBackcalcUpdated(updated));
             }
         }
@@ -1948,23 +1985,6 @@ impl CoreWorker {
             reset_ms: Option<i64>,
         }
 
-        let resolve_bounds = |reset_ms: Option<i64>, duration_ms: i64| -> (i64, i64) {
-            let dur = duration_ms.max(60_000);
-            let start_ms = match reset_ms {
-                Some(r) => {
-                    let cand = r.saturating_sub(dur);
-                    if cand < now && now.saturating_sub(cand) <= dur.saturating_mul(2) {
-                        cand
-                    } else {
-                        now.saturating_sub(dur)
-                    }
-                }
-                None => now.saturating_sub(dur),
-            };
-            let end_ms = now.max(start_ms).saturating_add(1);
-            (start_ms, end_ms)
-        };
-
         let mut specs = Vec::new();
         match harness {
             HarnessKind::Agy => {
@@ -1980,7 +2000,7 @@ impl CoreWorker {
                         .reset_time
                         .as_deref()
                         .and_then(crate::harness::local_sessions::parse_timestamp_to_ms);
-                    let (start_ms, end_ms) = resolve_bounds(reset_ms, dur_ms);
+                    let (start_ms, end_ms) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
                     specs.push(WindowSpec {
                         key: core_agy_quota_backcalc_key(bucket),
                         group_name: bucket.group_name.clone(),
@@ -2007,7 +2027,7 @@ impl CoreWorker {
                         .map(|m| (m as i64).saturating_mul(60_000))
                         .unwrap_or(fallback_ms);
                     let reset_ms = win.resets_at.and_then(normalize_codex_reset_epoch_ms);
-                    let (start_ms, end_ms) = resolve_bounds(reset_ms, dur_ms);
+                    let (start_ms, end_ms) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
                     specs.push(WindowSpec {
                         key: core_codex_quota_backcalc_key(role),
                         group_name: None,
@@ -2029,12 +2049,10 @@ impl CoreWorker {
         let mut report_cache: BTreeMap<(i64, i64), crate::usage_analytics::UsageQueryResult> =
             BTreeMap::new();
         let mut queried: BTreeMap<String, QuotaWindowUsageSample> = BTreeMap::new();
-        let mut resets: BTreeMap<String, i64> = BTreeMap::new();
+        let mut bounds: BTreeMap<String, (Option<i64>, Option<i64>)> = BTreeMap::new();
 
         for spec in &specs {
-            if let Some(r) = spec.reset_ms {
-                resets.insert(spec.key.clone(), r);
-            }
+            bounds.insert(spec.key.clone(), (spec.reset_ms, Some(spec.start_ms)));
             let range_key = (spec.start_ms, spec.end_ms);
             if !report_cache.contains_key(&range_key) {
                 let query = crate::usage_analytics::UsageQuery {
@@ -2070,18 +2088,36 @@ impl CoreWorker {
                 QuotaWindowUsageSample {
                     cost_micros,
                     tokens,
+                    reset_at_ms: spec.reset_ms,
                 },
             );
         }
 
         let prev = self.shared.current_quota_backcalc_samples();
-        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&queried, &resets, now) {
+        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&queried, &bounds, now) {
             self.shared.replace_quota_backcalc_samples(merged.clone());
-            if !merged.is_empty() && merged != prev {
+            if merged != prev {
                 self.emit(CoreEvent::QuotaBackcalcUpdated(merged));
             }
         }
     }
+}
+
+fn resolve_core_quota_window_bounds(reset_ms: Option<i64>, duration_ms: i64, now: i64) -> (i64, i64) {
+    let dur = duration_ms.max(60_000);
+    let start_ms = match reset_ms {
+        Some(r) => {
+            let cand = r.saturating_sub(dur);
+            if cand < now && now.saturating_sub(cand) <= dur.saturating_mul(2) {
+                cand
+            } else {
+                now.saturating_sub(dur)
+            }
+        }
+        None => now.saturating_sub(dur),
+    };
+    let end_ms = now.max(start_ms).saturating_add(1);
+    (start_ms, end_ms)
 }
 
 fn normalize_codex_reset_epoch_ms(raw: i64) -> Option<i64> {

@@ -11680,14 +11680,17 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
         pi_meter.pause_ms(1_000);
         pi_meter.on_text_delta_ms(7_000);
         pi_meter.pause_ms(8_000);
+        let pi_started = Instant::now() - Duration::from_secs(9);
         worker.active_pi_turns.insert(
             pi_tid.clone(),
             ActivePiTurn {
                 turn_token: 1,
                 agent_started: true,
                 model_id: Some("anthropic/claude-sonnet-4-5".into()),
-                started_at: Instant::now() - Duration::from_secs(9),
+                started_at: pi_started,
+                turn_started_at: pi_started,
                 first_output_at: Some(Instant::now() - Duration::from_secs(8)),
+                last_turn_ttft_ms: None,
                 stream_meter: pi_meter,
                 last_elapsed_secs: 9,
                 last_action_summary: String::new(),
@@ -11709,6 +11712,7 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
                     output_tokens: 500,
                     cache_read_tokens: 3_500,
                     cache_write_tokens: 0,
+                    reasoning_tokens: 0,
                     cost_micros: Some(45_000),
                 }),
             },
@@ -11860,5 +11864,506 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
     }
 
     handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollover_event() {
+    use crate::harness::agy::AgyPromptUsage;
+    use crate::model::{CodexRateLimitWindow, CodexRateLimitsSnapshot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "wb-wo152-r1-core-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let now = unix_epoch_ms();
+    let r1 = now + 18_000_000;
+    let r2 = r1 + 18_000_000;
+
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+        let proj = db.open_or_create_project("/tmp/wo152-r1", now).unwrap();
+        let pi_thread = db
+            .create_thread(
+                &proj.id,
+                "pi r1 cross-turn",
+                HarnessKind::Pi,
+                Some("anthropic/claude-sonnet-4-5"),
+                None,
+                Some("native-pi-r1"),
+                now,
+            )
+            .unwrap();
+        let agy_thread = db
+            .create_thread(
+                &proj.id,
+                "agy r1 preserve",
+                HarnessKind::Agy,
+                Some("gemini-4-neon-high"),
+                None,
+                Some("native-agy-r1"),
+                now + 10,
+            )
+            .unwrap();
+        let codex_thread = db
+            .create_thread(
+                &proj.id,
+                "codex r1 multi-req",
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                None,
+                Some("native-codex-r1"),
+                now + 20,
+            )
+            .unwrap();
+
+        let (async_tx, async_rx) = flume::bounded(16);
+        let (ctrl_tx, _ctrl_rx) = flume::bounded(8);
+        let subscriptions = EventSubscriptionRegistry::new();
+        let sub = subscriptions.subscribe(128);
+
+        let mut worker = CoreWorker {
+            db,
+            seq_gen: SeqGenerator::new(),
+            subscriptions,
+            shared: Arc::new(SharedChannelState::default()),
+            async_result_tx: async_tx,
+            async_result_rx: Some(async_rx),
+            pending_turn_launches: PendingTurnLaunchGuard::new(),
+            codex_dispatch_workers: Vec::new(),
+            local_session_workers: Vec::new(),
+            local_session_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            next_local_import_batch_id: 1,
+            active_local_imports: HashMap::new(),
+            codex_factory: None,
+            codex_client: None,
+            codex_catalog: Vec::new(),
+            pi_factory: None,
+            agy_factory: None,
+            agy_native_home: Some(dir.join("no-native-agy-home")),
+            codex_mode: CoreCodexMode::Disabled,
+            pi_mode: CorePiMode::Disabled,
+            agy_quota_mode: CoreAgyMode::Disabled,
+            btw_tasks: HashMap::new(),
+            btw_finished_workers: Vec::new(),
+            agy_quota: None,
+            agy_quota_in_flight: false,
+            agy_quota_worker: None,
+            agy_quota_done_rx: None,
+            agy_quota_last_fetched_at: None,
+            agy_quota_failure_count: 0,
+            price_catalog: Arc::new(ModelPriceCatalog::builtin()),
+            agy_usage_generations: HashMap::new(),
+            agy_usage_in_flight: HashSet::new(),
+            agy_usage_queued: HashMap::new(),
+            codex_last_billed_totals: HashMap::new(),
+            agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+            agy_idle_reclaim_timeout: None,
+            agy_wake_poll_interval: crate::harness::agy_background::DEFAULT_AGY_WAKE_POLL_INTERVAL,
+            agy_wake_expect_timeout:
+                crate::harness::agy_background::DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+            agy_clients: HashMap::new(),
+            agy_session_ids: HashMap::from([(
+                agy_thread.id.clone(),
+                "native-agy-r1".to_string(),
+            )]),
+            agy_config_options: HashMap::new(),
+            agy_available_models: HashMap::new(),
+            agy_prompt_image_support: HashMap::new(),
+            agy_current_modes: HashMap::new(),
+            agy_pending_mode_restore: HashMap::new(),
+            active_agy_turns: HashMap::new(),
+            agy_inflight_tools_by_wire_id: HashMap::new(),
+            agy_aborted_prompt_ids: HashMap::new(),
+            pending_agy_interactions: HashMap::new(),
+            agy_lifecycles: HashMap::new(),
+            agy_last_activity_at: HashMap::new(),
+            agy_auto_reclaim_blocked_kinds: HashMap::new(),
+            agy_reclaim_done_rxs: HashMap::new(),
+            agy_reclaim_workers: HashMap::new(),
+            last_agy_resume_latency_ms: None,
+            last_agy_resumed_session_id: None,
+            agy_background_trackers: HashMap::new(),
+            agy_wake_observers: HashMap::new(),
+            agy_last_emitted_bg_status: HashMap::new(),
+            pi_idle_reclaim_timeout: None,
+            pi_clients: HashMap::new(),
+            pi_catalog: Vec::new(),
+            pi_thinking_levels: Vec::new(),
+            active_pi_turns: HashMap::new(),
+            next_pi_turn_token: 0,
+            pi_aborted_turn_tokens: HashMap::new(),
+            pi_compacting_threads: HashSet::new(),
+            pi_lifecycles: HashMap::new(),
+            pi_last_activity_at: HashMap::new(),
+            pi_auto_reclaim_blocked_kinds: HashMap::new(),
+            pi_reclaim_done_rxs: HashMap::new(),
+            pi_reclaim_workers: HashMap::new(),
+            last_pi_resume_latency_ms: None,
+            last_pi_resumed_session_id: None,
+            pending_pi_interactions: HashMap::new(),
+            codex_lifecycle: ProcessLifecycleQueue::new(),
+            codex_hosted_threads: HashSet::new(),
+            compacting_threads: HashSet::new(),
+            interrupting_turns: HashMap::new(),
+            pending_codex_interrupts: Vec::new(),
+            active_background_tasks: HashMap::new(),
+            reclaim_done_rx: None,
+            reclaim_worker: None,
+            last_resume_latency_ms: None,
+            last_resumed_session_id: None,
+            native_to_local_thread: HashMap::from([(
+                "native-codex-r1".to_string(),
+                codex_thread.id.clone(),
+            )]),
+            attached_native_threads: HashSet::new(),
+            prediction_tails: Default::default(),
+            active_turns: HashMap::new(),
+            cancelled_codex_turns: HashMap::new(),
+            codex_cancelled_unconfirmed_launches: HashMap::new(),
+            pending_server_requests: HashMap::new(),
+            pending_disconnect_checks: HashMap::new(),
+            pending_disconnect_retries: HashMap::new(),
+            last_completed_turn_ids: HashMap::new(),
+            memory_sampler: ProcessTreeSampler::new(),
+            last_memory_sample_at: Instant::now(),
+            notice_seq: 0,
+            control_pipe_name: None,
+            session_credentials: SessionCredentialRegistry::new(),
+            active_delegations_by_child: HashMap::new(),
+            in_flight_watch_wakes: HashMap::new(),
+            watchdog: Watchdog::from_runtime(&CoreRuntimeConfig::default()),
+            child_turn_last_activity_at: HashMap::new(),
+            host_identity: HostIdentity::generate_ephemeral().unwrap(),
+            pairing_nonces: PairingNonceRegistry::new(),
+            peer_trust_store: LivePeerTrustStore::new(),
+            peer_shared: Arc::new(PeerRuntimeShared::new()),
+            peer_net: Arc::new(PeerNetworkRuntime::new()),
+            peer_control_client: ControlClient::new(ctrl_tx),
+            remote_views: RemoteHostViewManager::new(),
+            active_remote_stream: None,
+            remote_stream_gen: 0,
+            remote_watch_subscribers: HashMap::new(),
+            peer_relay_url: None,
+            peer_relay_tls: RelayTlsConfig::SystemRoots,
+            peer_disable_direct_for_test: false,
+            long_session_policy: Default::default(),
+            long_session_enabled_threads: HashSet::new(),
+            long_session_states: HashMap::new(),
+            thread_mailbox: long_session::ThreadMailbox::new(),
+            mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
+            mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
+                String::new(),
+                false,
+                Vec::new(),
+                None,
+            )),
+            mcp_bridge_handle: None,
+            mcp_bridge_last_error: None,
+        };
+
+        // 1. P1-3 + P2-1 + P2-2: Pi Turn 1 has 5s reasoning + TurnEnd with usage=None;
+        //    Turn 2 has ONLY 2s visible text (no reasoning delta) + 400 output (200 hidden reasoning).
+        //    Turn 1's 5s & has_reasoning_deltas MUST be flushed on Turn 1's TurnEnd, so Turn 2 computes
+        //    (400 - 200) / 2s = 100.0 tok/s (1_000) with session_timed_output_ms == 2_000!
+        let mut pi_meter = StreamGenerationMeter::new();
+        pi_meter.on_reasoning_delta_ms(0);
+        pi_meter.pause_ms(5_000);
+        let pi_start = Instant::now() - Duration::from_secs(10);
+        worker.active_pi_turns.insert(
+            pi_thread.id.clone(),
+            ActivePiTurn {
+                turn_token: 1,
+                agent_started: true,
+                model_id: Some("anthropic/claude-sonnet-4-5".into()),
+                started_at: pi_start,
+                turn_started_at: pi_start,
+                first_output_at: Some(Instant::now() - Duration::from_secs(9)),
+                last_turn_ttft_ms: None,
+                stream_meter: pi_meter,
+                last_elapsed_secs: 10,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_message_id: None,
+                prediction: TurnPrediction::default(),
+                in_flight_thinking: HashMap::new(),
+                in_flight_tools: HashMap::new(),
+                confirmed_file_changes: Vec::new(),
+                had_error: false,
+            },
+        );
+        // Turn 1 ends WITHOUT usage -> must still drain/reset stream_meter and first_output_at!
+        worker.handle_pi_event(
+            pi_thread.id.clone(),
+            PiEvent::TurnEnd {
+                usage_tokens: None,
+                usage: None,
+            },
+        );
+        {
+            let turn = worker.active_pi_turns.get_mut(&pi_thread.id).unwrap();
+            assert!(turn.first_output_at.is_none());
+            turn.stream_meter.on_text_delta_ms(0);
+            turn.stream_meter.pause_ms(2_000);
+        }
+        worker.handle_pi_event(
+            pi_thread.id.clone(),
+            PiEvent::TurnEnd {
+                usage_tokens: Some(4_400),
+                usage: Some(PiTokenUsage {
+                    input_tokens: 4_000,
+                    output_tokens: 400,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 200,
+                    cost_micros: Some(25_000),
+                }),
+            },
+        );
+        let pi_snap = worker
+            .db
+            .load_thread_usage_metrics(&pi_thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pi_snap.output_tokens_per_sec_x10, Some(1_000));
+        assert_eq!(pi_snap.session_timed_output_tokens, Some(200));
+        assert_eq!(pi_snap.session_timed_output_ms, Some(2_000));
+
+        // 2. P1-2: Agy Turn 1 records 200.0 tok/s; Turn 2 completes with empty 0ms stream_meter
+        //    -> last confirmed TPS MUST remain 200.0 tok/s (2_000), never wiped to None!
+        let mut agy_m1 = StreamGenerationMeter::new();
+        agy_m1.on_text_delta_ms(0);
+        agy_m1.pause_ms(3_000);
+        worker.active_agy_turns.insert(
+            agy_thread.id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: HashSet::from([1]),
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now() - Duration::from_secs(4),
+                first_output_at: Some(Instant::now() - Duration::from_secs(3)),
+                stream_meter: agy_m1,
+                last_elapsed_secs: 4,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+        worker.handle_agy_event(
+            agy_thread.id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-r1".into(),
+                stop_reason: "end_turn".into(),
+                usage: Some(AgyPromptUsage {
+                    input_tokens: Some(10_000),
+                    output_tokens: Some(600),
+                    cached_read_tokens: Some(0),
+                    cached_write_tokens: Some(0),
+                    thought_tokens: None,
+                    total_tokens: Some(10_600),
+                }),
+                message_id: None,
+                error: None,
+            },
+        );
+        assert_eq!(
+            worker
+                .db
+                .load_thread_usage_metrics(&agy_thread.id)
+                .unwrap()
+                .unwrap()
+                .output_tokens_per_sec_x10,
+            Some(2_000)
+        );
+        // Turn 2: empty stream_meter (e.g. tool-only / sub-ms completion)
+        worker.active_agy_turns.insert(
+            agy_thread.id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: HashSet::from([2]),
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now() - Duration::from_secs(2),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 2,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+        worker.handle_agy_event(
+            agy_thread.id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 2,
+                session_id: "native-agy-r1".into(),
+                stop_reason: "end_turn".into(),
+                usage: Some(AgyPromptUsage {
+                    input_tokens: Some(5_000),
+                    output_tokens: Some(100),
+                    cached_read_tokens: Some(0),
+                    cached_write_tokens: Some(0),
+                    thought_tokens: None,
+                    total_tokens: Some(5_100),
+                }),
+                message_id: None,
+                error: None,
+            },
+        );
+        let agy_after_t2 = worker
+            .db
+            .load_thread_usage_metrics(&agy_thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agy_after_t2.output_tokens_per_sec_x10, Some(2_000));
+        assert_eq!(agy_after_t2.session_output_tokens_per_sec_x10, Some(2_000));
+
+        // 3. P2-5: Codex aggregated multi-request frame with visible-only text delta (2s):
+        //    total_output_tokens jumps by 1,000, total_reasoning jumps by 600, while
+        //    last_reasoning_output_tokens is only 100 -> must deduct full 600 delta_reason => 400 / 2s = 200.0 tok/s (2_000)!
+        let mut codex_meter = StreamGenerationMeter::new();
+        codex_meter.on_text_delta_ms(0);
+        codex_meter.pause_ms(2_000);
+        worker.active_turns.insert(
+            codex_thread.id.clone(),
+            ActiveCodexTurn {
+                connection_generation: 1,
+                launch_id: 1,
+                native_thread_id: "native-codex-r1".into(),
+                turn_id: "turn-agg".into(),
+                prompt_text: "agg".into(),
+                images: Vec::new(),
+                image_sha256s: Vec::new(),
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: None,
+                started_at: Instant::now() - Duration::from_secs(5),
+                first_output_at: Some(Instant::now() - Duration::from_secs(2)),
+                stream_meter: codex_meter,
+                last_elapsed_secs: 5,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                prediction: TurnPrediction::default(),
+                early_events: Vec::new(),
+                in_flight_reasoning: HashMap::new(),
+                in_flight_tool_output: HashMap::new(),
+                pending_file_previews: HashMap::new(),
+                confirmed_file_changes: Vec::new(),
+            },
+        );
+        worker.handle_codex_event(CodexEvent::TokenUsageUpdated {
+            thread_id: "native-codex-r1".into(),
+            turn_id: "turn-agg".into(),
+            context_used_tokens: Some(21_000),
+            total_tokens: Some(21_000),
+            context_window_tokens: Some(200_000),
+            total_input_tokens: Some(20_000),
+            total_cached_input_tokens: Some(0),
+            total_output_tokens: Some(1_000),
+            total_reasoning_output_tokens: Some(600),
+            last_input_tokens: Some(10_000),
+            last_cached_input_tokens: Some(0),
+            last_output_tokens: Some(300),
+            last_reasoning_output_tokens: Some(100),
+        });
+        let codex_snap = worker
+            .db
+            .load_thread_usage_metrics(&codex_thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(codex_snap.output_tokens_per_sec_x10, Some(2_000));
+
+        // 4. P1-1: CoreWorker emits QuotaBackcalcUpdated EVEN WHEN rollover clears the map to empty!
+        worker.handle_codex_event(CodexEvent::RateLimitsUpdated(CodexRateLimitsUpdate {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+            primary: Some(Some(CodexRateLimitWindow {
+                used_percent: Some(50),
+                resets_at: Some(r1 / 1_000),
+                window_duration_mins: Some(300),
+            })),
+            secondary: None,
+        }));
+        worker.handle_save_quota_backcalc_samples(
+            BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 8_000_000,
+                    tokens: 1_000_000,
+                    reset_at_ms: Some(r1),
+                },
+            )]),
+            now + 50,
+        );
+        let _ = sub.drain_ready();
+        // Window rolls over to r2 with $0.00 -> must emit QuotaBackcalcUpdated(empty_map)!
+        worker.handle_save_quota_backcalc_samples(
+            BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r2),
+                },
+            )]),
+            r1 + 60_000,
+        );
+        let saw_empty_backcalc_event = sub.drain_ready().into_iter().any(|frame| {
+            matches!(
+                frame,
+                SubscriberFrame::Event(SequencedEvent {
+                    event: CoreEvent::QuotaBackcalcUpdated(map),
+                    ..
+                }) if map.is_empty()
+            )
+        });
+        assert!(
+            saw_empty_backcalc_event,
+            "rollover to empty backcalc map MUST emit CoreEvent::QuotaBackcalcUpdated(empty)"
+        );
+
+        // 5. P2-7: WorkbenchStore::apply_initial_snapshot clears stale codex_rate_limits on None!
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.apply_codex_rate_limits_updated(Some(CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            ..Default::default()
+        }));
+        let empty_db = WorkbenchDb::open_in_memory().unwrap();
+        let fresh_snap = empty_db.load_initial_snapshot(20, now).unwrap();
+        store.apply_initial_snapshot(fresh_snap);
+        assert!(store.codex_rate_limits.is_none());
+    }
+
+    // Reopen SQLite file to verify rolled-over empty `codex:primary` did NOT resurrect $8.00!
+    let reopened = WorkbenchDb::open(&db_path).expect("reopen file db");
+    let snap = reopened.load_initial_snapshot(20, r1 + 120_000).unwrap();
+    assert!(!snap.quota_backcalc_samples.contains_key("codex:primary"));
+
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

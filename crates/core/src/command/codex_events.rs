@@ -1053,9 +1053,10 @@ impl CoreWorker {
                         } else {
                             reason.saturating_sub(prev_reason).min(delta_out)
                         };
-                        if speed_req_reasoning.is_none() {
-                            speed_req_reasoning = Some(delta_reason);
-                        }
+                        // Prefer cumulative delta_reason across all requests covered by `delta_out`
+                        // rather than `last_reasoning_output_tokens` alone when a frame aggregates
+                        // multiple requests (`WO-152`).
+                        speed_req_reasoning = Some(delta_reason);
                         snap.reasoning_output_tokens =
                             Some(if is_counter_reset || reason < prev_reason {
                                 prev_reason.saturating_add(delta_reason)

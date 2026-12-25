@@ -1255,18 +1255,16 @@ pub fn apply_agy_acp_turn_completion_with_window(
 ) -> SessionUsageSnapshot {
     let mut snap = previous.unwrap_or_default();
 
-    // Update turn-scoped timing without wiping prior sampled TPS on intermediate steered commits
-    // that carry no timing observation.
-    let has_timing_update =
-        host_ttft_ms.is_some() || host_stream_window.is_some() || turn_duration_ms.is_some();
-    if has_timing_update {
-        snap.ttft_ms = host_ttft_ms;
+    // WO-152: Update turn-scoped timing without wiping the last confirmed TPS when a turn has
+    // no positive streaming window (e.g. tool-only, no deltas, sub-ms completion, or eff_out == 0).
+    // `output_tokens_per_sec_x10` is only replaced when `record_output_speed_sample` records a
+    // valid new sample below.
+    if let Some(ttft) = host_ttft_ms {
+        snap.ttft_ms = Some(ttft);
         snap.latest_request_ttft_ms = None;
-        snap.turn_duration_ms = turn_duration_ms;
-        if prompt_usage.is_some() {
-            snap.output_tokens_per_sec_x10 = None;
-            snap.latest_cache_hit_permille = None;
-        }
+    }
+    if let Some(dur) = turn_duration_ms {
+        snap.turn_duration_ms = Some(dur);
     }
 
     if let Some(pu) = prompt_usage {
@@ -1635,24 +1633,29 @@ pub fn collect_agy_session_usage(
         // When truncated: extract ONLY latest-request metrics from the tail, honestly withhold
         // incomplete session totals/cost, and still apply any fresh ACP prompt_usage update.
         if native_truncated {
-            snap.input_tokens = None;
-            snap.uncached_input_tokens = None;
-            snap.cached_read_tokens = None;
-            snap.cached_write_tokens = None;
-            snap.output_tokens = None;
-            snap.reasoning_output_tokens = None;
-            snap.total_tokens = None;
-            snap.session_cache_hit_permille = None;
-            snap.session_output_tokens_per_sec_x10 = None;
-            snap.session_timed_output_tokens = None;
-            snap.session_timed_output_ms = None;
-            snap.estimated_cost_micros = None;
-            snap.input_cost_micros = None;
-            snap.cache_read_cost_micros = None;
-            snap.cache_write_cost_micros = None;
-            snap.output_cost_micros = None;
-            snap.cost_source = None;
-            snap.unpriced_models.clear();
+            // Only clear cumulative totals when no persisted baseline (`previous_usage`) exists;
+            // on SelectThread/reclaim cold restore of oversized (>16 MiB) transcripts, keep the
+            // last persisted cumulative cost & session TPS while refreshing tail latest-step fields (`WO-152`).
+            if observation.previous_usage.is_none() {
+                snap.input_tokens = None;
+                snap.uncached_input_tokens = None;
+                snap.cached_read_tokens = None;
+                snap.cached_write_tokens = None;
+                snap.output_tokens = None;
+                snap.reasoning_output_tokens = None;
+                snap.total_tokens = None;
+                snap.session_cache_hit_permille = None;
+                snap.session_output_tokens_per_sec_x10 = None;
+                snap.session_timed_output_tokens = None;
+                snap.session_timed_output_ms = None;
+                snap.estimated_cost_micros = None;
+                snap.input_cost_micros = None;
+                snap.cache_read_cost_micros = None;
+                snap.cache_write_cost_micros = None;
+                snap.output_cost_micros = None;
+                snap.cost_source = None;
+                snap.unpriced_models.clear();
+            }
 
             if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
                 let active_norm_model = observation
@@ -1853,30 +1856,26 @@ pub fn collect_agy_session_usage(
     if let Some(dur) = observation.turn_duration_ms {
         snap.turn_duration_ms = Some(dur);
     }
-    // Host stream speed fallback ONLY for the current turn's real generated output tokens
-    // when native DB lacks streaming timestamps (handles both ACP `PromptResponse.usage` and
-    // native `transcript.jsonl` delta tokens when `PromptResponse.usage` was absent, `WO-152`).
+    // Host stream speed fallback ONLY for the current turn's real generated output tokens when
+    // native DB lacks streaming timestamps AND ACP turn completion did not already record this
+    // host stream window (`host_stream_duration_ms` is suppressed by caller once recorded, `WO-152`).
     if !native_latest_speed_updated
         && let Some(dur) = observation.host_stream_duration_ms.filter(|&d| d > 0)
     {
-        if snap.output_tokens_per_sec_x10.is_none()
-            && let Some(out) = observation
-                .prompt_usage
-                .as_ref()
-                .and_then(|u| u.output_tokens)
+        let fallback_out = observation
+            .prompt_usage
+            .as_ref()
+            .and_then(|u| u.output_tokens)
+            .filter(|&o| o > 0)
+            .or(native_delta_output_for_host_speed)
+            .or_else(|| {
+                (snap.output_tokens_per_sec_x10.is_none()
+                    && observation.turn_duration_ms.is_some())
+                .then(|| native_steps.iter().next_back().map(|(_, s)| s.output_tokens))
+                .flatten()
                 .filter(|&o| o > 0)
-                .or(native_delta_output_for_host_speed)
-                .or_else(|| {
-                    observation
-                        .turn_duration_ms
-                        .is_some()
-                        .then(|| native_steps.iter().next_back().map(|(_, s)| s.output_tokens))
-                        .flatten()
-                        .filter(|&o| o > 0)
-                })
-        {
-            snap.record_output_speed_sample(out, dur);
-        } else if let Some(out) = native_delta_output_for_host_speed {
+            });
+        if let Some(out) = fallback_out {
             snap.record_output_speed_sample(out, dur);
         }
     }
@@ -2903,6 +2902,121 @@ mod tests {
         );
         assert_eq!(steered.output_tokens_per_sec_x10, Some(1_500));
         assert_eq!(steered.session_output_tokens_per_sec_x10, Some(1_500));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wo152_r1_agy_preserves_last_tps_on_empty_window_and_truncated_cold_restore() {
+        use std::io::Write as _;
+
+        let pricing = ModelPriceCatalog::builtin();
+        let pu1 = AgyPromptUsage {
+            input_tokens: Some(10_000),
+            output_tokens: Some(1_500),
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(500),
+            total_tokens: Some(11_500),
+        };
+        let t1 = apply_agy_acp_turn_completion_with_window(
+            None,
+            Some("gemini-4-neon-high"),
+            Some(11_500),
+            Some(1_048_576),
+            Some(&pu1),
+            Some(600),
+            Some(StreamGenerationWindow {
+                duration_ms: 10_000,
+                has_reasoning_deltas: true,
+                has_text_deltas: true,
+            }),
+            Some(12_000),
+            &pricing,
+        );
+        assert_eq!(t1.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t1.session_output_tokens_per_sec_x10, Some(1_500));
+
+        // P1-2: Turn 2 completes with turn_duration_ms = Some(...) but NO positive streaming window
+        // (e.g. tool-only / sub-ms / no deltas): MUST preserve last confirmed TPS instead of None!
+        let pu2 = AgyPromptUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(200),
+            total_tokens: Some(5_200),
+        };
+        let t2_no_window = apply_agy_acp_turn_completion_with_window(
+            Some(t1.clone()),
+            Some("gemini-4-neon-high"),
+            Some(16_700),
+            Some(1_048_576),
+            Some(&pu2),
+            None,
+            None,
+            Some(3_000),
+            &pricing,
+        );
+        assert_eq!(t2_no_window.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_no_window.session_output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_no_window.ttft_ms, Some(600));
+
+        // P1-2: Hidden-only reasoning where eff_out == 0 also preserves last confirmed TPS!
+        let t2_zero_eff = apply_agy_acp_turn_completion_with_window(
+            Some(t1.clone()),
+            Some("gemini-4-neon-high"),
+            Some(16_700),
+            Some(1_048_576),
+            Some(&pu2),
+            Some(400),
+            Some(StreamGenerationWindow {
+                duration_ms: 1_000,
+                has_reasoning_deltas: false,
+                has_text_deltas: true,
+            }),
+            Some(1_400),
+            &pricing,
+        );
+        assert_eq!(t2_zero_eff.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_zero_eff.session_output_tokens_per_sec_x10, Some(1_500));
+
+        // P2-3: Truncated (> MAX_TRANSCRIPT_STEPS) transcript on SelectThread with persisted
+        // `previous_usage` preserves cumulative cost & session TPS rather than wiping to None!
+        let tmp = std::env::temp_dir().join(format!("wb-agy-r1-trunc-{}", now_unix_ms()));
+        let sid = "conv-r1-trunc";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let mut f = File::create(logs_dir.join("transcript.jsonl")).unwrap();
+        for idx in 1..=2_060u64 {
+            writeln!(
+                f,
+                r#"{{"step_index":{idx},"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":100}}"#
+            )
+            .unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+
+        let select_obs = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(11_500),
+            acp_context_window: Some(1_048_576),
+            previous_usage: Some(t1.clone()),
+            is_turn_completion: false,
+            ..Default::default()
+        };
+        let restored = collect_agy_session_usage(Some(sid), Some(&tmp), &select_obs, &pricing);
+        assert_eq!(restored.estimated_cost_micros, t1.estimated_cost_micros);
+        assert_eq!(restored.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored.session_output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored.latest_cache_hit_permille, Some(900));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -3664,6 +3664,10 @@ impl CoreWorker {
                     .as_ref()
                     .and_then(|p| p.total_tokens)
                     .unwrap_or(0);
+                let prev_timed_ms = previous_usage
+                    .as_ref()
+                    .and_then(|p| p.session_timed_output_ms)
+                    .unwrap_or(0);
                 let (host_ttft_ms, host_stream_window, turn_duration_ms) =
                     if let Some(ref mut turn) = finished_turn {
                         let total_ms = completed_instant
@@ -3731,13 +3735,17 @@ impl CoreWorker {
                     .context_used_tokens
                     .or(metrics.context_used_tokens)
                     .filter(|&v| v > 0);
+                let host_speed_already_recorded =
+                    committed_usage.session_timed_output_ms.unwrap_or(0) > prev_timed_ms;
                 let obs = AgyTurnObservation {
                     active_model_id,
                     acp_context_used: metrics.context_used_tokens,
                     acp_context_window: metrics.context_window_tokens,
                     prompt_usage: None,
                     host_ttft_ms,
-                    host_stream_duration_ms,
+                    host_stream_duration_ms: (!host_speed_already_recorded)
+                        .then_some(host_stream_duration_ms)
+                        .flatten(),
                     turn_duration_ms,
                     previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
                     is_turn_completion: false,

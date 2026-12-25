@@ -2999,11 +2999,7 @@ impl WorkbenchShell {
             crate::theme::current_theme_mode(cx),
         );
         snap.codex_rate_limits = self.codex_rate_limits.clone();
-        for (key, sample) in &self.quota_backcalc_cache {
-            if !sample.is_empty() || !snap.quota_backcalc_samples.contains_key(key) {
-                snap.quota_backcalc_samples.insert(key.clone(), *sample);
-            }
-        }
+        snap.quota_backcalc_samples = self.quota_backcalc_cache.clone();
         snap.peer_grants = self.peer_grants.clone();
         snap
     }
@@ -3728,27 +3724,28 @@ impl WorkbenchShell {
                 this.quota_backcalc_task = None;
                 let mut to_persist = BTreeMap::new();
                 for (key, sample) in samples {
-                    if !sample.is_empty() {
-                        let prev = this.quota_backcalc_cache.get(&key).copied();
-                        let merged = match prev {
-                            Some(p) if !p.is_empty() => {
-                                crate::composer::usage_bar::QuotaWindowUsageSample {
-                                    cost_micros: p.cost_micros.max(sample.cost_micros),
-                                    tokens: p.tokens.max(sample.tokens),
-                                }
-                            }
-                            _ => sample,
-                        };
-                        this.quota_backcalc_cache.insert(key.clone(), merged);
-                        if prev != Some(merged) {
-                            to_persist.insert(key, merged);
+                    let prev = this.quota_backcalc_cache.get(&key).copied();
+                    let next =
+                        crate::composer::usage_bar::QuotaWindowUsageSample::merge_local_query(
+                            prev, sample,
+                        );
+                    match next {
+                        Some(v) => {
+                            this.quota_backcalc_cache.insert(key.clone(), v);
                         }
-                    } else if !this.quota_backcalc_cache.contains_key(&key) {
-                        this.quota_backcalc_cache.insert(key, sample);
+                        None => {
+                            this.quota_backcalc_cache.remove(&key);
+                        }
+                    }
+                    if next != prev {
+                        // Send the raw fresh ledger sample (with its `reset_at_ms`), never stale `prev`,
+                        // so Core/SQLite cleanly rolls over expired windows without poisoning.
+                        to_persist.insert(key, sample);
                     }
                 }
                 if !to_persist.is_empty() {
-                    this.store.apply_quota_backcalc_updated(to_persist.clone());
+                    this.store
+                        .apply_quota_backcalc_updated(this.quota_backcalc_cache.clone());
                     this.dispatch_core_command(UiCommand::SaveQuotaBackcalcSamples {
                         samples: to_persist,
                     });
@@ -3885,6 +3882,7 @@ fn query_quota_windows_backcalc(
             crate::composer::usage_bar::QuotaWindowUsageSample {
                 cost_micros,
                 tokens,
+                reset_at_ms: spec.reset_at_ms,
             },
         );
     }

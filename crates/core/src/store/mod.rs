@@ -37,7 +37,8 @@ use crate::model::{
     HarnessKind, ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
     LongSessionPolicyConfig, MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate,
-    QuotaWindowUsageSample, SequencedTranscriptItem, SessionUsageSnapshot, SlashPromptTemplate,
+    QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaWindowUsageSample, SequencedTranscriptItem,
+    SessionUsageSnapshot, SlashPromptTemplate,
     StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo,
     ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo,
     ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
@@ -89,6 +90,8 @@ struct PersistedQuotaBackcalcEntry {
     tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reset_at_ms: Option<i64>,
+    #[serde(default)]
+    updated_at_ms: i64,
 }
 
 impl PersistedQuotaBackcalcEntry {
@@ -96,11 +99,30 @@ impl PersistedQuotaBackcalcEntry {
         QuotaWindowUsageSample {
             cost_micros: self.cost_micros,
             tokens: self.tokens,
+            reset_at_ms: self.reset_at_ms,
         }
     }
 
     fn is_empty(&self) -> bool {
         self.cost_micros == 0 && self.tokens == 0
+    }
+
+    /// Returns `true` when incoming window metadata proves `self` belongs to an expired previous
+    /// quota window (including when `self.reset_at_ms` was originally `None` and `updated_at_ms`
+    /// predates the new window's start time, `WO-152`).
+    fn is_rolled_over(&self, incoming_reset_ms: Option<i64>, incoming_start_ms: Option<i64>) -> bool {
+        match (self.reset_at_ms, incoming_reset_ms) {
+            (Some(old_r), Some(new_r)) => {
+                new_r > old_r.saturating_add(QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS)
+            }
+            (None, Some(_)) => {
+                self.updated_at_ms == 0
+                    || incoming_start_ms.is_none_or(|start| {
+                        self.updated_at_ms < start.saturating_sub(QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS)
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -5789,13 +5811,13 @@ impl WorkbenchDb {
     /// - Never overwrites a persisted non-empty sample with an empty (`0 / 0`) reading inside the
     ///   same quota window.
     /// - Cleanly resets a window's counter when its `reset_at_ms` advances by more than 60s to a
-    ///   new quota window.
+    ///   new quota window (or when an older undated entry predates the new window's `start_ms`).
     /// - Within the same window, retains `max(persisted, incoming)` so live turn increments and
     ///   asynchronous ledger scans never double-count or regress.
     pub fn merge_quota_backcalc_samples(
         &mut self,
         incoming: &BTreeMap<String, QuotaWindowUsageSample>,
-        resets_ms: &BTreeMap<String, i64>,
+        window_bounds_ms: &BTreeMap<String, (Option<i64>, Option<i64>)>,
         now_ms: i64,
     ) -> Result<BTreeMap<String, QuotaWindowUsageSample>, StoreError> {
         let mut entries = self.load_quota_backcalc_entries()?;
@@ -5805,35 +5827,43 @@ impl WorkbenchDb {
             if trimmed.is_empty() {
                 continue;
             }
-            let incoming_reset = resets_ms.get(trimmed).copied();
+            let (bound_reset, incoming_start) =
+                window_bounds_ms.get(trimmed).copied().unwrap_or((None, None));
+            let incoming_reset = sample.reset_at_ms.or(bound_reset);
             match entries.get_mut(trimmed) {
                 Some(existing) => {
-                    let rolled_over = match (existing.reset_at_ms, incoming_reset) {
-                        (Some(old_r), Some(new_r)) => new_r > old_r.saturating_add(60_000),
-                        _ => false,
-                    };
+                    let rolled_over = existing.is_rolled_over(incoming_reset, incoming_start);
                     if rolled_over {
                         let next = PersistedQuotaBackcalcEntry {
                             cost_micros: sample.cost_micros,
                             tokens: sample.tokens,
                             reset_at_ms: incoming_reset,
+                            updated_at_ms: now_ms,
                         };
-                        if *existing != next {
+                        if existing.cost_micros != next.cost_micros
+                            || existing.tokens != next.tokens
+                            || existing.reset_at_ms != next.reset_at_ms
+                        {
                             *existing = next;
                             changed = true;
                         }
                     } else if !sample.is_empty() {
-                        let next = PersistedQuotaBackcalcEntry {
-                            cost_micros: existing.cost_micros.max(sample.cost_micros),
-                            tokens: existing.tokens.max(sample.tokens),
-                            reset_at_ms: incoming_reset.or(existing.reset_at_ms),
-                        };
-                        if *existing != next {
-                            *existing = next;
+                        let next_cost = existing.cost_micros.max(sample.cost_micros);
+                        let next_tokens = existing.tokens.max(sample.tokens);
+                        let next_reset = incoming_reset.or(existing.reset_at_ms);
+                        if existing.cost_micros != next_cost
+                            || existing.tokens != next_tokens
+                            || existing.reset_at_ms != next_reset
+                        {
+                            existing.cost_micros = next_cost;
+                            existing.tokens = next_tokens;
+                            existing.reset_at_ms = next_reset;
+                            existing.updated_at_ms = now_ms;
                             changed = true;
                         }
                     } else if existing.reset_at_ms.is_none() && incoming_reset.is_some() {
                         existing.reset_at_ms = incoming_reset;
+                        existing.updated_at_ms = now_ms;
                         changed = true;
                     }
                 }
@@ -5845,6 +5875,7 @@ impl WorkbenchDb {
                                 cost_micros: sample.cost_micros,
                                 tokens: sample.tokens,
                                 reset_at_ms: incoming_reset,
+                                updated_at_ms: now_ms,
                             },
                         );
                         changed = true;
@@ -5865,9 +5896,11 @@ impl WorkbenchDb {
     /// Accumulates one newly settled turn's `(delta_cost_micros, delta_tokens)` directly into
     /// active persisted quota back-calculation windows so quota back-calculation persists on every
     /// turn settlement even before a full `usage_analytics` JSONL scan runs (`WO-152`).
+    ///
+    /// Each tuple in `windows` carries `(window_key, reset_at_ms, window_start_ms)`.
     pub fn record_live_quota_backcalc_delta(
         &mut self,
-        windows: &[(String, Option<i64>)],
+        windows: &[(String, Option<i64>, Option<i64>)],
         delta_cost_micros: u64,
         delta_tokens: u64,
         now_ms: i64,
@@ -5881,16 +5914,13 @@ impl WorkbenchDb {
                 .collect());
         }
         let mut changed = false;
-        for (key, reset_at_ms) in windows {
+        for (key, reset_at_ms, start_at_ms) in windows {
             let trimmed = key.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let entry = entries.entry(trimmed.to_string()).or_default();
-            let rolled_over = match (entry.reset_at_ms, *reset_at_ms) {
-                (Some(old_r), Some(new_r)) => new_r > old_r.saturating_add(60_000),
-                _ => false,
-            };
+            let rolled_over = entry.is_rolled_over(*reset_at_ms, *start_at_ms);
             if rolled_over {
                 entry.cost_micros = delta_cost_micros;
                 entry.tokens = delta_tokens;
@@ -5902,6 +5932,7 @@ impl WorkbenchDb {
                     entry.reset_at_ms = *reset_at_ms;
                 }
             }
+            entry.updated_at_ms = now_ms;
             changed = true;
         }
         if changed {
@@ -12670,8 +12701,8 @@ mod tests {
             let live = db
                 .record_live_quota_backcalc_delta(
                     &[
-                        ("codex:primary".to_string(), Some(win_reset)),
-                        ("agy:0:gemini-5h:5h".to_string(), Some(win_reset)),
+                        ("codex:primary".to_string(), Some(win_reset), Some(t0)),
+                        ("agy:0:gemini-5h:5h".to_string(), Some(win_reset), Some(t0)),
                     ],
                     250_000,
                     100_000,
@@ -12679,16 +12710,24 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(live["codex:primary"].cost_micros, 250_000);
+            assert_eq!(live["codex:primary"].reset_at_ms, Some(win_reset));
             assert_eq!(live["agy:0:gemini-5h:5h"].tokens, 100_000);
 
             // Merging an empty (0/0) reading inside the SAME window MUST NOT wipe persisted values!
             let empty_incoming = BTreeMap::from([(
                 "codex:primary".to_string(),
-                QuotaWindowUsageSample::default(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(win_reset),
+                },
             )]);
-            let same_reset = BTreeMap::from([("codex:primary".to_string(), win_reset)]);
+            let same_bounds = BTreeMap::from([(
+                "codex:primary".to_string(),
+                (Some(win_reset), Some(t0)),
+            )]);
             let preserved = db
-                .merge_quota_backcalc_samples(&empty_incoming, &same_reset, t0 + 130)
+                .merge_quota_backcalc_samples(&empty_incoming, &same_bounds, t0 + 130)
                 .unwrap();
             assert_eq!(preserved["codex:primary"].cost_micros, 250_000);
             assert_eq!(preserved["codex:primary"].tokens, 100_000);
@@ -12699,31 +12738,38 @@ mod tests {
                 QuotaWindowUsageSample {
                     cost_micros: 420_000,
                     tokens: 180_000,
+                    reset_at_ms: Some(win_reset),
                 },
             )]);
             let upgraded = db
-                .merge_quota_backcalc_samples(&higher_incoming, &same_reset, t0 + 140)
+                .merge_quota_backcalc_samples(&higher_incoming, &same_bounds, t0 + 140)
                 .unwrap();
             assert_eq!(upgraded["codex:primary"].cost_micros, 420_000);
             assert_eq!(upgraded["codex:primary"].tokens, 180_000);
 
-            // Rolling over `reset_at_ms` by >60s into the next window resets cleanly.
+            // Rolling over `reset_at_ms` by >60s into the next window resets cleanly to smaller spend.
+            let next_win_reset = win_reset + 18_000_000;
             let rolled_incoming = BTreeMap::from([(
                 "agy:0:gemini-5h:5h".to_string(),
                 QuotaWindowUsageSample {
                     cost_micros: 55_000,
                     tokens: 20_000,
+                    reset_at_ms: Some(next_win_reset),
                 },
             )]);
-            let next_reset = BTreeMap::from([(
+            let next_bounds = BTreeMap::from([(
                 "agy:0:gemini-5h:5h".to_string(),
-                win_reset + 18_000_000,
+                (Some(next_win_reset), Some(win_reset)),
             )]);
             let rolled = db
-                .merge_quota_backcalc_samples(&rolled_incoming, &next_reset, t0 + 150)
+                .merge_quota_backcalc_samples(&rolled_incoming, &next_bounds, t0 + 150)
                 .unwrap();
             assert_eq!(rolled["agy:0:gemini-5h:5h"].cost_micros, 55_000);
             assert_eq!(rolled["agy:0:gemini-5h:5h"].tokens, 20_000);
+            assert_eq!(
+                rolled["agy:0:gemini-5h:5h"].reset_at_ms,
+                Some(next_win_reset)
+            );
         }
 
         // Simulate full cold restart: reopen SQLite file and load initial snapshot.
@@ -12749,11 +12795,14 @@ mod tests {
 
         assert_eq!(snap.agy_quota, Some(agy_quota));
         assert_eq!(snap.codex_rate_limits, Some(codex_rl));
+        let win_reset = t0 + 18_000_000;
+        let next_win_reset = win_reset + 18_000_000;
         assert_eq!(
             snap.quota_backcalc_samples.get("codex:primary"),
             Some(&QuotaWindowUsageSample {
                 cost_micros: 420_000,
                 tokens: 180_000,
+                reset_at_ms: Some(win_reset),
             })
         );
         assert_eq!(
@@ -12761,6 +12810,115 @@ mod tests {
             Some(&QuotaWindowUsageSample {
                 cost_micros: 55_000,
                 tokens: 20_000,
+                reset_at_ms: Some(next_win_reset),
+            })
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo152_r1_quota_backcalc_rollover_to_zero_and_undated_entry_reset_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-wo152-r1-rollover-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_798_200_000_000_i64;
+        let r1 = t0 + 18_000_000;
+        let r2 = r1 + 18_000_000;
+
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+            // 1. Save dated window #1 with $8.00 + undated entry captured at t0 with $6.00.
+            db.record_live_quota_backcalc_delta(
+                &[("codex:primary".to_string(), Some(r1), Some(t0))],
+                8_000_000,
+                1_000_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+            db.record_live_quota_backcalc_delta(
+                &[("agy:0:gemini-5h:5h".to_string(), None, None)],
+                6_000_000,
+                900_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+
+            // 2. Same-window reset arrival for undated entry (start_ms == t0 <= updated_at_ms) preserves $6.00.
+            let bind_same = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r1),
+                },
+            )]);
+            let same_bounds = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                (Some(r1), Some(t0)),
+            )]);
+            let bound = db
+                .merge_quota_backcalc_samples(&bind_same, &same_bounds, t0 + 2_000)
+                .unwrap();
+            assert_eq!(bound["agy:0:gemini-5h:5h"].cost_micros, 6_000_000);
+            assert_eq!(bound["agy:0:gemini-5h:5h"].reset_at_ms, Some(r1));
+
+            // 3. Window rollover to r2 with $0.00 spend MUST clear `codex:primary` cleanly!
+            let clear_codex = BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r2),
+                },
+            )]);
+            let next_bounds = BTreeMap::from([("codex:primary".to_string(), (Some(r2), Some(r1)))]);
+            let after_clear = db
+                .merge_quota_backcalc_samples(&clear_codex, &next_bounds, r1 + 60_000)
+                .unwrap();
+            assert!(!after_clear.contains_key("codex:primary"));
+
+            // 4. Separate undated entry recorded at t0, then rolled-over window starting at r1 (> t0 + 60s)
+            //    with smaller spend $0.30 MUST reset rather than keeping old $5.00 max!
+            db.record_live_quota_backcalc_delta(
+                &[("codex:secondary".to_string(), None, None)],
+                5_000_000,
+                700_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+            let undated_rollover = BTreeMap::from([(
+                "codex:secondary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 300_000,
+                    tokens: 50_000,
+                    reset_at_ms: Some(r2),
+                },
+            )]);
+            let undated_bounds =
+                BTreeMap::from([("codex:secondary".to_string(), (Some(r2), Some(r1)))]);
+            let after_undated = db
+                .merge_quota_backcalc_samples(&undated_rollover, &undated_bounds, r1 + 120_000)
+                .unwrap();
+            assert_eq!(after_undated["codex:secondary"].cost_micros, 300_000);
+            assert_eq!(after_undated["codex:secondary"].reset_at_ms, Some(r2));
+        }
+
+        // Reopen SQLite: cleared `codex:primary` must stay absent and rolled-over `codex:secondary` must stay $0.30.
+        let reopened = WorkbenchDb::open(&db_path).expect("reopen file db");
+        let snap = reopened.load_initial_snapshot(20, r1 + 200_000).unwrap();
+        assert!(!snap.quota_backcalc_samples.contains_key("codex:primary"));
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:secondary"),
+            Some(&QuotaWindowUsageSample {
+                cost_micros: 300_000,
+                tokens: 50_000,
+                reset_at_ms: Some(r2),
             })
         );
 

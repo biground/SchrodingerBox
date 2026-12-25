@@ -140,9 +140,10 @@ pub use transcript::{
     snap_to_char_boundary, word_range_at,
 };
 pub use usage::{
-    AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, QuotaWindowUsageSample,
-    SessionUsageSnapshot, StreamGenerationMeter, StreamGenerationWindow, format_cost_micros,
-    format_duration_ms, format_permille_percent, format_speed_x10,
+    AgyQuotaSnapshot, CostSource, QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaBucket,
+    QuotaPeriodKind, QuotaWindowUsageSample, SessionUsageSnapshot, StreamGenerationMeter,
+    StreamGenerationWindow, format_cost_micros, format_duration_ms, format_permille_percent,
+    format_speed_x10,
 };
 
 /// Supported local agent harnesses.
@@ -4727,14 +4728,8 @@ impl WorkbenchStore {
         if snapshot.agy_quota.is_some() {
             self.agy_quota = snapshot.agy_quota;
         }
-        if snapshot.codex_rate_limits.is_some() {
-            self.codex_rate_limits = snapshot.codex_rate_limits;
-        }
-        for (key, sample) in snapshot.quota_backcalc_samples {
-            if !sample.is_empty() || !self.quota_backcalc_samples.contains_key(&key) {
-                self.quota_backcalc_samples.insert(key, sample);
-            }
-        }
+        self.codex_rate_limits = snapshot.codex_rate_limits;
+        self.quota_backcalc_samples = snapshot.quota_backcalc_samples;
         self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
     }
@@ -8306,17 +8301,13 @@ impl WorkbenchStore {
         self.codex_rate_limits = snapshot;
     }
 
-    /// Merges newly sampled quota window back-calculation values, preserving existing non-empty
-    /// samples when an incoming entry is empty (`WO-152`).
+    /// Replaces the cached quota window back-calculation snapshot with the authoritative map
+    /// persisted in SQLite (`WO-152`), ensuring rolled-over & cleared windows are dropped cleanly.
     pub fn apply_quota_backcalc_updated(
         &mut self,
         samples: BTreeMap<String, QuotaWindowUsageSample>,
     ) {
-        for (key, sample) in samples {
-            if !sample.is_empty() || !self.quota_backcalc_samples.contains_key(&key) {
-                self.quota_backcalc_samples.insert(key, sample);
-            }
-        }
+        self.quota_backcalc_samples = samples;
     }
 
     /// Inserts or updates a finalized/started transcript item from `CoreRuntime` by `item.id()`.
