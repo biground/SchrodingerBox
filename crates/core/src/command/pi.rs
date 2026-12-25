@@ -744,7 +744,7 @@ impl CoreWorker {
         let explicit_thinking = thinking_level;
 
         let mut config_events = PiConfigEvents::default();
-        let setup_res: Result<(), (HarnessError, bool)> = (|| {
+        let setup_res: Result<Option<String>, (HarnessError, bool)> = (|| {
             let ensured = self
                 .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
                 .map_err(|err| (err, false))?;
@@ -827,11 +827,11 @@ impl CoreWorker {
                     &pi_images,
                 )
                 .map_err(|err| (err, true))?;
-            Ok(())
+            Ok(effective_model)
         })();
 
         match setup_res {
-            Ok(()) => {
+            Ok(effective_model) => {
                 self.touch_pi_activity(&thread.id);
                 self.record_child_turn_activity(&thread.id);
                 let turn_token = self.next_pi_turn_token();
@@ -846,7 +846,7 @@ impl CoreWorker {
                     ActivePiTurn {
                         turn_token,
                         agent_started: false,
-                        model_id: effective_model.clone(),
+                        model_id: effective_model,
                         started_at: Instant::now(),
                         first_output_at: None,
                         stream_meter: StreamGenerationMeter::new(),

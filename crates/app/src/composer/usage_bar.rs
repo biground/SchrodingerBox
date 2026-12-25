@@ -4571,7 +4571,7 @@ mod tests {
         )
         .unwrap();
 
-        let initial = db.load_initial_snapshot(now + 100).unwrap();
+        let initial = db.load_initial_snapshot(20, now + 100).unwrap();
         let mut store = WorkbenchStore::empty_for_persistence();
         store.apply_initial_snapshot(initial);
         store.active_thread_id = Some(thread.id.clone());

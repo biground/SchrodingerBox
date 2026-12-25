@@ -12728,7 +12728,7 @@ mod tests {
 
         // Simulate full cold restart: reopen SQLite file and load initial snapshot.
         let reopened = WorkbenchDb::open(&db_path).expect("reopen file db");
-        let snap = reopened.load_initial_snapshot(t0 + 20_000).unwrap();
+        let snap = reopened.load_initial_snapshot(20, t0 + 20_000).unwrap();
 
         let restored_codex = snap
             .thread_usage
