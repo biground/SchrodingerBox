@@ -2526,6 +2526,13 @@ pub struct TransientPayloads {
     /// Count of live-channel ambiguous `ResolveRemoteInteraction(H/T)` errors awaiting attribution
     /// against remaining accepted writes on `(host_id, thread_id)` (`E06`).
     pub remote_unattributed_error_counts: HashMap<(String, String), usize>,
+    /// Authoritative `RemoteThreadOpened` pending snapshot deferred strictly while
+    /// `remote_unsettled_write_counts[(host_id, thread_id)] > 0` (`E06`): once unsettled wire
+    /// writes drop to `0`, ONLY keys confirmed still pending by this deferred snapshot with
+    /// `snap_ticket >= marked_ticket` unlock to `Failed` (multi-candidate errors without a
+    /// confirmed snapshot ALWAYS stay fail-closed!).
+    pub deferred_wire_reconcile_snapshots:
+        HashMap<(String, String), (Option<String>, Vec<PendingInteractionRef>, u64)>,
     /// Bounded (32-entry FIFO) pre-mutation workspace identity captured before
     /// `apply_remote_interaction_resolved` clears `pending_interactions` (`F09`).
     pub last_resolved_remote_interaction_workspaces:
@@ -2606,21 +2613,28 @@ pub struct TransientPayloads {
 
 impl TransientPayloads {
     /// Enforces exact per-`(host_id, thread_id)` remote write counter conservation (`E06`):
-    /// - When zero accepted remote interactions remain, clears both `remote_unsettled_write_counts`
-    ///   and `remote_unattributed_error_counts`.
-    /// - Otherwise clamps `remote_unattributed_error_counts <= remaining_accepted` and bounds
+    /// - When zero accepted remote interactions remain, clears `remote_unsettled_write_counts`,
+    ///   `remote_unattributed_error_counts`, and `deferred_wire_reconcile_snapshots`.
+    /// - Otherwise clamps `remote_unattributed_error_counts <= uncertain_accepted` (preventing
+    ///   cross-round leakage onto newly submitted non-uncertain keys) and bounds
     ///   `remote_unsettled_write_counts <= remaining_accepted.saturating_sub(unattributed_errors)`
     ///   while preserving post-`Lagged` `0` state so `Lagged` recovery is never blocked.
     pub(crate) fn reconcile_remote_write_counters_for(&mut self, host_id: &str, thread_id: &str) {
         let rt_key = (host_id.to_owned(), thread_id.to_owned());
-        let remaining_accepted = self
-            .accepted_interaction_attempts
-            .keys()
-            .filter(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
-            .count();
+        let mut remaining_accepted = 0usize;
+        let mut uncertain_accepted = 0usize;
+        for key in self.accepted_interaction_attempts.keys() {
+            if key.host_id.as_deref() == Some(host_id) && key.thread_id == thread_id {
+                remaining_accepted += 1;
+                if self.uncertain_accepted_interactions.contains_key(key) {
+                    uncertain_accepted += 1;
+                }
+            }
+        }
         if remaining_accepted == 0 {
             self.remote_unsettled_write_counts.remove(&rt_key);
             self.remote_unattributed_error_counts.remove(&rt_key);
+            self.deferred_wire_reconcile_snapshots.remove(&rt_key);
             return;
         }
         let mut unattributed_errors = self
@@ -2628,10 +2642,14 @@ impl TransientPayloads {
             .get(&rt_key)
             .copied()
             .unwrap_or(0);
-        if unattributed_errors > remaining_accepted {
-            unattributed_errors = remaining_accepted;
-            self.remote_unattributed_error_counts
-                .insert(rt_key.clone(), unattributed_errors);
+        if unattributed_errors > uncertain_accepted {
+            unattributed_errors = uncertain_accepted;
+            if unattributed_errors == 0 {
+                self.remote_unattributed_error_counts.remove(&rt_key);
+            } else {
+                self.remote_unattributed_error_counts
+                    .insert(rt_key.clone(), unattributed_errors);
+            }
         }
         let max_in_flight = remaining_accepted.saturating_sub(unattributed_errors);
         if let Some(cur) = self.remote_unsettled_write_counts.get(&rt_key).copied() {
@@ -2643,6 +2661,92 @@ impl TransientPayloads {
                     .insert(rt_key, next_in_flight);
             }
         }
+    }
+
+    /// Applies a deferred authoritative `RemoteThreadOpened` snapshot stored while unsettled wire
+    /// writes were still in flight (`E06`), unlocking ONLY matching same-workspace accepted keys
+    /// confirmed still pending with `snap_ticket >= marked_ticket` once `in_flight_writes == 0`.
+    pub(crate) fn apply_deferred_wire_reconcile_snapshot_if_settled(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        reason: &str,
+    ) -> usize {
+        let rt_key = (host_id.to_owned(), thread_id.to_owned());
+        let in_flight = self
+            .remote_unsettled_write_counts
+            .get(&rt_key)
+            .copied()
+            .unwrap_or(0);
+        if in_flight > 0 {
+            return 0;
+        }
+        let Some((snap_sw, snap_pending, snap_ticket)) =
+            self.deferred_wire_reconcile_snapshots.remove(&rt_key)
+        else {
+            return 0;
+        };
+        let remaining_accepted: Vec<SharedInteractionKey> = self
+            .accepted_interaction_attempts
+            .keys()
+            .filter(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+            .cloned()
+            .collect();
+        if remaining_accepted.is_empty() {
+            self.reconcile_remote_write_counters_for(host_id, thread_id);
+            return 0;
+        }
+        let distinct_ws: BTreeSet<&str> = if snap_sw.is_none() {
+            remaining_accepted
+                .iter()
+                .filter_map(|k| k.shared_workspace_id.as_deref())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let ambiguous_multi_ws = snap_sw.is_none() && distinct_ws.len() > 1;
+        let to_fail: Vec<SharedInteractionKey> = remaining_accepted
+            .into_iter()
+            .filter(|k| {
+                let sw_ok = match (snap_sw.as_deref(), k.shared_workspace_id.as_deref()) {
+                    (Some(sw), Some(ksw)) => sw == ksw,
+                    (None, Some(_)) if ambiguous_multi_ws => false,
+                    _ => true,
+                };
+                let ticket_ok = self
+                    .uncertain_accepted_interactions
+                    .get(k)
+                    .copied()
+                    .is_some_and(|marked| snap_ticket >= marked);
+                let still_pending = snap_pending.iter().any(|p| p.id == k.interaction_id);
+                sw_ok && ticket_ok && still_pending
+            })
+            .collect();
+        let mut unlocked = 0usize;
+        for rem_key in to_fail {
+            self.shared_interaction_attempt_tokens.remove(&rem_key);
+            self.accepted_interaction_attempts.remove(&rem_key);
+            self.uncertain_accepted_interactions.remove(&rem_key);
+            self.shared_interaction_kinds.remove(&rem_key);
+            if matches!(
+                self.shared_interaction_submissions.get(&rem_key),
+                Some(SharedSubmissionState::InFlight)
+            ) {
+                self.shared_interaction_submissions
+                    .insert(rem_key, SharedSubmissionState::Failed(reason.to_owned()));
+                unlocked += 1;
+            }
+        }
+        if unlocked > 0 {
+            if let Some(cnt) = self.remote_unattributed_error_counts.get_mut(&rt_key) {
+                *cnt = cnt.saturating_sub(unlocked);
+                if *cnt == 0 {
+                    self.remote_unattributed_error_counts.remove(&rt_key);
+                }
+            }
+            self.reconcile_remote_write_counters_for(host_id, thread_id);
+        }
+        unlocked
     }
 }
 
@@ -3477,6 +3581,9 @@ impl UiStore {
         let token = tr.approval_attempt_seq;
         tr.accepted_interaction_attempts.remove(&key);
         tr.uncertain_accepted_interactions.remove(&key);
+        if let Some(ref h) = key.host_id {
+            tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+        }
         tr.shared_interaction_submissions
             .insert(key.clone(), SharedSubmissionState::InFlight);
         tr.shared_interaction_kinds.insert(key.clone(), kind);
@@ -3720,6 +3827,7 @@ impl UiStore {
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
         tr.deferred_remote_reconcile_tickets.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.accepted_local_select_reconcile_tickets.clear();
     }
 
@@ -4382,6 +4490,7 @@ impl UiStore {
         // upon; rely strictly on post-`Lagged` authoritative snapshots carrying `lag_ticket`.
         tr.remote_unsettled_write_counts.clear();
         tr.remote_unattributed_error_counts.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.pending_lag_reconcile_ticket = Some(lag_ticket);
         tr.pending_lag_hydrate_reconcile_ticket = Some(lag_ticket);
         tr.pending_lag_active_reload_ticket = Some(lag_ticket);
@@ -4421,6 +4530,7 @@ impl UiStore {
         tr.deferred_remote_reconcile_tickets.clear();
         tr.remote_unsettled_write_counts.clear();
         tr.remote_unattributed_error_counts.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.accepted_local_select_reconcile_tickets.clear();
         changed
     }
@@ -4575,7 +4685,7 @@ impl UiStore {
         // E06: Pass 1 deducts cleared interactions from `remote_unsettled_write_counts`; Pass 2
         // NEVER unlocks still-pending uncertain interactions while any accepted write for
         // `(host_id, thread_id)` is still flying on the wire (`remaining_in_flight > 0`)!
-        let (remaining_in_flight, unattributed_errors) = {
+        let remaining_in_flight = {
             let rt_key = (host_id.to_owned(), thread_id.to_owned());
             let mut tr = self.transient.borrow_mut();
             if !to_clear.is_empty()
@@ -4586,29 +4696,19 @@ impl UiStore {
                     tr.remote_unsettled_write_counts.remove(&rt_key);
                 }
             }
-            (
-                tr.remote_unsettled_write_counts
-                    .get(&rt_key)
-                    .copied()
-                    .unwrap_or(0),
-                tr.remote_unattributed_error_counts
-                    .get(&rt_key)
-                    .copied()
-                    .unwrap_or(0),
-            )
+            tr.remote_unsettled_write_counts
+                .get(&rt_key)
+                .copied()
+                .unwrap_or(0)
         };
         let mut to_fail = Vec::new();
         let mut blocked_by_in_flight = false;
-        let still_pending_count = still_pending_tracked.len();
         for (key, marked_ticket) in still_pending_tracked {
             let ticket_ready = matches!(
                 (marked_ticket, confirmed_ticket),
                 (Some(marked), Some(confirmed)) if confirmed >= marked
             );
-            let pigeonhole_ready = unattributed_errors > 0
-                && still_pending_count > 0
-                && unattributed_errors >= still_pending_count;
-            if remaining_in_flight == 0 && (ticket_ready || pigeonhole_ready) {
+            if remaining_in_flight == 0 && ticket_ready {
                 to_fail.push(key);
             } else if remaining_in_flight > 0 && ticket_ready {
                 blocked_by_in_flight = true;
@@ -4620,6 +4720,22 @@ impl UiStore {
                 thread_id.to_owned(),
                 ticket,
             );
+            self.transient
+                .borrow_mut()
+                .deferred_wire_reconcile_snapshots
+                .insert(
+                    (host_id.to_owned(), thread_id.to_owned()),
+                    (
+                        shared_workspace_id.map(str::to_owned),
+                        authoritative_pending.to_vec(),
+                        ticket,
+                    ),
+                );
+        } else if confirmed_ticket.is_some() {
+            self.transient
+                .borrow_mut()
+                .deferred_wire_reconcile_snapshots
+                .remove(&(host_id.to_owned(), thread_id.to_owned()));
         }
         let changed = self.apply_interaction_reconcile_decisions(to_clear, to_fail);
         if changed > 0 {
@@ -4865,49 +4981,13 @@ impl UiStore {
                 }
             }
             tr.reconcile_remote_write_counters_for(hid, thread_id);
-            let remaining_accepted: Vec<SharedInteractionKey> = tr
-                .accepted_interaction_attempts
-                .keys()
-                .filter(|k| k.host_id.as_deref() == Some(hid) && k.thread_id == thread_id)
-                .cloned()
-                .collect();
-            let in_flight_writes = tr
-                .remote_unsettled_write_counts
-                .get(&rt_key)
-                .copied()
-                .unwrap_or(0);
-            let unattributed_errors = tr
-                .remote_unattributed_error_counts
-                .get(&rt_key)
-                .copied()
-                .unwrap_or(0);
-            // E06 pigeonhole exact settlement: once all wire writes for `(hid, thread_id)` have
-            // settled (`in_flight_writes == 0`) and `unattributed_errors >= remaining_accepted.len()`,
-            // every remaining accepted candidate is provably a failed write -> unlock immediately!
-            if !remaining_accepted.is_empty()
-                && in_flight_writes == 0
-                && unattributed_errors >= remaining_accepted.len()
-            {
-                for rem_key in remaining_accepted {
-                    tr.shared_interaction_attempt_tokens.remove(&rem_key);
-                    tr.accepted_interaction_attempts.remove(&rem_key);
-                    tr.uncertain_accepted_interactions.remove(&rem_key);
-                    tr.shared_interaction_kinds.remove(&rem_key);
-                    if matches!(
-                        tr.shared_interaction_submissions.get(&rem_key),
-                        Some(SharedSubmissionState::InFlight)
-                    ) {
-                        tr.shared_interaction_submissions.insert(
-                            rem_key,
-                            SharedSubmissionState::Failed(
-                                "同会话其余远端交互已结算，确认该交互提交失败，请重试".to_owned(),
-                            ),
-                        );
-                        removed += 1;
-                    }
-                }
-                tr.reconcile_remote_write_counters_for(hid, thread_id);
-            }
+            // E06: once unsettled wire writes hit `0`, complete any deferred authoritative
+            // `RemoteThreadOpened` snapshot unlock (never unlocking without a confirmed snapshot!).
+            removed += tr.apply_deferred_wire_reconcile_snapshot_if_settled(
+                hid,
+                thread_id,
+                "同会话其余远端交互已结算，权威快照确认该交互仍待处理，请重试",
+            );
         }
         removed
     }
@@ -5016,35 +5096,28 @@ impl UiStore {
                 ..Default::default()
             }
         } else if candidates.len() > 1 {
-            if let Some(ref rt_key) = remote_err_key {
+            // E06 + P1-1: multi-candidate errors WITHOUT a confirmed authoritative reopen snapshot
+            // MUST ALWAYS remain fail-closed (`unlocked == 0`, marked `uncertain`). ONLY when an
+            // earlier authoritative `RemoteThreadOpened` snapshot was deferred strictly because
+            // `remaining_in_flight > 0`, and this error brings `remaining_in_flight == 0`, finish
+            // that deferred snapshot unlock!
+            let mut incremented_remote_err = false;
+            if let Some(ref rt_key) = remote_err_key
+                && tr.deferred_wire_reconcile_snapshots.contains_key(rt_key)
+            {
                 let err_cnt = tr
                     .remote_unattributed_error_counts
                     .entry(rt_key.clone())
                     .or_insert(0);
                 *err_cnt = err_cnt.saturating_add(1);
-                let total_errs = *err_cnt;
+                incremented_remote_err = true;
                 tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
-                let remaining_in_flight = tr
-                    .remote_unsettled_write_counts
-                    .get(rt_key)
-                    .copied()
-                    .unwrap_or(0);
-                // E06 pigeonhole exact unlock: if every accepted write on `(H, T)` has now
-                // returned an error (`remaining_in_flight == 0 && total_errs >= candidates.len()`),
-                // unlock all of them deterministically without waiting for a snapshot.
-                if remaining_in_flight == 0 && total_errs >= candidates.len() {
-                    let count = candidates.len();
-                    for key in candidates {
-                        tr.shared_interaction_attempt_tokens.remove(&key);
-                        tr.accepted_interaction_attempts.remove(&key);
-                        tr.uncertain_accepted_interactions.remove(&key);
-                        tr.shared_interaction_kinds.remove(&key);
-                        tr.shared_interaction_submissions
-                            .insert(key, SharedSubmissionState::Failed(message.to_owned()));
-                    }
-                    tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
+                let unlocked = tr.apply_deferred_wire_reconcile_snapshot_if_settled(
+                    &rt_key.0, &rt_key.1, message,
+                );
+                if unlocked > 0 {
                     return InteractionErrorAttribution {
-                        unlocked: count,
+                        unlocked,
                         ..Default::default()
                     };
                 }
@@ -5070,6 +5143,16 @@ impl UiStore {
                     local_set.insert(key.thread_id.clone());
                 }
                 tr.uncertain_accepted_interactions.insert(key, ticket);
+            }
+            if let Some(ref rt_key) = remote_err_key {
+                if !incremented_remote_err {
+                    let err_cnt = tr
+                        .remote_unattributed_error_counts
+                        .entry(rt_key.clone())
+                        .or_insert(0);
+                    *err_cnt = err_cnt.saturating_add(1);
+                }
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
             }
             InteractionErrorAttribution {
                 unlocked: 0,
@@ -5980,6 +6063,8 @@ impl UiStore {
             tr.remote_unsettled_write_counts
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             tr.remote_unattributed_error_counts
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.deferred_wire_reconcile_snapshots
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
         }
         let _ = self.drain_serialized_remote_interactions_for_hosts(
