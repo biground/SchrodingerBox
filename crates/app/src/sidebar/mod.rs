@@ -219,8 +219,64 @@ pub struct ThreadContextMenuState {
     pub has_parent_thread: bool,
     /// Unread descendant pref keys beneath this thread, enabling「子会话全部标为已读」(`WO-029`).
     pub unread_descendant_keys: Vec<String>,
+    /// Ordered `(episode_index, harness, is_current_head)` segments when this thread belongs to
+    /// a multi-engine handoff chain (`WO-154`), powering「接力分段历史 (N)」jump navigation.
+    pub handoff_segments: Vec<(usize, HarnessKind, bool)>,
     pub x: f32,
     pub y: f32,
+}
+
+/// Pure sidebar projection for a cross-engine handoff chain badge (`WO-154`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct SidebarHandoffChainBadge {
+    pub label: String,
+    pub tooltip: String,
+    pub episode_count: usize,
+}
+
+/// Projects the compact trailing handoff badge (`Codex→Pi` or `⇄ N`) & route tooltip for a
+/// local sidebar chain root row (`WO-154`). Returns `None` for single-engine threads.
+pub fn project_sidebar_handoff_chain_badge(
+    store: &WorkbenchStore,
+    thread_id: &str,
+) -> Option<SidebarHandoffChainBadge> {
+    let chain = store.handoff_chain_for_thread(thread_id)?;
+    let label = chain.compact_route_label()?;
+    Some(SidebarHandoffChainBadge {
+        label,
+        tooltip: chain.route_tooltip(),
+        episode_count: chain.episodes.len(),
+    })
+}
+
+/// Returns `true` when `thread_id` is a non-head historical physical segment of an active
+/// handoff chain and therefore MUST NOT occupy its own root row in the sidebar (`WO-154`).
+pub fn is_hidden_non_head_handoff_member(store: &WorkbenchStore, thread_id: &str) -> bool {
+    store
+        .handoff_chain_for_thread(thread_id)
+        .is_some_and(|chain| chain.head_thread_id != thread_id)
+}
+
+/// Remaps a delegated child thread's `parent_thread_id` to the active handoff chain head when
+/// the child was spawned by an earlier (now hidden) physical segment of that chain (`WO-154`).
+pub fn resolve_local_handoff_display_parent<'a>(
+    store: &'a WorkbenchStore,
+    thread: &'a ThreadSummary,
+    present_ids: &BTreeSet<&str>,
+) -> Option<&'a str> {
+    let raw_pid = thread
+        .parent_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str())?;
+    if let Some(chain) = store.handoff_chain_for_thread(raw_pid) {
+        let head = chain.head_thread_id.as_str();
+        if head != thread.id.as_str() && present_ids.contains(head) {
+            return Some(head);
+        }
+    }
+    present_ids.contains(raw_pid).then_some(raw_pid)
 }
 
 /// Active centered modal state for renaming a local thread (`WO-007`).
@@ -1493,6 +1549,22 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> Vec<SidebarTreeNode<'a>> {
+    build_sidebar_thread_tree_with_unread_and_overrides(
+        threads,
+        collapsed_parents,
+        detached_threads,
+        unread_threads,
+        &BTreeMap::new(),
+    )
+}
+
+fn build_sidebar_thread_tree_with_unread_and_overrides<'a>(
+    threads: &[&'a ThreadSummary],
+    collapsed_parents: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    parent_overrides: &BTreeMap<&'a str, &'a str>,
+) -> Vec<SidebarTreeNode<'a>> {
     let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
     let mut children_by_parent: BTreeMap<&str, Vec<&'a ThreadSummary>> = BTreeMap::new();
     let mut roots: Vec<&'a ThreadSummary> = Vec::new();
@@ -1501,12 +1573,22 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
         let is_detached = detached_threads.contains(&local_thread_pref_key(&thread.id));
         let parent_in_group = (!is_detached)
             .then(|| {
-                thread
-                    .parent_thread_id
-                    .as_deref()
-                    .map(str::trim)
+                parent_overrides
+                    .get(thread.id.as_str())
+                    .copied()
                     .filter(|pid| {
                         !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid)
+                    })
+                    .or_else(|| {
+                        thread
+                            .parent_thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|pid| {
+                                !pid.is_empty()
+                                    && *pid != thread.id.as_str()
+                                    && present_ids.contains(pid)
+                            })
                     })
             })
             .flatten();
@@ -3232,27 +3314,35 @@ fn build_local_workspace_family_entries<'a>(
     if threads.is_empty() {
         return Vec::new();
     }
-    let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    // WO-154 one-chain-one-row: hide non-head physical segments of handoff chains and remap any
+    // delegated children spawned by earlier segments onto the chain's active head row.
+    let visible_threads: Vec<&'a ThreadSummary> = threads
+        .iter()
+        .copied()
+        .filter(|t| !is_hidden_non_head_handoff_member(store, &t.id))
+        .collect();
+    if visible_threads.is_empty() {
+        return Vec::new();
+    }
+    let present_ids: BTreeSet<&str> = visible_threads.iter().map(|t| t.id.as_str()).collect();
     let mut children_by_parent: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
-    for &thread in threads {
+    let mut parent_overrides: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for &thread in &visible_threads {
         if detached_threads.contains(&local_thread_pref_key(&thread.id)) {
             continue;
         }
-        if let Some(pid) = thread
-            .parent_thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid))
-        {
+        if let Some(pid) = resolve_local_handoff_display_parent(store, thread, &present_ids) {
+            parent_overrides.insert(thread.id.as_str(), pid);
             children_by_parent.entry(pid).or_default().push(thread);
         }
     }
 
-    let tree_nodes = build_sidebar_thread_tree_with_unread(
-        threads,
+    let tree_nodes = build_sidebar_thread_tree_with_unread_and_overrides(
+        &visible_threads,
         collapsed_parents,
         detached_threads,
         unread_threads,
+        &parent_overrides,
     );
     let mut entries: Vec<SidebarLocalFamilyEntry<'a>> = group_sidebar_thread_families(tree_nodes)
         .into_iter()
@@ -8379,6 +8469,10 @@ fn render_local_root_row(
     if let Some(wt) = store.thread_worktree_for(&thread.id) {
         tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
     }
+    let handoff_badge = project_sidebar_handoff_chain_badge(store, &thread.id);
+    if let Some(ref badge) = handoff_badge {
+        tooltip.push_str(&format!("\n接力链：{}", badge.tooltip));
+    }
 
     let row_status = resolve_row_status(
         trailing_pending,
@@ -8491,6 +8585,29 @@ fn render_local_root_row(
         strip_sidebar_markdown_bold_with_highlights(&thread.title, highlights);
     let show_expanded_family_chip = node.child_count > 0 && collapsed_chip.is_none();
     let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if let Some(badge) = handoff_badge {
+        meta_rest_children.push(
+            div()
+                .px(px(6.))
+                .h(px(22.))
+                .rounded(theme.r_chip)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .line_height(px(18.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(badge.label),
+                )
+                .into_any_element(),
+        );
+    }
     if let Some(chip_model) = collapsed_chip {
         let id = thread.id.clone();
         let tip = chip_tip.clone();
@@ -8798,6 +8915,10 @@ fn render_local_child_row(
     }
     if let Some(wt) = store.thread_worktree_for(&thread.id) {
         tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
+    }
+    let handoff_badge = project_sidebar_handoff_chain_badge(store, &thread.id);
+    if let Some(ref badge) = handoff_badge {
+        tooltip.push_str(&format!("\n接力链：{}", badge.tooltip));
     }
 
     let thread_ref = thread.to_reference();
@@ -9624,8 +9745,13 @@ pub fn render_thread_context_menu(
     if is_local {
         menu_h += 74.0;
     }
+    if !menu.handoff_segments.is_empty() {
+        menu_h += 32.0 + (menu.handoff_segments.len() as f32) * 32.0;
+    }
     let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
     let clamped_y = menu.y.clamp(8.0, (viewport_height - menu_h - 8.0).max(8.0));
+    let handoff_segments = menu.handoff_segments.clone();
+    let handoff_root_tid = menu.reference.thread_id.clone();
     let unread_toggle_key = pref_key.clone();
     let unread_desc_keys = menu.unread_descendant_keys.clone();
     let pin_key = pref_key.clone();
@@ -9964,6 +10090,80 @@ pub fn render_thread_context_menu(
                                 .child("从此会话分叉"),
                         ),
                 )
+                .when(!handoff_segments.is_empty(), |card| {
+                    let count = handoff_segments.len();
+                    let mut c = card
+                        .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_faint)
+                                .child(format!("接力分段历史 ({count})")),
+                        );
+                    for (ep_idx, ep_harness, is_head) in &handoff_segments {
+                        let ep_idx = *ep_idx;
+                        let ep_harness = *ep_harness;
+                        let is_head = *is_head;
+                        let root_tid = handoff_root_tid.clone();
+                        let label = if is_head {
+                            format!(
+                                "第 {} 段 · {}（当前）",
+                                ep_idx + 1,
+                                workbench_core::model::short_harness_badge(ep_harness)
+                            )
+                        } else {
+                            format!(
+                                "第 {} 段 · {}",
+                                ep_idx + 1,
+                                workbench_core::model::short_harness_badge(ep_harness)
+                            )
+                        };
+                        c = c.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "btn-ctx-handoff-seg-{ep_idx}"
+                                )))
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dismiss_thread_context_menu(cx);
+                                    if this.store.active_thread_id.as_deref()
+                                        != Some(root_tid.as_str())
+                                    {
+                                        this.select_thread(root_tid.clone(), None, window, cx);
+                                    }
+                                    this.jump_to_handoff_episode_index(ep_idx, cx);
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(render_engine_badge(theme, ep_harness, 14.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(15.))
+                                        .font_weight(if is_head {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(label),
+                                ),
+                        );
+                    }
+                    c
+                })
                 .when(is_local, |card| {
                     card.child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
                         .child(
@@ -13799,6 +13999,7 @@ mod tests {
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
             thread_forks: BTreeMap::new(),
+            handoff_chains: BTreeMap::new(),
             background_host_mode: false,
             local_host_identity: None,
             paired_peers: Vec::new(),
@@ -15865,5 +16066,108 @@ mod tests {
                 "context menu must preserve action `{required_id}`"
             );
         }
+    }
+
+    #[test]
+    fn wo_154_sidebar_one_chain_one_row_aggregates_children_and_projects_badge() {
+        use workbench_core::model::{
+            HandoffChainSnapshot, HandoffEpisodeSlice, HandoffSegmentSummary, WorkspaceProject,
+        };
+
+        let ws = WorkspaceProject::from_local_path("ws-1", "/tmp/ws-1");
+        let mut t1 = make_thread("t1", None, None);
+        t1.workspace_id = "ws-1".into();
+        t1.harness = HarnessKind::Codex;
+        t1.updated_at_ms = 1_000;
+
+        let mut t2 = make_thread("t2", None, None);
+        t2.workspace_id = "ws-1".into();
+        t2.harness = HarnessKind::Pi;
+        t2.updated_at_ms = 2_000;
+
+        let mut c1 = make_thread("c1", Some("t1"), Some(DelegationPhase::Running));
+        c1.workspace_id = "ws-1".into();
+        c1.updated_at_ms = 1_500;
+
+        let mut c2 = make_thread("c2", Some("t2"), Some(DelegationPhase::Succeeded));
+        c2.workspace_id = "ws-1".into();
+        c2.updated_at_ms = 2_500;
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![ws.clone()];
+        store.threads = vec![t1.clone(), t2.clone(), c1.clone(), c2.clone()];
+        store.handoff_chains.insert(
+            "ch-1".into(),
+            HandoffChainSnapshot {
+                chain_id: "ch-1".into(),
+                head_thread_id: "t2".into(),
+                title: "Chain".into(),
+                segments: vec![
+                    HandoffSegmentSummary {
+                        thread_id: "t1".into(),
+                        harness: HarnessKind::Codex,
+                        model_id: None,
+                        thinking_level: None,
+                        has_native_session: true,
+                        is_head: false,
+                        turn_count: 1,
+                        updated_at_ms: 1_000,
+                    },
+                    HandoffSegmentSummary {
+                        thread_id: "t2".into(),
+                        harness: HarnessKind::Pi,
+                        model_id: None,
+                        thinking_level: None,
+                        has_native_session: true,
+                        is_head: true,
+                        turn_count: 1,
+                        updated_at_ms: 2_000,
+                    },
+                ],
+                edges: Vec::new(),
+                episodes: vec![
+                    HandoffEpisodeSlice {
+                        episode_index: 0,
+                        thread_id: "t1".into(),
+                        harness: HarnessKind::Codex,
+                        model_id: None,
+                        thinking_level: None,
+                        seq_start: 1,
+                        seq_end_inclusive: Some(2),
+                        incoming_edge: None,
+                    },
+                    HandoffEpisodeSlice {
+                        episode_index: 1,
+                        thread_id: "t2".into(),
+                        harness: HarnessKind::Pi,
+                        model_id: None,
+                        thinking_level: None,
+                        seq_start: 1,
+                        seq_end_inclusive: None,
+                        incoming_edge: None,
+                    },
+                ],
+            },
+        );
+
+        let refs: Vec<&ThreadSummary> = store.threads.iter().collect();
+        let families = build_local_workspace_family_entries(
+            &store,
+            &ws,
+            &refs,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        // Strictly one-chain-one-row: non-head `t1` is hidden, `t2` is the sole root,
+        // and BOTH `c1` (from `t1`) and `c2` (from `t2`) aggregate in `t2`'s Family Well.
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].family.root.thread.id, "t2");
+        assert_eq!(families[0].family.root.descendant_count, 2);
+
+        let badge = project_sidebar_handoff_chain_badge(&store, "t2").expect("badge");
+        assert_eq!(badge.label, "Codex→Pi");
+        assert_eq!(badge.tooltip, "Codex → Pi");
+        assert_eq!(badge.episode_count, 2);
     }
 }

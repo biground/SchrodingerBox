@@ -619,6 +619,7 @@ impl CoreWorker {
                 let prediction =
                     self.prediction_request(request_next_prompts, &thread, &content, &user_item);
                 let submitted_thread = thread.clone();
+                self.clear_rate_limit_notice_for_thread(&submitted_thread.id);
                 let had_stale_recovery = self
                     .pending_disconnect_checks
                     .remove(&submitted_thread.id)
@@ -775,6 +776,8 @@ impl CoreWorker {
 
     fn retire_thread_caches(&mut self, id: &str, deleted: bool) {
         self.set_prediction_tail(id, false);
+        self.handoff_state.codex_pending_rate_limits.remove(id);
+        self.handoff_state.active_rate_limit_notices.remove(id);
         self.agy_last_emitted_bg_status.remove(id);
         self.agy_aborted_prompt_ids.remove(id);
         self.pi_aborted_turn_tokens.remove(id);
@@ -1962,6 +1965,63 @@ impl CoreWorker {
                     ))
                 }
             }
+            UiCommand::HandoffAndSubmitPrompt {
+                source_thread_id,
+                target_harness,
+                model_id,
+                thinking_level,
+                handoff_mode,
+                trigger_kind,
+                content,
+                origin,
+                references,
+                annotations,
+                images,
+            } => {
+                self.handle_handoff_and_submit_prompt(
+                    source_thread_id,
+                    target_harness,
+                    model_id,
+                    thinking_level,
+                    handoff_mode,
+                    trigger_kind,
+                    content,
+                    origin,
+                    references,
+                    annotations,
+                    images,
+                    now,
+                );
+                Ok(None)
+            }
+            UiCommand::HandoffRateLimitTurn {
+                source_thread_id,
+                target_harness,
+                model_id,
+                thinking_level,
+                handoff_mode,
+            } => {
+                self.handle_handoff_rate_limit_turn(
+                    source_thread_id,
+                    target_harness,
+                    model_id,
+                    thinking_level,
+                    handoff_mode,
+                    now,
+                );
+                Ok(None)
+            }
+            UiCommand::DismissRateLimitNotice { thread_id } => {
+                self.clear_rate_limit_notice_for_thread(&thread_id);
+                Ok(None)
+            }
+            UiCommand::DismissQuotaRecoveredBanner {
+                chain_id,
+                cycle_key,
+            } => {
+                self.handle_dismiss_quota_recovered_banner(chain_id, cycle_key);
+                Ok(None)
+            }
             UiCommand::LoadWorkspaceAgyCommands { workspace_id } => self
                 .db
                 .load_agy_workspace_commands(&workspace_id)
@@ -3048,10 +3108,23 @@ impl CoreWorker {
                     });
                     should_refresh_agy_quota = true;
                 }
+                let handoff_chain = self
+                    .db
+                    .load_handoff_chain_snapshot(&thread_id)
+                    .ok()
+                    .flatten();
+                let is_chain_head = handoff_chain
+                    .as_ref()
+                    .is_some_and(|c| c.head_thread_id == thread_id && c.episodes.len() > 1);
                 let page_res = match target_seq {
                     Some(seq) => self
                         .db
                         .load_transcript_window_covering_seq(&thread_id, seq, tail_limit),
+                    None if is_chain_head => self.db.load_active_tail_episode_page(
+                        handoff_chain.as_ref().expect("checked"),
+                        tail_limit,
+                        now,
+                    ),
                     None => self.db.load_transcript_tail_to_latest_user(
                         &thread_id,
                         tail_limit,
@@ -3068,6 +3141,17 @@ impl CoreWorker {
                             draft,
                             usage: persisted_usage,
                         });
+                        if is_chain_head
+                            && let Some(chain) = handoff_chain
+                            && let Ok(prefix_episodes) =
+                                self.db.load_stitched_prefix_episodes(&chain, now)
+                        {
+                            self.emit(CoreEvent::HandoffChainViewLoaded {
+                                thread_id: thread_id.clone(),
+                                chain,
+                                stitched_prefix_episodes: prefix_episodes,
+                            });
+                        }
                         if let Some(obs) = pending_agy_usage_obs {
                             self.schedule_agy_usage_collect(&thread_id, obs, now);
                         }

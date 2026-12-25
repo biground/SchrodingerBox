@@ -9,11 +9,15 @@
 //! - `event_journal` for incremental event persistence
 //! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
 
+pub mod handoff;
 pub mod peer_grants;
 pub mod schema;
 pub mod scratchpad;
 pub mod search;
 
+pub use handoff::{
+    CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend, TurnRateLimitEvidence,
+};
 pub use peer_grants::{
     CreatePeerInviteParams, PeerInviteRecord, PeerInviteStatus, RedeemPeerInviteParams,
 };
@@ -509,7 +513,7 @@ fn hydrate_transcript_item_timestamp(
     item
 }
 
-fn parse_transcript_item_with_timestamp(
+pub(super) fn parse_transcript_item_with_timestamp(
     payload_json: &str,
     created_at_ms: i64,
     now_ms: i64,
@@ -518,7 +522,7 @@ fn parse_transcript_item_with_timestamp(
     Ok(hydrate_transcript_item_timestamp(item, created_at_ms, now_ms))
 }
 
-fn next_unique_id(prefix: &str, now_ms: i64) -> String {
+pub(super) fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{now_ms:x}-{n}")
 }
@@ -2179,12 +2183,31 @@ impl WorkbenchDb {
         if current_title == final_title {
             return Ok(Some(current_title));
         }
-        tx.execute(
-            "UPDATE threads
-             SET title = ?1, title_locked = 1, updated_at_ms = ?2
-             WHERE id = ?3",
-            params![final_title, now_ms, thread_id],
-        )?;
+        let chain_id: Option<String> = tx
+            .query_row(
+                "SELECT handoff_chain_id FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref cid) = chain_id {
+            tx.execute(
+                "UPDATE threads
+                 SET title = ?1, title_locked = 1, updated_at_ms = CASE WHEN id = ?2 THEN ?3 ELSE updated_at_ms END
+                 WHERE handoff_chain_id = ?4",
+                params![final_title, thread_id, now_ms, cid],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE threads
+                 SET title = ?1, title_locked = 1, updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![final_title, now_ms, thread_id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -2253,10 +2276,17 @@ impl WorkbenchDb {
         &self,
         root_thread_id: &str,
     ) -> Result<usize, StoreError> {
+        let seeds = self.list_chain_member_thread_ids(root_thread_id)?;
         let mut visited: BTreeSet<String> = BTreeSet::new();
-        visited.insert(root_thread_id.to_string());
         let mut queue: VecDeque<String> = VecDeque::new();
-        queue.push_back(root_thread_id.to_string());
+        for seed in seeds {
+            if visited.insert(seed.clone()) {
+                queue.push_back(seed);
+            }
+        }
+        if visited.insert(root_thread_id.to_string()) {
+            queue.push_back(root_thread_id.to_string());
+        }
         let mut active_count = 0usize;
         let mut stmt = self.conn.prepare(
             "SELECT id, archived_at_ms
@@ -2309,10 +2339,24 @@ impl WorkbenchDb {
                 "thread '{root_thread_id}' not found"
             )));
         };
-        let descendants = self.collect_descendant_thread_ids(root_thread_id)?;
-        let mut subtree_ids = Vec::with_capacity(1 + descendants.len());
-        subtree_ids.push(root_meta.id.clone());
-        subtree_ids.extend(descendants);
+        let chain_members = self.list_chain_member_thread_ids(root_thread_id)?;
+        let mut seen = BTreeSet::new();
+        let mut subtree_ids = Vec::new();
+        if seen.insert(root_meta.id.clone()) {
+            subtree_ids.push(root_meta.id.clone());
+        }
+        for member_id in &chain_members {
+            if seen.insert(member_id.clone()) {
+                subtree_ids.push(member_id.clone());
+            }
+        }
+        for member_id in &chain_members {
+            for desc_id in self.collect_descendant_thread_ids(member_id)? {
+                if seen.insert(desc_id.clone()) {
+                    subtree_ids.push(desc_id);
+                }
+            }
+        }
 
         let mut subtree_metas = Vec::with_capacity(subtree_ids.len());
         subtree_metas.push(root_meta);
@@ -2377,9 +2421,20 @@ impl WorkbenchDb {
                 "thread '{thread_id}' not found"
             )));
         }
-        let mut target_ids = vec![thread_id.to_string()];
+        let mut target_ids = self.list_chain_member_thread_ids(thread_id)?;
+        if !target_ids.iter().any(|id| id == thread_id) {
+            target_ids.insert(0, thread_id.to_string());
+        }
         if include_descendants {
-            target_ids.extend(self.collect_descendant_thread_ids(thread_id)?);
+            let seeds = target_ids.clone();
+            let mut seen: BTreeSet<String> = target_ids.iter().cloned().collect();
+            for seed in seeds {
+                for desc in self.collect_descendant_thread_ids(&seed)? {
+                    if seen.insert(desc.clone()) {
+                        target_ids.push(desc);
+                    }
+                }
+            }
         }
 
         let mut restored_ids = Vec::new();
@@ -6201,6 +6256,7 @@ impl WorkbenchDb {
         let native_session_files = self.list_thread_native_session_files()?;
         let thread_worktrees = self.list_thread_worktrees()?;
         let thread_forks = self.list_thread_forks()?;
+        let handoff_chains = self.list_all_active_handoff_chains()?;
         let background_host_mode = self.get_background_host_mode()?;
         let peer_relay_url = self.get_peer_relay_url()?;
         let paired_peers = self.list_paired_peers(true)?;
@@ -6218,6 +6274,7 @@ impl WorkbenchDb {
             native_session_files,
             thread_worktrees,
             thread_forks,
+            handoff_chains,
             background_host_mode,
             local_host_identity: None,
             paired_peers,
@@ -7247,7 +7304,7 @@ impl StressBatchWriter<'_, '_> {
     }
 }
 
-fn insert_transcript_item_in_tx(
+pub(super) fn insert_transcript_item_in_tx(
     tx: &rusqlite::Transaction<'_>,
     thread_id: &str,
     item: &TranscriptItem,

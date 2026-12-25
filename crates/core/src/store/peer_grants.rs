@@ -1082,6 +1082,7 @@ impl WorkbenchDb {
                 AND pgw.shared_workspace_id = sw.shared_workspace_id
                 AND pgw.project_id = sw.project_id
              WHERE t.archived_at_ms IS NULL
+               AND t.is_handoff_head = 1
                AND (?2 IS NULL OR sw.shared_workspace_id = ?2)
                AND (?3 IS NULL OR t.title LIKE ?3 ESCAPE '\\' COLLATE NOCASE)
                AND (?4 IS NULL OR (t.updated_at_ms < ?4 OR (t.updated_at_ms = ?4 AND t.id > ?5)))
@@ -1105,6 +1106,13 @@ impl WorkbenchDb {
             };
             if !grant.allows_workspace(&sw_id)
                 || !grant.allows_harness_and_model(summary.harness, summary.model_id.as_deref())
+            {
+                continue;
+            }
+            let chain_harnesses = self.list_chain_harnesses_up_to(&summary.id)?;
+            if chain_harnesses
+                .iter()
+                .any(|&h| !grant.allowed_harnesses.contains(&h))
             {
                 continue;
             }
@@ -1351,7 +1359,8 @@ impl WorkbenchDb {
                 AND pgw.shared_workspace_id = sw.shared_workspace_id
                 AND pgw.project_id = sw.project_id
              WHERE t.id = ?2
-               AND t.archived_at_ms IS NULL",
+               AND t.archived_at_ms IS NULL
+               AND t.is_handoff_head = 1",
         )?;
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
@@ -1372,7 +1381,13 @@ impl WorkbenchDb {
                 if grant.allows_workspace(&sw_id)
                     && grant.allows_harness_and_model(harness, model_id.as_deref())
                 {
-                    out.push(id.to_string());
+                    let chain_harnesses = self.list_chain_harnesses_up_to(id)?;
+                    if chain_harnesses
+                        .iter()
+                        .all(|&h| grant.allowed_harnesses.contains(&h))
+                    {
+                        out.push(id.to_string());
+                    }
                 }
             }
         }
@@ -2247,6 +2262,7 @@ impl WorkbenchDb {
                 AND pgw.shared_workspace_id = sw.shared_workspace_id
                 AND pgw.project_id = sw.project_id
              WHERE t.archived_at_ms IS NULL
+               AND t.is_handoff_head = 1
                AND (?2 IS NULL OR sw.shared_workspace_id = ?2)",
         )?;
 
@@ -2303,6 +2319,13 @@ impl WorkbenchDb {
             };
             if !grant.allows_workspace(&shared_workspace_id)
                 || !grant.allows_harness_and_model(harness, model_id.as_deref())
+            {
+                continue;
+            }
+            let chain_harnesses = self.list_chain_harnesses_up_to(&id)?;
+            if chain_harnesses
+                .iter()
+                .any(|&h| !grant.allowed_harnesses.contains(&h))
             {
                 continue;
             }

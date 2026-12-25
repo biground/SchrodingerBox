@@ -1332,6 +1332,7 @@ impl CoreWorker {
                     turn_metrics: metrics,
                 });
 
+                let codex_err_for_rl = error_message.clone();
                 if status == CodexTurnStatus::Failed {
                     let msg = error_message
                         .map(|s| clean_diagnostic(&s))
@@ -1400,6 +1401,13 @@ impl CoreWorker {
                         CodexTurnStatus::Failed | CodexTurnStatus::InProgress => {}
                     }
                 }
+                self.finalize_codex_turn_rate_limit(
+                    &local_tid,
+                    &turn_id,
+                    status,
+                    codex_err_for_rl.as_deref(),
+                    now,
+                );
                 if status != CodexTurnStatus::Completed {
                     let _ = self.shared.remove_deferred_codex_prompts(&local_tid);
                 }
@@ -1478,6 +1486,13 @@ impl CoreWorker {
                         now,
                     );
                     if !will_retry {
+                        self.record_codex_rate_limit_error(
+                            &local_tid,
+                            turn_id.as_deref(),
+                            codex_error_info.as_deref(),
+                            &message,
+                            now,
+                        );
                         let notice_text = if is_usage_limit {
                             display_message.clone()
                         } else {
@@ -1509,6 +1524,7 @@ impl CoreWorker {
             CodexEvent::RateLimitsUpdated(update) => {
                 let snapshot = self.shared.apply_codex_rate_limits_update(&update);
                 self.emit(CoreEvent::CodexRateLimitsUpdated(Some(snapshot)));
+                self.check_quota_recovery_banners(now);
             }
             CodexEvent::AccountUpdated => {
                 self.shared.clear_codex_rate_limits();

@@ -146,6 +146,7 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.tick_agy_background_and_wake_observers(now);
+        self.check_quota_recovery_banners(now);
         let _ = expire_timed_out_watches(&mut self.db, now);
         self.drain_all_pending_watches(now);
         self.check_stalled_child_threads(now);
@@ -939,6 +940,7 @@ impl CoreWorker {
                             refreshing: false,
                             error: None,
                         });
+                        self.check_quota_recovery_banners(unix_epoch_ms());
                     }
                     Err(err) => {
                         let bump = if err.severe { 2 } else { 1 };
@@ -1304,6 +1306,7 @@ pub(super) fn run_worker_loop(
         long_session_policy: initial_long_session_policy,
         long_session_enabled_threads: initial_long_session_enabled_threads,
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: initial_mcp_bridge_config,
         mcp_bridge_shared,

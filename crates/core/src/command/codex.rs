@@ -919,7 +919,10 @@ impl CoreWorker {
         if native_thread_id.is_empty() {
             return None;
         }
-        if let Ok(Some(local)) = self.db.find_thread_id_by_native_session(native_thread_id) {
+        if let Ok(Some(local)) = self
+            .db
+            .find_thread_id_by_harness_and_native_session(HarnessKind::Codex, native_thread_id)
+        {
             self.native_to_local_thread
                 .insert(native_thread_id.to_string(), local.clone());
             return Some(local);

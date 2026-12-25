@@ -4,6 +4,7 @@
 //! selection, whole-message copy, and bottom floating dock).
 
 pub mod annotations;
+pub mod handoff;
 pub mod prompt_rail;
 pub mod table;
 pub mod watch_notice;
@@ -2283,10 +2284,39 @@ pub fn render_thread_sheet(
         .unwrap_or_else(|| "未选择工作区".to_string());
     let workspace_name = workspace_name_owned.as_str();
     let active_harness = store.active_harness();
-    let active_models = store.active_available_models();
+    let staged_handoff_target = if active_remote.is_none() {
+        cx.try_global::<crate::composer::ComposerHandoffState>()
+            .and_then(|st| st.staged_target.clone())
+    } else {
+        None
+    };
+    let active_models = if let Some(ref staged) = staged_handoff_target {
+        let mut list: Vec<workbench_core::model::ModelOption> = store
+            .available_models
+            .iter()
+            .filter(|m| m.harness == staged.target_harness)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            list = workbench_core::model::ModelOption::default_catalog()
+                .into_iter()
+                .filter(|m| m.harness == staged.target_harness)
+                .collect();
+        }
+        list
+    } else {
+        store.active_available_models()
+    };
     let active_selected_model = store.active_selected_model();
     let active_thinking_level = store.active_thinking_level();
-    let active_thinking_levels = store.active_thinking_levels();
+    let active_thinking_levels = if let Some(ref staged) = staged_handoff_target {
+        store.available_thinking_levels_for_model(
+            staged.target_harness,
+            staged.model_id.as_deref(),
+        )
+    } else {
+        store.active_thinking_levels()
+    };
     let active_agy_bg = store
         .active_thread()
         .filter(|t| t.harness == HarnessKind::Agy)
@@ -4759,6 +4789,16 @@ fn render_thread_transcript_body(
                     Option<watchdog::WatchdogRecoveredNotice>,
                     String,
                 )> = None;
+                let mut leading_handoff_divider: Option<(
+                    workbench_core::model::ThreadHandoffEdge,
+                    bool,
+                )> = None;
+                let mut trailing_handoff_dividers: Vec<(
+                    workbench_core::model::ThreadHandoffEdge,
+                    bool,
+                )> = Vec::new();
+                let mut tail_rate_limit: Option<(handoff::RateLimitCardProjection, bool, bool)> =
+                    None;
                 let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
@@ -4776,6 +4816,18 @@ fn render_thread_transcript_body(
                         });
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
+                    if let Some(first_item) = active_thread
+                        .transcript
+                        .get(display_row.first_transcript_index())
+                        && let Some(edge) = shell_ref
+                            .store()
+                            .stitched_divider_before_item
+                            .get(first_item.id())
+                            .cloned()
+                    {
+                        let expanded = shell_ref.is_handoff_divider_expanded(&edge.id);
+                        leading_handoff_divider = Some((edge, expanded));
+                    }
                     let thread_is_active = is_thread_turn_active(active_thread);
                     let thread_waiting_user = is_thread_waiting_user(active_thread);
                     // Only inspect the current turn for the tail or a wake row.
@@ -4794,6 +4846,26 @@ fn render_thread_transcript_body(
                             shell_ref.active_watchdog_recovered_notice(),
                             active_thread.id.clone(),
                         ));
+                        for edge in &shell_ref.store().stitched_trailing_dividers {
+                            let expanded = shell_ref.is_handoff_divider_expanded(&edge.id);
+                            trailing_handoff_dividers.push((edge.clone(), expanded));
+                        }
+                        if shell_ref.store().active_remote_thread.is_none()
+                            && let Some(rl_notice) =
+                                shell_ref.store().rate_limit_notice_for(&active_thread.id)
+                        {
+                            let proj = handoff::build_rate_limit_card_projection(
+                                rl_notice,
+                                &shell_ref.store().available_models,
+                                &shell_ref.store().harness_defaults,
+                                workbench_core::store::unix_epoch_ms(),
+                            );
+                            tail_rate_limit = Some((
+                                proj,
+                                shell_ref.is_rate_limit_backup_dropdown_open(),
+                                shell_ref.is_rate_limit_handoff_dispatching(),
+                            ));
+                        }
                     }
                     match display_row {
                         TranscriptDisplayRow::Single { transcript_index } => {
@@ -4897,15 +4969,23 @@ fn render_thread_transcript_body(
                                 }
                                 _ => None,
                             };
-                            let model_label = active_thread
-                                .model_id
-                                .as_deref()
+                            let stitched_origin = shell_ref
+                                .store()
+                                .stitched_item_origins
+                                .get(item.id());
+                            let row_harness = stitched_origin
+                                .map(|o| o.harness)
+                                .unwrap_or(active_thread.harness);
+                            let row_model_id = stitched_origin
+                                .and_then(|o| o.model_id.as_deref())
+                                .or(active_thread.model_id.as_deref());
+                            let model_label = row_model_id
                                 .and_then(|mid| {
                                     shell_ref
                                         .store()
                                         .available_models
                                         .iter()
-                                        .find(|m| m.harness == active_thread.harness && m.id == mid)
+                                        .find(|m| m.harness == row_harness && m.id == mid)
                                         .or_else(|| {
                                             shell_ref
                                                 .store()
@@ -4923,10 +5003,10 @@ fn render_thread_transcript_body(
                                     shell_ref
                                         .store()
                                         .selected_model()
-                                        .filter(|m| m.harness == active_thread.harness)
+                                        .filter(|m| m.harness == row_harness)
                                         .map(|m| m.label.clone())
                                 })
-                                .unwrap_or_else(|| active_thread.harness.label().to_string());
+                                .unwrap_or_else(|| row_harness.label().to_string());
                             let waiting_user = thread_waiting_user
                                 && is_process_range_in_live_turn(
                                     thread_is_active,
@@ -4935,7 +5015,7 @@ fn render_thread_transcript_body(
                                 );
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
-                                harness: active_thread.harness,
+                                harness: row_harness,
                                 model_label,
                                 item: snapshot(item),
                                 waiting_user,
@@ -5565,10 +5645,37 @@ fn render_thread_transcript_body(
                         )
                     },
                 );
-                if live_branches.is_empty() && watchdog_tail.is_none() {
+                if live_branches.is_empty()
+                    && watchdog_tail.is_none()
+                    && leading_handoff_divider.is_none()
+                    && trailing_handoff_dividers.is_empty()
+                    && tail_rate_limit.is_none()
+                {
                     return row;
                 }
-                let mut col = div().w_full().flex().flex_col().child(row);
+                let mut col = div().w_full().flex().flex_col();
+                if let Some((ref edge, expanded)) = leading_handoff_divider {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .py(px(6.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_handoff_divider_card(
+                                        &theme,
+                                        edge,
+                                        expanded,
+                                        list_shell.clone(),
+                                    )),
+                            ),
+                    );
+                }
+                col = col.child(row);
                 if !live_branches.is_empty() {
                     let live = WatchNoticeRenderState {
                         branches: live_branches,
@@ -5605,6 +5712,50 @@ fn render_thread_transcript_body(
                                     .w_full()
                                     .max_w(px(content_width))
                                     .child(watchdog_el),
+                            ),
+                    );
+                }
+                for (edge, expanded) in trailing_handoff_dividers {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .py(px(6.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_handoff_divider_card(
+                                        &theme,
+                                        &edge,
+                                        expanded,
+                                        list_shell.clone(),
+                                    )),
+                            ),
+                    );
+                }
+                if let Some((proj, dropdown_open, dispatching)) = tail_rate_limit {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .pb(px(14.))
+                            .pt(px(4.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_rate_limit_notice_card(
+                                        &theme,
+                                        &proj,
+                                        dropdown_open,
+                                        dispatching,
+                                        list_shell.clone(),
+                                    )),
                             ),
                     );
                 }

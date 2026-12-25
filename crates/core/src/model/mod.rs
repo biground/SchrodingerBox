@@ -8,6 +8,7 @@ pub mod cards;
 pub mod composer;
 pub mod files;
 pub mod fork;
+pub mod handoff;
 pub mod import;
 pub mod mention;
 pub mod next_prompts;
@@ -97,6 +98,22 @@ pub use fork::{
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES, FORK_DISK_DISCLAIMER,
     ForkMode, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
     format_fork_origin_summary, format_fork_thread_title,
+};
+pub use handoff::{
+    CROSS_HARNESS_HANDOVER_CLOSE_TAG, CROSS_HARNESS_HANDOVER_OPEN_TAG,
+    HANDOFF_SINGLE_ASSISTANT_MAX_BYTES, HANDOFF_SINGLE_USER_MAX_BYTES,
+    HANDOFF_TIER1_MAX_BYTES, HANDOFF_TIER2_ANCHOR_MAX_BYTES, HANDOFF_TIER2_MAX_BYTES,
+    HANDOFF_TIER2_MIDDLE_MAX_BYTES, HANDOFF_TIER2_TAIL_MAX_BYTES, HANDOFF_TOOL_SUMMARY_MAX_BYTES,
+    HandoffChainSnapshot, HandoffEpisodeSlice, HandoffMode, HandoffSegmentSummary,
+    HandoffToolSummaryInput, HandoffTriggerKind, HandoffTurnInput, HandoverContextTier,
+    HarnessFailureKind, PackedHandoverContext, QuotaRecoveredBannerState, QuotaRecoverySource,
+    RateLimitActionMode, RateLimitGateInput, RateLimitKind, RateLimitNoticeState,
+    StitchedEpisodeData, StitchedItemOrigin, SwitchAvailabilityGate, ThreadHandoffEdge,
+    WORKSPACE_DRIFT_WARNING_CLOSE_TAG, WORKSPACE_DRIFT_WARNING_OPEN_TAG, WorkspaceDriftReport,
+    WorkspaceGitSnapshot, classify_agy_failure, classify_codex_failure, classify_pi_failure,
+    compute_chain_episodes, display_harness_name, evaluate_rate_limit_six_gates,
+    evaluate_workspace_drift, pack_cross_harness_handover, short_harness_badge,
+    stitched_prior_item_id, strip_sb1_markers,
 };
 pub use import::{
     DiscoveredLocalSession, LocalSessionImportItem, LocalSessionImportOutcome,
@@ -857,6 +874,9 @@ pub struct InitialStoreSnapshot {
     /// Native / excerpt fork origin references persisted on `threads` (`Schema v12`, `V3-19`).
     #[serde(default)]
     pub thread_forks: BTreeMap<String, ThreadForkInfo>,
+    /// Active cross-engine handoff chains keyed by `chain_id` (`Schema v20`, `WO-154`).
+    #[serde(default)]
+    pub handoff_chains: BTreeMap<String, HandoffChainSnapshot>,
     /// Persisted user preference for optional close-to-tray background host mode (`M5-04`).
     #[serde(default)]
     pub background_host_mode: bool,
@@ -2477,6 +2497,21 @@ pub struct WorkbenchStore {
     pub thread_worktrees: BTreeMap<String, ThreadWorktreeInfo>,
     /// Persisted fork origin metadata keyed by local thread ID (`Schema v12`, `V3-19`).
     pub thread_forks: BTreeMap<String, ThreadForkInfo>,
+    /// Persisted cross-engine handoff chains keyed by `chain_id` (`Schema v20`, `WO-154`).
+    pub handoff_chains: BTreeMap<String, HandoffChainSnapshot>,
+    /// Physical origin metadata for stitched historical episode items in the currently open
+    /// handoff chain view, keyed by display `item_id` (`WO-154`).
+    pub stitched_item_origins: BTreeMap<String, StitchedItemOrigin>,
+    /// Directed handoff divider edges rendered immediately BEFORE the keyed display `item_id`
+    /// in the active stitched conversation stream (`WO-154`).
+    pub stitched_divider_before_item: BTreeMap<String, ThreadHandoffEdge>,
+    /// Trailing handoff divider edges rendered after the last historical item when the live tail
+    /// episode has not yet persisted its first item (`WO-154`).
+    pub stitched_trailing_dividers: Vec<ThreadHandoffEdge>,
+    /// Active six-gate rate-limit notice cards keyed by `thread_id` (`WO-154`).
+    pub rate_limit_notices: BTreeMap<String, RateLimitNoticeState>,
+    /// Active Composer top-cap quota recovery banners keyed by `chain_id` (`WO-154`).
+    pub quota_recovered_banners: BTreeMap<String, QuotaRecoveredBannerState>,
     /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
     /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
     pub persistence_backed: bool,
@@ -2619,6 +2654,12 @@ impl WorkbenchStore {
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
             thread_forks: BTreeMap::new(),
+            handoff_chains: BTreeMap::new(),
+            stitched_item_origins: BTreeMap::new(),
+            stitched_divider_before_item: BTreeMap::new(),
+            stitched_trailing_dividers: Vec::new(),
+            rate_limit_notices: BTreeMap::new(),
+            quota_recovered_banners: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             pinned_imported_thread_ids: BTreeSet::new(),
@@ -2706,6 +2747,12 @@ impl WorkbenchStore {
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
             thread_forks: BTreeMap::new(),
+            handoff_chains: BTreeMap::new(),
+            stitched_item_origins: BTreeMap::new(),
+            stitched_divider_before_item: BTreeMap::new(),
+            stitched_trailing_dividers: Vec::new(),
+            rate_limit_notices: BTreeMap::new(),
+            quota_recovered_banners: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
             pinned_imported_thread_ids: BTreeSet::new(),
@@ -3414,6 +3461,12 @@ impl WorkbenchStore {
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
             thread_forks: BTreeMap::new(),
+            handoff_chains: BTreeMap::new(),
+            stitched_item_origins: BTreeMap::new(),
+            stitched_divider_before_item: BTreeMap::new(),
+            stitched_trailing_dividers: Vec::new(),
+            rate_limit_notices: BTreeMap::new(),
+            quota_recovered_banners: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             pinned_imported_thread_ids: BTreeSet::new(),
@@ -3642,6 +3695,9 @@ impl WorkbenchStore {
         }
         self.active_thread_id = Some(new_tid.clone());
         self.active_thread_item_seqs.clear();
+        self.stitched_item_origins.clear();
+        self.stitched_divider_before_item.clear();
+        self.stitched_trailing_dividers.clear();
         if self.persistence_backed {
             self.evict_inactive_thread_caches(Some(&new_tid));
         }
@@ -3655,6 +3711,268 @@ impl WorkbenchStore {
             entry.version = entry.version.saturating_add(1);
         }
     }
+
+    /// Looks up the active [`HandoffChainSnapshot`] containing `thread_id` (matching chain root,
+    /// current head, or any historical physical segment).
+    pub fn handoff_chain_for_thread(&self, thread_id: &str) -> Option<&HandoffChainSnapshot> {
+        self.handoff_chains.values().find(|chain| {
+            chain.chain_id == thread_id
+                || chain.head_thread_id == thread_id
+                || chain.segments.iter().any(|s| s.thread_id == thread_id)
+        })
+    }
+
+    /// Resolves any physical thread ID belonging to a handoff chain to that chain's currently
+    /// active head thread ID (or returns `thread_id` unchanged for ordinary threads).
+    pub fn resolve_handoff_head_thread_id<'a>(&'a self, thread_id: &'a str) -> &'a str {
+        self.handoff_chain_for_thread(thread_id)
+            .map(|c| c.head_thread_id.as_str())
+            .unwrap_or(thread_id)
+    }
+
+    /// Resolves `(physical_thread_id, original_item_id)` for a payload blob request so loading
+    /// large tool outputs on stitched historical episodes targets the true physical thread.
+    pub fn resolve_payload_target(
+        &self,
+        active_thread_id: &str,
+        display_item_id: &str,
+    ) -> (String, String) {
+        if let Some(origin) = self.stitched_item_origins.get(display_item_id) {
+            (
+                origin.physical_thread_id.clone(),
+                origin.original_item_id.clone(),
+            )
+        } else {
+            (active_thread_id.to_string(), display_item_id.to_string())
+        }
+    }
+
+    /// Applies stitched historical episodes onto the currently active handoff chain head without
+    /// altering raw `item_id`s on the live tail episode (`WO-154`).
+    pub fn apply_handoff_chain_stitched_view(
+        &mut self,
+        chain: HandoffChainSnapshot,
+        prefix_episodes: Vec<StitchedEpisodeData>,
+    ) {
+        let head_id = chain.head_thread_id.clone();
+        self.handoff_chains.insert(chain.chain_id.clone(), chain.clone());
+
+        if self.active_thread_id.as_deref() != Some(head_id.as_str()) {
+            return;
+        }
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == head_id) else {
+            return;
+        };
+
+        // Strip any previously stitched prefix items before re-stitching idempotently.
+        if !self.stitched_item_origins.is_empty() {
+            thread
+                .transcript
+                .retain(|it| !self.stitched_item_origins.contains_key(it.id()));
+        }
+        self.stitched_item_origins.clear();
+        self.stitched_divider_before_item.clear();
+        self.stitched_trailing_dividers.clear();
+
+        let mut prefix_items: Vec<TranscriptItem> = Vec::new();
+        let mut pending_edge: Option<ThreadHandoffEdge> = None;
+
+        for ep_data in prefix_episodes {
+            let ep = ep_data.episode;
+            if let Some(edge) = ep.incoming_edge.clone() {
+                pending_edge = Some(edge);
+            }
+            for blob in ep_data.payload_blobs {
+                let display_id = stitched_prior_item_id(
+                    ep.episode_index,
+                    &ep.thread_id,
+                    &blob.item_id,
+                );
+                let mut mapped = blob;
+                mapped.item_id = display_id.clone();
+                self.payload_blob_metas.insert(display_id, mapped);
+            }
+            for seq_item in ep_data.items {
+                let orig_id = seq_item.item.id().to_string();
+                let display_id = stitched_prior_item_id(
+                    ep.episode_index,
+                    &ep.thread_id,
+                    &orig_id,
+                );
+                if let Some(edge) = pending_edge.take() {
+                    self.stitched_divider_before_item
+                        .insert(display_id.clone(), edge);
+                }
+                self.stitched_item_origins.insert(
+                    display_id.clone(),
+                    StitchedItemOrigin {
+                        display_item_id: display_id.clone(),
+                        physical_thread_id: ep.thread_id.clone(),
+                        original_item_id: orig_id,
+                        original_item_seq: seq_item.item_seq,
+                        episode_index: ep.episode_index,
+                        harness: ep.harness,
+                        model_id: ep.model_id.clone(),
+                        thinking_level: ep.thinking_level,
+                    },
+                );
+                let mut item = seq_item.item;
+                set_transcript_item_display_id(&mut item, display_id);
+                prefix_items.push(item);
+            }
+        }
+
+        // Attach the final edge entering the live tail episode.
+        if let Some(tail_edge) = chain.episodes.last().and_then(|ep| ep.incoming_edge.clone()) {
+            pending_edge = Some(tail_edge);
+        }
+        if let Some(edge) = pending_edge {
+            if let Some(first_tail) = thread.transcript.first() {
+                self.stitched_divider_before_item
+                    .insert(first_tail.id().to_string(), edge);
+            } else {
+                self.stitched_trailing_dividers.push(edge);
+            }
+        }
+
+        if !prefix_items.is_empty() {
+            let mut combined = prefix_items;
+            combined.append(&mut thread.transcript);
+            thread.transcript = combined;
+        }
+    }
+
+    /// Promotes any pending trailing handoff divider to anchor directly before `new_tail_item_id`
+    /// once the new head episode persists or streams its first item (`WO-154`).
+    pub fn anchor_trailing_handoff_divider_if_needed(
+        &mut self,
+        thread_id: &str,
+        new_tail_item_id: &str,
+    ) {
+        if self.active_thread_id.as_deref() == Some(thread_id)
+            && !self.stitched_trailing_dividers.is_empty()
+            && !self.stitched_item_origins.contains_key(new_tail_item_id)
+        {
+            if let Some(edge) = self.stitched_trailing_dividers.pop() {
+                self.stitched_divider_before_item
+                    .entry(new_tail_item_id.to_string())
+                    .or_insert(edge);
+            }
+            self.stitched_trailing_dividers.clear();
+        }
+    }
+
+    /// Applies an authoritative `CoreEvent::ThreadHandoffCommitted` in-place:
+    /// removes superseded non-head physical threads from the sidebar list, activates the new head
+    /// thread with its stitched episode timeline, inherits worktree metadata, and clears stale
+    /// rate-limit notices (`WO-154`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_thread_handoff_committed(
+        &mut self,
+        previous_head_thread_id: &str,
+        chain: HandoffChainSnapshot,
+        new_head_thread: ThreadSummary,
+        tail_page: TranscriptPage,
+        prefix_episodes: Vec<StitchedEpisodeData>,
+        worktree: Option<ThreadWorktreeInfo>,
+    ) {
+        let new_head_id = new_head_thread.id.clone();
+        self.rate_limit_notices.remove(previous_head_thread_id);
+        self.rate_limit_notices.remove(&new_head_id);
+        if let Some(banner) = self.quota_recovered_banners.get(&chain.chain_id)
+            && banner.recovered_harness == new_head_thread.harness
+        {
+            self.quota_recovered_banners.remove(&chain.chain_id);
+        }
+
+        if let Some(wt) = worktree {
+            self.thread_worktrees.insert(new_head_id.clone(), wt);
+        }
+
+        // Keep only the single active head physical thread in `self.threads` for one-chain-one-row.
+        let non_head_ids: BTreeSet<&str> = chain
+            .segments
+            .iter()
+            .filter(|s| s.thread_id != new_head_id)
+            .map(|s| s.thread_id.as_str())
+            .collect();
+        self.threads
+            .retain(|t| !non_head_ids.contains(t.id.as_str()));
+        if let Some(ref mut ids) = self.sqlite_search_result_ids {
+            ids.retain(|id| !non_head_ids.contains(id.as_str()));
+            if !ids.iter().any(|id| id == &new_head_id) {
+                ids.insert(0, new_head_id.clone());
+            }
+        }
+
+        self.active_remote_thread = None;
+        self.remote_new_thread_draft = None;
+        self.focused_interaction_id = None;
+        self.active_search_jump = None;
+        self.apply_thread_tail_page(new_head_thread, tail_page, None);
+        self.apply_handoff_chain_stitched_view(chain, prefix_episodes);
+    }
+
+    pub fn apply_rate_limit_notice_updated(
+        &mut self,
+        thread_id: String,
+        notice: Option<RateLimitNoticeState>,
+    ) {
+        match notice {
+            Some(n) => {
+                self.rate_limit_notices.insert(thread_id, n);
+            }
+            None => {
+                self.rate_limit_notices.remove(&thread_id);
+            }
+        }
+    }
+
+    pub fn rate_limit_notice_for(&self, thread_id: &str) -> Option<&RateLimitNoticeState> {
+        self.rate_limit_notices.get(thread_id)
+    }
+
+    pub fn apply_quota_recovered_banner_updated(
+        &mut self,
+        chain_id: String,
+        banner: Option<QuotaRecoveredBannerState>,
+    ) {
+        match banner {
+            Some(b) => {
+                self.quota_recovered_banners.insert(chain_id, b);
+            }
+            None => {
+                self.quota_recovered_banners.remove(&chain_id);
+            }
+        }
+    }
+
+    pub fn quota_recovered_banner_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Option<&QuotaRecoveredBannerState> {
+        let chain = self.handoff_chain_for_thread(thread_id)?;
+        self.quota_recovered_banners.get(&chain.chain_id)
+    }
+}
+
+fn set_transcript_item_display_id(item: &mut TranscriptItem, display_id: String) {
+    match item {
+        TranscriptItem::UserMessage { id, .. }
+        | TranscriptItem::AssistantMessage { id, .. }
+        | TranscriptItem::SystemNotice { id, .. } => {
+            *id = display_id;
+        }
+        TranscriptItem::ToolCall(rec) => {
+            rec.id = display_id;
+        }
+        TranscriptItem::Interaction { item_id, .. } => {
+            *item_id = display_id;
+        }
+    }
+}
+
+impl WorkbenchStore {
 
     /// In-memory fork fallback for standalone UI/store tests without a `CoreRuntime` (`V3-19`).
     ///
@@ -4677,6 +4995,10 @@ impl WorkbenchStore {
         self.native_session_files = snapshot.native_session_files;
         self.thread_worktrees = snapshot.thread_worktrees;
         self.thread_forks = snapshot.thread_forks;
+        self.handoff_chains = snapshot.handoff_chains;
+        self.stitched_item_origins.clear();
+        self.stitched_divider_before_item.clear();
+        self.stitched_trailing_dividers.clear();
         self.background_host_mode = snapshot.background_host_mode;
         self.long_session_policy = snapshot.long_session_policy.normalized();
         self.long_session_enabled_threads = snapshot
@@ -6479,6 +6801,9 @@ impl WorkbenchStore {
         let eviction = self.evict_inactive_thread_caches(Some(&thread_id));
 
         self.active_thread_item_seqs.clear();
+        self.stitched_item_origins.clear();
+        self.stitched_divider_before_item.clear();
+        self.stitched_trailing_dividers.clear();
         for seq_item in &tail_page.items {
             self.active_thread_item_seqs
                 .insert(seq_item.item.id().to_string(), seq_item.item_seq);
@@ -6644,9 +6969,22 @@ impl WorkbenchStore {
 
     /// Caches an on-demand [`PayloadSlice`] and injects its text/Diff into the matching resident
     /// tool call card if loaded, returning the transcript row index to remeasure.
-    pub fn apply_payload_slice(&mut self, slice: PayloadSlice) -> Option<usize> {
-        let thread_id = slice.thread_id.clone();
-        let item_id = slice.item_id.clone();
+    pub fn apply_payload_slice(&mut self, mut slice: PayloadSlice) -> Option<usize> {
+        let mut thread_id = slice.thread_id.clone();
+        let mut item_id = slice.item_id.clone();
+        // If this slice came from a historical handoff episode stitched into the active head
+        // thread, re-map `(physical_thread_id, original_item_id)` to `(active_head, display_id)`.
+        if let Some(active_id) = self.active_thread_id.clone()
+            && let Some(display_id) = self.stitched_item_origins.iter().find_map(|(disp, origin)| {
+                (origin.physical_thread_id == thread_id && origin.original_item_id == item_id)
+                    .then(|| disp.clone())
+            })
+        {
+            thread_id = active_id;
+            item_id = display_id;
+            slice.thread_id = thread_id.clone();
+            slice.item_id = item_id.clone();
+        }
         let mut remeasure_idx = None;
 
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -7403,6 +7741,14 @@ impl WorkbenchStore {
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             thread.title = trimmed.to_string();
             thread.updated_label = "刚刚".into();
+        }
+        for chain in self.handoff_chains.values_mut() {
+            if chain.chain_id == thread_id
+                || chain.head_thread_id == thread_id
+                || chain.segments.iter().any(|s| s.thread_id == thread_id)
+            {
+                chain.title = trimmed.to_string();
+            }
         }
         if let Some(ref mut viewing) = self.viewing_archived_thread
             && viewing.id == thread_id
@@ -8311,7 +8657,8 @@ impl WorkbenchStore {
             Some(StreamApplyResult::AppendedNew { index })
         };
         if is_active {
-            self.active_thread_item_seqs.insert(item_id, item_seq);
+            self.active_thread_item_seqs.insert(item_id.clone(), item_seq);
+            self.anchor_trailing_handoff_divider_if_needed(thread_id, &item_id);
         }
         result
     }
@@ -8943,6 +9290,7 @@ impl WorkbenchStore {
             true,
         ));
         thread.updated_label = "刚刚".into();
+        self.anchor_trailing_handoff_divider_if_needed(&batch.thread_id, &batch.item_id);
         Some(StreamApplyResult::AppendedNew { index })
     }
 
@@ -11359,6 +11707,7 @@ mod tests {
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
             thread_forks: BTreeMap::new(),
+            handoff_chains: BTreeMap::new(),
             background_host_mode: false,
             local_host_identity: None,
             paired_peers: Vec::new(),

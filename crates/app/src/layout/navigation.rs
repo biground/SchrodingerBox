@@ -1038,10 +1038,27 @@ impl WorkbenchShell {
                 .is_some_and(|pid| !pid.is_empty() && pid != reference.thread_id.as_str())
         };
         let unread_descendant_keys = self.collect_unread_descendant_keys(&reference, cx);
+        let handoff_segments = if !reference.is_remote() {
+            self.store
+                .handoff_chain_for_thread(&reference.thread_id)
+                .filter(|chain| chain.episodes.len() >= 2)
+                .map(|chain| {
+                    let last_idx = chain.episodes.len().saturating_sub(1);
+                    chain
+                        .episodes
+                        .iter()
+                        .map(|ep| (ep.episode_index, ep.harness, ep.episode_index == last_idx))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.thread_context_menu = Some(ThreadContextMenuState {
             reference,
             has_parent_thread,
             unread_descendant_keys,
+            handoff_segments,
             x: f32::from(position.x),
             y: f32::from(position.y),
         });
@@ -2056,6 +2073,9 @@ impl WorkbenchShell {
         self.pending_library_asset_jump = None;
         self.store.set_active_search_jump(None);
         self.composer_menu = None;
+        self.staged_handoff = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.flush_pending_draft_save();
         if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
@@ -2616,6 +2636,9 @@ impl WorkbenchShell {
     ) {
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
+        self.staged_handoff = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.new_thread_menu_open = false;
         self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
@@ -2670,6 +2693,9 @@ impl WorkbenchShell {
     ) {
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
+        self.staged_handoff = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.new_thread_menu_open = false;
         self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
@@ -2755,6 +2781,9 @@ impl WorkbenchShell {
                         .focus_interaction_in_active_thread(thread, target_id);
                 }
             } else {
+                self.staged_handoff = None;
+                self.return_dual_choice = None;
+                self.rate_limit_backup_dropdown_open = false;
                 self.pending_history_anchor = None;
                 self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
@@ -2804,6 +2833,9 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.staged_handoff = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.flush_pending_draft_save();
         let was_remote = self.store.active_remote_thread.is_some();
         if was_remote && self.core_handle.is_some() {
@@ -3307,6 +3339,9 @@ impl WorkbenchShell {
     ) {
         self.thread_context_menu = None;
         self.composer_menu = None;
+        self.staged_handoff = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
         self.flush_pending_draft_save();
 
         if remote_host_id

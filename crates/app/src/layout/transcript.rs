@@ -2520,10 +2520,12 @@ impl WorkbenchShell {
         let previous = page.0;
         page.0 = end;
         self.lock_tool_anchor(row);
+        let (payload_thread_id, payload_item_id) =
+            self.store.resolve_payload_target(thread_id, tool_id);
         if fetch
             && let Err(error) = self.try_dispatch_core_command(UiCommand::LoadPayloadChunk {
-                thread_id: thread_id.to_owned(),
-                item_id: tool_id.to_owned(),
+                thread_id: payload_thread_id,
+                item_id: payload_item_id,
                 range: PayloadSliceRange::Bytes {
                     offset: end,
                     limit: INITIAL_PAYLOAD_CHUNK_BYTES,
@@ -2562,9 +2564,11 @@ impl WorkbenchShell {
                 .or_default();
             if local && self.core_handle.is_some() && self.store.has_unloaded_payload_blob(&tool_id)
             {
+                let (payload_thread_id, payload_item_id) =
+                    self.store.resolve_payload_target(&thread_id, &tool_id);
                 self.dispatch_core_command(UiCommand::LoadPayloadChunk {
-                    thread_id,
-                    item_id: tool_id,
+                    thread_id: payload_thread_id,
+                    item_id: payload_item_id,
                     range: PayloadSliceRange::Bytes {
                         offset: 0,
                         limit: INITIAL_PAYLOAD_CHUNK_BYTES,

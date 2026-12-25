@@ -67,6 +67,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         native_session_files: BTreeMap::new(),
         thread_worktrees: BTreeMap::new(),
         thread_forks: BTreeMap::new(),
+        handoff_chains: BTreeMap::new(),
         background_host_mode: true,
         local_host_identity: None,
         paired_peers: Vec::new(),

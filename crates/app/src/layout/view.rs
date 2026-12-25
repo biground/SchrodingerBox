@@ -3451,6 +3451,7 @@ impl Render for WorkbenchShell {
         }
         // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
         cx.set_global(self.build_composer_agy_mode_state());
+        cx.set_global(self.build_composer_handoff_state(cx));
         // Auto-close an invisible `Quota` popover if the active session no longer supports agy quota.
         self.close_unsupported_usage_quota_popover_if_needed();
         // Synchronize the session-bottom usage/quota/perf/cache/cost & per-thread maintenance snapshot (`WO-007`, `WO-091`, `WO-127`).

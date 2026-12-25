@@ -186,6 +186,7 @@ mod codex_events;
 mod dispatch;
 mod driver;
 mod fork;
+mod handoff;
 mod long_session;
 pub use long_session::{
     LONG_SESSION_COMPACT_COOLDOWN_MS, MAX_RELAY_TRANSCRIPT_EXCERPT_BYTES,
@@ -1736,6 +1737,8 @@ struct CoreWorker {
     long_session_enabled_threads: HashSet<String>,
     /// Per-thread safe-point maintenance state (`WO-125`/`WO-126`).
     long_session_states: HashMap<String, long_session::LongSessionRuntimeState>,
+    /// Cross-engine handoff rate-limit & quota-recovery runtime coordination (`WO-154`).
+    handoff_state: handoff::HandoffRuntimeState,
     /// Bounded non-preemptive FIFO mailbox for busy local threads (`WO-126`).
     thread_mailbox: long_session::ThreadMailbox,
     /// Persisted external MCP gateway configuration (`WO-137A`).

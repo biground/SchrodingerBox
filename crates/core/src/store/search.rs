@@ -706,22 +706,22 @@ impl WorkbenchDb {
     ) -> Result<ThreadSearchPage, StoreError> {
         let total_matches: usize = if inbox_only {
             self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL AND pending_count > 0",
+                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL AND is_handoff_head = 1 AND pending_count > 0",
                 [],
                 |r| Ok(r.get::<_, i64>(0)? as usize),
             )?
         } else {
             self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL",
+                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL AND is_handoff_head = 1",
                 [],
                 |r| Ok(r.get::<_, i64>(0)? as usize),
             )?
         };
 
         let where_clause = if inbox_only {
-            "WHERE t.archived_at_ms IS NULL AND t.pending_count > 0"
+            "WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1 AND t.pending_count > 0"
         } else {
-            "WHERE t.archived_at_ms IS NULL"
+            "WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1"
         };
         let sql = format!(
             "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
@@ -928,7 +928,7 @@ impl WorkbenchDb {
                      THEN 1 ELSE 0
                  END), 0) AS root_threads
              FROM threads t
-             WHERE t.archived_at_ms IS NULL
+             WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1
              GROUP BY t.project_id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -958,7 +958,7 @@ impl WorkbenchDb {
         let sql = format!(
             "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
              FROM threads t
-             WHERE t.archived_at_ms IS NULL AND t.project_id = ?1
+             WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1 AND t.project_id = ?1
              ORDER BY t.updated_at_ms DESC, t.id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;

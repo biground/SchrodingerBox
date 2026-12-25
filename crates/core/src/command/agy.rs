@@ -3793,6 +3793,12 @@ impl CoreWorker {
 
                 if let Some(mut err) = error {
                     err.message = clean_diagnostic(&err.message);
+                    self.evaluate_agy_turn_rate_limit(
+                        &local_tid,
+                        err.rpc_code,
+                        &err.message,
+                        now,
+                    );
                     self.record_delegation_terminal_for_child(
                         &local_tid,
                         DelegationPhase::Failed,
