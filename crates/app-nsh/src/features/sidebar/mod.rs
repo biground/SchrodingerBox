@@ -678,21 +678,34 @@ pub fn render_sidebar_full_content(
     let hover_bg = theme.hover;
     let cx_peers = cx.clone();
 
-    // P2-5: consume deferred `sidebar.focus_search` once the expanded sidebar / narrow drawer
-    // search bar mounts (schedules a 1-frame deferred focus when the DOM node is not yet committed).
+    // P2-5 / P2-2: in live OS sessions (`try_os().is_some()`), never consume `pending_focus_search`
+    // synchronously during render construction (when `focus_target` may still reference the old
+    // collapsed rail button); wait one frame until the newly mounted search input attaches, and
+    // never fall back from narrow drawer to the main rail `focus_target`.
     if has_pending_focus_search(&cx.store) {
-        if state.focus_sidebar_landmark(in_narrow_drawer) {
-            let _ = take_pending_focus_search(&cx.store);
-        } else if try_os().is_some() {
+        if try_os().is_some() {
             let store_f = Rc::clone(&cx.store);
             let state_f = Rc::clone(state);
             let ports_f = Rc::clone(&cx.ports);
             cx.store.app_owner.run(move || {
                 spawn(async move {
                     timer(Duration::from_millis(16)).await;
-                    if take_pending_focus_search(&store_f)
-                        && !state_f.focus_sidebar_landmark(in_narrow_drawer)
-                    {
+                    if !take_pending_focus_search(&store_f) {
+                        return;
+                    }
+                    let focused = if in_narrow_drawer {
+                        if let Some(narrow_ref) = *state_f.narrow_focus_target.borrow()
+                            && narrow_ref.node().is_some()
+                        {
+                            narrow_ref.focus();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        state_f.focus_sidebar_landmark(false)
+                    };
+                    if !focused && !in_narrow_drawer {
                         let _ = ports_f
                             .focus_consumers
                             .focus_region(ShellFocusRegion::Sidebar);

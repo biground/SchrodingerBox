@@ -128,8 +128,23 @@ pub fn try_submit_approval(
     let domain = card_domain_store(&cx.store);
     let key = InteractionSubmissionKey::from_target(target, &card.id);
     let shared_key = shared_key_for(target, &card.id);
-    if cx.store.is_interaction_submitting(&shared_key) {
-        return SubmitAttempt::AlreadyInFlight;
+    match cx.store.interaction_submission_state(&shared_key) {
+        Some(SharedSubmissionState::InFlight) => {
+            return SubmitAttempt::AlreadyInFlight;
+        }
+        Some(SharedSubmissionState::Failed(msg)) => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(&key, msg);
+            }
+        }
+        None => {
+            if matches!(domain.submission_status(&key), SubmissionStatus::Submitting) {
+                domain.reconcile_failed_from_shared(
+                    &key,
+                    "原审批提交状态已重置，请重新提交".to_owned(),
+                );
+            }
+        }
     }
     if !domain.begin_submission(key.clone(), SubmissionKind::Approval) {
         return SubmitAttempt::AlreadyInFlight;

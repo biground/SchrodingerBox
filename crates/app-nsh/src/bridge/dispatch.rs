@@ -1578,34 +1578,100 @@ where
     }
 
     if !newly_exhausted.is_empty() {
-        let exhausted_import_count = newly_exhausted
-            .iter()
-            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
-            .count();
-        for _ in 0..exhausted_import_count {
-            let _ = ui.move_pending_import_batch_to_exhausted();
+        // P1-B: `ImportLocalSessions` and approval commands have no dedicated cancel UI inside
+        // their locked modal/card views; on backpressure exhaustion, atomically drop them instead
+        // of stranding them in `exhausted_backpressure`, unlock their exact batch/attempt lock,
+        // and surface an explicit error Toast so the user can cleanly dismiss or retry once.
+        let mut terminal_exhausted: Vec<BackpressuredCommand> = Vec::new();
+        let mut manual_exhausted: Vec<BackpressuredCommand> = Vec::new();
+        for entry in newly_exhausted {
+            if matches!(entry.command, UiCommand::ImportLocalSessions { .. })
+                || shared_interaction_key_for_command(&entry.command).is_some()
+            {
+                terminal_exhausted.push(entry);
+            } else {
+                manual_exhausted.push(entry);
+            }
         }
-        let last_kind = newly_exhausted
-            .last()
-            .map(|e| e.command.kind_name())
-            .unwrap_or("Command");
-        ui.exhausted_backpressure
-            .borrow_mut()
-            .extend(newly_exhausted);
-        let next_ex = ui
-            .signals
-            .exhausted_commands_rev
-            .get_untracked()
-            .saturating_add(1);
-        ui.signals.exhausted_commands_rev.set(next_ex);
-        show_backpressure_toast(
-            ui,
-            format!("cmd-backpressure-exhausted:{last_kind}"),
-            ToastTone::Error,
-            format!(
-                "命令 {last_kind} 重试多次仍拥塞，已保留原内容并暂停后续写入，可手动重试或取消"
-            ),
-        );
+
+        if !terminal_exhausted.is_empty() {
+            let mut dirty = DirtyFlags::default();
+            let mut toast_msg: Option<(&'static str, String)> = None;
+            for entry in terminal_exhausted {
+                if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                    let reason = "命令队列背压已耗尽，审批未送达，请重试".to_owned();
+                    let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key)
+                    {
+                        ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.clone())
+                    } else {
+                        ui.fail_interaction_submission(&key, reason.clone())
+                    };
+                    if unlocked {
+                        dirty.workspace = true;
+                        dirty.transient = true;
+                    }
+                    toast_msg = Some(("cmd-backpressure-exhausted:approval", reason));
+                } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                    let reason = "命令队列背压已耗尽，导入未送达，请重试".to_owned();
+                    let batch_seq = ui
+                        .pop_pending_import_batch()
+                        .unwrap_or_else(|| ui.transient.borrow().import_dispatch_seq);
+                    let active_receipt_matches = ui
+                        .transient
+                        .borrow()
+                        .last_import_dispatch_receipt
+                        .as_ref()
+                        .is_none_or(|r| r.seq == batch_seq);
+                    ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+                    if active_receipt_matches {
+                        ui.record_import_terminal_failure(batch_seq, reason.clone());
+                    }
+                    dirty.overlay = true;
+                    dirty.transient = true;
+                    toast_msg = Some(("cmd-backpressure-exhausted:import", reason));
+                }
+            }
+            if let Some((dedup_key, msg)) = toast_msg {
+                let id = ui.toast.borrow_mut().show_deduped(
+                    dedup_key,
+                    ToastTone::Error,
+                    msg,
+                    TOAST_DEFAULT_DURATION,
+                    Instant::now(),
+                );
+                ui.signals.toast_action.set(None);
+                ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                dirty.toast = true;
+            }
+            if !dirty.is_empty() {
+                ui.commit_dirty(&dirty);
+            }
+        }
+
+        if !manual_exhausted.is_empty() {
+            let last_kind = manual_exhausted
+                .last()
+                .map(|e| e.command.kind_name())
+                .unwrap_or("Command");
+            ui.exhausted_backpressure
+                .borrow_mut()
+                .extend(manual_exhausted);
+            let next_ex = ui
+                .signals
+                .exhausted_commands_rev
+                .get_untracked()
+                .saturating_add(1);
+            ui.signals.exhausted_commands_rev.set(next_ex);
+            show_backpressure_toast(
+                ui,
+                format!("cmd-backpressure-exhausted:{last_kind}"),
+                ToastTone::Error,
+                format!(
+                    "命令 {last_kind} 重试多次仍拥塞，已保留原内容并暂停后续写入，可手动重试或取消"
+                ),
+            );
+        }
+        manual_head_blocked = !ui.exhausted_backpressure.borrow().is_empty();
     }
 
     if recovery_disconnected {

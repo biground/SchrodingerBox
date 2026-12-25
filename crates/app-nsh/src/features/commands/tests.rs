@@ -2223,7 +2223,6 @@ fn p1_2_import_backpressure_disconnect_atomic_removal_batch_isolation_and_error_
     use workbench_core::command::CommandSendError;
 
     use crate::bridge::{MAX_MUTATING_BACKPRESSURE_RETRIES, retry_backpressured_commands};
-    use crate::store::ImportDispatchOutcome;
 
     let mut store = WorkbenchStore::empty_state();
     store
@@ -2327,43 +2326,73 @@ fn p1_2_import_backpressure_disconnect_atomic_removal_batch_isolation_and_error_
             "terminal ImportLocalSessions error must clear last_import_dispatch_receipt"
         );
 
-        // 3. Backpressure exhaustion keeps importing=true until Cancel; cancelling old batch A
-        //    (seq=A) MUST NEVER clobber a newer active batch B (seq=B)!
+        // 3. P1-B: Backpressure exhaustion atomically drops ImportLocalSessions (never strands
+        //    it in exhausted_backpressure), immediately unlocks importing=false so Esc/close or
+        //    retry works cleanly, and retrying sends ONLY 1 new import!
         mode.set(1);
         submit_import_selected_sessions(&h.cx, &state);
-        let batch_a_seq = state
-            .import_sessions
-            .borrow()
-            .import_origin_target
-            .as_ref()
-            .expect("batch A origin recorded")
-            .batch_seq;
+        assert!(state.import_sessions.borrow().importing);
         for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
             let _ = retry_backpressured_commands(&h.ui);
         }
         sync_overlay_transitions(&h.cx, &state);
-        assert_eq!(h.ui.exhausted_backpressure.borrow().len(), 1);
         assert!(
-            state.import_sessions.borrow().importing,
-            "exhausted import still waiting in exhausted_backpressure must stay locked until Cancel"
+            h.ui.exhausted_backpressure.borrow().is_empty(),
+            "exhausted ImportLocalSessions must be atomically dropped instead of deadlocking modal"
+        );
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "exhausted ImportLocalSessions must immediately unlock modal"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_target
+                .is_none()
         );
 
-        // Simulate a newer active batch B while old batch A sits in exhausted_backpressure[0].
-        let batch_b_seq = h.ui.allocate_import_dispatch_seq();
-        assert!(batch_b_seq > batch_a_seq);
-        let _ = h
-            .ui
-            .record_import_dispatch_receipt_with_seq(batch_b_seq, ImportDispatchOutcome::Accepted);
-        if let Some(ref mut origin) = state.import_sessions.borrow_mut().import_origin_target {
-            origin.batch_seq = batch_b_seq;
-        }
-        // Cancel old batch A -> must NOT clear batch B's receipt or unlock batch B!
+        // Retry on healthy transport -> sends ONLY 1 new import (total 2 including step 1).
+        mode.set(0);
+        submit_import_selected_sessions(&h.cx, &state);
+        assert_eq!(retry_backpressured_commands(&h.ui), 0);
+        assert_eq!(
+            import_sent_count.get(),
+            2,
+            "retry after backpressure exhaustion must send exactly 1 new import"
+        );
+
+        // 3b. Historical/manual exhausted old batch A (seq=A) cancellation MUST NEVER clobber
+        //     the active newer batch B (seq=B)!
+        let batch_b_seq = state
+            .import_sessions
+            .borrow()
+            .import_origin_target
+            .as_ref()
+            .expect("batch B origin recorded")
+            .batch_seq;
+        let stale_seq = batch_b_seq.saturating_sub(1).max(1);
+        assert!(stale_seq < batch_b_seq);
+        h.ui.exhausted_backpressure
+            .borrow_mut()
+            .push(crate::store::BackpressuredCommand::new(
+                UiCommand::ImportLocalSessions {
+                    items: Vec::new(),
+                    roots: None,
+                },
+                false,
+            ));
+        h.ui.transient
+            .borrow_mut()
+            .exhausted_import_batches
+            .push_back(stale_seq);
         h.cx.dispatch(UiIntent::CancelBackpressuredCommand { index: 0 });
         sync_overlay_transitions(&h.cx, &state);
         assert!(h.ui.exhausted_backpressure.borrow().is_empty());
         assert!(
             state.import_sessions.borrow().importing,
-            "cancelling old exhausted batch A must NEVER unlock newer active batch B"
+            "cancelling stale exhausted batch must NEVER unlock newer active batch B"
         );
         assert_eq!(
             h.ui.transient
@@ -2419,6 +2448,51 @@ fn p2_4_and_p2_6_palette_disconnect_error_consumption_and_close_focus_restore() 
                 hits.set(hits.get() + 1);
                 true
             });
+        }
+
+        // P1-14 / P2-3: `awaiting.dispatched == false` MUST reject consumption even when a fresh
+        // result_seq and matching coordinator generation exist.
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        {
+            let mut pal = state.palette.borrow_mut();
+            pal.query = "debouncing".to_owned();
+            pal.mark_awaiting("debouncing".to_owned(), 0);
+            let synth_page = ThreadSearchPage {
+                query: "debouncing".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: PALETTE_SEARCH_PAGE_SIZE,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-debounce-block",
+                    "ws-1",
+                    "防抖期不应提前消费",
+                    HarnessKind::Codex,
+                )],
+                results: vec![ThreadSearchResult {
+                    thread_id: "thr-debounce-block".to_owned(),
+                    title_matched: true,
+                    title_highlights: Vec::new(),
+                    body_hit: None,
+                    body_match_count: 0,
+                }],
+            };
+            let current_gen = h.ui.search_coordinator.borrow().palette_generation;
+            let next_seq = pal.last_consumed_result_seq.saturating_add(1);
+            assert!(
+                !pal.apply_search_page_with_receipt(
+                    &synth_page,
+                    next_seq,
+                    current_gen,
+                    current_gen,
+                ),
+                "undispatched awaiting_request must strictly reject premature search page consumption"
+            );
+            assert!(pal.awaiting_request.is_some());
         }
 
         // P2-4: Dispatched palette search awaiting reply -> transport disconnect writes

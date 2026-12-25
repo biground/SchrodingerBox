@@ -702,6 +702,30 @@ impl CardDomainStore {
         changed
     }
 
+    /// Reconciles a local `Submitting` entry to `Failed(reason)` when the parent `UiStore`
+    /// shared lock has already transitioned out of `InFlight` (e.g. async disconnect, backpressure
+    /// exhaustion, or manual cancellation) without mutating `UiStore` (`P1-A`).
+    pub fn reconcile_failed_from_shared(
+        &self,
+        key: &InteractionSubmissionKey,
+        reason: String,
+    ) -> bool {
+        let mut changed = false;
+        {
+            let mut map = self.submissions.borrow_mut();
+            if let Some(rec) = map.get_mut(key)
+                && matches!(rec.status, SubmissionStatus::Submitting)
+            {
+                rec.status = SubmissionStatus::Failed(reason);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Handles `CoreEvent::Error { operation, message }` with strict fail-closed scoping (`P1-1`):
     /// - Local bare operations (`ResolveApproval*`, `ResolveQuestion*`, `CancelQuestion`):
     ///   unlocks ONLY when there is a single unique in-flight local `Submitting` candidate of the

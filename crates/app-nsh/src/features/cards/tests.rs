@@ -1521,7 +1521,6 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
     use crate::bridge::{
         MAX_MUTATING_BACKPRESSURE_RETRIES, handle_intent, reduce, retry_backpressured_commands,
     };
-    use crate::contracts::ApprovalDecision;
     use crate::store::{DirtyFlags, SharedInteractionKey, SharedSubmissionState};
 
     let rt = Runtime::default();
@@ -1614,19 +1613,13 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
         Some(SharedSubmissionState::Failed(_))
     ));
 
-    // Reconnect and retry with opposite decision (Reject): must deliver ONLY the single Reject!
+    // Reconnect and retry via REAL 209 card entrypoint `try_submit_approval` with opposite
+    // decision (Reject): must reconcile CardDomainStore, return Dispatched, and deliver ONLY 1 Reject!
     mode.set(0);
-    handle_intent(
-        &store,
-        UiIntent::ResolveApproval(ApprovalDecision {
-            host_id: None,
-            shared_workspace_id: None,
-            thread_id: "thr-bp".to_owned(),
-            interaction_id: "ia-bp-1".to_owned(),
-            approved: false,
-            for_session: false,
-            note: None,
-        }),
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card, false, false),
+        SubmitAttempt::Dispatched,
+        "209 card try_submit_approval must reconcile CardDomainStore after async disconnect failure"
     );
     assert_eq!(retry_backpressured_commands(&store), 0);
     assert_eq!(sent_cmds.borrow().len(), 1);
@@ -1638,8 +1631,9 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
         }
     ));
 
-    // Case B: Remote approval hits backpressure exhaustion -> stays InFlight while retryable in
-    // `exhausted_backpressure`; stale attempt token cannot unlock it; explicit Cancel unlocks it!
+    // Case B (P1-B): Remote approval hits backpressure exhaustion -> atomically dropped (NEVER
+    // trapped in exhausted_backpressure), shared lock immediately transitions to Failed, and
+    // retrying via REAL `try_submit_approval` returns Dispatched and sends ONLY 1 new decision!
     let remote_target = CardTargetContext::remote("peer-r", Some("sw-r".to_owned()), "thr-rem");
     let remote_card = sample_approval_card("ia-rem-1", None);
     let remote_key = SharedInteractionKey {
@@ -1653,48 +1647,43 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
         try_submit_approval(&cx, &remote_target, &remote_card, true, false),
         SubmitAttempt::Dispatched
     );
-    let attempt_token = store
+    let first_attempt_token = store
         .interaction_submission_attempt_token(&remote_key)
         .expect("InFlight approval must record attempt token");
     for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
         let _ = retry_backpressured_commands(&store);
     }
-    assert_eq!(store.exhausted_backpressure.borrow().len(), 1);
     assert!(
-        store.is_interaction_submitting(&remote_key),
-        "exhausted approval waiting for manual Retry/Cancel must stay InFlight"
+        store.exhausted_backpressure.borrow().is_empty(),
+        "exhausted approval must be atomically dropped rather than stranded in exhausted_backpressure"
     );
-    // Wrong attempt token must NOT unlock the active lock.
+    assert!(
+        matches!(
+            store.interaction_submission_state(&remote_key),
+            Some(SharedSubmissionState::Failed(_))
+        ),
+        "exhausted approval must immediately transition shared lock to Failed"
+    );
+    assert!(store.toast.borrow().is_visible());
+
+    // Retry via REAL 209 card entrypoint with opposite decision on healthy transport -> succeeds
+    // and sends ONLY 1 remote decision; old attempt token cannot clobber the new InFlight lock!
+    mode.set(0);
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, false, false),
+        SubmitAttempt::Dispatched,
+        "209 card try_submit_approval must succeed immediately after backpressure exhaustion"
+    );
+    assert_eq!(sent_cmds.borrow().len(), 2);
+    assert!(store.is_interaction_submitting(&remote_key));
     assert!(!store.fail_interaction_submission_if_attempt(
         &remote_key,
-        attempt_token.saturating_add(99),
+        first_attempt_token,
         "stale".to_owned(),
     ));
     assert!(store.is_interaction_submitting(&remote_key));
 
-    // Explicit Cancel removes from exhausted_backpressure and unlocks the matching attempt token.
-    handle_intent(&store, UiIntent::CancelBackpressuredCommand { index: 0 });
-    assert!(store.exhausted_backpressure.borrow().is_empty());
-    assert!(matches!(
-        store.interaction_submission_state(&remote_key),
-        Some(SharedSubmissionState::Failed(_))
-    ));
-
-    // Case C: Retry remote approval on healthy transport, then CoreEvent::Error unlocks shared lock.
-    mode.set(0);
-    handle_intent(
-        &store,
-        UiIntent::ResolveApproval(ApprovalDecision {
-            host_id: Some("peer-r".to_owned()),
-            shared_workspace_id: Some("sw-r".to_owned()),
-            thread_id: "thr-rem".to_owned(),
-            interaction_id: "ia-rem-1".to_owned(),
-            approved: true,
-            for_session: false,
-            note: None,
-        }),
-    );
-    assert!(store.is_interaction_submitting(&remote_key));
+    // Case C: CoreEvent::Error unlocks remote shared lock and allows another real card retry.
     let mut dirty = DirtyFlags::default();
     let mut effects = Vec::new();
     reduce(
@@ -1710,4 +1699,9 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
         store.interaction_submission_state(&remote_key),
         Some(SharedSubmissionState::Failed(ref msg)) if msg == "remote peer timeout"
     ));
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(sent_cmds.borrow().len(), 3);
 }
