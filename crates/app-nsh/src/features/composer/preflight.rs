@@ -27,7 +27,7 @@ use crate::contracts::{
     PageConsumer, PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort,
     PreflightReviewRequest, SendDraftPayload, UiIntent,
 };
-use crate::store::{DirtyFlags, PendingPreflightReview, UiStore};
+use crate::store::{DirtyFlags, PendingPreflightReview, SubmitDispatchOutcome, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 use super::state::{ComposerRuntime, PendingSubmitSnapshot};
@@ -67,18 +67,7 @@ pub fn submit_with_preflight(
 
     // Ordinary drafts without annotations never depend on `210` / `211`.
     if payload.annotations.is_empty() {
-        {
-            let mut st = runtime.state.borrow_mut();
-            st.pending_preflight_submit = None;
-            st.stale_locks.remove(&payload.draft_key);
-            if source_queue_id.is_none() {
-                st.confirmed_slash_by_draft.remove(&payload.draft_key);
-                st.clear_draft_config_overrides(&payload.draft_key);
-            }
-        }
-        handle_intent(ui, UiIntent::SendDraft(payload));
-        runtime.bump_local();
-        return ComposerSubmitDecision::Dispatched;
+        return dispatch_send_draft_checked(ui, runtime, owner, payload, source_queue_id);
     }
 
     // Reconcile any existing stale lock against the payload's annotations; if any locked ID is
@@ -123,19 +112,8 @@ fn apply_preflight_outcome(
 ) -> ComposerSubmitDecision {
     match outcome {
         PreflightReviewOutcome::Ready => {
-            {
-                let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
-                st.stale_locks.remove(&payload.draft_key);
-                if source_queue_id.is_none() {
-                    st.confirmed_slash_by_draft.remove(&payload.draft_key);
-                    st.clear_draft_config_overrides(&payload.draft_key);
-                }
-            }
             let _ = ui.clear_pending_preflight_review();
-            handle_intent(ui, UiIntent::SendDraft(payload));
-            runtime.bump_local();
-            ComposerSubmitDecision::Dispatched
+            dispatch_send_draft_checked(ui, runtime, owner, payload, source_queue_id)
         }
         PreflightReviewOutcome::NeedPage {
             request_id,
@@ -396,40 +374,34 @@ pub fn handle_preflight_revalidate_notice(
 
     match outcome {
         PreflightReviewOutcome::Ready => {
+            if let Some(qid) = snapshot.source_queue_id
+                && let Some(ref tid) = snapshot.payload.thread_id
             {
-                let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
-                st.stale_locks.remove(&snapshot.draft_key);
-                st.local_notice = None;
-                if let Some(qid) = snapshot.source_queue_id
-                    && let Some(ref tid) = snapshot.payload.thread_id
-                {
-                    let owner_key = super::queue::queue_owner_key(
-                        snapshot.payload.remote_host_id.as_deref(),
-                        tid,
-                    );
-                    // Re-verify right before dequeue that the item was not removed/mutated (`P1-3`).
-                    let still_same = st
-                        .queue
-                        .find_item(&owner_key, qid)
-                        .is_some_and(|item| item.payload == snapshot.payload);
-                    if !still_same {
-                        drop(st);
-                        let _ = ui.clear_pending_preflight_review();
-                        runtime.bump_local();
-                        return None;
-                    }
-                    let _ = st.queue.remove_item(&owner_key, qid);
-                } else {
-                    st.confirmed_slash_by_draft.remove(&snapshot.draft_key);
-                    st.clear_draft_config_overrides(&snapshot.draft_key);
+                let owner_key =
+                    super::queue::queue_owner_key(snapshot.payload.remote_host_id.as_deref(), tid);
+                // Re-verify right before dispatch that the item was not removed/mutated (`P1-3`).
+                let still_same = runtime
+                    .state
+                    .borrow()
+                    .queue
+                    .find_item(&owner_key, qid)
+                    .is_some_and(|item| item.payload == snapshot.payload);
+                if !still_same {
+                    runtime.state.borrow_mut().pending_preflight_submit = None;
+                    let _ = ui.clear_pending_preflight_review();
+                    runtime.bump_local();
+                    return None;
                 }
             }
             let _ = ui.clear_pending_preflight_review();
-            handle_intent(ui, UiIntent::SendDraft(snapshot.payload));
-            runtime.bump_queue();
-            runtime.bump_local();
-            Some(ComposerSubmitDecision::Dispatched)
+            let decision = dispatch_send_draft_checked(
+                ui,
+                runtime,
+                snapshot.owner,
+                snapshot.payload,
+                snapshot.source_queue_id,
+            );
+            Some(decision)
         }
         PreflightReviewOutcome::StaleLocked {
             request_id,
@@ -504,6 +476,161 @@ pub fn handle_preflight_revalidate_notice(
             record_submit_notice(ui, &reason, None);
             runtime.bump_local();
             Some(ComposerSubmitDecision::Blocked { reason })
+        }
+    }
+}
+
+/// Dispatches `UiIntent::SendDraft(payload)` to `bridge::dispatch` WITHOUT prematurely clearing
+/// confirmed slash commands, scoped config overrides, or queued items (`WO-209b`, `P1-05`).
+///
+/// Only releases the original item/metadata when `UiStore::transient.last_submit_dispatch_receipt`
+/// confirms a fresh (`dispatch_seq > prev_seq`) parent handoff (`Accepted | QueuedBackpressure`).
+/// On `Rejected` or `PendingPreflight`, 100% of the original payload, slash chip, overrides, and
+/// queue entry remain preserved at their original positions.
+fn dispatch_send_draft_checked(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    owner: Option<String>,
+    payload: SendDraftPayload,
+    source_queue_id: Option<u64>,
+) -> ComposerSubmitDecision {
+    let draft_key = payload.draft_key.clone();
+    let draft_version = payload.draft_version;
+    let host_id = payload.remote_host_id.clone();
+    let thread_id = payload.thread_id.clone();
+    let annotations = payload.annotations.clone();
+    let snapshot_payload = (!annotations.is_empty()).then(|| payload.clone());
+
+    let prev_seq = ui.transient.borrow().submit_dispatch_seq;
+    handle_intent(ui, UiIntent::SendDraft(payload));
+
+    let receipt = ui
+        .transient
+        .borrow()
+        .last_submit_dispatch_receipt
+        .clone()
+        .filter(|r| r.dispatch_seq > prev_seq);
+
+    match receipt.map(|r| r.outcome) {
+        Some(SubmitDispatchOutcome::Accepted | SubmitDispatchOutcome::QueuedBackpressure) => {
+            {
+                let mut st = runtime.state.borrow_mut();
+                st.pending_preflight_submit = None;
+                st.stale_locks.remove(&draft_key);
+                st.local_notice = None;
+                if let Some(qid) = source_queue_id {
+                    if let Some(ref tid) = thread_id {
+                        let owner_key = super::queue::queue_owner_key(host_id.as_deref(), tid);
+                        let _ = st.queue.remove_item(&owner_key, qid);
+                    }
+                } else {
+                    st.confirmed_slash_by_draft.remove(&draft_key);
+                    st.clear_draft_config_overrides(&draft_key);
+                }
+            }
+            if source_queue_id.is_some() {
+                runtime.bump_queue();
+            }
+            runtime.bump_local();
+            ComposerSubmitDecision::Dispatched
+        }
+        Some(SubmitDispatchOutcome::PendingPreflight) => {
+            // Secondary preflight inside `handle_submit_draft` returned non-Ready: keep slash
+            // chip, overrides, and queue item 100% intact and mirror the pending outcome cleanly.
+            let decision = match ui.pending_preflight_review().map(|p| p.outcome) {
+                Some(PreflightReviewOutcome::NeedPage {
+                    request_id,
+                    thread_id,
+                    ..
+                }) => {
+                    if let Some(saved_payload) = snapshot_payload {
+                        let mut st = runtime.state.borrow_mut();
+                        st.pending_preflight_submit = Some(PendingSubmitSnapshot {
+                            request_id,
+                            owner,
+                            draft_key,
+                            draft_version,
+                            annotations,
+                            payload: saved_payload,
+                            source_queue_id,
+                            revalidated_once: false,
+                        });
+                    }
+                    ComposerSubmitDecision::AwaitingPage {
+                        request_id,
+                        thread_id,
+                    }
+                }
+                Some(PreflightReviewOutcome::Loading { request_id }) => {
+                    if let Some(saved_payload) = snapshot_payload {
+                        let mut st = runtime.state.borrow_mut();
+                        st.pending_preflight_submit = Some(PendingSubmitSnapshot {
+                            request_id,
+                            owner,
+                            draft_key,
+                            draft_version,
+                            annotations,
+                            payload: saved_payload,
+                            source_queue_id,
+                            revalidated_once: false,
+                        });
+                    }
+                    ComposerSubmitDecision::AwaitingLoading { request_id }
+                }
+                Some(PreflightReviewOutcome::StaleLocked {
+                    stale_annotation_ids,
+                    reason,
+                    ..
+                }) => {
+                    let mut st = runtime.state.borrow_mut();
+                    st.pending_preflight_submit = None;
+                    st.record_stale_lock(
+                        &draft_key,
+                        &stale_annotation_ids,
+                        &annotations,
+                        reason.clone(),
+                    );
+                    st.local_notice = Some((true, reason.clone()));
+                    ComposerSubmitDecision::StaleLocked {
+                        stale_annotation_ids,
+                        reason,
+                    }
+                }
+                Some(PreflightReviewOutcome::Blocked { reason }) => {
+                    let mut st = runtime.state.borrow_mut();
+                    st.pending_preflight_submit = None;
+                    st.local_notice = Some((true, reason.clone()));
+                    ComposerSubmitDecision::Blocked { reason }
+                }
+                _ => {
+                    let reason = "发送前二次复核未就绪，已保留原草稿".to_owned();
+                    let mut st = runtime.state.borrow_mut();
+                    st.pending_preflight_submit = None;
+                    st.local_notice = Some((true, reason.clone()));
+                    ComposerSubmitDecision::Blocked { reason }
+                }
+            };
+            runtime.bump_local();
+            decision
+        }
+        Some(SubmitDispatchOutcome::Rejected(reason)) => {
+            {
+                let mut st = runtime.state.borrow_mut();
+                st.pending_preflight_submit = None;
+                st.local_notice = Some((true, reason.clone()));
+            }
+            runtime.bump_local();
+            ComposerSubmitDecision::Blocked { reason }
+        }
+        None => {
+            let reason = "发送未被核心层接管，已保留原内容".to_owned();
+            {
+                let mut st = runtime.state.borrow_mut();
+                st.pending_preflight_submit = None;
+                st.local_notice = Some((true, reason.clone()));
+            }
+            runtime.bump_local();
+            ComposerSubmitDecision::Blocked { reason }
         }
     }
 }

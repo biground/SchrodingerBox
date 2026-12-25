@@ -21,7 +21,7 @@
 //!   remote attachment caps, dock cap / placeholder projections, and static 15px / zero-token checks.
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,19 +30,26 @@ use std::time::{Duration, Instant};
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
-use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
+use workbench_core::command::{CommandSendError, CoreEvent, SendDisposition, UiCommand};
 use workbench_core::layout::WindowChromeMode;
+use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    ActiveRemoteThreadState, AgySlashCommand, DraftAnnotation, HarnessKind,
-    SequencedTranscriptItem, SlashPromptTemplate, ThinkingLevel, ThreadReference, ThreadRunState,
-    ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, WorkbenchStore,
+    ActiveRemoteThreadState, AgySlashCommand, CODEX_MODE_FULL_ACCESS, DraftAnnotation,
+    FilePathAttachment, HarnessKind, PeerConnectionStatus, PendingInteractionKind,
+    RemoteHostSidebarState, SequencedTranscriptItem, SlashPromptTemplate, ThinkingLevel,
+    ThreadReference, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics,
+    WorkbenchStore,
 };
-use workbench_core::peer::RemoteThreadSummary;
+use workbench_core::peer::{
+    PairedPeerRecord, PeerCapabilities, RemoteCapabilitiesResponse, RemotePendingInteraction,
+    RemoteThreadSummary,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::bridge::dispatch::handle_intent;
+use crate::bridge::reducer::reduce as reduce_core_event;
 use crate::contracts::{
-    DIFF_ANNOTATION_TARGET_PREFIX, DraftSubmitSource, FeatureCtx, GhostPresentKey,
+    DIFF_ANNOTATION_TARGET_PREFIX, DraftMutation, DraftSubmitSource, FeatureCtx, GhostPresentKey,
     GhostPresentReceipt, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
     PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
     QUEUED_SUBMIT_ORIGIN_PREFIX, SendDraftPayload, UiIntent, WindowScope, ghost_presented_receipt,
@@ -50,8 +57,8 @@ use crate::contracts::{
 use crate::features::build_feature_ports;
 use crate::platform_open::LocalDateTime;
 use crate::store::{
-    PendingCreateLifecycle, PendingCreateOrigin, PendingThreadCreate, ThreadTransitionRecord,
-    UiStore, UnresolvedExpiredRemoteCreate,
+    DirtyFlags, PendingCreateLifecycle, PendingCreateOrigin, PendingThreadCreate,
+    SubmitDispatchOutcome, ThreadTransitionRecord, UiStore, UnresolvedExpiredRemoteCreate,
 };
 use crate::theme::UiPreferences;
 
@@ -61,16 +68,18 @@ use super::attachments::{
 };
 use super::dock::{
     COMPOSER_PLACEHOLDER_DEFAULT, COMPOSER_PLACEHOLDER_QUEUED, COMPOSER_PLACEHOLDER_RUNNING,
-    DockCapKind, build_composer_placeholder, compute_dock_cap_state, format_elapsed_stopwatch,
-    handle_composer_selection_change, handle_composer_text_change, handle_secondary_enter_action,
-    snapshot_active_composer_target,
+    ComposerSubmitMode, DockCapKind, build_composer_placeholder, compute_dock_cap_state,
+    format_elapsed_stopwatch, handle_composer_selection_change, handle_composer_text_change,
+    handle_secondary_enter_action, snapshot_active_composer_target,
+    trigger_composer_submit_with_mode,
 };
 use super::install;
 use super::mention::{collect_mention_thread_candidates, update_mention_trigger_from_draft};
 use super::popovers::{
     ComposerPopoverKind, apply_model_selection, apply_thinking_selection,
     clamp_composer_popover_horizontal, clamp_composer_popover_list_max_height,
-    close_composer_popover, toggle_composer_popover,
+    close_composer_popover, confirm_pending_dangerous_permission, request_permission_mode_change,
+    select_composer_harness, toggle_composer_popover,
 };
 use super::prediction::{
     GHOST_PREVIEW_ELLIPSIS, MAX_COMPOSER_DRAFT_UTF16_LEN, PredictionInput, accept_ghost_tab_with,
@@ -80,7 +89,8 @@ use super::prediction::{
 };
 use super::preflight::{ComposerSubmitDecision, submit_with_preflight};
 use super::queue::{
-    dispatch_queued_item_now, edit_queued_item_in_composer, process_pending_thread_transitions,
+    dispatch_all_queued_for_owner, dispatch_queued_item_now, edit_queued_item_in_composer,
+    edit_queued_item_in_composer_with_expected_version, process_pending_thread_transitions,
     remove_queued_item_for_composer,
 };
 use super::slash::{
@@ -803,7 +813,7 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
     TestHarness::run(
         store_with_threads(
             vec![
-                make_thread("thr-a", ThreadRunState::Idle),
+                make_thread("thr-a", ThreadRunState::Completed),
                 make_thread(
                     "thr-b",
                     ThreadRunState::Running {
@@ -811,13 +821,14 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
                     },
                 ),
                 make_thread("thr-c", ThreadRunState::Idle),
+                make_thread("thr-d", ThreadRunState::Idle),
             ],
             Some("thr-a"),
         ),
         |h| {
             let rt = runtime_for_store(&h.cx.store);
 
-            for tid in ["thr-a", "thr-b", "thr-c"] {
+            for tid in ["thr-a", "thr-b", "thr-c", "thr-d"] {
                 let p = make_payload(Some(tid), tid, 1, &format!("queued for {tid}"), Vec::new());
                 h.cx.dispatch(UiIntent::QueueDraft(p));
             }
@@ -825,11 +836,13 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
             assert_eq!(rt.state.borrow().queue.len_for("thr-a"), 1);
             assert_eq!(rt.state.borrow().queue.len_for("thr-b"), 1);
             assert_eq!(rt.state.borrow().queue.len_for("thr-c"), 1);
+            assert_eq!(rt.state.borrow().queue.len_for("thr-d"), 1);
 
-            // Push 3 transitions in the SAME batch (`Prep-A`):
-            // A: Running -> Idle (normal completion) -> MUST dequeue
+            // Push 4 transitions in the SAME batch (`Prep-A`, `WO-209b P1-02`):
+            // A: Running -> Completed -> MUST dequeue
             // B: Running -> Running -> MUST stay queued
             // C: Running -> Idle (was_user_stop = true) -> MUST pause & stay queued
+            // D: Running -> Idle (was_user_stop = false, failed!) -> MUST stay queued
             h.cx.store.record_thread_transition(ThreadTransitionRecord {
                 host_id: None,
                 thread_id: "thr-a".to_owned(),
@@ -837,7 +850,7 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
                 prev_state: ThreadRunState::Running {
                     action_summary: "working".to_owned(),
                 },
-                next_state: ThreadRunState::Idle,
+                next_state: ThreadRunState::Completed,
                 was_user_stop: false,
             });
             h.cx.store.record_thread_transition(ThreadTransitionRecord {
@@ -862,6 +875,16 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
                 next_state: ThreadRunState::Idle,
                 was_user_stop: true,
             });
+            h.cx.store.record_thread_transition(ThreadTransitionRecord {
+                host_id: None,
+                thread_id: "thr-d".to_owned(),
+                prev_running: true,
+                prev_state: ThreadRunState::Running {
+                    action_summary: "working".to_owned(),
+                },
+                next_state: ThreadRunState::Idle,
+                was_user_stop: false,
+            });
 
             let dequeued = process_pending_thread_transitions(&h.cx.store, &rt);
             let dequeued_owners: Vec<&str> = dequeued
@@ -873,6 +896,7 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
             assert_eq!(rt.state.borrow().queue.len_for("thr-a"), 0);
             assert_eq!(rt.state.borrow().queue.len_for("thr-b"), 1);
             assert_eq!(rt.state.borrow().queue.len_for("thr-c"), 1);
+            assert_eq!(rt.state.borrow().queue.len_for("thr-d"), 1);
             assert!(rt.state.borrow().queue.is_paused("thr-c"));
 
             let cmds = h.take_commands();
@@ -2784,6 +2808,1196 @@ fn draft_saved_preserves_presented_ghost_next_prompts_refreshes_plan_and_thread_
         assert!(
             !h.cx.store.overlays.borrow().mention_menu_open,
             "ThreadSelected must sync store.overlays.mention_menu_open to false"
+        );
+    });
+}
+
+// =========================================================================
+// 11. WO-209b F-Wave2A R1 Closure Regression Suites (P0-01, P1-01..P1-05)
+// =========================================================================
+
+fn make_remote_caps(
+    host_id: &str,
+    sw_id: &str,
+    harnesses: Vec<HarnessKind>,
+    models: Vec<(HarnessKind, Vec<&str>)>,
+) -> RemoteCapabilitiesResponse {
+    let mut models_by_harness = BTreeMap::new();
+    for (h, list) in models {
+        models_by_harness.insert(h, list.into_iter().map(str::to_owned).collect());
+    }
+    RemoteCapabilitiesResponse {
+        host_id: host_id.to_owned(),
+        shared_workspace_id: Some(sw_id.to_owned()),
+        harnesses,
+        models_by_harness,
+        capabilities: PeerCapabilities::default(),
+        features: Vec::new(),
+    }
+}
+
+fn make_remote_summary(
+    host_id: &str,
+    sw_id: &str,
+    thread_id: &str,
+    state: ThreadRunState,
+    pending_count: usize,
+) -> RemoteThreadSummary {
+    RemoteThreadSummary {
+        host_id: host_id.to_owned(),
+        shared_workspace_id: sw_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        title: format!("Remote {thread_id}"),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.3-codex".to_owned()),
+        thinking_level: Some(ThinkingLevel::High),
+        state,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 1,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: pending_count,
+    }
+}
+
+#[test]
+fn p0_01_codex_permission_isolation_remote_switch_delayed_confirm_failure_and_single_use() {
+    let mut store = WorkbenchStore::empty_state();
+    store.active_workspace_id = "ws-a".to_owned();
+    store.selected_new_thread_harness = HarnessKind::Codex;
+    store.apply_remote_capabilities_loaded(make_remote_caps(
+        "host-h",
+        "sw-w",
+        vec![HarnessKind::Codex, HarnessKind::Pi],
+        vec![
+            (HarnessKind::Codex, vec!["gpt-5.3-codex"]),
+            (HarnessKind::Pi, vec!["claude-sonnet-4"]),
+        ],
+    ));
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Remote new draft abandoned -> permission popover/request strictly blocked, zero
+        //    `StageNewCodexThreadPermission`, then local ws-b submit clears Core slot with `None`.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: None,
+            harness: Some(HarnessKind::Codex),
+            host_id: Some("host-h".to_owned()),
+            shared_workspace_id: Some("sw-w".to_owned()),
+        });
+        assert!(
+            toggle_composer_popover(&h.cx.store, &rt, ComposerPopoverKind::Permission).is_none(),
+            "remote new draft must refuse opening Permission popover"
+        );
+        assert!(
+            !request_permission_mode_change(&h.cx, &rt, CODEX_MODE_FULL_ACCESS.to_owned()),
+            "remote new draft must refuse requesting Full Access"
+        );
+        assert!(rt.state.borrow().pending_dangerous_permission.is_none());
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+        assert!(h.take_commands().is_empty());
+
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-b".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        let mut p_b = make_payload(None, "", 1, "hello local ws-b", Vec::new());
+        p_b.workspace_id = "ws-b".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_b, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission { mode_id: None },
+            "unauthorized local ws-b create MUST explicitly clear Core slot to None"
+        );
+        assert!(matches!(
+            &cmds[1],
+            UiCommand::SubmitPrompt { workspace_id, .. } if workspace_id == "ws-b"
+        ));
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 2. Remote new draft submitted -> NEVER reads or emits `StageNewCodexThreadPermission`.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: None,
+            harness: Some(HarnessKind::Codex),
+            host_id: Some("host-h".to_owned()),
+            shared_workspace_id: Some("sw-w".to_owned()),
+        });
+        let mut p_remote = make_payload(None, "remote-new:host-h:sw-w", 1, "remote hi", Vec::new());
+        p_remote.workspace_id = "sw-w".to_owned();
+        p_remote.remote_host_id = Some("host-h".to_owned());
+        p_remote.remote_shared_workspace_id = Some("sw-w".to_owned());
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_remote, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(
+            matches!(
+                &cmds[0],
+                UiCommand::CreateRemoteThread {
+                    host_id,
+                    shared_workspace_id,
+                    ..
+                } if host_id == "host-h" && shared_workspace_id == "sw-w"
+            ),
+            "remote create must emit strictly CreateRemoteThread without StageNewCodexThreadPermission"
+        );
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 3. Local A authorized -> switch to local B -> A's permission cleared, B gets `mode_id: None`.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-a".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(
+            h.take_commands().is_empty(),
+            "requesting Full Access must NOT emit StageNewCodexThreadPermission early"
+        );
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        assert!(
+            h.take_commands().is_empty(),
+            "confirming local Full Access must stage locally without premature Core command"
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_some()
+        );
+
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-b".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none(),
+            "switching workspace must clear staged local Codex permission"
+        );
+        let mut p_b2 = make_payload(None, "", 1, "ws-b after ws-a auth", Vec::new());
+        p_b2.workspace_id = "ws-b".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_b2, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission { mode_id: None }
+        );
+        assert!(matches!(
+            &cmds[1],
+            UiCommand::SubmitPrompt { workspace_id, .. } if workspace_id == "ws-b"
+        ));
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 4. Delayed confirmation modal invalidated after switching away from ws-a to ws-b.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-a".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(rt.state.borrow().pending_dangerous_permission.is_some());
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-b".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(
+            !confirm_pending_dangerous_permission(&h.cx, &rt),
+            "delayed confirm after switching target must be rejected"
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none()
+        );
+
+        // 5. Local A submit fails (Disconnected) -> roll back & clear staged permission -> B gets None.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-a".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+
+        let orig_sink = h.cx.store.command_sink.borrow().clone();
+        *h.cx.store.command_sink.borrow_mut() = Some(Rc::new(|_cmd: UiCommand| {
+            Err(CommandSendError::Disconnected)
+        }));
+        let mut p_a_fail = make_payload(None, "", 1, "ws-a disconnected", Vec::new());
+        p_a_fail.workspace_id = "ws-a".to_owned();
+        assert!(matches!(
+            submit_with_preflight(&h.cx.store, &rt, p_a_fail, None),
+            ComposerSubmitDecision::Blocked { .. }
+        ));
+        assert!(
+            h.cx.store.pending_thread_create.borrow().is_none(),
+            "Disconnected on StageNewCodexThreadPermission must roll back pending_thread_create"
+        );
+        assert!(
+            h.cx.store
+                .transient
+                .borrow()
+                .staged_local_codex_permission
+                .is_none(),
+            "failed submit must consume/clear staged permission"
+        );
+        *h.cx.store.command_sink.borrow_mut() = orig_sink;
+        *h.cx.store.transport_disconnected.borrow_mut() = false;
+
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-b".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        let mut p_b3 = make_payload(None, "", 1, "ws-b after ws-a fail", Vec::new());
+        p_b3.workspace_id = "ws-b".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_b3, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission { mode_id: None }
+        );
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 6. Same target local A consumes Full Access EXACTLY ONCE, then next create resets to None.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-a".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        assert!(request_permission_mode_change(
+            &h.cx,
+            &rt,
+            CODEX_MODE_FULL_ACCESS.to_owned()
+        ));
+        assert!(confirm_pending_dangerous_permission(&h.cx, &rt));
+        let mut p_a_ok = make_payload(None, "", 1, "ws-a authorized once", Vec::new());
+        p_a_ok.workspace_id = "ws-a".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_a_ok, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission {
+                mode_id: Some(CODEX_MODE_FULL_ACCESS.to_owned()),
+            }
+        );
+        assert!(matches!(
+            &cmds[1],
+            UiCommand::SubmitPrompt { workspace_id, .. } if workspace_id == "ws-a"
+        ));
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // Second create on ws-a without re-authorization MUST revert to `mode_id: None`.
+        let mut p_a_second = make_payload(None, "", 2, "ws-a second turn", Vec::new());
+        p_a_second.workspace_id = "ws-a".to_owned();
+        assert_eq!(
+            submit_with_preflight(&h.cx.store, &rt, p_a_second, None),
+            ComposerSubmitDecision::Dispatched
+        );
+        let cmds = h.take_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            UiCommand::StageNewCodexThreadPermission { mode_id: None }
+        );
+    });
+}
+
+#[test]
+fn p1_01_remote_new_draft_harness_selection_preserves_target_and_validates_capabilities() {
+    let mut store = WorkbenchStore::empty_state();
+    store.active_workspace_id = "ws-local".to_owned();
+    store.apply_remote_capabilities_loaded(make_remote_caps(
+        "host-h",
+        "sw-w",
+        vec![HarnessKind::Codex, HarnessKind::Pi],
+        vec![
+            (HarnessKind::Codex, vec!["gpt-5.3-codex"]),
+            (HarnessKind::Pi, vec!["claude-sonnet-4"]),
+        ],
+    ));
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // Enter remote new draft (host-h, sw-w) and type body text.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: None,
+            harness: None,
+            host_id: Some("host-h".to_owned()),
+            shared_workspace_id: Some("sw-w".to_owned()),
+        });
+        handle_composer_text_change(&h.cx, &rt, "远端正文保留测试");
+        let _ = h.take_commands();
+
+        let draft_key = WorkbenchStore::remote_new_thread_draft_key("host-h", "sw-w");
+        assert_eq!(
+            h.cx.store.model.borrow().draft_for(Some(&draft_key)),
+            "远端正文保留测试"
+        );
+
+        // 1. Re-selecting current harness (Codex) is a pure no-op: target & text intact, 0 commands.
+        assert!(select_composer_harness(&h.cx, &rt, HarnessKind::Codex));
+        assert!(h.take_commands().is_empty());
+        {
+            let m = h.cx.store.model.borrow();
+            let d = m.remote_new_thread_draft.as_ref().expect("still remote");
+            assert_eq!(d.host_id, "host-h");
+            assert_eq!(d.shared_workspace_id, "sw-w");
+            assert_eq!(d.harness, HarnessKind::Codex);
+            assert_eq!(m.draft_for(Some(&draft_key)), "远端正文保留测试");
+        }
+
+        // 2. Switching to supported remote harness (Pi) updates in place, aligns model, keeps (H, W) & text.
+        assert!(select_composer_harness(&h.cx, &rt, HarnessKind::Pi));
+        {
+            let m = h.cx.store.model.borrow();
+            let d = m.remote_new_thread_draft.as_ref().expect("still remote");
+            assert_eq!(d.host_id, "host-h");
+            assert_eq!(d.shared_workspace_id, "sw-w");
+            assert_eq!(d.harness, HarnessKind::Pi);
+            assert_eq!(d.model_id.as_deref(), Some("claude-sonnet-4"));
+            assert_eq!(m.draft_for(Some(&draft_key)), "远端正文保留测试");
+        }
+
+        // 3. Selecting unsupported harness (Agy) is explicitly rejected (no local fallback, target & text intact).
+        assert!(!select_composer_harness(&h.cx, &rt, HarnessKind::Agy));
+        {
+            let m = h.cx.store.model.borrow();
+            let d = m.remote_new_thread_draft.as_ref().expect("still remote");
+            assert_eq!(d.host_id, "host-h");
+            assert_eq!(d.shared_workspace_id, "sw-w");
+            assert_eq!(d.harness, HarnessKind::Pi);
+            assert_eq!(m.draft_for(Some(&draft_key)), "远端正文保留测试");
+        }
+
+        // 4. Capabilities invalidated/missing -> switching back to Codex also explicitly rejected!
+        h.cx.store
+            .model
+            .borrow_mut()
+            .remote_capabilities_cache
+            .clear();
+        assert!(!select_composer_harness(&h.cx, &rt, HarnessKind::Codex));
+        // Direct dispatch `NewThread` with unsupported harness also rejected in bridge/dispatch.rs.
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: None,
+            harness: Some(HarnessKind::Codex),
+            host_id: Some("host-h".to_owned()),
+            shared_workspace_id: Some("sw-w".to_owned()),
+        });
+        {
+            let m = h.cx.store.model.borrow();
+            let d = m.remote_new_thread_draft.as_ref().expect("still remote");
+            assert_eq!(d.host_id, "host-h");
+            assert_eq!(d.shared_workspace_id, "sw-w");
+            assert_eq!(d.harness, HarnessKind::Pi);
+        }
+
+        // 5. Submitting emits strictly `CreateRemoteThread(host-h, sw-w, Pi, claude-sonnet-4)`, ZERO local submits!
+        let _ = h.take_commands();
+        trigger_composer_submit_with_mode(&h.cx, &rt, ComposerSubmitMode::Normal);
+        let cmds = h.take_commands();
+        let local_submits = cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    UiCommand::SubmitPrompt { .. }
+                        | UiCommand::SubmitAnnotatedPrompt { .. }
+                        | UiCommand::SubmitMediaPrompt { .. }
+                )
+            })
+            .count();
+        assert_eq!(local_submits, 0, "local submit count must be strictly 0");
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            UiCommand::CreateRemoteThread {
+                host_id,
+                shared_workspace_id,
+                harness,
+                model_id,
+                first_prompt,
+                ..
+            } if host_id == "host-h"
+                && shared_workspace_id == "sw-w"
+                && *harness == HarnessKind::Pi
+                && model_id.as_deref() == Some("claude-sonnet-4")
+                && first_prompt == "远端正文保留测试"
+        ));
+    });
+}
+
+#[test]
+fn p1_02_queue_auto_dequeue_covers_all_eight_eligibility_and_rejection_scenarios() {
+    let mut store = store_with_threads(
+        vec![
+            make_thread("thr-fail", ThreadRunState::Idle),
+            make_thread("thr-disc", ThreadRunState::Completed),
+            make_thread("thr-attn", ThreadRunState::NeedsAttention),
+            make_thread("thr-stop", ThreadRunState::Idle),
+            make_thread(
+                "thr-rerun",
+                ThreadRunState::Running {
+                    action_summary: "resumed".to_owned(),
+                },
+            ),
+            make_thread("thr-ok", ThreadRunState::Completed),
+        ],
+        Some("thr-ok"),
+    );
+    // Disconnect pending verification banner on `thr-disc`.
+    store.set_disconnect_banner(
+        "thr-disc".to_owned(),
+        DisconnectBannerState::PendingCheck {
+            native_session_id: "ns-1".to_owned(),
+            prompt_text: "orig".to_owned(),
+            expected_turn_id: None,
+            reason: "disconnect pending".to_owned(),
+        },
+    );
+    // Background Peer host `peer-online` with two remote threads:
+    // - `r-pending`: Completed in summary, BUT has a pending interaction in `remote_host_states`!
+    // - `r-ok`: Completed with zero pending interactions and Online host state.
+    store.paired_peers.push(PairedPeerRecord {
+        host_id: "peer-online".to_owned(),
+        display_name: "Peer Online".to_owned(),
+        cert_sha256: "deadbeef".to_owned(),
+        endpoints: vec!["100.64.0.1:4443".to_owned()],
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    });
+    store.remote_host_states.insert(
+        "peer-online".to_owned(),
+        RemoteHostSidebarState {
+            status: PeerConnectionStatus::Online,
+            threads: vec![
+                make_remote_summary(
+                    "peer-online",
+                    "sw-1",
+                    "r-pending",
+                    ThreadRunState::Completed,
+                    0,
+                ),
+                make_remote_summary("peer-online", "sw-1", "r-ok", ThreadRunState::Completed, 0),
+            ],
+            pending_interactions: vec![RemotePendingInteraction {
+                host_id: "peer-online".to_owned(),
+                shared_workspace_id: "sw-1".to_owned(),
+                thread_id: "r-pending".to_owned(),
+                thread_title: "Remote Pending".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "appr-bg-1".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "approve".to_owned(),
+                updated_at_ms: 1,
+            }],
+            ..RemoteHostSidebarState::default()
+        },
+    );
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+        h.cx.store.paired_peers_authoritative.set(true);
+
+        for tid in [
+            "thr-fail",
+            "thr-disc",
+            "thr-attn",
+            "thr-stop",
+            "thr-rerun",
+            "thr-ok",
+        ] {
+            h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+                Some(tid),
+                tid,
+                1,
+                &format!("q-{tid}"),
+                Vec::new(),
+            )));
+        }
+        for (host, rtid) in [
+            ("peer-online", "r-pending"),
+            ("peer-online", "r-missing"),
+            ("peer-unknown", "r-unloaded"),
+            ("peer-online", "r-ok"),
+        ] {
+            let mut rp = make_payload(
+                Some(rtid),
+                &WorkbenchStore::remote_draft_key(host, rtid),
+                1,
+                &format!("q-{rtid}"),
+                Vec::new(),
+            );
+            rp.remote_host_id = Some(host.to_owned());
+            rp.remote_shared_workspace_id = Some("sw-1".to_owned());
+            h.cx.dispatch(UiIntent::QueueDraft(rp));
+        }
+        let _ = h.take_commands();
+
+        let running = ThreadRunState::Running {
+            action_summary: "work".to_owned(),
+        };
+        // 1. Failed Idle (`!was_user_stop`)
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-fail".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Idle,
+            was_user_stop: false,
+        });
+        // 2. Disconnect pending verification (even with Completed transition)
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-disc".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        // 3. NeedsAttention
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-attn".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::NeedsAttention,
+            was_user_stop: false,
+        });
+        // 4. User stop
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-stop".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Idle,
+            was_user_stop: true,
+        });
+        // 5. Same-batch Completed -> Running again (revokes earlier candidacy!)
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-rerun".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-rerun".to_owned(),
+            prev_running: false,
+            prev_state: ThreadRunState::Completed,
+            next_state: running.clone(),
+            was_user_stop: false,
+        });
+        // 6 & 7. Background remote threads: pending approval + unknown unloaded host + clean Online ok
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: Some("peer-online".to_owned()),
+            thread_id: "r-pending".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: Some("peer-online".to_owned()),
+            thread_id: "r-missing".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: Some("peer-unknown".to_owned()),
+            thread_id: "r-unloaded".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: Some("peer-online".to_owned()),
+            thread_id: "r-ok".to_owned(),
+            prev_running: true,
+            prev_state: running.clone(),
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+        // 8. Genuine local Completed
+        h.cx.store.record_thread_transition(ThreadTransitionRecord {
+            host_id: None,
+            thread_id: "thr-ok".to_owned(),
+            prev_running: true,
+            prev_state: running,
+            next_state: ThreadRunState::Completed,
+            was_user_stop: false,
+        });
+
+        let dequeued = process_pending_thread_transitions(&h.cx.store, &rt);
+        let owners: Vec<&str> = dequeued.iter().map(|(o, _, _)| o.as_str()).collect();
+        assert_eq!(
+            owners,
+            vec!["remote::peer-online::r-ok", "thr-ok"],
+            "ONLY truly completed & eligible local/online-remote threads may auto-dequeue"
+        );
+        // Every ineligible queue MUST retain its exact item intact.
+        for blocked in [
+            "thr-fail",
+            "thr-disc",
+            "thr-attn",
+            "thr-stop",
+            "thr-rerun",
+            "remote::peer-online::r-pending",
+            "remote::peer-online::r-missing",
+            "remote::peer-unknown::r-unloaded",
+        ] {
+            assert_eq!(
+                rt.state.borrow().queue.len_for(blocked),
+                1,
+                "blocked owner {blocked} must preserve its queue intact"
+            );
+        }
+        assert!(rt.state.borrow().queue.is_paused("thr-stop"));
+        assert_eq!(h.take_commands().len(), 2);
+    });
+}
+
+#[test]
+fn p1_03_edit_queued_item_lossless_conflict_protection_and_verified_restore() {
+    TestHarness::run(
+        store_with_threads(
+            vec![
+                make_thread("thr-q", ThreadRunState::Idle),
+                make_thread("thr-other", ThreadRunState::Idle),
+            ],
+            Some("thr-q"),
+        ),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+
+            // Prepare draft X with body text, reference, file attachment, confirmed slash command,
+            // and scoped model/thinking overrides, then enqueue X.
+            let ref_x = ThreadReference::local("ref-x", "Ref X", HarnessKind::Codex);
+            let file_x = FilePathAttachment {
+                path: "D:/repo/x.rs".to_owned(),
+                is_dir: false,
+            };
+            let slash_x = ConfirmedSlashCommand {
+                name: "review".to_owned(),
+                kind: ConfirmedSlashKind::HarnessCommand {
+                    harness: HarnessKind::Codex,
+                },
+            };
+            {
+                let mut st = rt.state.borrow_mut();
+                st.confirmed_slash_by_draft
+                    .insert("thr-q".to_owned(), slash_x.clone());
+                st.draft_model_overrides
+                    .insert("thr-q".to_owned(), "o3-override".to_owned());
+                st.draft_thinking_overrides
+                    .insert("thr-q".to_owned(), ThinkingLevel::Low);
+            }
+            handle_composer_text_change(&h.cx, &rt, "body of X");
+            h.cx.dispatch(UiIntent::MutateDraft {
+                target_owner: Some("thr-q".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::AttachReference(ref_x.clone()),
+            });
+            h.cx.dispatch(UiIntent::MutateDraft {
+                target_owner: Some("thr-q".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::AttachFile(file_x.clone()),
+            });
+            trigger_composer_submit_with_mode(&h.cx, &rt, ComposerSubmitMode::ForceQueue);
+            let qid_x = rt.state.borrow().queue.items_for("thr-q")[0].queue_id;
+
+            // Case 1: Active draft Y has text + different reference R -> conflict preserves BOTH X & Y!
+            let ref_y = ThreadReference::local("ref-y", "Ref Y", HarnessKind::Codex);
+            handle_composer_text_change(&h.cx, &rt, "unsaved draft Y");
+            h.cx.dispatch(UiIntent::MutateDraft {
+                target_owner: Some("thr-q".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::AttachReference(ref_y.clone()),
+            });
+            assert!(
+                !edit_queued_item_in_composer(&h.cx.store, &rt, "thr-q", qid_x),
+                "non-empty draft Y with reference R must block editing queued X"
+            );
+            assert_eq!(rt.state.borrow().queue.len_for("thr-q"), 1);
+            assert_eq!(
+                rt.state.borrow().queue.items_for("thr-q")[0].queue_id,
+                qid_x
+            );
+            {
+                let d = h.cx.store.model.borrow().draft_payload_for(Some("thr-q"));
+                assert_eq!(d.text, "unsaved draft Y");
+                assert_eq!(d.references, vec![ref_y.clone()]);
+                assert!(d.files.is_empty());
+            }
+
+            // Clear draft Y completely.
+            let ver_y = h.cx.store.model.borrow().draft_version_for(Some("thr-q"));
+            h.cx.dispatch(UiIntent::MutateDraft {
+                target_owner: Some("thr-q".to_owned()),
+                expected_version: Some(ver_y),
+                mutation: DraftMutation::ClearIfVersionMatches {
+                    expected_version: ver_y,
+                },
+            });
+
+            // Case 2: Only IME composition active (empty text) -> conflict preserves X & IME!
+            {
+                let mut st = rt.state.borrow_mut();
+                st.composing = true;
+                st.composing_text = "nihao".to_owned();
+            }
+            assert!(!edit_queued_item_in_composer(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_x
+            ));
+            assert_eq!(rt.state.borrow().queue.len_for("thr-q"), 1);
+            assert!(rt.state.borrow().composing);
+            assert_eq!(rt.state.borrow().composing_text, "nihao");
+            {
+                let mut st = rt.state.borrow_mut();
+                st.composing = false;
+                st.composing_text.clear();
+            }
+
+            // Case 3: Active thread switched away -> edit rejected, X stays in thr-q!
+            h.cx.store.model.borrow_mut().active_thread_id = Some("thr-other".to_owned());
+            assert!(!edit_queued_item_in_composer(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_x
+            ));
+            assert_eq!(rt.state.borrow().queue.len_for("thr-q"), 1);
+            h.cx.store.model.borrow_mut().active_thread_id = Some("thr-q".to_owned());
+
+            // Case 4: Version conflict failure -> X stays in queue & live draft remains empty!
+            let cur_v = h.cx.store.model.borrow().draft_version_for(Some("thr-q"));
+            assert!(!edit_queued_item_in_composer_with_expected_version(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_x,
+                Some(cur_v + 42),
+            ));
+            assert_eq!(rt.state.borrow().queue.len_for("thr-q"), 1);
+            assert!(
+                h.cx.store
+                    .model
+                    .borrow()
+                    .draft_for(Some("thr-q"))
+                    .is_empty()
+            );
+
+            // Case 5: Clean empty draft -> full restore verified, then X removed from queue!
+            assert!(edit_queued_item_in_composer(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_x
+            ));
+            assert_eq!(rt.state.borrow().queue.len_for("thr-q"), 0);
+            {
+                let d = h.cx.store.model.borrow().draft_payload_for(Some("thr-q"));
+                assert_eq!(d.text, "body of X");
+                assert_eq!(d.references, vec![ref_x]);
+                assert_eq!(d.files, vec![file_x]);
+            }
+            {
+                let st = rt.state.borrow();
+                assert_eq!(st.confirmed_slash_by_draft.get("thr-q"), Some(&slash_x));
+                assert_eq!(
+                    st.draft_model_overrides.get("thr-q").map(String::as_str),
+                    Some("o3-override")
+                );
+                assert_eq!(
+                    st.draft_thinking_overrides.get("thr-q").copied(),
+                    Some(ThinkingLevel::Low)
+                );
+            }
+        },
+    );
+}
+
+struct FlippingSecondCallReviewer {
+    calls: Rc<RefCell<usize>>,
+}
+
+impl PreflightReviewPort for FlippingSecondCallReviewer {
+    fn review_before_submit(
+        &self,
+        _store: &UiStore,
+        req: &PreflightReviewRequest,
+    ) -> PreflightReviewOutcome {
+        let mut c = self.calls.borrow_mut();
+        *c += 1;
+        if *c == 1 {
+            PreflightReviewOutcome::Ready
+        } else {
+            PreflightReviewOutcome::Loading {
+                request_id: req.request_id,
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_05_parent_rejection_preserves_slash_overrides_and_queued_items_end_to_end() {
+    let mut store = store_with_threads(
+        vec![make_thread("thr-1", ThreadRunState::Completed)],
+        Some("thr-1"),
+    );
+    store.apply_remote_capabilities_loaded(make_remote_caps(
+        "host-h",
+        "sw-w",
+        vec![HarnessKind::Codex],
+        vec![(HarnessKind::Codex, vec!["gpt-5.3-codex"])],
+    ));
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Remote new draft with reference + confirmed slash + config overrides rejected by parent:
+        //    slash chip, overrides, and draft must remain 100% preserved!
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: None,
+            harness: Some(HarnessKind::Codex),
+            host_id: Some("host-h".to_owned()),
+            shared_workspace_id: Some("sw-w".to_owned()),
+        });
+        let rem_dk = WorkbenchStore::remote_new_thread_draft_key("host-h", "sw-w");
+        let slash = ConfirmedSlashCommand {
+            name: "plan".to_owned(),
+            kind: ConfirmedSlashKind::HarnessCommand {
+                harness: HarnessKind::Codex,
+            },
+        };
+        {
+            let mut st = rt.state.borrow_mut();
+            st.confirmed_slash_by_draft
+                .insert(rem_dk.clone(), slash.clone());
+            st.draft_model_overrides
+                .insert(rem_dk.clone(), "gpt-5.3-codex".to_owned());
+            st.draft_thinking_overrides
+                .insert(rem_dk.clone(), ThinkingLevel::Low);
+        }
+        handle_composer_text_change(&h.cx, &rt, "do remote task");
+        h.cx.dispatch(UiIntent::MutateDraft {
+            target_owner: Some(rem_dk.clone()),
+            expected_version: None,
+            mutation: DraftMutation::AttachReference(ThreadReference::local(
+                "thr-1",
+                "Local Ref",
+                HarnessKind::Codex,
+            )),
+        });
+        let _ = h.take_commands();
+        trigger_composer_submit_with_mode(&h.cx, &rt, ComposerSubmitMode::Normal);
+        assert!(matches!(
+            h.cx.store
+                .transient
+                .borrow()
+                .last_submit_dispatch_receipt
+                .as_ref()
+                .map(|r| &r.outcome),
+            Some(SubmitDispatchOutcome::Rejected(_))
+        ));
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            rt.state.borrow().confirmed_slash_by_draft.get(&rem_dk),
+            Some(&slash)
+        );
+        assert_eq!(
+            rt.state
+                .borrow()
+                .draft_model_overrides
+                .get(&rem_dk)
+                .map(String::as_str),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(
+            rt.state
+                .borrow()
+                .draft_thinking_overrides
+                .get(&rem_dk)
+                .copied(),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().draft_for(Some(&rem_dk)),
+            "do remote task"
+        );
+
+        // 2. Concurrent local create rejected by single-slot guard -> slash & overrides preserved!
+        h.cx.dispatch(UiIntent::NewThread {
+            workspace_id: Some("ws-1".to_owned()),
+            harness: Some(HarnessKind::Codex),
+            host_id: None,
+            shared_workspace_id: None,
+        });
+        *h.cx.store.pending_thread_create.borrow_mut() = Some(PendingThreadCreate {
+            origin: PendingCreateOrigin::Local,
+            lifecycle: PendingCreateLifecycle::AcceptedAwaitingReply {
+                command_id: 99,
+                accepted_at: Instant::now(),
+            },
+            selection_gen: 1,
+            prev_latest_selection: None,
+            host_id: None,
+            shared_workspace_id: None,
+            workspace_id: "ws-1".to_owned(),
+            draft_key: String::new(),
+            origin_draft_key: String::new(),
+            draft_version: 1,
+            is_queued_submit: false,
+            created_at: Instant::now(),
+            preexisting_remote_thread_ids: HashSet::new(),
+            tainted_at_creation: false,
+            observed_tainted_remote_ids: HashSet::new(),
+        });
+        {
+            let mut st = rt.state.borrow_mut();
+            st.confirmed_slash_by_draft
+                .insert(String::new(), slash.clone());
+            st.draft_thinking_overrides
+                .insert(String::new(), ThinkingLevel::Low);
+        }
+        handle_composer_text_change(&h.cx, &rt, "blocked concurrent create");
+        trigger_composer_submit_with_mode(&h.cx, &rt, ComposerSubmitMode::Normal);
+        assert_eq!(
+            rt.state.borrow().confirmed_slash_by_draft.get(""),
+            Some(&slash)
+        );
+        assert_eq!(
+            rt.state.borrow().draft_thinking_overrides.get("").copied(),
+            Some(ThinkingLevel::Low)
+        );
+        *h.cx.store.pending_thread_create.borrow_mut() = None;
+
+        // 3. Queued items: "立即发" on middle item under Disconnected keeps exact order [q1, q2, q3];
+        //    "发送全部" failing mid-batch dispatches q1 once and stops preserving [q2, q3].
+        h.cx.store.model.borrow_mut().active_thread_id = Some("thr-1".to_owned());
+        for label in ["q1", "q2", "q3"] {
+            h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+                Some("thr-1"),
+                "thr-1",
+                1,
+                label,
+                Vec::new(),
+            )));
+        }
+        let _ = h.take_commands();
+        let ids: Vec<u64> = rt
+            .state
+            .borrow()
+            .queue
+            .items_for("thr-1")
+            .iter()
+            .map(|i| i.queue_id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+
+        let orig_sink = h.cx.store.command_sink.borrow().clone();
+        *h.cx.store.command_sink.borrow_mut() = Some(Rc::new(|_cmd: UiCommand| {
+            Err(CommandSendError::Disconnected)
+        }));
+        let res_mid = dispatch_queued_item_now(&h.cx.store, &rt, "thr-1", ids[1]);
+        assert!(matches!(
+            res_mid,
+            Some(ComposerSubmitDecision::Blocked { .. })
+        ));
+        let after_mid: Vec<u64> = rt
+            .state
+            .borrow()
+            .queue
+            .items_for("thr-1")
+            .iter()
+            .map(|i| i.queue_id)
+            .collect();
+        assert_eq!(
+            after_mid, ids,
+            "rejected mid-queue immediate send must keep item at its exact original position"
+        );
+
+        // Mid-batch SendAll: 1st succeeds, 2nd disconnects -> q1 removed, [q2, q3] intact!
+        let send_count = Rc::new(RefCell::new(0usize));
+        let sc_clone = Rc::clone(&send_count);
+        let captured_mid = Rc::clone(&h.sent_commands);
+        *h.cx.store.command_sink.borrow_mut() = Some(Rc::new(move |cmd: UiCommand| {
+            let mut n = sc_clone.borrow_mut();
+            *n += 1;
+            if *n == 1 {
+                captured_mid.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            } else {
+                Err(CommandSendError::Disconnected)
+            }
+        }));
+        *h.cx.store.transport_disconnected.borrow_mut() = false;
+        let all_res = dispatch_all_queued_for_owner(&h.cx.store, &rt, "thr-1");
+        assert_eq!(all_res.len(), 2);
+        assert_eq!(all_res[0], (ids[0], ComposerSubmitDecision::Dispatched));
+        assert!(matches!(
+            all_res[1].1,
+            ComposerSubmitDecision::Blocked { .. }
+        ));
+        let rem_ids: Vec<u64> = rt
+            .state
+            .borrow()
+            .queue
+            .items_for("thr-1")
+            .iter()
+            .map(|i| i.queue_id)
+            .collect();
+        assert_eq!(rem_ids, vec![ids[1], ids[2]]);
+
+        // 4. User types new draft after q1 queued-submit accepted -> late PromptSubmitted receipt
+        //    for `__queued__:` MUST NOT clear the new draft!
+        let sent_q1 = h.take_commands();
+        assert_eq!(sent_q1.len(), 1);
+        let q1_origin = match &sent_q1[0] {
+            UiCommand::SubmitPrompt { origin, .. } => origin.clone(),
+            other => panic!("expected SubmitPrompt for q1, got {other:?}"),
+        };
+        assert!(
+            q1_origin
+                .user_draft_key_and_version()
+                .is_some_and(|(dk, _)| dk.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX))
+        );
+        *h.cx.store.command_sink.borrow_mut() = orig_sink;
+        *h.cx.store.transport_disconnected.borrow_mut() = false;
+        handle_composer_text_change(&h.cx, &rt, "freshly typed after queue");
+        let _ = h.take_commands();
+        let mut dirty = DirtyFlags::default();
+        let mut effects = Vec::new();
+        reduce_core_event(
+            &h.cx.store,
+            CoreEvent::PromptSubmitted {
+                thread: make_thread(
+                    "thr-1",
+                    ThreadRunState::Running {
+                        action_summary: "running".to_owned(),
+                    },
+                ),
+                user_item: SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::user("u-q1", "q1", "刚刚"),
+                },
+                created_new_thread: false,
+                origin: q1_origin,
+            },
+            &mut dirty,
+            &mut effects,
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().draft_for(Some("thr-1")),
+            "freshly typed after queue",
+            "late queued receipt must NEVER wipe newer draft input"
+        );
+
+        // 5. Secondary preflight inside `handle_submit_draft` returns Loading after 1st Ready ->
+        //    slash chip, overrides, and draft stay 100% preserved!
+        let flip_calls = Rc::new(RefCell::new(0usize));
+        h.cx.register_preflight_reviewer(
+            PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            Rc::new(FlippingSecondCallReviewer {
+                calls: Rc::clone(&flip_calls),
+            }),
+        );
+        {
+            let mut st = rt.state.borrow_mut();
+            st.confirmed_slash_by_draft
+                .insert("thr-1".to_owned(), slash.clone());
+            st.draft_model_overrides
+                .insert("thr-1".to_owned(), "gpt-5.3-codex".to_owned());
+        }
+        let ann = DraftAnnotation::new("ann-2nd", "msg-1", 0..4, "code", "check");
+        let p_ann = make_payload(Some("thr-1"), "thr-1", 2, "annotated", vec![ann]);
+        let dec = submit_with_preflight(&h.cx.store, &rt, p_ann, None);
+        assert!(
+            matches!(dec, ComposerSubmitDecision::AwaitingLoading { .. }),
+            "secondary Loading preflight must return AwaitingLoading, got {dec:?}"
+        );
+        assert_eq!(*flip_calls.borrow(), 2);
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            rt.state.borrow().confirmed_slash_by_draft.get("thr-1"),
+            Some(&slash)
+        );
+        assert_eq!(
+            rt.state
+                .borrow()
+                .draft_model_overrides
+                .get("thr-1")
+                .map(String::as_str),
+            Some("gpt-5.3-codex")
         );
     });
 }

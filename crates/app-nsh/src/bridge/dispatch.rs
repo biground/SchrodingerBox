@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use nsh_core::prelude::{batch, spawn, timer, use_context};
 use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
 use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, SubmitOrigin, compose_prompt_with_file_paths,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, SubmitOrigin, compose_prompt_with_file_paths,
 };
 use workbench_core::peer::RemoteInteractionAction;
 
@@ -28,7 +28,8 @@ use crate::shell::shortcuts::{collect_visible_f6_regions, cycle_f6_region};
 use crate::store::{
     ActivePageRequest, ActiveSearchRequest, BackpressuredCommand, DirtyFlags,
     LatestSelectionTarget, PageDirection, PendingCreateLifecycle, PendingCreateOrigin,
-    PendingPreflightReview, PendingThreadCreate, ReadTrackMeta, ShutdownReport, UiStore,
+    PendingPreflightReview, PendingThreadCreate, ReadTrackMeta, ShutdownReport,
+    SubmitDispatchOutcome, UiStore,
 };
 use crate::theme::{
     TOAST_ACTION_DURATION, TOAST_DEFAULT_DURATION, ToastAction, ToastTone, apply_theme_mode,
@@ -2133,6 +2134,10 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
     if *ui.shutdown_closing.borrow()
         && (matches!(intent, UiIntent::Custom { .. }) || is_blocked_during_shutdown(&intent))
     {
+        if matches!(intent, UiIntent::SendDraft(_)) {
+            let reason = "应用正在退出，已封口拒绝发送".to_owned();
+            let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(reason));
+        }
         return;
     }
     if let UiIntent::Custom {
@@ -2192,6 +2197,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
             // F2: flush dirty drafts before switching target so unconfirmed edits are saved.
             let _ = flush_all_dirty_drafts(ui);
+            let _ = ui.invalidate_local_new_draft_permission();
             if ui.clear_pending_preflight_review() {
                 dirty.transient = true;
             }
@@ -2253,11 +2259,6 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             host_id,
             shared_workspace_id,
         } => {
-            let _ = flush_all_dirty_drafts(ui);
-            if ui.clear_pending_preflight_review() {
-                dirty.transient = true;
-            }
-            let generation = ui.next_request_generation();
             let clean_host = host_id
                 .as_deref()
                 .map(str::trim)
@@ -2268,6 +2269,132 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+
+            // P1-01: when explicitly switching harness (`harness = Some(target_h)`) on the SAME
+            // remote new-thread draft `(hid, sw_id)`, validate remote capabilities and update
+            // `(harness, model_id)` strictly IN PLACE without losing `(hid, sw_id)` or draft text.
+            // When `harness` is `None`, always fall through to the full `NewThread` path so
+            // `latest_selection` generation, pagination invalidation, and recovery target update
+            // cleanly cancel any in-flight `OpenRemoteThread`.
+            if let (Some(hid), Some(sw_id), Some(target_h)) =
+                (clean_host.as_ref(), clean_sw.as_ref(), *harness)
+            {
+                enum RemoteInPlaceAction {
+                    NotSameRemoteDraft,
+                    Noop,
+                    Unsupported(HarnessKind),
+                    SwitchInPlace {
+                        harness: HarnessKind,
+                        model_id: Option<String>,
+                    },
+                }
+                let action = {
+                    let latest_is_same_remote_new = matches!(
+                        ui.latest_selection.borrow().as_ref(),
+                        Some(LatestSelectionTarget::NewThread {
+                            host_id: Some(h),
+                            shared_workspace_id: Some(s),
+                            ..
+                        }) if h == hid && s == sw_id
+                    );
+                    let model = ui.model.borrow();
+                    let same_draft = latest_is_same_remote_new
+                        && model.active_thread_id.is_none()
+                        && model.active_remote_thread.is_none()
+                        && model
+                            .remote_new_thread_draft
+                            .as_ref()
+                            .is_some_and(|d| d.host_id == *hid && d.shared_workspace_id == *sw_id);
+                    if !same_draft {
+                        RemoteInPlaceAction::NotSameRemoteDraft
+                    } else {
+                        let cur_h = model
+                            .remote_new_thread_draft
+                            .as_ref()
+                            .map(|d| d.harness)
+                            .unwrap_or(target_h);
+                        if cur_h == target_h {
+                            RemoteInPlaceAction::Noop
+                        } else if let Some(caps) =
+                            model.remote_capabilities_for(hid, Some(sw_id.as_str()))
+                            && caps.harnesses.contains(&target_h)
+                        {
+                            let aligned_model = caps
+                                .models_by_harness
+                                .get(&target_h)
+                                .and_then(|list| list.first())
+                                .cloned();
+                            RemoteInPlaceAction::SwitchInPlace {
+                                harness: target_h,
+                                model_id: aligned_model,
+                            }
+                        } else {
+                            RemoteInPlaceAction::Unsupported(target_h)
+                        }
+                    }
+                };
+                match action {
+                    RemoteInPlaceAction::Noop => {
+                        return;
+                    }
+                    RemoteInPlaceAction::Unsupported(target_h) => {
+                        let msg = format!(
+                            "远端共享工作区暂不支持 {} 引擎，已保留原远端目标与草稿",
+                            target_h.label()
+                        );
+                        let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                        ui.signals.toast_action.set(None);
+                        ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                        dirty.toast = true;
+                        ui.commit_dirty(&dirty);
+                        return;
+                    }
+                    RemoteInPlaceAction::SwitchInPlace {
+                        harness: target_h,
+                        model_id,
+                    } => {
+                        let _ = ui.invalidate_local_new_draft_permission();
+                        if ui.clear_pending_preflight_review() {
+                            dirty.transient = true;
+                        }
+                        if let Some(ref mut draft) = ui.model.borrow_mut().remote_new_thread_draft {
+                            draft.harness = target_h;
+                            draft.model_id = model_id;
+                        }
+                        dirty.composer = true;
+                        ui.commit_dirty(&dirty);
+                        return;
+                    }
+                    RemoteInPlaceAction::NotSameRemoteDraft => {
+                        // If a specific harness is requested for a brand-new remote draft and
+                        // capabilities are already cached without that harness, reject cleanly.
+                        let explicitly_disallowed = ui
+                            .model
+                            .borrow()
+                            .remote_capabilities_for(hid, Some(sw_id.as_str()))
+                            .is_some_and(|caps| !caps.harnesses.contains(&target_h));
+                        if explicitly_disallowed {
+                            let msg = format!(
+                                "远端共享工作区暂不支持 {} 引擎，已阻止切换",
+                                target_h.label()
+                            );
+                            let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                            ui.signals.toast_action.set(None);
+                            ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                            dirty.toast = true;
+                            ui.commit_dirty(&dirty);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let _ = flush_all_dirty_drafts(ui);
+            let _ = ui.invalidate_local_new_draft_permission();
+            if ui.clear_pending_preflight_review() {
+                dirty.transient = true;
+            }
+            let generation = ui.next_request_generation();
             *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::NewThread {
                 generation,
                 host_id: clean_host.clone(),
@@ -2281,11 +2408,19 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             {
                 let mut model = ui.model.borrow_mut();
                 if let (Some(hid), Some(sw_id)) = (clean_host, clean_sw) {
-                    model.start_remote_new_thread_draft(hid, sw_id, None);
-                    if let Some(h) = harness
-                        && let Some(ref mut draft) = model.remote_new_thread_draft
-                    {
-                        draft.harness = *h;
+                    model.start_remote_new_thread_draft(hid.clone(), sw_id.clone(), None);
+                    if let Some(h) = harness {
+                        let aligned_model = model
+                            .remote_capabilities_for(&hid, Some(sw_id.as_str()))
+                            .and_then(|caps| caps.models_by_harness.get(h))
+                            .and_then(|list| list.first())
+                            .cloned();
+                        if let Some(ref mut draft) = model.remote_new_thread_draft {
+                            draft.harness = *h;
+                            if aligned_model.is_some() {
+                                draft.model_id = aligned_model;
+                            }
+                        }
                     }
                 } else {
                     let _ = model.clear_remote_new_thread_draft();
@@ -3010,6 +3145,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 );
             }
             UiCommand::SelectThread { .. } | UiCommand::SelectThreadAtSeq { .. } => {
+                let _ = ui.invalidate_local_new_draft_permission();
                 let _ = dispatch_navigation_command(ui, (**cmd).clone());
             }
             UiCommand::OpenRemoteThread {
@@ -3030,8 +3166,13 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
                     dirty.toast = true;
                 } else {
+                    let _ = ui.invalidate_local_new_draft_permission();
                     let _ = dispatch_navigation_command(ui, (**cmd).clone());
                 }
+            }
+            UiCommand::CloseRemoteThread => {
+                let _ = ui.invalidate_local_new_draft_permission();
+                let _ = dispatch_core_command(ui, (**cmd).clone());
             }
             _ => {
                 let _ = dispatch_core_command(ui, (**cmd).clone());
@@ -3081,6 +3222,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 outcome: preflight,
             });
         }
+        let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::PendingPreflight);
         let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
         ui.signals.toast_action.set(None);
         ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
@@ -3205,9 +3347,18 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
     // R2-03: strict single-slot serialization across ALL pending creations (local & remote,
     // same-host & cross-host, including `ExpiredAwaitingVerification`) so a concurrent create can
     // NEVER overwrite the single slot or place an indistinguishable duplicate into the write queue!
+    let is_local_codex_create = is_first_create
+        && payload.remote_host_id.is_none()
+        && payload.harness == HarnessKind::Codex;
+    let local_create_workspace_id = payload.workspace_id.clone();
+    let local_create_draft_key = payload.draft_key.clone();
+
     if pending_create.is_some()
         && let Some(existing) = ui.pending_thread_create.borrow().as_ref()
     {
+        if is_local_codex_create {
+            let _ = ui.clear_staged_local_codex_permission();
+        }
         let reason = match &existing.lifecycle {
             PendingCreateLifecycle::QueuedUnaccepted { .. } => {
                 "当前已有排队待发送的新会话创建请求，请先等待发送完成或取消队列项后再发送"
@@ -3226,6 +3377,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             tr.last_submit_rejection = Some(reason.clone());
             tr.remote_create_verification_notice = None;
         }
+        let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(reason.clone()));
         let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
         ui.signals.toast_action.set(None);
         ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
@@ -3253,7 +3405,57 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 *ui.pending_thread_create.borrow_mut() = Some(pending);
             }
             if has_live_command_transport(ui) {
-                let _ = dispatch_core_command_with_tracking(
+                // P0-01: for local Codex new-thread creates ONLY, atomically consume scoped
+                // permission matching `(workspace_id, draft_key, local_new_draft_generation)` and
+                // emit `StageNewCodexThreadPermission { mode_id }` immediately before `Submit*`
+                // (explicitly clearing Core's slot to `None` whenever unauthorized or mismatched).
+                // Remote creates (`CreateRemoteThread`) NEVER read or send this command!
+                if is_local_codex_create {
+                    let effective_mode = {
+                        let mut tr = ui.transient.borrow_mut();
+                        let current_gen = tr.local_new_draft_generation;
+                        tr.staged_local_codex_permission.take().and_then(|perm| {
+                            if perm.workspace_id == local_create_workspace_id
+                                && perm.draft_key == local_create_draft_key
+                                && perm.draft_generation == current_gen
+                            {
+                                Some(perm.mode_id)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let stage_res = dispatch_core_command_with_tracking(
+                        ui,
+                        UiCommand::StageNewCodexThreadPermission {
+                            mode_id: effective_mode,
+                        },
+                        None,
+                        None,
+                        None,
+                        |c| try_send_to_transport(ui, c),
+                    );
+                    if matches!(stage_res, Err(CommandSendError::Disconnected)) {
+                        if let Some(cid) = pending_create_id {
+                            clear_pending_create_if_matches(ui, cid);
+                        }
+                        let reason =
+                            "后台核心命令通道已断开，未能发送消息，原草稿已完整保留".to_owned();
+                        {
+                            let mut tr = ui.transient.borrow_mut();
+                            tr.last_submit_rejection = Some(reason.clone());
+                            tr.remote_create_verification_notice = None;
+                        }
+                        let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(
+                            reason,
+                        ));
+                        dirty.composer = true;
+                        dirty.transient = true;
+                        return;
+                    }
+                }
+
+                let send_res = dispatch_core_command_with_tracking(
                     ui,
                     cmd,
                     None,
@@ -3261,9 +3463,34 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                     pending_create_id,
                     |c| try_send_to_transport(ui, c),
                 );
+                match send_res {
+                    Ok(_) => {
+                        let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Accepted);
+                    }
+                    Err(CommandSendError::Backpressure { .. }) => {
+                        let _ = ui.record_submit_dispatch_receipt(
+                            SubmitDispatchOutcome::QueuedBackpressure,
+                        );
+                    }
+                    Err(CommandSendError::Disconnected) => {
+                        let reason = "后台核心已断开，本地草稿已保留".to_owned();
+                        {
+                            let mut tr = ui.transient.borrow_mut();
+                            tr.last_submit_rejection = Some(reason.clone());
+                            tr.remote_create_verification_notice = None;
+                        }
+                        let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(
+                            reason,
+                        ));
+                        dirty.transient = true;
+                    }
+                }
             } else {
                 // R2-03: without a live command transport, NEVER falsely mark accepted! Release
                 // `pending_thread_create` and roll back `latest_selection` atomically.
+                if is_local_codex_create {
+                    let _ = ui.clear_staged_local_codex_permission();
+                }
                 if let Some(cid) = pending_create_id {
                     clear_pending_create_if_matches(ui, cid);
                 }
@@ -3273,6 +3500,9 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                     tr.last_submit_rejection = Some(reason.clone());
                     tr.remote_create_verification_notice = None;
                 }
+                let _ = ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(
+                    reason.clone(),
+                ));
                 let id = ui.toast.borrow_mut().show(ToastTone::Error, reason);
                 ui.signals.toast_action.set(None);
                 ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
@@ -3282,11 +3512,16 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             dirty.composer = true;
         }
         Err(reason) => {
+            if is_local_codex_create {
+                let _ = ui.clear_staged_local_codex_permission();
+            }
             {
                 let mut tr = ui.transient.borrow_mut();
                 tr.last_submit_rejection = Some(reason.clone());
                 tr.remote_create_verification_notice = None;
             }
+            let _ =
+                ui.record_submit_dispatch_receipt(SubmitDispatchOutcome::Rejected(reason.clone()));
             let id = ui.toast.borrow_mut().show(ToastTone::Error, reason);
             ui.signals.toast_action.set(None);
             ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
@@ -3985,6 +4220,7 @@ fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) -> bool {
         }
     }
     let _ = flush_all_dirty_drafts(ui);
+    let _ = ui.invalidate_local_new_draft_permission();
     let _ = ui.clear_pending_preflight_review();
     if ui.activate_session_tab(tab_key) {
         dispatch_select_for_tab_key(ui, tab_key);
@@ -3996,6 +4232,7 @@ fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) -> bool {
 
 fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
     if let Some(local_id) = tab_key.strip_prefix("local:") {
+        let _ = ui.invalidate_local_new_draft_permission();
         let generation = ui.next_request_generation();
         *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
             host_id: None,
@@ -4030,6 +4267,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             ui.commit_dirty(&dirty);
             return;
         }
+        let _ = ui.invalidate_local_new_draft_permission();
         let generation = ui.next_request_generation();
         *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
             host_id: Some(host_id.to_owned()),

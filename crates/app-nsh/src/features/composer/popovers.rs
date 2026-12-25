@@ -14,11 +14,11 @@ use workbench_core::model::{
 use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent, UiPreferencePatch};
-use crate::store::{UiStore, select_composer_agy_mode};
-use crate::theme::{MIN_DANGEROUS_HIT_SIZE, NshTheme};
+use crate::store::{DirtyFlags, ScopedNewCodexPermission, UiStore, select_composer_agy_mode};
+use crate::theme::{MIN_DANGEROUS_HIT_SIZE, NshTheme, TOAST_DEFAULT_DURATION, ToastTone};
 
 use super::slash::open_slash_template_modal;
-use super::state::ComposerRuntime;
+use super::state::{ComposerRuntime, PendingDangerousPermission};
 use super::usage_bar::UsagePopoverKind;
 
 /// Anti-reopen debounce window after closing a popover via outside click.
@@ -73,11 +73,29 @@ pub fn clamp_composer_popover_list_max_height(
 }
 
 /// Toggles `target` popover with strict mutual exclusion and anti-reopen guard.
+///
+/// P0-01: strictly refuses to open `ComposerPopoverKind::Permission` for remote threads or
+/// remote new-thread drafts.
 pub fn toggle_composer_popover(
     store: &UiStore,
     runtime: &ComposerRuntime,
     target: ComposerPopoverKind,
 ) -> Option<ComposerPopoverKind> {
+    if target == ComposerPopoverKind::Permission {
+        let is_remote = {
+            let model = store.model.borrow();
+            model.active_remote_thread.is_some() || model.remote_new_thread_draft.is_some()
+        };
+        if is_remote {
+            let mut st = runtime.state.borrow_mut();
+            if st.open_popover == Some(ComposerPopoverKind::Permission) {
+                st.open_popover = None;
+            }
+            drop(st);
+            runtime.bump_overlay_local(store);
+            return None;
+        }
+    }
     let now = Instant::now();
     let next = {
         let mut st = runtime.state.borrow_mut();
@@ -195,7 +213,84 @@ pub fn render_active_toolbar_popover(
     )
 }
 
-/// Renders the optional dangerous-permission confirmation modal (`--dangerously-skip-permissions`).
+/// Returns the current local Codex new-thread draft scope `(workspace_id, draft_key,
+/// local_new_draft_generation)` (`WO-209b`, `P0-01`).
+///
+/// Strictly returns `None` for remote threads, remote new-thread drafts, existing local threads,
+/// and non-Codex harnesses.
+pub fn current_local_codex_new_draft_scope(store: &UiStore) -> Option<(String, String, u64)> {
+    let (workspace_id, draft_key) = {
+        let model = store.model.borrow();
+        if model.active_remote_thread.is_some()
+            || model.remote_new_thread_draft.is_some()
+            || model.active_thread_id.is_some()
+            || model.active_harness() != HarnessKind::Codex
+        {
+            return None;
+        }
+        (
+            model.active_workspace_id.clone(),
+            model.active_composer_draft_key().unwrap_or_default(),
+        )
+    };
+    Some((workspace_id, draft_key, store.local_new_draft_generation()))
+}
+
+/// Returns the staged local Codex new-thread permission mode ONLY when it matches the exact
+/// active `(workspace_id, draft_key, local_new_draft_generation)` (`WO-209b`, `P0-01`).
+pub fn active_staged_local_codex_permission_mode(store: &UiStore) -> Option<String> {
+    let (workspace_id, draft_key, generation) = current_local_codex_new_draft_scope(store)?;
+    store
+        .transient
+        .borrow()
+        .staged_local_codex_permission
+        .as_ref()
+        .filter(|perm| {
+            perm.workspace_id == workspace_id
+                && perm.draft_key == draft_key
+                && perm.draft_generation == generation
+        })
+        .map(|perm| perm.mode_id.clone())
+}
+
+/// Validates that a pending dangerous permission confirmation still targets the exact same
+/// local thread or local new-thread `(workspace_id, draft_key, draft_generation)` and harness
+/// (`WO-209b`, `P0-01`).
+pub fn is_pending_dangerous_permission_valid(
+    store: &UiStore,
+    pending: &PendingDangerousPermission,
+) -> bool {
+    if store.local_new_draft_generation() != pending.draft_generation {
+        return false;
+    }
+    let model = store.model.borrow();
+    if model.active_remote_thread.is_some() || model.remote_new_thread_draft.is_some() {
+        return false;
+    }
+    if model.active_harness() != pending.harness {
+        return false;
+    }
+    let current_draft_key = model.active_composer_draft_key().unwrap_or_default();
+    if current_draft_key != pending.draft_key {
+        return false;
+    }
+    match pending.thread_id.as_deref() {
+        Some(expected_tid) => {
+            model.active_thread_id.as_deref() == Some(expected_tid)
+                && model
+                    .active_thread()
+                    .is_some_and(|t| t.workspace_id == pending.workspace_id)
+        }
+        None => {
+            model.active_thread_id.is_none()
+                && pending.harness == HarnessKind::Codex
+                && model.active_workspace_id == pending.workspace_id
+        }
+    }
+}
+
+/// Renders the optional dangerous-permission confirmation modal (`--dangerously-skip-permissions`
+/// or Codex Full Access), automatically discarding stale confirmations whose target changed.
 pub fn render_dangerous_permission_confirm(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
@@ -206,7 +301,12 @@ pub fn render_dangerous_permission_confirm(
         .borrow()
         .pending_dangerous_permission
         .clone()?;
-    let (thread_id_opt, harness, mode_id) = pending;
+    if !is_pending_dangerous_permission_valid(&cx.store, &pending) {
+        runtime.state.borrow_mut().pending_dangerous_permission = None;
+        runtime.bump_overlay_local(&cx.store);
+        return None;
+    }
+    let mode_id = pending.mode_id;
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let sig = theme.signal(SignalPriority::Error);
 
@@ -275,14 +375,8 @@ pub fn render_dangerous_permission_confirm(
                             .flex()
                             .items_center()
                             .on_press(move || {
-                                rt_confirm.state.borrow_mut().pending_dangerous_permission = None;
-                                dispatch_permission_mode_change(
-                                    &cx_confirm,
-                                    harness,
-                                    thread_id_opt.clone(),
-                                    mode_id.clone(),
-                                );
-                                rt_confirm.bump_overlay_local(&cx_confirm.store);
+                                let _ =
+                                    confirm_pending_dangerous_permission(&cx_confirm, &rt_confirm);
                             })
                             .child(
                                 text("确认启用")
@@ -434,6 +528,132 @@ fn render_plus_popover_body(
         .into_element()
 }
 
+/// Handles selecting a harness from the composer harness popover (`WO-209b`, `P1-01`).
+///
+/// - Existing local or remote threads are locked and reject harness switching.
+/// - Remote new-thread drafts preserve `(host_id, shared_workspace_id)` and draft text:
+///   - Re-selecting the current harness simply closes the popover (zero `NewThread` intent).
+///   - Selecting another harness validates `model.remote_capabilities_for(&host_id, Some(&sw_id))`;
+///     if capabilities are missing or disallow `target`, blocks explicitly with a Warning Toast
+///     (zero `NewThread`, zero local fallback).
+///   - If supported, dispatches `UiIntent::NewThread` preserving `(host_id, shared_workspace_id)`.
+/// - Local new-thread drafts switch locally (re-selecting current harness is a no-op close).
+pub fn select_composer_harness(
+    cx: &FeatureCtx,
+    runtime: &ComposerRuntime,
+    target: HarnessKind,
+) -> bool {
+    let _ = close_composer_popover(&cx.store, runtime);
+
+    enum HarnessSelectionPlan {
+        Locked,
+        Noop,
+        RemoteUnsupported {
+            target: HarnessKind,
+        },
+        RemoteSwitch {
+            host_id: String,
+            shared_workspace_id: String,
+            draft_key: String,
+        },
+        LocalSwitch {
+            draft_key: String,
+        },
+    }
+
+    let plan = {
+        let model = cx.store.model.borrow();
+        if model.active_thread_id.is_some() || model.active_remote_thread.is_some() {
+            HarnessSelectionPlan::Locked
+        } else if let Some(ref remote_draft) = model.remote_new_thread_draft {
+            if remote_draft.harness == target {
+                HarnessSelectionPlan::Noop
+            } else {
+                let supported = model
+                    .remote_capabilities_for(
+                        &remote_draft.host_id,
+                        Some(remote_draft.shared_workspace_id.as_str()),
+                    )
+                    .is_some_and(|caps| caps.harnesses.contains(&target));
+                if supported {
+                    HarnessSelectionPlan::RemoteSwitch {
+                        host_id: remote_draft.host_id.clone(),
+                        shared_workspace_id: remote_draft.shared_workspace_id.clone(),
+                        draft_key: remote_draft.draft_key(),
+                    }
+                } else {
+                    HarnessSelectionPlan::RemoteUnsupported { target }
+                }
+            }
+        } else if model.active_harness() == target {
+            HarnessSelectionPlan::Noop
+        } else {
+            HarnessSelectionPlan::LocalSwitch {
+                draft_key: model.active_composer_draft_key().unwrap_or_default(),
+            }
+        }
+    };
+
+    match plan {
+        HarnessSelectionPlan::Locked => false,
+        HarnessSelectionPlan::Noop => true,
+        HarnessSelectionPlan::RemoteUnsupported { target } => {
+            let msg = format!(
+                "远端共享工作区暂不支持 {} 引擎，已保留原远端目标与草稿",
+                target.label()
+            );
+            let id = cx
+                .store
+                .toast
+                .borrow_mut()
+                .show(ToastTone::Warning, msg.clone());
+            cx.store.signals.toast_action.set(None);
+            cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+            let mut dirty = DirtyFlags::default();
+            dirty.toast = true;
+            cx.store.commit_dirty(&dirty);
+            runtime.state.borrow_mut().local_notice = Some((true, msg));
+            runtime.bump_local();
+            false
+        }
+        HarnessSelectionPlan::RemoteSwitch {
+            host_id,
+            shared_workspace_id,
+            draft_key,
+        } => {
+            {
+                let mut st = runtime.state.borrow_mut();
+                st.draft_model_overrides.remove(&draft_key);
+                st.pending_dangerous_permission = None;
+            }
+            cx.dispatch(UiIntent::NewThread {
+                workspace_id: None,
+                harness: Some(target),
+                host_id: Some(host_id),
+                shared_workspace_id: Some(shared_workspace_id),
+            });
+            runtime.bump_local();
+            true
+        }
+        HarnessSelectionPlan::LocalSwitch { draft_key } => {
+            {
+                let mut st = runtime.state.borrow_mut();
+                st.draft_model_overrides.remove(&draft_key);
+                st.pending_dangerous_permission = None;
+            }
+            cx.dispatch(UiIntent::NewThread {
+                workspace_id: None,
+                harness: Some(target),
+                host_id: None,
+                shared_workspace_id: None,
+            });
+            runtime.bump_overlay_local(&cx.store);
+            runtime.bump_local();
+            true
+        }
+    }
+}
+
 fn render_harness_popover_body(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
@@ -441,10 +661,16 @@ fn render_harness_popover_body(
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let hover_bg = theme.hover;
-    let (active_harness, is_locked) = {
+    let (active_harness, is_locked, remote_allowed) = {
         let model = cx.store.model.borrow();
         let locked = model.active_thread_id.is_some() || model.active_remote_thread.is_some();
-        (model.active_harness(), locked)
+        let allowed = model.remote_new_thread_draft.as_ref().map(|draft| {
+            model
+                .remote_capabilities_for(&draft.host_id, Some(draft.shared_workspace_id.as_str()))
+                .map(|caps| caps.harnesses.clone())
+                .unwrap_or_default()
+        });
+        (model.active_harness(), locked, allowed)
     };
 
     let mut col = view()
@@ -457,6 +683,8 @@ fn render_harness_popover_body(
             theme,
             if is_locked {
                 "当前会话引擎（已锁定）"
+            } else if remote_allowed.is_some() {
+                "选择远端共享工作区引擎 (Harness)"
             } else {
                 "选择新会话引擎 (Harness)"
             },
@@ -468,6 +696,9 @@ fn render_harness_popover_body(
         (HarnessKind::Agy, "Antigravity ACP 引擎"),
     ] {
         let selected = active_harness == harness;
+        let remote_unsupported = remote_allowed
+            .as_ref()
+            .is_some_and(|allowed| !selected && !allowed.contains(&harness));
         let cx_pick = cx.clone();
         let rt_pick = Rc::clone(runtime);
         col = col.child(popover_row(
@@ -476,21 +707,15 @@ fn render_harness_popover_body(
             harness.label(),
             if is_locked && !selected {
                 "已有会话不可切换引擎，请新建会话"
+            } else if remote_unsupported {
+                "远端共享工作区暂不支持该引擎"
             } else {
                 subtitle
             },
             selected,
             hover_bg,
             move || {
-                if !is_locked {
-                    cx_pick.dispatch(UiIntent::NewThread {
-                        workspace_id: None,
-                        harness: Some(harness),
-                        host_id: None,
-                        shared_workspace_id: None,
-                    });
-                }
-                let _ = close_composer_popover(&cx_pick.store, &rt_pick);
+                let _ = select_composer_harness(&cx_pick, &rt_pick, harness);
             },
         ));
     }
@@ -852,14 +1077,31 @@ fn render_permission_popover_body(
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let hover_bg = theme.hover;
-    let snap = select_composer_agy_mode(&cx.store);
-
+    let is_remote = {
+        let model = cx.store.model.borrow();
+        model.active_remote_thread.is_some() || model.remote_new_thread_draft.is_some()
+    };
     let mut col = view()
         .test_id("composer-popover-permission")
         .p(px(6.))
         .flex()
         .flex_col()
         .gap(px(4.));
+
+    if is_remote {
+        return col
+            .child(popover_header(theme, "权限与执行模式"))
+            .child(
+                view().px(px(8.)).py(px(10.)).child(
+                    text("远端会话与远端新稿不支持切换本地权限模式")
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
+            )
+            .into_element();
+    }
+
+    let snap = select_composer_agy_mode(&cx.store);
 
     let Some(mode_view) = snap.mode_view else {
         return col
@@ -872,6 +1114,12 @@ fn render_permission_popover_body(
                 ),
             )
             .into_element();
+    };
+
+    let active_mode_id = if mode_view.thread_id.is_none() && snap.harness == HarnessKind::Codex {
+        active_staged_local_codex_permission_mode(&cx.store).unwrap_or_default()
+    } else {
+        mode_view.mode_id.clone()
     };
 
     let header = match snap.harness {
@@ -890,12 +1138,10 @@ fn render_permission_popover_body(
     };
 
     for opt in options {
-        let selected = mode_view.mode_id.eq_ignore_ascii_case(&opt.id);
+        let selected = active_mode_id.eq_ignore_ascii_case(&opt.id);
         let is_auto_blocked = snap.harness == HarnessKind::Agy
             && !mode_view.allow_auto
             && AgyModeOption::is_auto_mode_id(&opt.id);
-        let is_dangerous = AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
-            || is_codex_full_access_mode(&opt.id);
         let desc = if is_auto_blocked {
             "新会话需确认首轮后才可开启 Auto"
         } else {
@@ -904,9 +1150,7 @@ fn render_permission_popover_body(
 
         let cx_pick = cx.clone();
         let rt_pick = Rc::clone(runtime);
-        let thread_id_opt = mode_view.thread_id.clone();
         let opt_id = opt.id.clone();
-        let harness = snap.harness;
 
         col = col.child(popover_row(
             theme,
@@ -920,18 +1164,7 @@ fn render_permission_popover_body(
                     return;
                 }
                 let _ = close_composer_popover(&cx_pick.store, &rt_pick);
-                if is_dangerous {
-                    rt_pick.state.borrow_mut().pending_dangerous_permission =
-                        Some((thread_id_opt.clone(), harness, opt_id.clone()));
-                    rt_pick.bump_overlay_local(&cx_pick.store);
-                    return;
-                }
-                dispatch_permission_mode_change(
-                    &cx_pick,
-                    harness,
-                    thread_id_opt.clone(),
-                    opt_id.clone(),
-                );
+                let _ = request_permission_mode_change(&cx_pick, &rt_pick, opt_id.clone());
             },
         ));
     }
@@ -939,26 +1172,88 @@ fn render_permission_popover_body(
     col.into_element()
 }
 
-fn dispatch_permission_mode_change(
+/// Requests a permission/execution mode change for the currently active local session or local
+/// Codex new-thread draft (`WO-209b`, `P0-01`).
+///
+/// - Strictly refuses remote threads and remote new-thread drafts (zero state change, zero commands).
+/// - Never sends `UiCommand::StageNewCodexThreadPermission` early: for local Codex new-thread
+///   drafts, non-dangerous modes are staged into `UiStore::transient.staged_local_codex_permission`
+///   bound to `(workspace_id, draft_key, local_new_draft_generation)`, while dangerous modes open
+///   a scoped [`PendingDangerousPermission`] confirmation dialog.
+pub fn request_permission_mode_change(
     cx: &FeatureCtx,
-    harness: HarnessKind,
-    thread_id: Option<String>,
+    runtime: &ComposerRuntime,
     mode_id: String,
-) {
+) -> bool {
+    let (harness, thread_id, workspace_id, draft_key, allow_auto) = {
+        let model = cx.store.model.borrow();
+        if model.active_remote_thread.is_some() || model.remote_new_thread_draft.is_some() {
+            return false;
+        }
+        let harness = model.active_harness();
+        let active_tid = model
+            .active_thread_id
+            .clone()
+            .filter(|tid| !workbench_core::model::WorkbenchStore::is_optimistic_thread_id(tid));
+        let ws_id = model
+            .active_thread()
+            .map(|t| t.workspace_id.clone())
+            .unwrap_or_else(|| model.active_workspace_id.clone());
+        let dk = model.active_composer_draft_key().unwrap_or_default();
+        let allow_auto = model
+            .active_agy_mode_view()
+            .map(|v| v.allow_auto)
+            .unwrap_or(false);
+        (harness, active_tid, ws_id, dk, allow_auto)
+    };
+    let draft_generation = cx.store.local_new_draft_generation();
+
     match harness {
+        HarnessKind::Pi => false,
         HarnessKind::Agy => {
-            if let Some(tid) = thread_id {
-                cx.dispatch(UiIntent::DispatchCore(Box::new(
-                    UiCommand::SetAgySessionMode {
-                        thread_id: tid,
-                        mode_id,
-                    },
-                )));
+            let Some(tid) = thread_id else {
+                return false;
+            };
+            if !allow_auto && AgyModeOption::is_auto_mode_id(&mode_id) {
+                return false;
             }
+            if AgyModeOption::is_dangerously_skip_permissions_mode_id(&mode_id) {
+                runtime.state.borrow_mut().pending_dangerous_permission =
+                    Some(PendingDangerousPermission {
+                        thread_id: Some(tid),
+                        workspace_id,
+                        draft_key,
+                        draft_generation,
+                        harness,
+                        mode_id,
+                    });
+                runtime.bump_overlay_local(&cx.store);
+                return true;
+            }
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::SetAgySessionMode {
+                    thread_id: tid,
+                    mode_id,
+                },
+            )));
+            true
         }
         HarnessKind::Codex => {
             let normalized = normalize_codex_permission_mode(&mode_id)
                 .unwrap_or_else(|| CODEX_MODE_AUTO.to_owned());
+            if is_codex_full_access_mode(&normalized) {
+                runtime.state.borrow_mut().pending_dangerous_permission =
+                    Some(PendingDangerousPermission {
+                        thread_id,
+                        workspace_id,
+                        draft_key,
+                        draft_generation,
+                        harness: HarnessKind::Codex,
+                        mode_id: normalized,
+                    });
+                runtime.bump_overlay_local(&cx.store);
+                return true;
+            }
             if let Some(tid) = thread_id {
                 cx.dispatch(UiIntent::DispatchCore(Box::new(
                     UiCommand::SetThreadPermissionMode {
@@ -966,15 +1261,108 @@ fn dispatch_permission_mode_change(
                         mode_id: normalized,
                     },
                 )));
+                true
             } else {
-                cx.dispatch(UiIntent::DispatchCore(Box::new(
-                    UiCommand::StageNewCodexThreadPermission {
-                        mode_id: Some(normalized),
-                    },
-                )));
+                cx.store
+                    .transient
+                    .borrow_mut()
+                    .staged_local_codex_permission = Some(ScopedNewCodexPermission {
+                    workspace_id,
+                    draft_key,
+                    draft_generation,
+                    mode_id: normalized,
+                });
+                let mut dirty = DirtyFlags::default();
+                dirty.composer = true;
+                dirty.transient = true;
+                cx.store.commit_dirty(&dirty);
+                runtime.bump_local();
+                true
             }
         }
-        HarnessKind::Pi => {}
+    }
+}
+
+/// Confirms the active [`PendingDangerousPermission`] ONLY if `(workspace_id, draft_key,
+/// draft_generation)`, thread target, local-only constraint, and harness still match live state
+/// (`WO-209b`, `P0-01`).
+///
+/// For local Codex new-thread drafts, writes `UiStore::transient.staged_local_codex_permission`
+/// and NEVER sends `UiCommand::StageNewCodexThreadPermission` ahead of submit.
+pub fn confirm_pending_dangerous_permission(cx: &FeatureCtx, runtime: &ComposerRuntime) -> bool {
+    let pending = runtime
+        .state
+        .borrow_mut()
+        .pending_dangerous_permission
+        .take();
+    let Some(pending) = pending else {
+        runtime.bump_overlay_local(&cx.store);
+        return false;
+    };
+
+    if !is_pending_dangerous_permission_valid(&cx.store, &pending) {
+        let msg = "权限确认已失效，目标会话已变更".to_owned();
+        let id = cx
+            .store
+            .toast
+            .borrow_mut()
+            .show(ToastTone::Warning, msg.clone());
+        cx.store.signals.toast_action.set(None);
+        cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        cx.store.commit_dirty(&dirty);
+        runtime.state.borrow_mut().local_notice = Some((true, msg));
+        runtime.bump_overlay_local(&cx.store);
+        runtime.bump_local();
+        return false;
+    }
+
+    match (pending.harness, pending.thread_id) {
+        (HarnessKind::Codex, None) => {
+            cx.store
+                .transient
+                .borrow_mut()
+                .staged_local_codex_permission = Some(ScopedNewCodexPermission {
+                workspace_id: pending.workspace_id,
+                draft_key: pending.draft_key,
+                draft_generation: pending.draft_generation,
+                mode_id: pending.mode_id,
+            });
+            let mut dirty = DirtyFlags::default();
+            dirty.composer = true;
+            dirty.transient = true;
+            cx.store.commit_dirty(&dirty);
+            runtime.bump_overlay_local(&cx.store);
+            runtime.bump_local();
+            true
+        }
+        (HarnessKind::Codex, Some(tid)) => {
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::SetThreadPermissionMode {
+                    thread_id: tid,
+                    mode_id: pending.mode_id,
+                },
+            )));
+            runtime.bump_overlay_local(&cx.store);
+            runtime.bump_local();
+            true
+        }
+        (HarnessKind::Agy, Some(tid)) => {
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::SetAgySessionMode {
+                    thread_id: tid,
+                    mode_id: pending.mode_id,
+                },
+            )));
+            runtime.bump_overlay_local(&cx.store);
+            runtime.bump_local();
+            true
+        }
+        _ => {
+            runtime.bump_overlay_local(&cx.store);
+            false
+        }
     }
 }
 

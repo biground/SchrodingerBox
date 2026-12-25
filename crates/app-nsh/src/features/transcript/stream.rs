@@ -883,9 +883,38 @@ impl TranscriptController {
                 Self::bump(self.pagination_rev);
                 Self::bump(self.thread_meta_rev);
             }
-            CoreEvent::ThreadSelected { .. }
-            | CoreEvent::ThreadTailPageLoaded { .. }
-            | CoreEvent::RemoteThreadOpened { .. } => {
+            CoreEvent::ThreadSelected { thread, .. } => {
+                // P1-04: cancel inline edit only on genuine switch to another session.
+                if self
+                    .edit_session
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.thread_id != thread.id)
+                {
+                    let _ = self.cancel_inline_edit(ui);
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::RemoteThreadOpened { .. } => {
+                // P1-04: switching to a remote thread invalidates any local inline edit once.
+                if self.edit_session.borrow().is_some() {
+                    let _ = self.cancel_inline_edit(ui);
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::ThreadTailPageLoaded { .. } => {
                 Self::bump(self.projection_rev);
                 Self::bump(self.banner_rev);
                 Self::bump(self.running_footer_rev);
@@ -1192,7 +1221,10 @@ pub fn install_transcript_hooks(cx: &FeatureCtx) {
                 ctrl_int.clear_outer_selection(ui);
                 true
             }
-            UiIntent::DismissOverlay(_) => ctrl_int.cancel_inline_edit(ui),
+            // P1-04: NEVER wildcard-match `UiIntent::DismissOverlay(_)` here! Dismissing
+            // unrelated overlays (`NarrowSidebarDrawer`, `ComposerMenu`, `SlashMenu`,
+            // `MentionMenu`, etc.) must NOT discard an active inline edit session; inline edit
+            // only closes on explicit `transcript/cancel_inline_edit` or genuine session switch.
             UiIntent::RevealAnnotation { .. } => {
                 if let Some(req) = ui.signals.pending_reveal_annotation.get_untracked() {
                     let _ = ctrl_int.start_reveal_request_once(&cx_int, &req);
