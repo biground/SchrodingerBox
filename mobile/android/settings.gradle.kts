@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SchrodingerBox"
+rootProject.name = "Pocket4D"
 include(":app")

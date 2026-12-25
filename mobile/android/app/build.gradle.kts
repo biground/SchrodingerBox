@@ -5,11 +5,13 @@ plugins {
 }
 
 android {
-    namespace = "com.schrodingerbox.mobile"
+    namespace = "com.pocket4d.mobile"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
+        // Keep legacy applicationId for seamless in-place upgrades so existing users preserve
+        // their Ed25519 peer identity (`filesDir/peer`) and paired host records (`WO-155`).
         applicationId = "com.schrodingerbox.mobile"
         minSdk = 28
         targetSdk = 35
@@ -22,13 +24,17 @@ android {
     }
 
     signingConfigs {
-        val keystore = System.getenv("SB_ANDROID_KEYSTORE_FILE")
+        val keystore = System.getenv("P4D_ANDROID_KEYSTORE_FILE")
+            ?: System.getenv("SB_ANDROID_KEYSTORE_FILE")
         if (!keystore.isNullOrBlank()) {
             create("release") {
                 storeFile = file(keystore)
-                storePassword = System.getenv("SB_ANDROID_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("SB_ANDROID_KEY_ALIAS")
-                keyPassword = System.getenv("SB_ANDROID_KEY_PASSWORD")
+                storePassword = System.getenv("P4D_ANDROID_KEYSTORE_PASSWORD")
+                    ?: System.getenv("SB_ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("P4D_ANDROID_KEY_ALIAS")
+                    ?: System.getenv("SB_ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("P4D_ANDROID_KEY_PASSWORD")
+                    ?: System.getenv("SB_ANDROID_KEY_PASSWORD")
             }
         }
     }

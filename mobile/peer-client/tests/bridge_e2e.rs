@@ -1,6 +1,6 @@
-//! End-to-end tests for `sb-mobile-peer-client` (`WO-131`):
+//! End-to-end tests for `p4d-mobile-peer-client` (`WO-131`):
 //! 1. `wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e`:
-//!    Boots a real desktop `CoreRuntime` + `PeerRpcServer`, issues an `sbpair2:` invite, and drives
+//!    Boots a real desktop `CoreRuntime` + `PeerRpcServer`, issues a `p4dpair2:` invite, and drives
 //!    `init -> preview_invite -> enroll_invite -> list_shared_workspaces -> list_threads ->
 //!    subscribe_thread -> poll_events -> disconnect_host` exclusively through
 //!    `dispatch_command_json` (the exact same entry point used by Android JNI and C-ABI).
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sb_mobile_peer_client::{
+use p4d_mobile_peer_client::{
     BridgeCommand, MobileNotificationKind, MobilePeerBridge, NotificationTracker,
     dispatch_command_json, validate_read_file_bytes_response,
 };
@@ -39,7 +39,7 @@ fn temp_test_dir(tag: &str) -> PathBuf {
         .map_or(0, |d| d.as_nanos());
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "sb-wo131-{tag}-{}-{seq}-{nanos}",
+        "p4d-wo131-{tag}-{}-{seq}-{nanos}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -144,7 +144,7 @@ fn wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e() {
         _ => None,
     });
 
-    // 2. Issue an `sbpair2:` invite code on the desktop host and point its endpoint to loopback.
+    // 2. Issue a `p4dpair2:` invite code on the desktop host and point its endpoint to loopback.
     let mut allowed_models = BTreeMap::new();
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
     let draft = PeerGrantDraft {
@@ -166,10 +166,10 @@ fn wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e() {
         CoreEvent::PermissionedPairingCodeGenerated { code, .. } => Some(code),
         _ => None,
     });
-    let mut decoded_invite = decode_pairing_v2_code(&issued_code).expect("decode sbpair2");
+    let mut decoded_invite = decode_pairing_v2_code(&issued_code).expect("decode p4dpair2");
     let invite_secret = decoded_invite.secret.clone();
     decoded_invite.endpoints = vec![server_addr.to_string()];
-    let dialable_code = encode_pairing_v2_code(&decoded_invite).expect("re-encode sbpair2");
+    let dialable_code = encode_pairing_v2_code(&decoded_invite).expect("re-encode p4dpair2");
 
     // 3. Drive mobile client strictly through `dispatch_command_json` (JNI/C-ABI unified entry).
     let mobile_dir = dir.join("mobile-files");
@@ -207,8 +207,16 @@ fn wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e() {
     assert_eq!(preview_resp["data"]["has_direct_endpoints"], json!(true));
     assert!(
         !preview_raw.contains(&invite_secret),
-        "preview_invite must never leak sbpair2 secret"
+        "preview_invite must never leak p4dpair2 secret"
     );
+    // Legacy `sbpair2:` prefix remains accepted by offline preview_invite.
+    let legacy_sb_code = dialable_code.replacen("p4dpair2:", "sbpair2:", 1);
+    let (_, legacy_preview_resp) = invoke(json!({
+        "cmd": "preview_invite",
+        "code": legacy_sb_code,
+    }));
+    assert_eq!(legacy_preview_resp["ok"], json!(true));
+    assert_eq!(legacy_preview_resp["data"]["issuer_host_id"], json!(server_id));
 
     let (enroll_raw, enroll_resp) = invoke(json!({
         "cmd": "enroll_invite",
@@ -1008,9 +1016,9 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         CoreEvent::PermissionedPairingCodeGenerated { code, .. } => Some(code),
         _ => None,
     });
-    let mut decoded_invite = decode_pairing_v2_code(&issued_code).expect("decode sbpair2");
+    let mut decoded_invite = decode_pairing_v2_code(&issued_code).expect("decode p4dpair2");
     decoded_invite.endpoints = vec![server_addr.to_string()];
-    let dialable_code = encode_pairing_v2_code(&decoded_invite).expect("re-encode sbpair2");
+    let dialable_code = encode_pairing_v2_code(&decoded_invite).expect("re-encode p4dpair2");
 
     // Use an isolated MobilePeerBridge instance so tests can run concurrently without racing on GLOBAL_BRIDGE.
     let bridge = MobilePeerBridge::new().expect("create isolated bridge");

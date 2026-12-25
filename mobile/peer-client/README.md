@@ -1,10 +1,10 @@
-# `mobile/peer-client` (`sb-mobile-peer-client`)
+# `mobile/peer-client` (`p4d-mobile-peer-client`)
 
-SchrodingerBox 共享 Rust 移动端通信客户端（独立 Cargo workspace，不纳入根仓库桌面端 `members`），直接复用 `workbench-core` 的真实密码学、配对与 Peer RPC 实现：
+Pocket4D（哆啦A梦的四次元口袋）共享 Rust 移动端通信客户端（独立 Cargo workspace，不纳入根仓库桌面端 `members`），直接复用 `workbench-core` 的真实密码学、配对与 Peer RPC 实现：
 
 - `HostIdentity::load_or_generate`：Ed25519 密钥与自签 X.509 证书持久化到 Android `filesDir`（或 iOS App Sandbox）。
-- `decode_pairing_v2_code`：离线解析 `sbpair2:`（兼容 `wbpair2:`），返回权限摘要供扫码/粘贴后核对（绝不暴露 `secret`）。
-- `redeem_peer_invite_over_tls`：走 `sb-pair/1` TLS 1.3 首次配对握手（TCP 直连优先，自动回落 WSS `sb-relay`）。
+- `decode_pairing_v2_code`：离线解析 `p4dpair2:`（兼容 `sbpair2:` / `wbpair2:`），返回权限摘要供扫码/粘贴后核对（绝不暴露 `secret`）。
+- `redeem_peer_invite_over_tls`：走 `sb-pair/1` TLS 1.3 首次配对握手（TCP 直连优先，自动回落 WSS `p4d-relay`）。
 - `LivePeerTrustStore` + `PeerMtlsConnector` + `PeerRpcClient`：走 `workbench-peer/1` 日常 mTLS 长连接，支持自动重连指数退避与推送事件流。
 
 ## 跨语言入口与线程约束
@@ -14,11 +14,11 @@ SchrodingerBox 共享 Rust 移动端通信客户端（独立 Cargo workspace，�
 Kotlin 侧声明：
 
 ```kotlin
-package com.schrodingerbox.mobile.bridge
+package com.pocket4d.mobile.bridge
 
 object NativePeerBridge {
     init {
-        System.loadLibrary("sb_mobile_peer_client")
+        System.loadLibrary("p4d_mobile_peer_client")
     }
 
     external fun nativeInvoke(commandJson: String): String?
@@ -28,13 +28,13 @@ object NativePeerBridge {
 ### 2. C-ABI（iOS SwiftUI / 原生调用方）
 
 ```c
-char *sb_mobile_invoke(const char *command_json);
-void sb_mobile_free_string(char *ptr);
+char *p4d_mobile_invoke(const char *command_json);
+void p4d_mobile_free_string(char *ptr);
 ```
 
-两条入口均直接委托给同一个 `dispatch_command_json(&str) -> String`。
+两条入口均直接委托给同一个 `dispatch_command_json(&str) -> String`（同时保留 `sb_mobile_invoke` / `sb_mobile_free_string` 兼容别名）。
 
-> **重要线程约束**：`nativeInvoke` 与 `sb_mobile_invoke` 均为**同步阻塞调用**（内部通过 Tokio `block_on` 等待网络/TLS I/O，或通过 `Condvar` 阻塞等待 `poll_events(timeout_ms)`）。**严禁在 Android 主线程（UI/Main Thread）或 iOS 主线程直接调用**；必须调度在 `Dispatchers.IO`、专用后台线程或前台保活 Service 线程中执行。
+> **重要线程约束**：`nativeInvoke` 与 `p4d_mobile_invoke` 均为**同步阻塞调用**（内部通过 Tokio `block_on` 等待网络/TLS I/O，或通过 `Condvar` 阻塞等待 `poll_events(timeout_ms)`）。**严禁在 Android 主线程（UI/Main Thread）或 iOS 主线程直接调用**；必须调度在 `Dispatchers.IO`、专用后台线程或前台保活 Service 线程中执行。
 
 ## 统一响应信封
 
@@ -71,8 +71,8 @@ void sb_mobile_free_string(char *ptr);
 | `cmd` | 请求参数 | 成功 `data` |
 | --- | --- | --- |
 | `init` | `{ "cmd": "init", "data_dir": "/data/.../files/peer" }` | `{ "mobile_host_id", "mobile_cert_fp" }` |
-| `preview_invite` | `{ "cmd": "preview_invite", "code": "sbpair2:..." }` | `{ "invite_id", "issuer_host_id", "issuer_display_name", "issuer_cert_fp", "workspace_count", "harness_count", "model_count", "capability_tags", "expires_at_ms", "expired", "has_direct_endpoints", "has_relay", "grant_digest" }` |
-| `enroll_invite` | `{ "cmd": "enroll_invite", "code": "sbpair2:...", "device_name": "Pixel 9" }` | `PairedHostRecord`（供 Android 本地持久化） |
+| `preview_invite` | `{ "cmd": "preview_invite", "code": "p4dpair2:..." }` | `{ "invite_id", "issuer_host_id", "issuer_display_name", "issuer_cert_fp", "workspace_count", "harness_count", "model_count", "capability_tags", "expires_at_ms", "expired", "has_direct_endpoints", "has_relay", "grant_digest" }` |
+| `enroll_invite` | `{ "cmd": "enroll_invite", "code": "p4dpair2:...", "device_name": "Pixel 9" }` | `PairedHostRecord`（供 Android 本地持久化） |
 | `connect_host` | `{ "cmd": "connect_host", "host": PairedHostRecord }` | `HostConnectionStatus` |
 | `disconnect_host` | `{ "cmd": "disconnect_host", "host_id": "wb-..." }` | `HostConnectionStatus` |
 | `host_connection_status` | `{ "cmd": "host_connection_status", "host_id": "wb-..." }` | `HostConnectionStatus` |

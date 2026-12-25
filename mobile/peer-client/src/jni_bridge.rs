@@ -8,9 +8,9 @@ use jni::sys::jstring;
 
 use crate::client::BridgeResponse;
 
-/// JNI entry point for `com.schrodingerbox.mobile.bridge.NativePeerBridge.nativeInvoke(String)`.
+/// JNI entry point for `com.pocket4d.mobile.bridge.NativePeerBridge.nativeInvoke(String)`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_schrodingerbox_mobile_bridge_NativePeerBridge_nativeInvoke<
+pub extern "system" fn Java_com_pocket4d_mobile_bridge_NativePeerBridge_nativeInvoke<
     'local,
 >(
     mut env: JNIEnv<'local>,

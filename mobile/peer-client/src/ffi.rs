@@ -1,9 +1,12 @@
 //! C-ABI bindings for iOS SwiftUI (Bridging Header) and native C callers (`WO-131`).
 //!
 //! Exports two minimal functions:
-//! - [`sb_mobile_invoke`]: dispatches a UTF-8 JSON command and returns a newly allocated UTF-8 JSON
-//!   C string that the caller MUST free via [`sb_mobile_free_string`].
-//! - [`sb_mobile_free_string`]: frees a string previously returned by [`sb_mobile_invoke`].
+//! - [`p4d_mobile_invoke`]: dispatches a UTF-8 JSON command and returns a newly allocated UTF-8 JSON
+//!   C string that the caller MUST free via [`p4d_mobile_free_string`].
+//! - [`p4d_mobile_free_string`]: frees a string previously returned by [`p4d_mobile_invoke`].
+//!
+//! Legacy compatibility aliases `sb_mobile_invoke` and `sb_mobile_free_string` remain exported for
+//! smooth migration of existing native callers.
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,9 +33,9 @@ fn into_c_string_ptr(raw: String) -> *mut c_char {
 ///
 /// # Safety
 /// - `command_json` must be either null or a valid NUL-terminated UTF-8 C string.
-/// - The returned pointer must be released exactly once by calling [`sb_mobile_free_string`].
+/// - The returned pointer must be released exactly once by calling [`p4d_mobile_free_string`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sb_mobile_invoke(command_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn p4d_mobile_invoke(command_json: *const c_char) -> *mut c_char {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         if command_json.is_null() {
             return BridgeResponse::err("null_command", "command_json pointer is null")
@@ -53,22 +56,40 @@ pub unsafe extern "C" fn sb_mobile_invoke(command_json: *const c_char) -> *mut c
     match outcome {
         Ok(json) => into_c_string_ptr(json),
         Err(_) => into_c_string_ptr(
-            BridgeResponse::err("panic", "unhandled panic inside sb_mobile_invoke")
+            BridgeResponse::err("panic", "unhandled panic inside p4d_mobile_invoke")
                 .to_json_string(),
         ),
     }
 }
 
-/// Frees a C string previously returned by [`sb_mobile_invoke`].
+/// Frees a C string previously returned by [`p4d_mobile_invoke`].
 ///
 /// # Safety
-/// - `ptr` must be either null or a pointer previously returned by [`sb_mobile_invoke`] that has
+/// - `ptr` must be either null or a pointer previously returned by [`p4d_mobile_invoke`] that has
 ///   not yet been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sb_mobile_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn p4d_mobile_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` was created by `CString::into_raw` inside `sb_mobile_invoke`.
+    // SAFETY: `ptr` was created by `CString::into_raw` inside `p4d_mobile_invoke`.
     let _ = unsafe { CString::from_raw(ptr) };
+}
+
+/// Legacy C-ABI compatibility alias forwarding to [`p4d_mobile_invoke`].
+///
+/// # Safety
+/// Same safety contract as [`p4d_mobile_invoke`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_mobile_invoke(command_json: *const c_char) -> *mut c_char {
+    unsafe { p4d_mobile_invoke(command_json) }
+}
+
+/// Legacy C-ABI compatibility alias forwarding to [`p4d_mobile_free_string`].
+///
+/// # Safety
+/// Same safety contract as [`p4d_mobile_free_string`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_mobile_free_string(ptr: *mut c_char) {
+    unsafe { p4d_mobile_free_string(ptr) }
 }
