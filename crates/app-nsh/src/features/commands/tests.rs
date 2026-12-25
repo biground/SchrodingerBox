@@ -1,0 +1,880 @@
+//! Comprehensive unit tests for `WO-213` (`features/commands/**`).
+//!
+//! Covers:
+//! 1. Five-domain aggregation & `PaletteCommandRegistry` consumption + deduplication + dispatch.
+//! 2. `SearchConsumer::Palette` isolation, stale generation invalidation on query change /
+//!    close / reopen, pagination (`LoadMoreThreads`), and Sidebar non-interference.
+//! 3. Fuzzy matching ranking, UTF-8 highlight spans, keyboard `Up`/`Down`/`Enter`/`Tab` navigation,
+//!    IME `is_composing` pass-through, and `>` command mode interception.
+//! 4. Local session importer filtering (engine + Windows/Unix workspace path + keyword),
+//!    multi-select / select-all, duplicate protection, state transitions, and archived thread guard.
+//! 5. `overlay_rev` & `store.overlays` synchronization + parent shortcut reuse.
+//! 6. Static `< 15px` UI font floor audit & zero duplicate `Ctrl+K`/`Esc` binding guard.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nsh_core::element::{Runtime, create_root};
+use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
+use workbench_core::layout::WindowChromeMode;
+use workbench_core::model::{
+    DiscoveredLocalSession, HarnessKind, LocalSessionImportOutcome, LocalSessionScanSummary,
+    ThreadRunState, ThreadSearchPage, ThreadSearchResult, ThreadSummary, TranscriptItem,
+    TurnMetrics, WorkbenchStore, WorkspaceProject,
+};
+use workbench_core::theme::ThemeMode;
+
+use crate::bridge::{apply_ui_effect_immediate, handle_intent, reduce};
+use crate::contracts::{
+    FeatureCtx, OverlayDismissTarget, PaletteCommandSpec, SearchConsumer, UiIntent, WindowScope,
+};
+use crate::features;
+use crate::store::{DirtyFlags, UiStore};
+use crate::theme::UiPreferences;
+use crate::window::SettingsSection;
+
+use super::import_modal::{
+    ImportSessionsModalState, open_imported_thread_from_modal, rescan_local_sessions,
+    submit_import_selected_sessions, workspace_paths_match_with_platform,
+};
+use super::palette::{
+    CommandPaletteState, PALETTE_COMMANDS, PALETTE_SEARCH_PAGE_SIZE, PaletteCommandKind,
+    PaletteKeyAction, PaletteQueryDispatchPlan, PaletteRow, Scope, accept_palette_row,
+    decide_palette_key_action, filter_palette_commands, fuzzy_score_candidate,
+    is_palette_command_mode, on_palette_query_changed, plan_palette_query_change,
+    request_next_palette_page, search_store_threads_in_memory,
+};
+use super::{install, mount, state_for_store, sync_overlay_transitions};
+
+struct TestHarness {
+    ui: Rc<UiStore>,
+    cx: FeatureCtx,
+    sent_commands: Rc<RefCell<Vec<UiCommand>>>,
+    emitted_intents: Rc<RefCell<Vec<UiIntent>>>,
+}
+
+fn with_test_harness<F>(model: WorkbenchStore, f: F)
+where
+    F: FnOnce(&TestHarness),
+{
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let ui = Rc::new(UiStore::new(
+            model,
+            None,
+            UiPreferences::default(),
+            ThemeMode::Dark,
+            WindowChromeMode::Native,
+            1440.0,
+            900.0,
+            false,
+            None,
+            false,
+            false,
+        ));
+        let sent_commands = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+        let sent_c = Rc::clone(&sent_commands);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            sent_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+
+        let emitted_intents = Rc::new(RefCell::new(Vec::<UiIntent>::new()));
+        let emitted_c = Rc::clone(&emitted_intents);
+        let ui_emit = Rc::clone(&ui);
+        let emit: Rc<dyn Fn(UiIntent)> = Rc::new(move |intent: UiIntent| {
+            emitted_c.borrow_mut().push(intent.clone());
+            handle_intent(&ui_emit, intent);
+        });
+
+        let ports = Rc::new(features::build_feature_ports(
+            Rc::clone(&ui.event_observers),
+            Rc::clone(&ui.intent_handlers),
+            Rc::clone(&*ui.preflight_review.borrow()),
+            Rc::clone(&ui.settings_close_interceptors),
+            Rc::clone(&ui.focus_consumers),
+        ));
+        let cx = FeatureCtx {
+            store: Rc::clone(&ui),
+            emit,
+            ports,
+            window_scope: WindowScope::Workbench,
+        };
+        install(&cx);
+
+        let harness = TestHarness {
+            ui,
+            cx,
+            sent_commands,
+            emitted_intents,
+        };
+        f(&harness);
+    });
+    owner.dispose();
+}
+
+fn deliver_core_event(ui: &UiStore, event: CoreEvent) {
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce(ui, event, &mut dirty, &mut effects);
+    ui.commit_dirty(&dirty);
+    for effect in effects {
+        apply_ui_effect_immediate(ui, effect);
+    }
+}
+
+fn sample_thread(id: &str, ws_id: &str, title: &str, harness: HarnessKind) -> ThreadSummary {
+    ThreadSummary {
+        id: id.to_owned(),
+        workspace_id: ws_id.to_owned(),
+        title: title.to_owned(),
+        harness,
+        native_session_id: Some(format!("native-{id}")),
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_790_000_000_000,
+        turn_metrics: TurnMetrics::empty(),
+        pending_interactions: Vec::new(),
+        transcript: vec![TranscriptItem::user(
+            format!("u-{id}"),
+            format!("请检查 {title} 的上下文逻辑"),
+            "10:00",
+        )],
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 1,
+        earliest_loaded_seq: Some(1),
+        latest_loaded_seq: Some(1),
+        has_older_history: false,
+        has_newer_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        permission_mode: None,
+    }
+}
+
+fn sample_discovered(
+    harness: HarnessKind,
+    id: &str,
+    title: &str,
+    ws: &str,
+    already_imported: bool,
+    unimportable_reason: Option<&str>,
+) -> DiscoveredLocalSession {
+    DiscoveredLocalSession {
+        harness,
+        external_session_id: id.to_owned(),
+        title: title.to_owned(),
+        workspace_path: ws.to_owned(),
+        updated_at_ms: 1_790_000_000_000,
+        updated_label: "5 分钟前".to_owned(),
+        message_count: if unimportable_reason.is_some() { 0 } else { 6 },
+        source_path: Some(format!("/tmp/{id}.jsonl")),
+        model_id: None,
+        thinking_level: None,
+        already_imported,
+        existing_thread_id: already_imported.then(|| format!("thr-{id}")),
+        existing_thread_archived: false,
+        unimportable_reason: unimportable_reason.map(str::to_owned),
+    }
+}
+
+#[test]
+fn five_domain_aggregation_and_palette_command_registry_consumption() {
+    with_test_harness(WorkbenchStore::with_demo_data(), |h| {
+        // Register external domain commands into `PaletteCommandRegistry` (including duplicate ID).
+        h.cx.ports.palette_commands.register(PaletteCommandSpec {
+            id: "aux.open_btw_sidebar",
+            title: "打开旁白解释面板",
+            subtitle: "在右栏开启 /btw 独立旁白对话",
+            category: "辅助",
+            shortcut_hint: Some("Ctrl+Shift+B"),
+            keywords: &["btw", "aside", "旁白"],
+        });
+        h.cx.ports.palette_commands.register(PaletteCommandSpec {
+            id: "settings.export_diagnostics",
+            title: "导出运行诊断包",
+            subtitle: "打包最近遥测与日志",
+            category: "设置",
+            shortcut_hint: None,
+            keywords: &["diagnostics", "export", "诊断"],
+        });
+        // Duplicate ID must be ignored by `PaletteCommandRegistry`.
+        h.cx.ports.palette_commands.register(PaletteCommandSpec {
+            id: "aux.open_btw_sidebar",
+            title: "重复条目",
+            subtitle: "不应覆盖",
+            category: "辅助",
+            shortcut_hint: None,
+            keywords: &[],
+        });
+
+        let rev_before = h.ui.signals.overlay_rev.get_untracked();
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        let state = state_for_store(&h.ui);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(h.ui.signals.overlay_rev.get_untracked() > rev_before);
+        assert!(h.ui.overlays.borrow().palette_open);
+
+        // Mount renders the five-domain command palette overlay without panicking.
+        let _ = mount(h.cx.clone());
+
+        // Domain 1 (Threads), Domain 2 (Commands), Domain 3 (Workspaces), Domain 5 (Registered).
+        let rows_all = state.palette.borrow().rows();
+        assert!(rows_all.iter().any(|r| matches!(r, PaletteRow::Thread(_))));
+        assert!(
+            rows_all
+                .iter()
+                .any(|r| matches!(r, PaletteRow::Workspace(_)))
+        );
+        assert!(
+            rows_all
+                .iter()
+                .any(|r| matches!(r, PaletteRow::Command(PaletteCommandKind::NewThreadDefault)))
+        );
+        assert!(
+            rows_all
+                .iter()
+                .any(|r| matches!(r, PaletteRow::RegisteredCommand(_)))
+        );
+
+        // Domain 4 (All 8 SettingsSection direct jumps in Settings scope + settings registry cmd).
+        state.palette.borrow_mut().set_scope(Scope::Settings);
+        let rows_settings = state.palette.borrow().rows();
+        for section in SettingsSection::ALL {
+            assert!(
+                rows_settings.contains(&PaletteRow::SettingsSection(section)),
+                "missing SettingsSection direct jump for {section:?}"
+            );
+        }
+        assert!(
+            rows_settings
+                .iter()
+                .any(|r| matches!(r, PaletteRow::RegisteredCommand(_)))
+        );
+
+        // Command mode `>` surfaces all 23 built-ins + both external registry commands.
+        on_palette_query_changed(&h.cx, &state, ">".to_owned());
+        let rows_cmd = state.palette.borrow().rows();
+        assert_eq!(rows_cmd.len(), PALETTE_COMMANDS.len() + 2);
+        assert!(
+            h.sent_commands.borrow().is_empty(),
+            "`>` command mode must never dispatch SQLite search"
+        );
+
+        // Filter & accept registered domain command -> dispatches UiIntent::Custom("palette", id).
+        on_palette_query_changed(&h.cx, &state, "> 旁白".to_owned());
+        let filtered_rows = state.palette.borrow().rows();
+        assert_eq!(filtered_rows.len(), 1);
+        assert!(matches!(filtered_rows[0], PaletteRow::RegisteredCommand(_)));
+
+        accept_palette_row(&h.cx, &state, Some(0));
+        assert!(!h.ui.overlays.borrow().palette_open);
+        assert!(h.emitted_intents.borrow().iter().any(|intent| {
+            matches!(
+                intent,
+                UiIntent::Custom {
+                    domain: "palette",
+                    action,
+                    ..
+                } if action == "aux.open_btw_sidebar"
+            )
+        }));
+    });
+}
+
+#[test]
+fn palette_search_consumer_isolation_stale_generation_invalidation_and_pagination() {
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/demo"));
+    store.active_workspace_id = "ws-1".to_owned();
+    let sidebar_thread = sample_thread("thr-sidebar", "ws-1", "侧栏原有会话", HarnessKind::Codex);
+    store.threads.push(sidebar_thread);
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+
+        // Open palette and dispatch query "旧" under SearchConsumer::Palette.
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+
+        let gen_old = state.palette.borrow_mut().mark_awaiting("旧".to_owned(), 0);
+        state.palette.borrow_mut().query = "旧".to_owned();
+        h.cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Palette,
+            query: "旧".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: PALETTE_SEARCH_PAGE_SIZE,
+        });
+        let palette_gen_after_old = h.ui.search_coordinator.borrow().palette_generation;
+        let sidebar_gen_before = h.ui.search_coordinator.borrow().sidebar_generation;
+        assert!(palette_gen_after_old >= 1);
+        assert_eq!(sidebar_gen_before, 0);
+
+        // Change query to "新" before "旧" reply arrives -> old generation becomes stale!
+        let gen_new = state.palette.borrow_mut().mark_awaiting("新".to_owned(), 0);
+        state.palette.borrow_mut().query = "新".to_owned();
+        assert!(gen_new > gen_old);
+        h.cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Palette,
+            query: "新".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: PALETTE_SEARCH_PAGE_SIZE,
+        });
+        assert!(h.ui.search_coordinator.borrow().palette_generation > palette_gen_after_old);
+
+        // Deliver late reply for "旧" -> MUST be ignored by reducer & palette state!
+        let stale_page = ThreadSearchPage {
+            query: "旧".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: PALETTE_SEARCH_PAGE_SIZE,
+            total_matches: 1,
+            has_more: false,
+            threads: vec![sample_thread(
+                "thr-stale",
+                "ws-1",
+                "过期结果",
+                HarnessKind::Pi,
+            )],
+            results: vec![ThreadSearchResult {
+                thread_id: "thr-stale".to_owned(),
+                title_matched: true,
+                title_highlights: Vec::new(),
+                body_hit: None,
+                body_match_count: 0,
+            }],
+        };
+        deliver_core_event(&h.ui, CoreEvent::SearchResults(stale_page));
+        assert!(
+            state.palette.borrow().awaiting_request.is_some(),
+            "stale query reply must not satisfy new query"
+        );
+        assert!(
+            !state
+                .palette
+                .borrow()
+                .threads
+                .iter()
+                .any(|t| t.id == "thr-stale")
+        );
+
+        // Deliver fresh page-0 reply for "新" with has_more = true.
+        let fresh_page0 = ThreadSearchPage {
+            query: "新".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: PALETTE_SEARCH_PAGE_SIZE,
+            total_matches: 2,
+            has_more: true,
+            threads: vec![sample_thread(
+                "thr-fresh-0",
+                "ws-1",
+                "新结果第一页",
+                HarnessKind::Codex,
+            )],
+            results: vec![ThreadSearchResult {
+                thread_id: "thr-fresh-0".to_owned(),
+                title_matched: true,
+                title_highlights: Vec::new(),
+                body_hit: None,
+                body_match_count: 0,
+            }],
+        };
+        deliver_core_event(&h.ui, CoreEvent::SearchResults(fresh_page0));
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(state.palette.borrow().threads.len(), 1);
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-fresh-0");
+        assert!(
+            state
+                .palette
+                .borrow()
+                .rows()
+                .contains(&PaletteRow::LoadMoreThreads)
+        );
+        // Sidebar store must remain 100% untouched by Palette search!
+        assert_eq!(h.ui.model.borrow().threads.len(), 1);
+        assert_eq!(h.ui.model.borrow().threads[0].id, "thr-sidebar");
+        assert_eq!(h.ui.search_coordinator.borrow().sidebar_generation, 0);
+
+        // Request page 1 via pagination helper and verify append + deduplication.
+        request_next_palette_page(&h.cx, &state);
+        let fresh_page1 = ThreadSearchPage {
+            query: "新".to_owned(),
+            inbox_only: false,
+            page: 1,
+            page_size: PALETTE_SEARCH_PAGE_SIZE,
+            total_matches: 2,
+            has_more: false,
+            threads: vec![
+                sample_thread("thr-fresh-0", "ws-1", "新结果第一页", HarnessKind::Codex),
+                sample_thread("thr-fresh-1", "ws-1", "新结果第二页", HarnessKind::Agy),
+            ],
+            results: vec![ThreadSearchResult {
+                thread_id: "thr-fresh-1".to_owned(),
+                title_matched: true,
+                title_highlights: Vec::new(),
+                body_hit: None,
+                body_match_count: 0,
+            }],
+        };
+        deliver_core_event(&h.ui, CoreEvent::SearchResults(fresh_page1));
+        sync_overlay_transitions(&h.cx, &state);
+        assert_eq!(state.palette.borrow().threads.len(), 2);
+        assert_eq!(state.palette.borrow().threads[1].id, "thr-fresh-1");
+        assert!(!state.palette.borrow().has_more);
+
+        // Close palette & reopen -> pending/late results from prior open MUST be dropped.
+        let gen_before_close = h.ui.search_coordinator.borrow().palette_generation;
+        h.cx.dispatch(UiIntent::ClosePalette);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(h.ui.search_coordinator.borrow().palette_generation > gen_before_close);
+        assert!(h.ui.transient.borrow().palette_search_results.is_none());
+
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(state.palette.borrow().open);
+        assert!(state.palette.borrow().query.is_empty());
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-sidebar");
+    });
+}
+
+#[test]
+fn fuzzy_ranking_highlights_keyboard_navigation_and_ime_guards() {
+    // Exact / prefix > substring > subsequence ranking.
+    let (exact_score, exact_spans) =
+        fuzzy_score_candidate("设置", "设置", &[]).expect("exact should match");
+    let (prefix_score, _) =
+        fuzzy_score_candidate("设置", "设置窗口", &[]).expect("prefix should match");
+    let (sub_score, sub_spans) =
+        fuzzy_score_candidate("设置", "打开独立设置窗口", &[]).expect("substring should match");
+    let (seq_score, seq_spans) =
+        fuzzy_score_candidate("设窗", "打开独立设置窗口", &[]).expect("subsequence should match");
+    assert!(exact_score > prefix_score);
+    assert!(prefix_score > sub_score);
+    assert!(sub_score > seq_score);
+    assert!(!exact_spans.is_empty());
+    assert!(!sub_spans.is_empty());
+    assert!(!seq_spans.is_empty());
+
+    // `>` command mode planning strictly intercepts without SQLite dispatch.
+    assert!(is_palette_command_mode("> 主题"));
+    assert!(matches!(
+        plan_palette_query_change("> 主题"),
+        PaletteQueryDispatchPlan::CommandMode { .. }
+    ));
+    assert_eq!(
+        plan_palette_query_change("登录"),
+        PaletteQueryDispatchPlan::LocalSearch {
+            query: "登录".to_owned()
+        }
+    );
+    assert!(
+        filter_palette_commands("> 扫描 导入")
+            .iter()
+            .any(|c| c.kind == PaletteCommandKind::ImportLocalSessions)
+    );
+
+    // Keyboard Up/Down/Enter/Tab/Shift+Tab & IME composition pass-through.
+    assert_eq!(
+        decide_palette_key_action(true, true, 5, "ArrowDown", false, false),
+        PaletteKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_palette_key_action(true, true, 5, "Enter", false, false),
+        PaletteKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "ArrowUp", false, false),
+        PaletteKeyAction::MovePrev
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "ArrowDown", false, false),
+        PaletteKeyAction::MoveNext
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "Enter", false, false),
+        PaletteKeyAction::AcceptSelected
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "Tab", false, false),
+        PaletteKeyAction::CycleScopeNext
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "Tab", false, true),
+        PaletteKeyAction::CycleScopePrev
+    );
+
+    // Wrapping keyboard navigation & hiding pending page-0 rows during debounce.
+    let store = WorkbenchStore::with_demo_data();
+    let registry = crate::contracts::PaletteCommandRegistry::new();
+    let mut state = CommandPaletteState::default();
+    state.on_opened(&store, &registry, String::new(), Scope::Threads);
+    assert!(state.active_item_count() > 0);
+    state.step_selection(-1);
+    assert_eq!(state.selected_index + 1, state.active_item_count());
+    state.step_selection(1);
+    assert_eq!(state.selected_index, 0);
+
+    state.mark_awaiting("pending".to_owned(), 0);
+    assert_eq!(
+        state.active_item_count(),
+        0,
+        "page-0 awaiting search must hide stale rows"
+    );
+
+    // In-memory search matches title & transcript body with UTF-8 highlight spans.
+    let mut mem_store = WorkbenchStore::empty_state();
+    mem_store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-m", "/repo/mem"));
+    mem_store.threads.push(sample_thread(
+        "thr-title",
+        "ws-m",
+        "修复认证超时",
+        HarnessKind::Codex,
+    ));
+    let mut body_thread = sample_thread("thr-body", "ws-m", "常规排查", HarnessKind::Pi);
+    body_thread.transcript = vec![TranscriptItem::assistant(
+        "a-1",
+        "排查 SQLite 索引锁竞争问题已完成",
+        "10:01",
+        false,
+    )];
+    mem_store.threads.push(body_thread);
+    let (matched_threads, matched_results) = search_store_threads_in_memory(&mem_store, "索引", 20);
+    assert_eq!(matched_threads.len(), 1);
+    assert_eq!(matched_threads[0].id, "thr-body");
+    let body_hit = matched_results
+        .get("thr-body")
+        .and_then(|r| r.body_hit.as_ref())
+        .expect("body hit should be populated");
+    assert_eq!(body_hit.item_seq, 1);
+    assert!(!body_hit.snippet_highlights.is_empty());
+}
+
+#[test]
+fn import_modal_filters_multiselect_deduplication_and_state_transitions() {
+    // Platform-aware workspace path matching (Windows case-insensitive + `/` vs `\`, Unix strict).
+    assert!(workspace_paths_match_with_platform(
+        "C:/Users/me/repo",
+        r"c:\Users\me\repo\",
+        true
+    ));
+    assert!(workspace_paths_match_with_platform("C:/", r"c:\", true));
+    assert!(!workspace_paths_match_with_platform(
+        "/workspace/Alpha",
+        "/workspace/alpha",
+        false
+    ));
+    assert!(workspace_paths_match_with_platform(
+        "/workspace/alpha/",
+        "/workspace/alpha",
+        false
+    ));
+
+    let mut state = ImportSessionsModalState::default();
+    state.on_opened(Some("/workspace/alpha".to_owned()), false, true);
+    assert!(state.scanning);
+
+    state.apply_scan_summary(LocalSessionScanSummary {
+        sessions: vec![
+            sample_discovered(
+                HarnessKind::Codex,
+                "codex-1",
+                "修复登录鉴权",
+                "/workspace/alpha",
+                false,
+                None,
+            ),
+            // Duplicate external session ID of codex-1 to verify deduplication guard.
+            sample_discovered(
+                HarnessKind::Codex,
+                "codex-1",
+                "修复登录鉴权（重复条目）",
+                "/workspace/alpha",
+                false,
+                None,
+            ),
+            sample_discovered(
+                HarnessKind::Agy,
+                "agy-1",
+                "排查渲染卡顿",
+                "/workspace/alpha",
+                true,
+                None,
+            ),
+            sample_discovered(
+                HarnessKind::Pi,
+                "pi-1",
+                "重构 SQLite 索引",
+                "/workspace/beta",
+                false,
+                None,
+            ),
+            sample_discovered(
+                HarnessKind::Agy,
+                "agy-empty",
+                "无正文占位",
+                "/workspace/alpha",
+                false,
+                Some("无有效对话正文，暂不可导入"),
+            ),
+        ],
+        skipped_count: 2,
+        skipped_samples: vec!["corrupt.jsonl".to_owned()],
+    });
+    assert!(!state.scanning);
+    assert_eq!(state.filtered_indices().len(), 5);
+    assert_eq!(state.count_for_engine(Some(HarnessKind::Codex)), 2);
+    assert_eq!(state.count_for_engine(Some(HarnessKind::Agy)), 2);
+    assert_eq!(state.count_for_engine(Some(HarnessKind::Pi)), 1);
+
+    // Already-imported & unimportable rows cannot be selected.
+    state.toggle_selection(HarnessKind::Agy, "agy-1");
+    state.toggle_selection(HarnessKind::Agy, "agy-empty");
+    assert!(state.selected_keys.is_empty());
+
+    // Select-all selects only importable unimported items and deduplicates submitted payload!
+    state.toggle_select_all_unimported();
+    assert_eq!(state.selected_keys.len(), 2);
+    assert!(state.all_filtered_unimported_selected());
+    let deduped_items = state.selected_import_items();
+    assert_eq!(
+        deduped_items.len(),
+        2,
+        "duplicate (harness, external_session_id) entries must be deduplicated"
+    );
+
+    // Second toggle clears selection.
+    state.toggle_select_all_unimported();
+    assert!(state.selected_keys.is_empty());
+
+    // Engine + current workspace + keyword filtering.
+    state.only_current_workspace = true;
+    state.engine_filter = Some(HarnessKind::Codex);
+    state.query = "登录".to_owned();
+    assert_eq!(state.filtered_indices(), vec![0, 1]);
+    state.toggle_selection(HarnessKind::Codex, "codex-1");
+    assert_eq!(state.selected_import_items().len(), 1);
+
+    // Applying import outcome transitions status -> already_imported and clears selection.
+    let imported = sample_thread("thr-imported-1", "ws-1", "修复登录鉴权", HarnessKind::Codex);
+    let mut imported = imported;
+    imported.native_session_id = Some("codex-1".to_owned());
+    state.importing = true;
+    state.apply_import_outcome(&LocalSessionImportOutcome {
+        imported_count: 1,
+        skipped_duplicate_count: 1,
+        failed_count: 0,
+        created_workspaces: Vec::new(),
+        workspaces: vec![WorkspaceProject::from_local_path(
+            "ws-1",
+            "/workspace/alpha",
+        )],
+        imported_threads: vec![imported],
+        errors: Vec::new(),
+    });
+    assert!(!state.importing);
+    assert!(state.sessions[0].already_imported);
+    assert_eq!(
+        state.sessions[0].existing_thread_id.as_deref(),
+        Some("thr-imported-1")
+    );
+    assert!(state.selected_keys.is_empty());
+    assert!(state.error_message.is_none());
+    assert!(
+        state
+            .last_import_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("已导入 1") && s.contains("跳过 1"))
+    );
+}
+
+#[test]
+fn import_modal_overlay_rev_observer_and_archived_guard_integration() {
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/main"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.threads.push(sample_thread(
+        "thr-existing",
+        "ws-1",
+        "已有会话",
+        HarnessKind::Agy,
+    ));
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let rev0 = h.ui.signals.overlay_rev.get_untracked();
+
+        // Open import modal -> bumps overlay_rev and sets overlays.import_sessions_open.
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(h.ui.signals.overlay_rev.get_untracked() > rev0);
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        assert!(state.import_sessions.borrow().open);
+
+        // Mount renders cleanly without panicking.
+        let _ = mount(h.cx.clone());
+
+        // Deliver CoreEvent::LocalSessionsScanned -> observer hydrates sessions.
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(
+                        HarnessKind::Codex,
+                        "codex-99",
+                        "修复缓存失效",
+                        "/repo/main",
+                        false,
+                        None,
+                    ),
+                    sample_discovered(
+                        HarnessKind::Agy,
+                        "agy-arch",
+                        "旧归档会话",
+                        "/repo/main",
+                        true,
+                        None,
+                    ),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        assert_eq!(state.import_sessions.borrow().sessions.len(), 2);
+
+        // Select and submit -> dispatches UiCommand::ImportLocalSessions.
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "codex-99");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(h.sent_commands.borrow().iter().any(
+            |c| matches!(c, UiCommand::ImportLocalSessions { items, .. } if items.len() == 1)
+        ));
+
+        // Rescan dispatches ScanLocalSessions when idle.
+        rescan_local_sessions(&h.cx, &state);
+        assert!(
+            h.sent_commands
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, UiCommand::ScanLocalSessions { .. }))
+        );
+
+        // While importing == true, duplicate submit / rescan / open_imported must all be blocked.
+        state.import_sessions.borrow_mut().importing = true;
+        let cmds_during_import = h.sent_commands.borrow().len();
+        let intents_during_import = h.emitted_intents.borrow().len();
+        rescan_local_sessions(&h.cx, &state);
+        submit_import_selected_sessions(&h.cx, &state);
+        open_imported_thread_from_modal(&h.cx, &state, "thr-existing".to_owned(), false);
+        assert_eq!(h.sent_commands.borrow().len(), cmds_during_import);
+        assert_eq!(h.emitted_intents.borrow().len(), intents_during_import);
+        state.import_sessions.borrow_mut().importing = false;
+
+        // Archived imported thread shows Info toast and does NOT close modal or select thread.
+        let intents_before = h.emitted_intents.borrow().len();
+        open_imported_thread_from_modal(&h.cx, &state, "thr-agy-arch".to_owned(), true);
+        assert_eq!(h.emitted_intents.borrow().len(), intents_before);
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        assert!(h.ui.toast.borrow().is_visible());
+
+        // Non-archived imported thread closes modal and dispatches SelectThread.
+        open_imported_thread_from_modal(&h.cx, &state, "thr-existing".to_owned(), false);
+        assert!(!h.ui.overlays.borrow().import_sessions_open);
+        assert!(h.emitted_intents.borrow().iter().any(|i| {
+            matches!(
+                i,
+                UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-existing"
+            )
+        }));
+
+        // Esc dismissal via parent DismissOverlay cleans up palette state cleanly.
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: Some("hello".to_owned()),
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(state.palette.borrow().open);
+        h.cx.dispatch(UiIntent::DismissOverlay(
+            OverlayDismissTarget::CommandPalette,
+        ));
+        assert!(!h.ui.overlays.borrow().palette_open);
+        assert!(!state.palette.borrow().open);
+    });
+}
+
+#[test]
+fn static_guard_zero_sub_15px_ui_fonts_and_no_duplicate_root_shortcuts() {
+    let sources = [
+        ("mod.rs", include_str!("mod.rs")),
+        ("palette.rs", include_str!("palette.rs")),
+        ("import_modal.rs", include_str!("import_modal.rs")),
+    ];
+
+    let forbidden_font_calls = [
+        "theme.fonts.meta(",
+        "theme.fonts.caption(",
+        "theme.fonts.engine_badge(",
+        "theme.fonts.micro_label(",
+        "theme.typo.caption_size",
+    ];
+    let forbidden_shortcut_regs = [
+        "on_key(\"mod+k\"",
+        "on_key_with(\"mod+k\"",
+        "on_key(\"escape\"",
+        "on_key_with(\"escape\"",
+    ];
+
+    for (name, src) in sources {
+        for forbidden in forbidden_font_calls {
+            assert!(
+                !src.contains(forbidden),
+                "{name} must not call sub-15px font helper `{forbidden}`"
+            );
+        }
+        for forbidden in forbidden_shortcut_regs {
+            assert!(
+                !src.contains(forbidden),
+                "{name} must not register duplicate root shortcut `{forbidden}`"
+            );
+        }
+
+        // Check every literal `.text_size(px(N))` call is >= 15.0 px.
+        let mut cursor = src;
+        while let Some(pos) = cursor.find(".text_size(px(") {
+            let after = &cursor[pos + ".text_size(px(".len()..];
+            if let Some(end) = after.find(')') {
+                let num_str = after[..end].trim();
+                if let Ok(val) = num_str.parse::<f32>() {
+                    assert!(
+                        val >= 15.0,
+                        "{name} contains forbidden UI font size `.text_size(px({val}))` < 15.0px"
+                    );
+                }
+            }
+            cursor = after;
+        }
+    }
+}
