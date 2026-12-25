@@ -1302,12 +1302,10 @@ fn slash_trigger_folded_commands_chip_strip_and_three_field_template_validation(
             );
         }
 
-        // Accepting attaches confirmed slash chip and strips ONLY `/sw`.
+        // Accepting attaches confirmed slash chip and strips `/sw` plus the dangling separator
+        // space at end-of-text, matching GPUI `crates/app/src/composer/slash.rs::strip_slash_trigger_for_chip`.
         assert!(accept_slash_item(&h.cx, &rt, None));
-        assert_eq!(
-            h.cx.store.model.borrow().draft_for(Some("thr-s")),
-            "prefix "
-        );
+        assert_eq!(h.cx.store.model.borrow().draft_for(Some("thr-s")), "prefix");
         assert!(
             rt.state
                 .borrow()
