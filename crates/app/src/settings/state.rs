@@ -146,7 +146,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "主题模式、字体栈与低干扰动效偏好",
             Self::Engines => "Codex / Pi / agy 引擎状态与 `/` 提示词模板",
-            Self::Background => "关闭主窗策略、后台驻留与系统托盘行为",
+            Self::Background => "关闭主窗策略、桌面原生通知与系统托盘行为",
             Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
             Self::Archived => "查看与恢复已归档的本地会话及其嵌套子会话",
             Self::Peers => "将本机安全共享给手机或其他设备，并管理互联的远程主机",

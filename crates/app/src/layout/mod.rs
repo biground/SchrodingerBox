@@ -1408,6 +1408,8 @@ pub struct WorkbenchShell {
     sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
     window_is_active: bool,
+    notification_gate: crate::window::NotificationGate,
+    last_synced_todo_badge: Option<usize>,
     manual_unread_hold: Option<String>,
     last_turn_outcomes: BTreeMap<String, crate::theme::TurnOutcome>,
     pending_remote_focus_interaction: Option<(String, String, String)>,
@@ -1758,6 +1760,8 @@ impl WorkbenchShell {
                 this.window_is_active = active;
                 if !active {
                     this.right_files.panel.presented_changes = None;
+                } else {
+                    crate::notify_main_window_focused(cx);
                 }
                 this.on_window_activation_changed(active, cx);
                 if active {
@@ -2426,6 +2430,8 @@ impl WorkbenchShell {
             sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
             window_is_active: initial_window_active,
+            notification_gate: crate::window::NotificationGate::new(),
+            last_synced_todo_badge: None,
             manual_unread_hold: None,
             last_turn_outcomes: BTreeMap::new(),
             pending_remote_focus_interaction: None,
@@ -2550,9 +2556,13 @@ impl WorkbenchShell {
             );
         }
 
-        if shell.core_handle.is_none() && !shell.is_one_shot_automation {
-            shell.ensure_slash_sources_loaded(cx);
+        if shell.core_handle.is_none() {
+            shell.seed_known_todo_notifications();
+            if !shell.is_one_shot_automation {
+                shell.ensure_slash_sources_loaded(cx);
+            }
         }
+        shell.sync_todo_attention_badge(window, cx);
 
         shell
     }

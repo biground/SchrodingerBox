@@ -729,6 +729,8 @@ pub struct UiPreferences {
     pub humorous_process_copy: bool,
     pub prompt_prediction_enabled: bool,
     pub auto_check_updates: bool,
+    /// Whether unfocused OS desktop notifications are enabled (`WO-158`, defaults to `true`).
+    pub desktop_notifications_enabled: bool,
     pub watchdog_timeout_secs: Option<u64>,
     pub watchdog_judge_harness: Option<String>,
     pub watchdog_judge_model: Option<String>,
@@ -782,6 +784,7 @@ impl Default for UiPreferences {
             humorous_process_copy: true,
             prompt_prediction_enabled: false,
             auto_check_updates: true,
+            desktop_notifications_enabled: true,
             watchdog_timeout_secs: Some(300),
             watchdog_judge_harness: None,
             watchdog_judge_model: None,
@@ -1381,6 +1384,7 @@ impl UiPreferences {
                 "humorous_process_copy={}\n",
                 "prompt_prediction_enabled={}\n",
                 "auto_check_updates={}\n",
+                "desktop_notifications_enabled={}\n",
                 "watchdog_timeout_secs={}\n",
                 "watchdog_judge_harness={}\n",
                 "watchdog_judge_model={}\n",
@@ -1412,6 +1416,7 @@ impl UiPreferences {
             self.humorous_process_copy,
             self.prompt_prediction_enabled,
             self.auto_check_updates,
+            self.desktop_notifications_enabled,
             self.watchdog_timeout_secs
                 .map_or_else(|| "off".to_string(), |secs| secs.to_string()),
             sanitize_single_line(self.watchdog_judge_harness.as_deref().unwrap_or("")),
@@ -1594,6 +1599,11 @@ impl UiPreferences {
                 "auto_check_updates" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.auto_check_updates = enabled;
+                    }
+                }
+                "desktop_notifications_enabled" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.desktop_notifications_enabled = enabled;
                     }
                 }
                 "watchdog_timeout_secs" => {
@@ -2883,6 +2893,15 @@ pub fn set_watchdog_prefs(config: &WatchdogConfig, cx: &mut App) -> bool {
 
 pub fn set_auto_check_updates(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.auto_check_updates = enabled);
+}
+
+pub fn desktop_notifications_enabled(cx: &App) -> bool {
+    cx.try_global::<UiPreferencesState>()
+        .map_or(true, |state| state.prefs.desktop_notifications_enabled)
+}
+
+pub fn set_desktop_notifications_enabled(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.desktop_notifications_enabled = enabled);
 }
 
 pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
@@ -5683,5 +5702,30 @@ mod tests {
             assert!(slip.border.a < slip.border_hover.a);
             assert!(slip.border_hover.a < slip.border_focus.a);
         }
+    }
+
+    #[test]
+    fn wo_158_desktop_notifications_preference_defaults_on_and_roundtrips() {
+        // Default preference is enabled.
+        let defaults = UiPreferences::default();
+        assert!(defaults.desktop_notifications_enabled);
+
+        // Legacy configs without the key also default to enabled.
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\nauto_check_updates=true\n");
+        assert!(legacy.desktop_notifications_enabled);
+
+        // Roundtrip false -> conf -> parsed -> true.
+        let mut prefs = UiPreferences::default();
+        prefs.desktop_notifications_enabled = false;
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("desktop_notifications_enabled=false\n"));
+        let reparsed = UiPreferences::from_conf_str(&conf);
+        assert!(!reparsed.desktop_notifications_enabled);
+        assert_eq!(reparsed, prefs);
+
+        prefs.desktop_notifications_enabled = true;
+        let conf_on = prefs.to_conf_string();
+        assert!(conf_on.contains("desktop_notifications_enabled=true\n"));
+        assert!(UiPreferences::from_conf_str(&conf_on).desktop_notifications_enabled);
     }
 }
