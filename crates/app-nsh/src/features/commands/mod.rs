@@ -28,7 +28,7 @@ use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::model::normalize_local_workspace_path;
 
 use crate::contracts::{FeatureCtx, OverlayDismissTarget, SearchConsumer, UiIntent};
-use crate::store::{SearchCoordinatorState, UiStore};
+use crate::store::{ImportOutcomeAttribution, SearchCoordinatorState, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone};
 
 /// Hard minimum font size for all UI prose, buttons, tabs, badges, and shortcut hints (`WO-213`).
@@ -419,16 +419,26 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
             .filter(|p| !p.is_empty());
 
         let has_core = cx.store.core.is_some();
+        let channel_dead =
+            *cx.store.event_channel_closed.borrow() || *cx.store.transport_disconnected.borrow();
+        let can_scan = !channel_dead && cx.store.has_live_transport();
+        let start_scanning = has_core && can_scan;
         let existing_scan = cx.store.transient.borrow().last_local_sessions_scan.clone();
         {
             let mut imp = state.import_sessions.borrow_mut();
-            imp.on_opened(active_ws_path, ws_filter.is_some(), has_core);
-            if !has_core && let Some(summary) = existing_scan {
-                imp.apply_scan_summary(summary);
+            imp.on_opened(active_ws_path, ws_filter.is_some(), start_scanning);
+            if !start_scanning {
+                if let Some(summary) = existing_scan {
+                    imp.apply_scan_summary(summary);
+                }
+                if channel_dead {
+                    imp.error_message =
+                        Some("事件通道已关闭或核心已断开，无法扫描本地会话".to_owned());
+                }
             }
         }
         state.import_query_sig.set(String::new());
-        if has_core {
+        if start_scanning {
             cx.dispatch(UiIntent::DispatchCore(Box::new(
                 UiCommand::ScanLocalSessions { roots: None },
             )));
@@ -496,46 +506,102 @@ pub fn install(cx: &FeatureCtx) {
                 state.bump_ui();
             }
             CoreEvent::LocalSessionsImported(outcome) => {
-                let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
-                let (was_importing, origin_target, origin_tid) = {
-                    let mut imp = state.import_sessions.borrow_mut();
-                    (
-                        imp.importing,
-                        imp.import_origin_target.take(),
-                        imp.import_origin_thread_id.take(),
-                    )
-                };
-                // C07: if the modal was already unlocked via `OutcomeUncertain` (`!was_importing`),
-                // a late `LocalSessionsImported` updates summaries idempotently WITHOUT auto-closing
-                // or auto-jumping focus.
-                let user_stayed_on_origin = if !was_importing {
-                    false
-                } else {
-                    let model = ui.model.borrow();
-                    if let Some(origin) = origin_target {
-                        origin.matches_current(&model)
-                    } else {
-                        model.active_remote_thread.is_none() && model.active_thread_id == origin_tid
-                    }
-                };
-                state
-                    .import_sessions
+                let attribution = ui
+                    .transient
                     .borrow_mut()
-                    .apply_import_outcome(outcome);
-                let (tone, notice) = import_modal::format_import_outcome_toast_with_tone(outcome);
-                show_local_toast(ui, tone, notice);
-                state.bump_ui();
+                    .last_import_outcome_attribution
+                    .take();
+                match attribution {
+                    Some(ImportOutcomeAttribution::LateUncertainBatch { .. }) => {
+                        // E07: late completion from an earlier `OutcomeUncertain` batch `A` while
+                        // newer active batch `B` is still importing — update summaries & already-
+                        // imported flags ONLY; NEVER clear `B`'s `importing`, NEVER take `B`'s
+                        // `import_origin_target`, NEVER close the modal, and NEVER jump focus!
+                        state
+                            .import_sessions
+                            .borrow_mut()
+                            .apply_late_import_outcome_non_settling(outcome);
+                        let (tone, notice) =
+                            import_modal::format_import_outcome_toast_with_tone(outcome);
+                        show_local_toast(
+                            ui,
+                            tone,
+                            format!("前序导入批次已在后台完成（{notice}），当前批次仍在导入中"),
+                        );
+                        state.bump_ui();
+                    }
+                    Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch { .. }) => {
+                        // E07: attribution between old `A` and active `B` was indeterminate — update
+                        // summaries & unlock modal safely for exit/rescan WITHOUT auto-closing or
+                        // auto-jumping focus and with 0 write replay!
+                        {
+                            let mut imp = state.import_sessions.borrow_mut();
+                            imp.apply_late_import_outcome_non_settling(outcome);
+                            imp.importing = false;
+                            imp.import_origin_thread_id = None;
+                            imp.import_origin_target = None;
+                            imp.error_message = Some(
+                                "收到无法区分批次归属的导入回执，已更新列表并解锁弹窗；请核对后退出或重扫"
+                                    .to_owned(),
+                            );
+                        }
+                        show_local_toast(
+                            ui,
+                            ToastTone::Warning,
+                            "收到待核对的导入回执，已安全解锁弹窗并保留当前焦点",
+                        );
+                        state.bump_ui();
+                    }
+                    Some(ImportOutcomeAttribution::ActiveBatch { .. })
+                    | Some(ImportOutcomeAttribution::Unattributed)
+                    | None => {
+                        let first_imported_tid =
+                            outcome.imported_threads.first().map(|t| t.id.clone());
+                        let (was_importing, origin_target, origin_tid) = {
+                            let mut imp = state.import_sessions.borrow_mut();
+                            (
+                                imp.importing,
+                                imp.import_origin_target.take(),
+                                imp.import_origin_thread_id.take(),
+                            )
+                        };
+                        // C07: if the modal was already unlocked via `OutcomeUncertain` (`!was_importing`),
+                        // a late `LocalSessionsImported` updates summaries idempotently WITHOUT auto-closing
+                        // or auto-jumping focus.
+                        let user_stayed_on_origin = if !was_importing {
+                            false
+                        } else {
+                            let model = ui.model.borrow();
+                            if let Some(origin) = origin_target {
+                                origin.matches_current(&model)
+                            } else {
+                                model.active_remote_thread.is_none()
+                                    && model.active_thread_id == origin_tid
+                            }
+                        };
+                        state
+                            .import_sessions
+                            .borrow_mut()
+                            .apply_import_outcome(outcome);
+                        let (tone, notice) =
+                            import_modal::format_import_outcome_toast_with_tone(outcome);
+                        show_local_toast(ui, tone, notice);
+                        state.bump_ui();
 
-                if outcome.failed_count == 0 && outcome.imported_count > 0 && user_stayed_on_origin
-                {
-                    (emit_obs)(UiIntent::CloseImportModal);
-                    if let Some(tid) = first_imported_tid {
-                        (emit_obs)(UiIntent::SelectThread {
-                            host_id: None,
-                            shared_workspace_id: None,
-                            thread_id: tid,
-                            target_seq: None,
-                        });
+                        if outcome.failed_count == 0
+                            && outcome.imported_count > 0
+                            && user_stayed_on_origin
+                        {
+                            (emit_obs)(UiIntent::CloseImportModal);
+                            if let Some(tid) = first_imported_tid {
+                                (emit_obs)(UiIntent::SelectThread {
+                                    host_id: None,
+                                    shared_workspace_id: None,
+                                    thread_id: tid,
+                                    target_seq: None,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -548,10 +614,24 @@ pub fn install(cx: &FeatureCtx) {
                     drop(imp);
                     state.bump_ui();
                 } else if op.starts_with("ImportLocalSessions") {
-                    state
-                        .import_sessions
+                    let err_attr = ui
+                        .transient
                         .borrow_mut()
-                        .fail_import_batch(format!("导入本地会话失败：{message}"));
+                        .last_import_error_attribution
+                        .take();
+                    if matches!(
+                        err_attr,
+                        Some(ImportOutcomeAttribution::AmbiguousWithActiveBatch { .. })
+                    ) {
+                        state.import_sessions.borrow_mut().fail_import_batch(format!(
+                            "前序或当前导入返回错误（{message}），当前批次结果待核对，弹窗已解锁可安全退出或重扫核对"
+                        ));
+                    } else {
+                        state
+                            .import_sessions
+                            .borrow_mut()
+                            .fail_import_batch(format!("导入本地会话失败：{message}"));
+                    }
                     state.bump_ui();
                 } else if op.starts_with("SearchThreads") && ui.overlays.borrow().palette_open {
                     let _ = try_consume_palette_search_error(ui, &state);

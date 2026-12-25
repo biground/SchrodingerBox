@@ -287,6 +287,12 @@ impl ImportSessionsModalState {
     /// `already_imported = true`, clearing their selection keys, and surfacing errors/receipts.
     pub fn apply_import_outcome(&mut self, outcome: &LocalSessionImportOutcome) {
         self.importing = false;
+        self.apply_late_import_outcome_non_settling(outcome);
+    }
+
+    /// Updates `already_imported` flags, selections, and receipt summary from a late/background
+    /// import outcome WITHOUT modifying `self.importing` or `self.import_origin_target` (`E07`).
+    pub fn apply_late_import_outcome_non_settling(&mut self, outcome: &LocalSessionImportOutcome) {
         for thread in &outcome.imported_threads {
             let Some(native_sid) = thread.native_session_id.as_deref() else {
                 continue;
@@ -305,7 +311,7 @@ impl ImportSessionsModalState {
         self.last_import_summary = Some(format_import_outcome_toast(outcome));
         if !outcome.errors.is_empty() {
             self.error_message = Some(outcome.errors.join("；"));
-        } else {
+        } else if !self.importing {
             self.error_message = None;
         }
     }
@@ -428,11 +434,22 @@ impl ImportSessionsModalState {
     }
 }
 
-/// Triggers a fresh read-only local session scan (no-op while scanning or importing).
+/// Triggers a fresh read-only local session scan (no-op while scanning or importing, and blocked
+/// whenever the event channel has closed or command transport is disconnected, `F11`).
 pub fn rescan_local_sessions(cx: &FeatureCtx, state: &CommandsFeatureState) {
+    let can_scan = !*cx.store.event_channel_closed.borrow()
+        && !*cx.store.transport_disconnected.borrow()
+        && cx.store.has_live_transport();
     {
         let mut imp = state.import_sessions.borrow_mut();
         if imp.scanning || imp.importing {
+            return;
+        }
+        if !can_scan {
+            imp.scanning = false;
+            imp.error_message = Some("事件通道已关闭或核心已断开，无法扫描本地会话".to_owned());
+            drop(imp);
+            state.bump_ui();
             return;
         }
         imp.error_message = None;

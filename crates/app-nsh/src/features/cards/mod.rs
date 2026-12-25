@@ -1097,7 +1097,10 @@ pub fn install(cx: &FeatureCtx) {
             interaction_id,
             ..
         } => {
-            let shared_ws = resolve_unique_remote_workspace_id(ui, host_id, thread_id);
+            let shared_ws = ui
+                .resolved_remote_interaction_workspace(host_id, thread_id, interaction_id)
+                .flatten()
+                .or_else(|| resolve_unique_remote_workspace_id(ui, host_id, thread_id));
             domain.settle_interaction(
                 Some(host_id.as_str()),
                 shared_ws.as_deref(),

@@ -12,13 +12,14 @@
 //!   ONLY a snapshot matching the current target may lift active-thread isolation (`F4`).
 //! - Snapshot errors, disconnections, or timeouts exit isolation cleanly with a visible error.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
 use workbench_core::model::{DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
+use crate::store::SolicitedHydratePermit;
 use crate::theme::UiPreferences;
 
 use super::ingress::collect_local_hydration_ids;
@@ -307,8 +308,17 @@ pub struct RecoveryCoordinator {
     /// reconciliation reads (`C04`). Cleared on `Lagged` / disconnect; unsolicited replies remain
     /// blocked by `block_unsolicited_idle_hydrate`.
     solicited_idle_hydrate_tickets: VecDeque<u64>,
+    /// Target-scoped permit queue for Core-accepted `Idle` `HydratePinnedThreads` reconcile reads
+    /// (`E04`: unrelated delegated child thread summaries NEVER consume permits).
+    solicited_idle_hydrate_permits: VecDeque<SolicitedHydratePermit>,
     /// Ticket carried by the most recently accepted solicited `Idle` `PinnedThreadsHydrated` (`C04`).
     last_accepted_hydrate_reconcile_ticket: Option<u64>,
+    /// Exact `(ticket, covered_thread_ids)` matched by the most recently accepted solicited `Idle`
+    /// `PinnedThreadsHydrated` frame (`E04`).
+    last_matched_hydrate_permit: Option<(u64, BTreeSet<String>)>,
+    /// Expected local thread IDs requested during `RecoveryStage::AwaitingPinnedHydration` so
+    /// unrelated delegated child thread summaries arriving mid-recovery never end the stage (`E04`).
+    expected_recovery_hydrate_ids: BTreeSet<String>,
     /// Timestamp when the active recovery cycle began (`R2-P2-04`).
     recovery_started_at: Option<Instant>,
     /// Start timestamp of the most recently completed recovery cycle (`R2-P2-04`).
@@ -342,7 +352,10 @@ impl Default for RecoveryCoordinator {
             stage_deadline: None,
             stage_timeout: RECOVERY_STAGE_TIMEOUT,
             solicited_idle_hydrate_tickets: VecDeque::new(),
+            solicited_idle_hydrate_permits: VecDeque::new(),
             last_accepted_hydrate_reconcile_ticket: None,
+            last_matched_hydrate_permit: None,
+            expected_recovery_hydrate_ids: BTreeSet::new(),
             recovery_started_at: None,
             last_finished_recovery_started_at: None,
         }
@@ -544,15 +557,44 @@ impl RecoveryCoordinator {
         self.solicited_idle_hydrate_tickets.push_back(ticket);
     }
 
+    /// Registers a target-scoped `Idle` `PinnedThreadsHydrated` permit strictly after Core accepts
+    /// the solicited `HydratePinnedThreads` command (`E04`).
+    pub fn arm_accepted_idle_hydrate_permit(&mut self, permit: SolicitedHydratePermit) {
+        self.solicited_idle_hydrate_permits.push_back(permit);
+    }
+
     /// Consumes the ticket of the most recently accepted solicited `Idle` `PinnedThreadsHydrated` (`C04`).
     pub fn take_last_accepted_hydrate_reconcile_ticket(&mut self) -> Option<u64> {
         self.last_accepted_hydrate_reconcile_ticket.take()
     }
 
-    /// Clears all pending solicited `Idle` hydration permits (e.g. on `Lagged` or disconnect, `C04`).
+    /// Consumes the matched `(ticket, covered_thread_ids)` of the most recently accepted solicited
+    /// `Idle` `PinnedThreadsHydrated` frame (`E04`).
+    pub fn take_last_matched_hydrate_permit(&mut self) -> Option<(u64, BTreeSet<String>)> {
+        self.last_matched_hydrate_permit.take()
+    }
+
+    /// Reclaims the oldest orphan solicited `Idle` hydration permit on `Error("HydratePinnedThreads")` (`E04`).
+    pub fn reclaim_front_solicited_idle_hydrate_permit(&mut self) {
+        if self.solicited_idle_hydrate_permits.pop_front().is_none() {
+            let _ = self.solicited_idle_hydrate_tickets.pop_front();
+        }
+    }
+
+    /// Appends extra uncertain local thread IDs merged into `AwaitingPinnedHydration`'s
+    /// `HydratePinnedThreads` command so recovery accepts them (`E04`).
+    pub fn add_expected_recovery_hydrate_ids(&mut self, ids: &[String]) {
+        for id in ids {
+            self.expected_recovery_hydrate_ids.insert(id.clone());
+        }
+    }
+
+    /// Clears all pending solicited `Idle` hydration permits (e.g. on `Lagged` or disconnect, `C04`, `E04`).
     pub fn clear_solicited_idle_hydrate_tickets(&mut self) {
         self.solicited_idle_hydrate_tickets.clear();
+        self.solicited_idle_hydrate_permits.clear();
         self.last_accepted_hydrate_reconcile_ticket = None;
+        self.last_matched_hydrate_permit = None;
     }
 
     fn note_superseded_in_flight(&mut self) {
@@ -742,9 +784,69 @@ impl RecoveryCoordinator {
                         RecoveryEventDisposition::Accept
                     }
                 }
-                CoreEvent::PinnedThreadsHydrated { .. } => {
-                    if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                CoreEvent::PinnedThreadsHydrated { threads } => {
+                    self.last_matched_hydrate_permit = None;
+                    if !self.solicited_idle_hydrate_permits.is_empty() {
+                        if threads.is_empty() {
+                            if let Some(permit) = self.solicited_idle_hydrate_permits.pop_front() {
+                                self.last_accepted_hydrate_reconcile_ticket = Some(permit.ticket);
+                                self.last_matched_hydrate_permit =
+                                    Some((permit.ticket, permit.remaining_thread_ids));
+                                return RecoveryEventDisposition::Accept;
+                            }
+                        } else {
+                            let hydrated_ids: BTreeSet<&str> =
+                                threads.iter().map(|t| t.id.as_str()).collect();
+                            if let Some(pos) =
+                                self.solicited_idle_hydrate_permits.iter().position(|p| {
+                                    p.remaining_thread_ids
+                                        .iter()
+                                        .any(|id| hydrated_ids.contains(id.as_str()))
+                                })
+                            {
+                                let matched = if let Some(permit) =
+                                    self.solicited_idle_hydrate_permits.get_mut(pos)
+                                {
+                                    let covered: BTreeSet<String> = permit
+                                        .remaining_thread_ids
+                                        .iter()
+                                        .filter(|id| hydrated_ids.contains(id.as_str()))
+                                        .cloned()
+                                        .collect();
+                                    for id in &covered {
+                                        permit.remaining_thread_ids.remove(id);
+                                    }
+                                    Some((
+                                        permit.ticket,
+                                        covered,
+                                        permit.remaining_thread_ids.is_empty(),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some((ticket, covered, is_empty)) = matched {
+                                    if is_empty {
+                                        self.solicited_idle_hydrate_permits.remove(pos);
+                                    }
+                                    self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                                    self.last_matched_hydrate_permit = Some((ticket, covered));
+                                    return RecoveryEventDisposition::Accept;
+                                }
+                            }
+                        }
+                        // E04: unrelated delegated child thread summary does NOT intersect any
+                        // solicited permit — NEVER pop or consume any permit!
+                        if self.block_unsolicited_idle_hydrate {
+                            RecoveryEventDisposition::DropStale
+                        } else {
+                            self.block_unsolicited_idle_hydrate = true;
+                            RecoveryEventDisposition::Accept
+                        }
+                    } else if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
                         self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                        let covered: BTreeSet<String> =
+                            threads.iter().map(|t| t.id.clone()).collect();
+                        self.last_matched_hydrate_permit = Some((ticket, covered));
                         RecoveryEventDisposition::Accept
                     } else if self.block_unsolicited_idle_hydrate {
                         RecoveryEventDisposition::DropStale
@@ -828,10 +930,21 @@ impl RecoveryCoordinator {
                 }
                 RecoveryEventDisposition::Accept
             }
-            CoreEvent::PinnedThreadsHydrated { .. } => {
+            CoreEvent::PinnedThreadsHydrated { threads } => {
                 let RecoveryStage::AwaitingPinnedHydration { generation, .. } = self.stage else {
                     return RecoveryEventDisposition::DropStale;
                 };
+                // E04: during `AwaitingPinnedHydration`, ignore unrelated unsolicited delegated
+                // child summaries whose thread IDs have ZERO intersection with the requested
+                // recovery hydration set (never prematurely advance or drain stale counters!).
+                if !threads.is_empty()
+                    && !self.expected_recovery_hydrate_ids.is_empty()
+                    && threads
+                        .iter()
+                        .all(|t| !self.expected_recovery_hydrate_ids.contains(&t.id))
+                {
+                    return RecoveryEventDisposition::DropStale;
+                }
                 if unaccepted_in_backpressure {
                     self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_sub(1);
                     return RecoveryEventDisposition::DropStale;
@@ -841,7 +954,12 @@ impl RecoveryCoordinator {
                     if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
                         && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
                     {
-                        let hydrate_ids = collect_local_hydration_ids(prefs);
+                        let hydrate_ids: Vec<String> =
+                            if !self.expected_recovery_hydrate_ids.is_empty() {
+                                self.expected_recovery_hydrate_ids.iter().cloned().collect()
+                            } else {
+                                collect_local_hydration_ids(prefs)
+                            };
                         if !hydrate_ids.is_empty() {
                             self.confirm_refetch_count =
                                 self.confirm_refetch_count.saturating_add(1);
@@ -1153,6 +1271,7 @@ impl RecoveryCoordinator {
         self.stale_local_to_drain.clear();
         let hydrate_ids = collect_local_hydration_ids(prefs);
         if !hydrate_ids.is_empty() {
+            self.expected_recovery_hydrate_ids = hydrate_ids.iter().cloned().collect();
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingPinnedHydration {
                 generation,
@@ -1166,6 +1285,7 @@ impl RecoveryCoordinator {
                 },
             });
         }
+        self.expected_recovery_hydrate_ids.clear();
         self.advance_to_active_thread_reload(generation)
     }
 
@@ -1181,6 +1301,7 @@ impl RecoveryCoordinator {
         if generation != expected_generation || generation != self.generation {
             return None;
         }
+        self.expected_recovery_hydrate_ids.clear();
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
         self.advance_to_active_thread_reload(generation)
@@ -1401,6 +1522,7 @@ impl RecoveryCoordinator {
         self.stale_hydrate_to_drain = 0;
         self.stale_local_to_drain.clear();
         self.stale_remote_to_drain.clear();
+        self.expected_recovery_hydrate_ids.clear();
     }
 }
 
