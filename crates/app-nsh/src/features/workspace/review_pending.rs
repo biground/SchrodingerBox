@@ -181,6 +181,32 @@ pub fn find_pending_request_by_quad(
     }
 }
 
+/// Atomically withdraws an unaccepted queued approval command from `pending_backpressure`
+/// directly from `211` Pending detail (`B04`), restoring any backed-up rejection note (`N05`)
+/// and surfacing clear feedback so the user can change or retry their decision even after the
+/// transient 5s backpressure Toast has expired.
+pub fn withdraw_pending_queued_approval(
+    cx: &FeatureCtx,
+    ctl: &WorkspaceController,
+    key: &PendingTarget,
+) -> bool {
+    let shared_key = key.to_shared_interaction_key();
+    if !cx.store.is_approval_queued_unaccepted(&shared_key) {
+        return false;
+    }
+    let withdrawn = crate::bridge::dispatch::withdraw_queued_approval(&cx.store, &shared_key);
+    if withdrawn {
+        let _ = ctl.restore_failed_pending_reason_backups(&cx.store);
+        show_workspace_toast(
+            &cx.store,
+            ToastTone::Info,
+            "已撤回排队中的审批决定，可重新选择或重试",
+        );
+        ctl.bump_local();
+    }
+    withdrawn
+}
+
 /// Submits an approval/rejection decision from `211` Pending using the parent `UiStore` unified
 /// [`SharedInteractionKey`] submission lock (`P1-07`):
 /// - Rejects duplicates whenever `209` cards OR `211` Pending already has the same interaction
@@ -195,14 +221,16 @@ pub fn try_submit_pending_approval(
     key: &PendingTarget,
     approved: bool,
 ) -> bool {
+    let _ = ctl.restore_failed_pending_reason_backups_silent(&cx.store);
     let shared_key = key.to_shared_interaction_key();
     if cx.store.is_interaction_submitting(&shared_key) {
         return false;
     }
 
     // P2-9: approval NEVER carries a rejection reason note.
-    // P2-3: read draft non-destructively BEFORE dispatch; consume it ONLY once submission is
-    // accepted/queued so failed/disconnected retries retain the user's rejection note verbatim.
+    // P2-3 / N05: read draft non-destructively BEFORE dispatch; back up the submitted rejection
+    // note until confirmed `InteractionResolved` / `RemoteInteractionResolved` so async
+    // backpressure exhaustion, disconnect, withdrawal, or `CoreEvent::Error` restores it safely.
     let note = if approved {
         None
     } else {
@@ -222,7 +250,7 @@ pub fn try_submit_pending_approval(
         interaction_id: key.interaction.clone(),
         approved,
         for_session: false,
-        note,
+        note: note.clone(),
     }));
 
     let latest_receipt = {
@@ -238,6 +266,10 @@ pub fn try_submit_pending_approval(
         match receipt.outcome {
             ApprovalDispatchOutcome::Accepted | ApprovalDispatchOutcome::QueuedBackpressure => {
                 if !approved {
+                    if let Some(trimmed_note) = note {
+                        let token = cx.store.interaction_submission_attempt_token(&shared_key);
+                        ctl.backup_submitted_pending_reason(key, token, trimmed_note);
+                    }
                     let _ = ctl.take_pending_reason_note_for(key);
                 }
                 show_workspace_toast(
@@ -296,10 +328,13 @@ pub fn try_submit_pending_approval(
         return false;
     }
 
+    let token = cx.store.begin_interaction_submission_with_token(shared_key);
     if !approved {
+        if let Some(trimmed_note) = note {
+            ctl.backup_submitted_pending_reason(key, token, trimmed_note);
+        }
         let _ = ctl.take_pending_reason_note_for(key);
     }
-    let _ = cx.store.begin_interaction_submission(shared_key);
     show_workspace_toast(
         &cx.store,
         if approved {
@@ -487,6 +522,11 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
     let theme = current_theme();
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let code_font = px(theme.typo.code_size.max(13.));
+
+    // N05: ensure any backed-up rejection note for an asynchronously failed/withdrawn attempt is
+    // restored before reading `pending_reason_draft_for` (never overwrites newer user edits and
+    // never writes reactive signals inside a view render pass).
+    let _ = ctl.restore_failed_pending_reason_backups_silent(&cx.store);
 
     let (all_requests, compare_state, expanded_reason, copied_key) = {
         let model = cx.store.model.borrow();
@@ -805,6 +845,8 @@ fn render_pending_detail_view(
     copied_key: Option<String>,
 ) -> AnyElement {
     let key = &selected.key;
+    let shared_key = key.to_shared_interaction_key();
+    let is_queued_unaccepted = cx.store.is_approval_queued_unaccepted(&shared_key);
     let live = all_requests
         .iter()
         .any(|r| r.key == *key && r.kind == selected.kind);
@@ -974,12 +1016,87 @@ fn render_pending_detail_view(
                 .bg(theme.raised)
                 .border_1()
                 .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
                 .child(
-                    text("正在提交审批结果 · 等待回执…")
-                        .text_size(ui_font)
-                        .text_color(theme.text),
-                ),
+                    text(if is_queued_unaccepted {
+                        "审批决定正在写队列中排队等待送出…"
+                    } else {
+                        "正在提交审批结果 · 等待回执…"
+                    })
+                    .text_size(ui_font)
+                    .text_color(theme.text),
+                )
+                .when(is_queued_unaccepted, |el| {
+                    el.child(
+                        text("前序命令尚未完成或队列背压中，该审批尚未送入核心，可随时撤回排队后改选或重试。")
+                            .text_size(ui_font)
+                            .text_color(theme.text_muted)
+                            .whitespace_normal(),
+                    )
+                }),
         );
+        if is_queued_unaccepted {
+            let cx_withdraw = cx.clone();
+            let ctl_withdraw = std::rc::Rc::clone(&ctl);
+            let key_withdraw = key.clone();
+            let queued_decision_bar = view()
+                .test_id("workspace-pending-decision-bar")
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(theme.line_strong)
+                .bg(theme.panel)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    text("排队未送出 · 可撤回")
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                )
+                .child(with_neutral_focus(
+                    view()
+                        .test_id("btn-pending-withdraw-queued-approval")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.bad.opacity(0.45))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_press(move || {
+                            let _ = withdraw_pending_queued_approval(
+                                &cx_withdraw,
+                                &ctl_withdraw,
+                                &key_withdraw,
+                            );
+                        })
+                        .child(
+                            text("撤回排队")
+                                .text_size(ui_font)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.bad),
+                        ),
+                    theme,
+                ));
+            return view()
+                .test_id("workspace-pending-detail")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(header)
+                .child(body)
+                .child(queued_decision_bar)
+                .into_element();
+        }
     } else if !live {
         let ctl_ret = std::rc::Rc::clone(&ctl);
         body = body.child(

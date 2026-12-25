@@ -27,6 +27,7 @@ use crate::platform_open::{
     detect_headless_browser, file_cache_fingerprint, file_path_to_file_url, html_thumb_cache_dir,
     open_file_in_os, reveal_file_in_os, strip_windows_verbatim_prefix,
 };
+use crate::store::PageDirection;
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
 use super::{WorkspaceController, show_workspace_toast};
@@ -1493,15 +1494,30 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
     }
     cx.dispatch(UiIntent::LoadOlderTranscript {
         consumer: PageConsumer::LibraryInspector,
-        thread_id,
+        thread_id: thread_id.clone(),
         before_seq,
         limit: 50,
     });
-    let dispatched_gen = cx
-        .store
-        .page_coordinator
-        .borrow()
-        .inspector_older_generation;
+    // B02: verify the request actually entered `PageCoordinatorState` (in-flight, pending-dispatch,
+    // or queued). If synchronously rejected (no live transport, immediate `Disconnected`, or
+    // shutdown closing), clear loading immediately and return `false` so loading never gets stuck.
+    let (active_in_coord, dispatched_gen) = {
+        let coord = cx.store.page_coordinator.borrow();
+        (
+            coord.is_page_active_for(
+                PageConsumer::LibraryInspector,
+                None,
+                &thread_id,
+                PageDirection::Older,
+                before_seq,
+            ),
+            coord.inspector_older_generation,
+        )
+    };
+    if !active_in_coord {
+        ctl.clear_library_history_loading();
+        return false;
+    }
     ctl.bind_library_history_loading_generation(&target_key, before_seq, dispatched_gen);
     true
 }
