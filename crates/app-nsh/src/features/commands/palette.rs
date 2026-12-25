@@ -502,7 +502,6 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<u32> {
     }
     let mut ni = 0usize;
     let mut first_pos = None;
-    let mut last_pos = 0usize;
     let mut consecutive = 0u32;
     let mut prev_matched = false;
 
@@ -511,14 +510,13 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<u32> {
             if first_pos.is_none() {
                 first_pos = Some(idx);
             }
-            last_pos = idx;
             if prev_matched {
                 consecutive = consecutive.saturating_add(1);
             }
             prev_matched = true;
             ni += 1;
             if ni == needle_chars.len() {
-                let span = last_pos.saturating_sub(first_pos.unwrap_or(0)) + 1;
+                let span = idx.saturating_sub(first_pos.unwrap_or(0)) + 1;
                 let gap_penalty = span.saturating_sub(needle_chars.len()).min(30) as u32;
                 return Some(
                     30u32

@@ -184,8 +184,9 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
             if palette::is_palette_command_mode(&pal.query) {
                 (false, String::new())
             } else if has_core && (!pal.query.trim().is_empty() || model.filter.is_active()) {
-                pal.mark_awaiting(pal.query.clone(), 0);
-                (true, pal.query.clone())
+                let query = pal.query.clone();
+                pal.mark_awaiting(query.clone(), 0);
+                (true, query)
             } else if !has_core && !pal.query.trim().is_empty() {
                 let (threads, results) = palette::search_store_threads_in_memory(
                     &model,
