@@ -41,6 +41,25 @@ pub fn approval_target_supports_session_allow(
         )
 }
 
+/// Fail-closed gate for showing the "本会话始终允许" button on an approval card (`P2-1`).
+/// Unknown harness (`None`) hides session-allow so non-Codex remote threads never expose it.
+pub fn should_show_session_allow_button(
+    harness: Option<HarnessKind>,
+    target: ApprovalTargetKind,
+) -> bool {
+    harness.is_some_and(|h| approval_target_supports_session_allow(h, target))
+}
+
+/// Builds a host/workspace/thread-isolated key for approval Diff full-expand state (`P2-2`).
+pub fn approval_diff_expand_key(target: &CardTargetContext, card_id: &str, ix: usize) -> String {
+    format!(
+        "approval-diff:{}:{}:{}:{card_id}:{ix}",
+        target.host_id.as_deref().unwrap_or("local"),
+        target.shared_workspace_id.as_deref().unwrap_or(""),
+        target.thread_id,
+    )
+}
+
 /// Encodes the session-scoped approval marker submitted so core adapters send
 /// `acceptForSession` / session persistence without altering single-shot approve or reject flows
 /// (`WO-088` / `WO-091`).
@@ -146,7 +165,7 @@ pub fn render_approval_body(
     cx: &FeatureCtx,
     theme: &NshTheme,
     target: &CardTargetContext,
-    harness: HarnessKind,
+    harness: Option<HarnessKind>,
     card: &InteractionCard,
     detail: &ApprovalDetail,
     remote_host_label: Option<&str>,
@@ -166,7 +185,7 @@ pub fn render_approval_body(
 
     let resolved_summary = card.resolution_summary();
     let positive = card.resolution.as_ref().is_some_and(|r| r.is_positive());
-    let show_session_allow = approval_target_supports_session_allow(harness, detail.target);
+    let show_session_allow = should_show_session_allow_button(harness, detail.target);
 
     let ui_px = card_ui_font_px(theme);
     let ui_lh = theme.typo.ui_line_height.max(ui_px + 5.0);
@@ -186,7 +205,7 @@ pub fn render_approval_body(
         .iter()
         .enumerate()
         .map(|(ix, file)| {
-            let full_key = format!("approval-diff:{}:{}:{ix}", target.thread_id, card.id);
+            let full_key = approval_diff_expand_key(target, &card.id, ix);
             let show_all = domain.is_diff_full_expanded(&full_key);
             let dom_diff = Rc::clone(&domain);
             let key_diff = full_key.clone();

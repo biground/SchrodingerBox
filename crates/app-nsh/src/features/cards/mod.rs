@@ -24,7 +24,7 @@ pub mod tool_group;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
@@ -42,8 +42,9 @@ use crate::store::UiStore;
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 pub use approval::{
-    approval_target_supports_session_allow, build_approval_decision, render_approval_body,
-    session_approval_submission_note, try_submit_approval,
+    approval_diff_expand_key, approval_target_supports_session_allow, build_approval_decision,
+    render_approval_body, session_approval_submission_note, should_show_session_allow_button,
+    try_submit_approval,
 };
 pub use diff::{
     DEFAULT_DIFF_MAX_RENDER_LINES, DiffRenderPlan, MYERS_MAX_EDIT_DISTANCE,
@@ -447,16 +448,27 @@ struct SubmissionRecord {
     status: SubmissionStatus,
 }
 
+/// Maximum number of submission records (including `Settled` tombstones) kept per `UiStore`
+/// before evicting the oldest non-`Submitting` entry (`P2-4`).
+pub const MAX_CARD_SUBMISSION_RECORDS: usize = 512;
+/// Maximum number of per-card UI cache entries (`diff_full_expanded`, `tool_expanded`,
+/// `tool_output_budgets`) kept per `UiStore` before deterministic FIFO eviction (`P2-4`).
+pub const MAX_CARD_UI_CACHE_ENTRIES: usize = 1024;
+
 /// Scoped per-`UiStore` local state for WO-209 cards (submissions, notes, question drafts,
 /// diff full-expand toggles, tool-call expand toggles, output budgets).
 pub struct CardDomainStore {
     pub rev: Signal<u64>,
     submissions: RefCell<BTreeMap<InteractionSubmissionKey, SubmissionRecord>>,
+    submission_order: RefCell<VecDeque<InteractionSubmissionKey>>,
     approval_notes: RefCell<BTreeMap<InteractionSubmissionKey, String>>,
     question_drafts: RefCell<BTreeMap<InteractionSubmissionKey, QuestionCardDraft>>,
     diff_full_expanded: RefCell<BTreeSet<String>>,
+    diff_full_expanded_order: RefCell<VecDeque<String>>,
     tool_expanded: RefCell<BTreeMap<String, bool>>,
+    tool_expanded_order: RefCell<VecDeque<String>>,
     tool_output_budgets: RefCell<BTreeMap<String, usize>>,
+    tool_output_budgets_order: RefCell<VecDeque<String>>,
 }
 
 impl CardDomainStore {
@@ -464,11 +476,15 @@ impl CardDomainStore {
         Self {
             rev: signal(0),
             submissions: RefCell::new(BTreeMap::new()),
+            submission_order: RefCell::new(VecDeque::new()),
             approval_notes: RefCell::new(BTreeMap::new()),
             question_drafts: RefCell::new(BTreeMap::new()),
             diff_full_expanded: RefCell::new(BTreeSet::new()),
+            diff_full_expanded_order: RefCell::new(VecDeque::new()),
             tool_expanded: RefCell::new(BTreeMap::new()),
+            tool_expanded_order: RefCell::new(VecDeque::new()),
             tool_output_budgets: RefCell::new(BTreeMap::new()),
+            tool_output_budgets_order: RefCell::new(VecDeque::new()),
         }
     }
 
@@ -477,12 +493,47 @@ impl CardDomainStore {
         self.rev.set(next);
     }
 
+    fn prune_submissions_if_needed(
+        map: &mut BTreeMap<InteractionSubmissionKey, SubmissionRecord>,
+        order: &mut VecDeque<InteractionSubmissionKey>,
+    ) {
+        while map.len() > MAX_CARD_SUBMISSION_RECORDS {
+            // Evict the oldest entry that is NOT actively `Submitting` (Settled/Failed tombstones
+            // first) so live in-flight submission locks are never lost under long-session load.
+            let Some(pos) = order.iter().position(|k| {
+                map.get(k)
+                    .is_some_and(|rec| !matches!(rec.status, SubmissionStatus::Submitting))
+            }) else {
+                break;
+            };
+            if let Some(evicted) = order.remove(pos) {
+                map.remove(&evicted);
+            }
+        }
+    }
+
     pub fn submission_status(&self, key: &InteractionSubmissionKey) -> SubmissionStatus {
         self.submissions
             .borrow()
             .get(key)
             .map(|r| r.status.clone())
             .unwrap_or(SubmissionStatus::Idle)
+    }
+
+    pub fn submission_count(&self) -> usize {
+        self.submissions.borrow().len()
+    }
+
+    pub fn diff_full_expanded_count(&self) -> usize {
+        self.diff_full_expanded.borrow().len()
+    }
+
+    pub fn tool_expanded_count(&self) -> usize {
+        self.tool_expanded.borrow().len()
+    }
+
+    pub fn tool_output_budget_count(&self) -> usize {
+        self.tool_output_budgets.borrow().len()
     }
 
     /// Transitions `Idle | Failed -> Submitting`. Returns `false` if already `Submitting` or `Settled`.
@@ -496,29 +547,44 @@ impl CardDomainStore {
         {
             return false;
         }
+        let mut order = self.submission_order.borrow_mut();
+        let is_new = !map.contains_key(&key);
         map.insert(
-            key,
+            key.clone(),
             SubmissionRecord {
                 kind,
                 status: SubmissionStatus::Submitting,
             },
         );
+        if is_new {
+            order.push_back(key);
+        }
+        Self::prune_submissions_if_needed(&mut map, &mut order);
+        drop(order);
         drop(map);
         self.bump();
         true
     }
 
     /// Transitions matching interaction(s) to terminal `Settled` and clears draft buffers.
+    ///
+    /// Matches full `(host_id, shared_workspace_id, thread_id, interaction_id)` when
+    /// `shared_workspace_id` is provided (`P2-3`). When `shared_workspace_id` is `None`:
+    /// - Local (`host_id.is_none()`): strictly matches `k.shared_workspace_id.is_none()`.
+    /// - Remote (`host_id.is_some()`): matches keys with `k.shared_workspace_id.is_none()`, or
+    ///   uniquely settles the single matching `(host_id, thread_id, interaction_id)` entry
+    ///   without cross-settling distinct workspaces.
     pub fn settle_interaction(
         &self,
         host_id: Option<&str>,
+        shared_workspace_id: Option<&str>,
         thread_id: &str,
         interaction_id: &str,
     ) -> bool {
         let mut changed = false;
-        {
+        let matched_keys: Vec<InteractionSubmissionKey> = {
             let mut map = self.submissions.borrow_mut();
-            let matching_keys: Vec<InteractionSubmissionKey> = map
+            let base_matches: Vec<InteractionSubmissionKey> = map
                 .keys()
                 .filter(|k| {
                     k.host_id.as_deref() == host_id
@@ -527,33 +593,64 @@ impl CardDomainStore {
                 })
                 .cloned()
                 .collect();
-            for k in matching_keys {
-                if let Some(rec) = map.get_mut(&k)
+            let target_keys: Vec<InteractionSubmissionKey> = match shared_workspace_id {
+                Some(sw) => base_matches
+                    .into_iter()
+                    .filter(|k| k.shared_workspace_id.as_deref() == Some(sw))
+                    .collect(),
+                None if host_id.is_none() => base_matches
+                    .into_iter()
+                    .filter(|k| k.shared_workspace_id.is_none())
+                    .collect(),
+                None => {
+                    let none_ws: Vec<InteractionSubmissionKey> = base_matches
+                        .iter()
+                        .filter(|k| k.shared_workspace_id.is_none())
+                        .cloned()
+                        .collect();
+                    if !none_ws.is_empty() {
+                        none_ws
+                    } else if base_matches.len() == 1 {
+                        base_matches
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            for k in &target_keys {
+                if let Some(rec) = map.get_mut(k)
                     && rec.status != SubmissionStatus::Settled
                 {
                     rec.status = SubmissionStatus::Settled;
                     changed = true;
                 }
             }
-        }
+            let mut order = self.submission_order.borrow_mut();
+            Self::prune_submissions_if_needed(&mut map, &mut order);
+            target_keys
+        };
+        let key_matches_cleanup = |k: &InteractionSubmissionKey| -> bool {
+            if !matched_keys.is_empty() {
+                return matched_keys.contains(k);
+            }
+            k.host_id.as_deref() == host_id
+                && k.thread_id == thread_id
+                && k.interaction_id == interaction_id
+                && match shared_workspace_id {
+                    Some(sw) => k.shared_workspace_id.as_deref() == Some(sw),
+                    None => k.shared_workspace_id.is_none(),
+                }
+        };
         {
             let mut notes = self.approval_notes.borrow_mut();
             let before = notes.len();
-            notes.retain(|k, _| {
-                !(k.host_id.as_deref() == host_id
-                    && k.thread_id == thread_id
-                    && k.interaction_id == interaction_id)
-            });
+            notes.retain(|k, _| !key_matches_cleanup(k));
             changed |= notes.len() != before;
         }
         {
             let mut drafts = self.question_drafts.borrow_mut();
             let before = drafts.len();
-            drafts.retain(|k, _| {
-                !(k.host_id.as_deref() == host_id
-                    && k.thread_id == thread_id
-                    && k.interaction_id == interaction_id)
-            });
+            drafts.retain(|k, _| !key_matches_cleanup(k));
             changed |= drafts.len() != before;
         }
         if changed {
@@ -580,56 +677,63 @@ impl CardDomainStore {
         changed
     }
 
-    /// Handles `CoreEvent::Error { operation, message }`, unlocking matching in-flight approval or
-    /// question submissions without ever auto-replaying or touching unrelated hosts/threads.
+    /// Handles `CoreEvent::Error { operation, message }` with strict fail-closed scoping (`P1-1`):
+    /// - Local bare operations (`ResolveApproval*`, `ResolveQuestion*`, `CancelQuestion`):
+    ///   unlocks ONLY when there is a single unique in-flight local `Submitting` candidate of the
+    ///   matching kind (`candidates.len() == 1`); never bulk-unlocks concurrent local cards.
+    /// - Remote `ResolveRemoteInteraction`:
+    ///   - Missing target `(host/tid)` => fail-closed (unlocks 0 records).
+    ///   - With `(err_host, err_tid)` => unlocks ONLY when there is a single unique `Submitting`
+    ///     candidate matching `(err_host, err_tid)`; if multiple concurrent cards/workspaces/kinds
+    ///     are in flight on that `(host, thread)`, fail-closed without cross-unlocking.
     pub fn handle_core_error(&self, ui: &UiStore, operation: &str, message: &str) -> usize {
         let (base_op, target_arg) = parse_operation_and_target(operation);
         let mut unlocked = 0usize;
         {
             let mut map = self.submissions.borrow_mut();
-            match base_op {
-                "ResolveApproval" | "ResolveApprovalForSession" => {
-                    for (k, rec) in map.iter_mut() {
-                        if k.host_id.is_none()
+            let candidates: Vec<InteractionSubmissionKey> = match base_op {
+                "ResolveApproval" | "ResolveApprovalForSession" => map
+                    .iter()
+                    .filter(|(k, rec)| {
+                        k.host_id.is_none()
                             && rec.kind == SubmissionKind::Approval
                             && matches!(rec.status, SubmissionStatus::Submitting)
-                        {
-                            rec.status = SubmissionStatus::Failed(message.to_owned());
-                            unlocked += 1;
-                        }
-                    }
-                }
-                "ResolveQuestion" | "ResolveMultiQuestion" | "CancelQuestion" => {
-                    for (k, rec) in map.iter_mut() {
-                        if k.host_id.is_none()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+                "ResolveQuestion" | "ResolveMultiQuestion" | "CancelQuestion" => map
+                    .iter()
+                    .filter(|(k, rec)| {
+                        k.host_id.is_none()
                             && rec.kind == SubmissionKind::Question
                             && matches!(rec.status, SubmissionStatus::Submitting)
-                        {
-                            rec.status = SubmissionStatus::Failed(message.to_owned());
-                            unlocked += 1;
-                        }
-                    }
-                }
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect(),
                 "ResolveRemoteInteraction" => {
-                    let parsed_target = target_arg.and_then(|arg| arg.split_once('/'));
-                    for (k, rec) in map.iter_mut() {
-                        if !matches!(rec.status, SubmissionStatus::Submitting) {
-                            continue;
-                        }
-                        let Some(ref h) = k.host_id else {
-                            continue;
-                        };
-                        let matches_target = match parsed_target {
-                            Some((err_host, err_tid)) => h == err_host && k.thread_id == err_tid,
-                            None => true,
-                        };
-                        if matches_target {
-                            rec.status = SubmissionStatus::Failed(message.to_owned());
-                            unlocked += 1;
-                        }
-                    }
+                    let Some((err_host, err_tid)) = target_arg
+                        .and_then(|arg| arg.split_once('/'))
+                        .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                    else {
+                        return 0;
+                    };
+                    map.iter()
+                        .filter(|(k, rec)| {
+                            matches!(rec.status, SubmissionStatus::Submitting)
+                                && k.host_id.as_deref() == Some(err_host)
+                                && k.thread_id == err_tid
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect()
                 }
-                _ => {}
+                _ => Vec::new(),
+            };
+
+            if candidates.len() == 1
+                && let Some(rec) = map.get_mut(&candidates[0])
+            {
+                rec.status = SubmissionStatus::Failed(message.to_owned());
+                unlocked = 1;
             }
         }
         if unlocked > 0 {
@@ -716,11 +820,22 @@ impl CardDomainStore {
     pub fn toggle_diff_full_expanded(&self, key: &str) -> bool {
         let expanded = {
             let mut set = self.diff_full_expanded.borrow_mut();
+            let mut order = self.diff_full_expanded_order.borrow_mut();
             if set.contains(key) {
                 set.remove(key);
+                order.retain(|k| k != key);
                 false
             } else {
-                set.insert(key.to_owned());
+                let owned = key.to_owned();
+                set.insert(owned.clone());
+                order.push_back(owned);
+                while set.len() > MAX_CARD_UI_CACHE_ENTRIES {
+                    if let Some(oldest) = order.pop_front() {
+                        set.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
                 true
             }
         };
@@ -739,9 +854,22 @@ impl CardDomainStore {
     pub fn toggle_tool_expanded(&self, key: &str, default_expanded: bool) -> bool {
         let next = {
             let mut map = self.tool_expanded.borrow_mut();
+            let mut order = self.tool_expanded_order.borrow_mut();
             let current = map.get(key).copied().unwrap_or(default_expanded);
             let next = !current;
-            map.insert(key.to_owned(), next);
+            let is_new = !map.contains_key(key);
+            let owned = key.to_owned();
+            map.insert(owned.clone(), next);
+            if is_new {
+                order.push_back(owned);
+                while map.len() > MAX_CARD_UI_CACHE_ENTRIES {
+                    if let Some(oldest) = order.pop_front() {
+                        map.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
             next
         };
         self.bump();
@@ -757,9 +885,23 @@ impl CardDomainStore {
     }
 
     pub fn set_tool_output_budget(&self, key: &str, budget: usize) {
-        self.tool_output_budgets
-            .borrow_mut()
-            .insert(key.to_owned(), budget);
+        {
+            let mut map = self.tool_output_budgets.borrow_mut();
+            let mut order = self.tool_output_budgets_order.borrow_mut();
+            let is_new = !map.contains_key(key);
+            let owned = key.to_owned();
+            map.insert(owned.clone(), budget);
+            if is_new {
+                order.push_back(owned);
+                while map.len() > MAX_CARD_UI_CACHE_ENTRIES {
+                    if let Some(oldest) = order.pop_front() {
+                        map.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         self.bump();
     }
 }
@@ -796,22 +938,45 @@ pub fn card_domain_store(store: &Rc<UiStore>) -> Rc<CardDomainStore> {
     })
 }
 
-/// Resolves the authoritative [`HarnessKind`] for `target` strictly by `(target.host_id, target.thread_id)`
-/// without consulting any active-thread pointer.
-pub fn resolve_target_harness(store: &UiStore, target: &CardTargetContext) -> HarnessKind {
+/// Resolves the authoritative [`HarnessKind`] for `target` strictly by `(target.host_id,
+/// target.shared_workspace_id, target.thread_id)` without consulting any active-thread pointer.
+///
+/// Returns `None` when the target thread is not present in authoritative model metadata so
+/// approval UI fails closed and hides Codex-only session-allow controls (`P2-1`).
+pub fn resolve_target_harness(store: &UiStore, target: &CardTargetContext) -> Option<HarnessKind> {
     let model = store.model.borrow();
     if let Some(ref host_id) = target.host_id {
-        if let Some(host_state) = model.remote_host_states.get(host_id)
-            && let Some(summary) = host_state
-                .threads
-                .iter()
-                .find(|t| t.thread_id == target.thread_id)
-        {
-            return summary.harness;
+        if let Some(host_state) = model.remote_host_states.get(host_id) {
+            if let Some(ref sw) = target.shared_workspace_id
+                && let Some(summary) = host_state
+                    .threads
+                    .iter()
+                    .find(|t| t.thread_id == target.thread_id && t.shared_workspace_id == *sw)
+            {
+                return Some(summary.harness);
+            }
+            if target.shared_workspace_id.is_none()
+                && let Some(summary) = host_state
+                    .threads
+                    .iter()
+                    .find(|t| t.thread_id == target.thread_id)
+            {
+                return Some(summary.harness);
+            }
         }
-        return HarnessKind::Codex;
+        if let Some(cached) = model
+            .pinned_remote_thread_cache
+            .get(&(host_id.clone(), target.thread_id.clone()))
+            && target
+                .shared_workspace_id
+                .as_deref()
+                .is_none_or(|sw| cached.shared_workspace_id == sw)
+        {
+            return Some(cached.harness);
+        }
+        return None;
     }
-    if let Some(thread) = model
+    model
         .threads
         .iter()
         .find(|t| t.id == target.thread_id)
@@ -821,10 +986,33 @@ pub fn resolve_target_harness(store: &UiStore, target: &CardTargetContext) -> Ha
                 .as_ref()
                 .filter(|t| t.id == target.thread_id)
         })
-    {
-        return thread.harness;
+        .map(|thread| thread.harness)
+}
+
+fn resolve_unique_remote_workspace_id(
+    store: &UiStore,
+    host_id: &str,
+    thread_id: &str,
+) -> Option<String> {
+    let model = store.model.borrow();
+    if let Some(host_state) = model.remote_host_states.get(host_id) {
+        let mut matches = host_state
+            .threads
+            .iter()
+            .filter(|t| t.thread_id == thread_id)
+            .map(|t| t.shared_workspace_id.as_str());
+        if let Some(first) = matches.next()
+            && matches.all(|other| other == first)
+            && !first.is_empty()
+        {
+            return Some(first.to_owned());
+        }
     }
-    HarnessKind::Codex
+    model
+        .pinned_remote_thread_cache
+        .get(&(host_id.to_owned(), thread_id.to_owned()))
+        .map(|s| s.shared_workspace_id.clone())
+        .filter(|s| !s.is_empty())
 }
 
 /// Resolves a readable remote host label for `target.host_id` strictly from `paired_peers`.
@@ -854,7 +1042,7 @@ pub fn install(cx: &FeatureCtx) {
             interaction_id,
             ..
         } => {
-            domain.settle_interaction(None, &updated_thread.id, interaction_id);
+            domain.settle_interaction(None, None, &updated_thread.id, interaction_id);
         }
         CoreEvent::RemoteInteractionResolved {
             host_id,
@@ -862,7 +1050,13 @@ pub fn install(cx: &FeatureCtx) {
             interaction_id,
             ..
         } => {
-            domain.settle_interaction(Some(host_id.as_str()), thread_id, interaction_id);
+            let shared_ws = resolve_unique_remote_workspace_id(ui, host_id, thread_id);
+            domain.settle_interaction(
+                Some(host_id.as_str()),
+                shared_ws.as_deref(),
+                thread_id,
+                interaction_id,
+            );
         }
         CoreEvent::Error { operation, message } => {
             let _ = domain.handle_core_error(ui, operation, message);

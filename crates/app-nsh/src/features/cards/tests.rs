@@ -890,8 +890,16 @@ fn static_source_guards_typography_target_context_toast_and_svg_tinting() {
             );
         }
 
-        // 5. Typography floor guard: zero literal `.text_size(px(N))` with N < 15.0 in UI code,
-        //    and all code sizes routed via `card_code_font_px` (>= 13.0).
+        // 5. Typography floor guard: verify every `.text_size(...)` call in production files
+        //    only uses `px(ui_px)` / `px(code_px)` (or literals >= 15.0) and never directly uses
+        //    `caption_size` or `ui_sm_size`.
+        for chunk in src.split(".text_size(").skip(1) {
+            let arg = chunk.split(')').next().unwrap_or_default().trim();
+            assert!(
+                !arg.contains("caption_size") && !arg.contains("ui_sm_size"),
+                "{name} must not bypass floor with raw {arg}"
+            );
+        }
         for chunk in src.split(".text_size(px(").skip(1) {
             let arg = chunk.split(')').next().unwrap_or_default().trim();
             if let Ok(val) = arg.parse::<f32>() {
@@ -913,4 +921,422 @@ fn static_source_guards_typography_target_context_toast_and_svg_tinting() {
     assert!(card_ui_font_px(&light) >= 15.0);
     assert!(card_code_font_px(&dark) >= 13.0);
     assert!(card_code_font_px(&light) >= 13.0);
+}
+
+#[test]
+fn p1_1_local_error_is_fail_closed_under_concurrent_submitting_and_unlocks_when_unique() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let model = WorkbenchStore::empty_state();
+    let (cx, intents) = make_test_ctx(model);
+    let domain = card_domain_store(&cx.store);
+
+    let target_a = CardTargetContext::local("thr-A");
+    let target_b = CardTargetContext::local("thr-B");
+    let card_a = sample_approval_card("ia-A", None);
+    let card_b = sample_approval_card("ia-B", None);
+
+    assert_eq!(
+        try_submit_approval(&cx, &target_a, &card_a, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(
+        try_submit_approval(&cx, &target_b, &card_b, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(intents.borrow().len(), 2);
+
+    // Concurrent local approvals A & B both Submitting -> bare CoreEvent::Error("ResolveApproval")
+    // MUST fail-closed and unlock NEITHER A nor B!
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "ResolveApproval".to_owned(),
+            message: "db busy".to_owned(),
+        },
+    );
+    let key_a = InteractionSubmissionKey::from_target(&target_a, &card_a.id);
+    let key_b = InteractionSubmissionKey::from_target(&target_b, &card_b.id);
+    assert_eq!(
+        domain.submission_status(&key_a),
+        SubmissionStatus::Submitting
+    );
+    assert_eq!(
+        domain.submission_status(&key_b),
+        SubmissionStatus::Submitting
+    );
+    assert_eq!(
+        try_submit_approval(&cx, &target_a, &card_a, true, false),
+        SubmitAttempt::AlreadyInFlight
+    );
+
+    // Once B settles, only A remains Submitting -> bare ResolveApproval error now uniquely
+    // identifies A and unlocks A for explicit retry!
+    assert!(domain.settle_interaction(None, None, "thr-B", "ia-B"));
+    assert_eq!(domain.submission_status(&key_b), SubmissionStatus::Settled);
+
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "ResolveApproval".to_owned(),
+            message: "harness write failed".to_owned(),
+        },
+    );
+    assert_eq!(
+        domain.submission_status(&key_a),
+        SubmissionStatus::Failed("harness write failed".to_owned())
+    );
+    assert_eq!(
+        try_submit_approval(&cx, &target_a, &card_a, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(intents.borrow().len(), 3);
+}
+
+#[test]
+fn p1_1_remote_error_fail_closed_on_missing_target_multi_interaction_and_multi_workspace() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let model = WorkbenchStore::empty_state();
+    let (cx, _) = make_test_ctx(model);
+    let domain = card_domain_store(&cx.store);
+
+    // 1. Two distinct interaction_ids on the same (host, thread) concurrently Submitting:
+    let target = CardTargetContext::remote("host-1", Some("sw-alpha".to_owned()), "same-tid");
+    let card_1 = sample_approval_card("ia-1", None);
+    let card_2 = sample_approval_card("ia-2", None);
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_1, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card_2, false, false),
+        SubmitAttempt::Dispatched
+    );
+
+    // Missing target parameter -> fail-closed (unlocks 0 records).
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "ResolveRemoteInteraction".to_owned(),
+            message: "generic rpc error".to_owned(),
+        },
+    );
+    let k1 = InteractionSubmissionKey::from_target(&target, "ia-1");
+    let k2 = InteractionSubmissionKey::from_target(&target, "ia-2");
+    assert_eq!(domain.submission_status(&k1), SubmissionStatus::Submitting);
+    assert_eq!(domain.submission_status(&k2), SubmissionStatus::Submitting);
+
+    // Scoped to host-1/same-tid but 2 distinct interactions are in flight -> fail-closed!
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "ResolveRemoteInteraction(host-1/same-tid)".to_owned(),
+            message: "rpc timeout".to_owned(),
+        },
+    );
+    assert_eq!(domain.submission_status(&k1), SubmissionStatus::Submitting);
+    assert_eq!(domain.submission_status(&k2), SubmissionStatus::Submitting);
+
+    // 2. Different shared_workspace_ids on the same (host-1, same-tid):
+    // Settle ia-2 first, then submit same interaction_id on sw-beta so sw-alpha & sw-beta collide.
+    assert!(domain.settle_interaction(Some("host-1"), Some("sw-alpha"), "same-tid", "ia-2"));
+    let target_ws_b = CardTargetContext::remote("host-1", Some("sw-beta".to_owned()), "same-tid");
+    let k_ws_b = InteractionSubmissionKey::from_target(&target_ws_b, "ia-1");
+    domain.set_approval_note(k1.clone(), "alpha-note".to_owned());
+    domain.set_approval_note(k_ws_b.clone(), "beta-note".to_owned());
+    assert_eq!(
+        try_submit_approval(&cx, &target_ws_b, &card_1, true, false),
+        SubmitAttempt::Dispatched
+    );
+
+    // Error on host-1/same-tid has 2 candidates across workspaces -> fail-closed!
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "ResolveRemoteInteraction(host-1/same-tid)".to_owned(),
+            message: "ambiguous workspace error".to_owned(),
+        },
+    );
+    assert_eq!(domain.submission_status(&k1), SubmissionStatus::Submitting);
+    assert_eq!(
+        domain.submission_status(&k_ws_b),
+        SubmissionStatus::Submitting
+    );
+
+    // Settling sw-alpha strictly settles sw-alpha and clears ONLY sw-alpha's note!
+    assert!(domain.settle_interaction(Some("host-1"), Some("sw-alpha"), "same-tid", "ia-1"));
+    assert_eq!(domain.submission_status(&k1), SubmissionStatus::Settled);
+    assert_eq!(
+        domain.submission_status(&k_ws_b),
+        SubmissionStatus::Submitting
+    );
+    assert_eq!(domain.approval_note(&k1), "");
+    assert_eq!(domain.approval_note(&k_ws_b), "beta-note");
+
+    // Approval Diff expand keys are isolated across host & shared_workspace_id (P2-2).
+    assert_ne!(
+        approval_diff_expand_key(&target, "ia-1", 0),
+        approval_diff_expand_key(&target_ws_b, "ia-1", 0)
+    );
+    assert_ne!(
+        approval_diff_expand_key(&target, "ia-1", 0),
+        approval_diff_expand_key(
+            &CardTargetContext::remote("host-2", Some("sw-alpha".to_owned()), "same-tid"),
+            "ia-1",
+            0
+        )
+    );
+}
+
+#[test]
+fn p2_1_unknown_remote_harness_fails_closed_and_hides_session_allow() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("local-codex", HarnessKind::Codex));
+    model
+        .threads
+        .push(make_thread("local-agy", HarnessKind::Agy));
+    let (cx, _) = make_test_ctx(model);
+
+    // Known local Codex thread resolves Some(Codex) -> session-allow enabled.
+    let known_codex = resolve_target_harness(&cx.store, &CardTargetContext::local("local-codex"));
+    assert_eq!(known_codex, Some(HarnessKind::Codex));
+    assert!(should_show_session_allow_button(
+        known_codex,
+        ApprovalTargetKind::Command
+    ));
+
+    // Known local Agy thread resolves Some(Agy) -> session-allow disabled.
+    let known_agy = resolve_target_harness(&cx.store, &CardTargetContext::local("local-agy"));
+    assert_eq!(known_agy, Some(HarnessKind::Agy));
+    assert!(!should_show_session_allow_button(
+        known_agy,
+        ApprovalTargetKind::Command
+    ));
+
+    // Remote thread absent from remote_host_states -> None (fail-closed: hides session-allow!).
+    let unknown_remote = resolve_target_harness(
+        &cx.store,
+        &CardTargetContext::remote("host-9", Some("sw-x".to_owned()), "unlisted-agy-tid"),
+    );
+    assert_eq!(unknown_remote, None);
+    assert!(!should_show_session_allow_button(
+        unknown_remote,
+        ApprovalTargetKind::Command
+    ));
+}
+
+#[test]
+fn p2_4_card_domain_store_caps_tombstones_and_ui_caches_without_evicting_submitting() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let (cx, _) = make_test_ctx(WorkbenchStore::empty_state());
+    let domain = card_domain_store(&cx.store);
+
+    // Keep one live Submitting entry pinned at the front.
+    let live_key =
+        InteractionSubmissionKey::from_target(&CardTargetContext::local("thr-live"), "ia-live");
+    assert!(domain.begin_submission(live_key.clone(), SubmissionKind::Approval));
+
+    // Push MAX_CARD_SUBMISSION_RECORDS + 32 settled tombstones.
+    for i in 0..(MAX_CARD_SUBMISSION_RECORDS + 32) {
+        let tid = format!("thr-{i}");
+        let iid = format!("ia-{i}");
+        let k = InteractionSubmissionKey::from_target(&CardTargetContext::local(&tid), &iid);
+        assert!(domain.begin_submission(k, SubmissionKind::Approval));
+        assert!(domain.settle_interaction(None, None, &tid, &iid));
+    }
+
+    assert!(domain.submission_count() <= MAX_CARD_SUBMISSION_RECORDS);
+    assert_eq!(
+        domain.submission_status(&live_key),
+        SubmissionStatus::Submitting,
+        "bounded eviction must NEVER evict an active Submitting lock"
+    );
+
+    // Bounded UI caches cap cleanly at MAX_CARD_UI_CACHE_ENTRIES.
+    for i in 0..(MAX_CARD_UI_CACHE_ENTRIES + 25) {
+        let _ = domain.toggle_diff_full_expanded(&format!("diff-{i}"));
+        let _ = domain.toggle_tool_expanded(&format!("tool-{i}"), false);
+        domain.set_tool_output_budget(&format!("budget-{i}"), i + 1);
+    }
+    assert!(domain.diff_full_expanded_count() <= MAX_CARD_UI_CACHE_ENTRIES);
+    assert!(domain.tool_expanded_count() <= MAX_CARD_UI_CACHE_ENTRIES);
+    assert!(domain.tool_output_budget_count() <= MAX_CARD_UI_CACHE_ENTRIES);
+}
+
+#[test]
+fn direct_render_approval_and_question_bodies_and_tool_group_without_lazy_noop() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let (cx, _) = make_test_ctx(WorkbenchStore::empty_state());
+    let theme = make_test_theme(ThemeMode::Dark);
+    let target = CardTargetContext::remote("host-1", Some("sw-alpha".to_owned()), "thr-direct");
+
+    // 1. Direct render_approval_body across pending (Codex & None harness), submitting, and resolved.
+    let diff_file = compute_myers_unified_diff_file("src/lib.rs", "a\nb\nc\n", "a\nB\nc\n", true);
+    let approval_detail = ApprovalDetail {
+        target: ApprovalTargetKind::FileChange,
+        reason: Some("修改核心模块".to_owned()),
+        command: Some("apply_patch".to_owned()),
+        cwd: Some("/repo".to_owned()),
+        diff_files: vec![diff_file],
+    };
+    let approval_card = InteractionCard {
+        id: "ia-direct-app".to_owned(),
+        related_tool_id: None,
+        title: "文件改动审批".to_owned(),
+        summary: "修改 src/lib.rs".to_owned(),
+        payload: InteractionPayload::Approval(approval_detail.clone()),
+        resolution: None,
+    };
+    let _el_codex = render_approval_body(
+        &cx,
+        &theme,
+        &target,
+        Some(HarnessKind::Codex),
+        &approval_card,
+        &approval_detail,
+        Some("dev-box"),
+    );
+    let _el_unknown = render_approval_body(
+        &cx,
+        &theme,
+        &target,
+        None,
+        &approval_card,
+        &approval_detail,
+        Some("dev-box"),
+    );
+    let resolved_approval = InteractionCard {
+        resolution: Some(InteractionResolution::approved_for_session(Some(
+            "放行".to_owned(),
+        ))),
+        ..approval_card
+    };
+    let _el_resolved = render_approval_body(
+        &cx,
+        &theme,
+        &target,
+        Some(HarnessKind::Codex),
+        &resolved_approval,
+        &approval_detail,
+        None,
+    );
+
+    // 2. Direct render_question_body for both single-prompt and multi-prompt cards.
+    let single_q_detail = QuestionDetail {
+        prompt: "请选择运行模式".to_owned(),
+        multi_select: false,
+        options: vec![
+            QuestionOption {
+                id: "fast".to_owned(),
+                label: "快速模式".to_owned(),
+                description: Some("跳过慢速测试".to_owned()),
+            },
+            QuestionOption {
+                id: "full".to_owned(),
+                label: "完整模式".to_owned(),
+                description: None,
+            },
+        ],
+        allow_free_text: true,
+        multiline: false,
+        free_text_placeholder: Some("补充说明".to_owned()),
+        draft_selected: vec!["fast".to_owned()],
+        draft_free_text: String::new(),
+        prompts: Vec::new(),
+    };
+    let single_q_card = InteractionCard {
+        id: "ia-direct-q1".to_owned(),
+        related_tool_id: None,
+        title: "单问确认".to_owned(),
+        summary: "单选 + 补充".to_owned(),
+        payload: InteractionPayload::Question(single_q_detail.clone()),
+        resolution: None,
+    };
+    let _el_q1 = render_question_body(&cx, &theme, &target, &single_q_card, &single_q_detail);
+
+    let multi_q_detail = QuestionDetail {
+        prompts: vec![QuestionPromptItem {
+            id: "p1".to_owned(),
+            header: "步骤一".to_owned(),
+            question: "填写变更说明".to_owned(),
+            is_multi_select: true,
+            options: vec![QuestionOption {
+                id: "opt-a".to_owned(),
+                label: "选项 A".to_owned(),
+                description: None,
+            }],
+            allow_free_text: true,
+            multiline: true,
+            free_text_placeholder: Some("多行文本".to_owned()),
+            selected_option_ids: Vec::new(),
+            draft_free_text: String::new(),
+        }],
+        ..QuestionDetail::default()
+    };
+    let multi_q_card = InteractionCard {
+        id: "ia-direct-q2".to_owned(),
+        related_tool_id: None,
+        title: "多问确认".to_owned(),
+        summary: "多问表单".to_owned(),
+        payload: InteractionPayload::Question(multi_q_detail.clone()),
+        resolution: None,
+    };
+    let _el_q2 = render_question_body(&cx, &theme, &target, &multi_q_card, &multi_q_detail);
+
+    // 3. Direct render_tool_call_card + render_tool_call_group_card (dynamic reactive wrapper).
+    let records = vec![
+        sample_tool(
+            "t-g1",
+            ToolCategory::Read,
+            "read_file",
+            "src/lib.rs",
+            ToolStatus::Succeeded,
+            Some(30),
+        ),
+        sample_tool(
+            "t-g2",
+            ToolCategory::Exec,
+            "shell",
+            "cargo test",
+            ToolStatus::Failed,
+            Some(120),
+        ),
+    ];
+    let _el_tool = render_tool_call_card(&cx, &theme, &target, &records[0], false);
+    let _el_group_collapsed = render_tool_call_group_card(
+        &cx,
+        &theme,
+        &target,
+        "grp-1",
+        &records,
+        false,
+        false,
+        false,
+        None,
+        Rc::new(|| {}),
+    );
+    let _el_group_expanded = render_tool_call_group_card(
+        &cx,
+        &theme,
+        &target,
+        "grp-1",
+        &records,
+        false,
+        false,
+        true,
+        Some("t-g2"),
+        Rc::new(|| {}),
+    );
 }

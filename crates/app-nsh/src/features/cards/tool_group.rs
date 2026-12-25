@@ -18,7 +18,7 @@ use workbench_core::theme::ToolCategory;
 use crate::contracts::{
     CardTargetContext, FeatureCtx, ReviewSubTab, RightPanelRoute, SessionSubTab, UiIntent,
 };
-use crate::theme::{NshTheme, with_neutral_focus};
+use crate::theme::{NshTheme, current_theme, with_neutral_focus};
 
 use super::diff::{render_diff_stat_pair, render_muted_diff_stat_pair, render_unified_diff_file};
 use super::humor::{
@@ -1436,8 +1436,50 @@ fn compact_rail_summary_row(
 }
 
 /// Renders an adjacent tool-call group card in the C+A rail style (`WO-005` / `WO-021`).
+///
+/// Wraps its body in a `dynamic` region subscribed to `CardDomainStore.rev` and `theme_mode`
+/// so clicking nested child tool rows inside an expanded group immediately refreshes UI (`P2-10`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_tool_call_group_card(
+    cx: &FeatureCtx,
+    _theme: &NshTheme,
+    target: &CardTargetContext,
+    group_key: &str,
+    records: &[ToolCallRecord],
+    turn_is_live: bool,
+    waiting_user: bool,
+    expanded: bool,
+    search_target_item_id: Option<&str>,
+    on_toggle_group: Rc<dyn Fn()>,
+) -> AnyElement {
+    let cx_dyn = cx.clone();
+    let target_dyn = target.clone();
+    let group_key_owned = group_key.to_owned();
+    let records_owned = records.to_vec();
+    let search_target_owned = search_target_item_id.map(str::to_owned);
+    let domain = card_domain_store(&cx.store);
+
+    dynamic(move || {
+        let _ = domain.rev.get();
+        let _ = cx_dyn.store.signals.theme_mode.get();
+        let theme = current_theme();
+        render_tool_call_group_card_inner(
+            &cx_dyn,
+            &theme,
+            &target_dyn,
+            &group_key_owned,
+            &records_owned,
+            turn_is_live,
+            waiting_user,
+            expanded,
+            search_target_owned.as_deref(),
+            Rc::clone(&on_toggle_group),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_call_group_card_inner(
     cx: &FeatureCtx,
     theme: &NshTheme,
     target: &CardTargetContext,
