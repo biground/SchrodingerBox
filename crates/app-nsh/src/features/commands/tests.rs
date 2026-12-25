@@ -48,6 +48,26 @@ use super::palette::{
 };
 use super::{install, mount, state_for_store, sync_overlay_transitions};
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 struct TestHarness {
     ui: Rc<UiStore>,
     cx: FeatureCtx,
@@ -700,6 +720,7 @@ fn import_modal_filters_multiselect_deduplication_and_state_transitions() {
 
 #[test]
 fn import_modal_overlay_rev_observer_and_archived_guard_integration() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     let mut store = WorkbenchStore::empty_state();
     store
         .workspaces
@@ -1166,6 +1187,7 @@ fn p1_2_search_threads_error_isolation_across_sidebar_stale_and_palette_requests
 
 #[test]
 fn p1_3_import_outcome_auto_closes_and_selects_first_thread_only_when_user_stayed() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     let mut store = WorkbenchStore::empty_state();
     store
         .workspaces
@@ -1452,6 +1474,7 @@ fn p2_scroll_follow_active_import_esc_lock_focus_ports_and_standard_custom_entry
 
 #[test]
 fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_target_rev() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::model::SequencedTranscriptItem;
     use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
 
@@ -1974,6 +1997,7 @@ fn p1_14_palette_a_b_a_single_consumption_and_sidebar_error_zero_crosstalk() {
 
 #[test]
 fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font_floor() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
     use workbench_core::model::{ActiveRemoteThreadState, TranscriptPage};
     use workbench_core::peer::RemoteThreadSummary;
@@ -2221,6 +2245,7 @@ fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font
 
 #[test]
 fn p1_2_import_backpressure_disconnect_atomic_removal_batch_isolation_and_error_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
 
     use crate::bridge::{MAX_MUTATING_BACKPRESSURE_RETRIES, retry_backpressured_commands};
@@ -2542,6 +2567,7 @@ fn p2_4_and_p2_6_palette_disconnect_error_consumption_and_close_focus_restore() 
 
 #[test]
 fn b04_queued_import_behind_manual_blocked_write_head_can_withdraw_after_toast_expires() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
     use workbench_core::model::DraftPayload;
 
@@ -2705,6 +2731,7 @@ fn b04_queued_import_behind_manual_blocked_write_head_can_withdraw_after_toast_e
 
 #[test]
 fn b05_accepted_import_uncertain_outcome_across_lagged_and_channel_closed() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::control::SubscriberFrame;
     use workbench_core::model::InitialStoreSnapshot;
@@ -2868,6 +2895,7 @@ fn b05_accepted_import_uncertain_outcome_across_lagged_and_channel_closed() {
 
 #[test]
 fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::model::{RemoteNewThreadDraft, ThinkingLevel};
 
     use super::import_modal::ImportOriginTarget;
@@ -2968,6 +2996,7 @@ fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() 
 #[test]
 fn c07_accepted_import_unlocks_on_recovery_abort_error_timeout_and_exhaustion_with_late_idempotency()
  {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::time::{Duration, Instant};
     use workbench_core::command::{CommandSendError, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
@@ -3155,6 +3184,7 @@ fn c07_accepted_import_unlocks_on_recovery_abort_error_timeout_and_exhaustion_wi
 
 #[test]
 fn d12_event_channel_closed_blocks_dead_rescan_on_import_uncertain_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use crate::bridge::pump::PumpDriver;
 
     let mut store = WorkbenchStore::empty_state();
@@ -3217,5 +3247,255 @@ fn d12_event_channel_closed_blocks_dead_rescan_on_import_uncertain_unlock() {
             "D12: must NOT dispatch ScanLocalSessions after event channel closed"
         );
         assert!(handle_import_modal_escape(&h.cx, &state));
+    });
+}
+
+#[test]
+fn e07_late_uncertain_import_batch_a_never_settles_or_steals_focus_from_active_batch_b() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use workbench_core::command::SequencedEvent;
+    use workbench_core::control::SubscriberFrame;
+
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/e07"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        let drv = Rc::new(RefCell::new(PumpDriver::new()));
+        install_driver_recovery_hooks(&drv, &h.ui, None);
+
+        // 1. Open modal, scan, select & accept batch A (`ext-a`).
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(
+                        HarnessKind::Codex,
+                        "ext-a",
+                        "批次 A 会话",
+                        "/repo/e07",
+                        false,
+                        None,
+                    ),
+                    sample_discovered(
+                        HarnessKind::Codex,
+                        "ext-b",
+                        "批次 B 会话",
+                        "/repo/e07",
+                        false,
+                        None,
+                    ),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-a");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+
+        // 2. Lagged + recovery abort unlocks modal into OutcomeUncertain while Core still runs A.
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![
+                SubscriberFrame::Lagged { missed_from_seq: 1 },
+                SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::Error {
+                        operation: "LoadInitialState".to_owned(),
+                        message: "db busy".to_owned(),
+                    },
+                }),
+            ],
+            1,
+        );
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(!state.import_sessions.borrow().importing);
+
+        // 3. Read-only rescan finishes, user selects & submits new batch B (`ext-b`).
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(
+                        HarnessKind::Codex,
+                        "ext-a",
+                        "批次 A 会话",
+                        "/repo/e07",
+                        false,
+                        None,
+                    ),
+                    sample_discovered(
+                        HarnessKind::Codex,
+                        "ext-b",
+                        "批次 B 会话",
+                        "/repo/e07",
+                        false,
+                        None,
+                    ),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-b");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+        let b_origin = state.import_sessions.borrow().import_origin_target.clone();
+        assert!(b_origin.is_some());
+
+        // 4. Late LocalSessionsImported for batch A arrives FIRST!
+        //    MUST NOT clear B's importing, close modal, jump to thr-a, or consume B's origin!
+        let intents_before_late_a = h.emitted_intents.borrow().len();
+        let mut thr_a = sample_thread("thr-e07-a", "ws-1", "迟到 A", HarnessKind::Codex);
+        thr_a.native_session_id = Some("ext-a".to_owned());
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                    imported_count: 1,
+                    skipped_duplicate_count: 0,
+                    failed_count: 0,
+                    created_workspaces: Vec::new(),
+                    workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/e07")],
+                    imported_threads: vec![thr_a],
+                    errors: Vec::new(),
+                }),
+            })],
+            2,
+        );
+        assert!(
+            state.import_sessions.borrow().importing,
+            "E07: late outcome for batch A MUST NOT unlock active batch B"
+        );
+        assert!(
+            h.ui.overlays.borrow().import_sessions_open,
+            "E07: late outcome for batch A MUST NOT close modal"
+        );
+        assert_eq!(
+            state.import_sessions.borrow().import_origin_target,
+            b_origin,
+            "E07: late outcome for batch A MUST preserve batch B's origin snapshot"
+        );
+        assert!(
+            !h.emitted_intents.borrow()[intents_before_late_a..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::CloseImportModal | UiIntent::SelectThread { .. }
+                )),
+            "E07: late outcome for batch A MUST NOT auto-close or steal focus"
+        );
+
+        // 5. Real LocalSessionsImported for batch B arrives -> settles B once, closes & focuses B!
+        let intents_before_b = h.emitted_intents.borrow().len();
+        let mut thr_b = sample_thread("thr-e07-b", "ws-1", "真实 B", HarnessKind::Codex);
+        thr_b.native_session_id = Some("ext-b".to_owned());
+        let _ = drv.borrow_mut().process_frames(
+            &h.ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 4,
+                event: CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                    imported_count: 1,
+                    skipped_duplicate_count: 0,
+                    failed_count: 0,
+                    created_workspaces: Vec::new(),
+                    workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/e07")],
+                    imported_threads: vec![thr_b],
+                    errors: Vec::new(),
+                }),
+            })],
+            3,
+        );
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(
+            h.emitted_intents.borrow()[intents_before_b..]
+                .iter()
+                .any(|i| matches!(i, UiIntent::CloseImportModal))
+        );
+        assert!(
+            h.emitted_intents.borrow()[intents_before_b..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::SelectThread {
+                        host_id: None,
+                        thread_id,
+                        ..
+                    } if thread_id == "thr-e07-b"
+                )),
+            "E07: genuine batch B outcome must focus thr-e07-b"
+        );
+    });
+}
+
+#[test]
+fn f11_event_channel_closed_blocks_reopen_scan_and_manual_rescan() {
+    use crate::bridge::pump::PumpDriver;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/f11"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        let scan_sends = Rc::new(Cell::new(0usize));
+        {
+            let scn_c = Rc::clone(&scan_sends);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::ScanLocalSessions { .. }) {
+                    scn_c.set(scn_c.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+        }
+
+        let mut drv = PumpDriver::new();
+        drv.handle_event_channel_closed(&h.ui);
+        assert!(*h.ui.event_channel_closed.borrow());
+
+        // 1. Reopening import modal after event channel closed MUST NOT set scanning or dispatch.
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().scanning,
+            "F11: reopening import modal after event channel closed MUST NOT set scanning=true"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert_eq!(
+            scan_sends.get(),
+            0,
+            "F11: reopening import modal after event channel closed MUST send 0 ScanLocalSessions"
+        );
+
+        // 2. Manual rescan after event channel closed MUST NOT set scanning or dispatch.
+        rescan_local_sessions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().scanning,
+            "F11: manual rescan after event channel closed MUST NOT set scanning=true"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert_eq!(
+            scan_sends.get(),
+            0,
+            "F11: manual rescan after event channel closed MUST send 0 ScanLocalSessions"
+        );
     });
 }

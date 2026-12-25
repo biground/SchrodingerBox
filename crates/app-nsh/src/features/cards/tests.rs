@@ -50,6 +50,26 @@ fn deliver_core_event(ui: &UiStore, event: CoreEvent) {
     }
 }
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 fn make_test_theme(mode: ThemeMode) -> NshTheme {
     NshTheme::with_preferences_and_backdrop(
         mode,
@@ -1719,6 +1739,7 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
 
 #[test]
 fn b03_accepted_approval_error_never_unlocks_queued_approval_and_verifies_token_before_send() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
     use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
@@ -1998,6 +2019,7 @@ fn b03_accepted_approval_error_never_unlocks_queued_approval_and_verifies_token_
 
 #[test]
 fn b04_and_b05_queued_approval_behind_manual_head_withdraw_and_lagged_channel_close_recovery() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
@@ -2202,6 +2224,7 @@ fn b04_and_b05_queued_approval_behind_manual_head_withdraw_and_lagged_channel_cl
 
 #[test]
 fn c03_stale_local_thread_selected_with_in_flight_remote_approval_never_panics() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
     use workbench_core::model::TranscriptPage;
@@ -2328,6 +2351,7 @@ fn c03_stale_local_thread_selected_with_in_flight_remote_approval_never_panics()
 
 #[test]
 fn c04_ambiguous_local_approvals_reconcile_via_protected_hydrate_through_real_pump() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -2561,6 +2585,7 @@ fn c04_ambiguous_local_approvals_reconcile_via_protected_hydrate_through_real_pu
 
 #[test]
 fn c05_remote_approval_and_question_shared_error_strictly_attributed_without_cross_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -2751,16 +2776,19 @@ fn c05_remote_approval_and_question_shared_error_strictly_attributed_without_cro
         "withdrawn queued question Q must NEVER be sent on backpressure retry"
     );
 
-    // Case (3): BOTH A and Q accepted -> Error marks BOTH uncertain & requests remote reopen
-    //           reconciliation, NEVER blindly unlocking both!
-    assert_eq!(
-        try_submit_approval(&cx, &target, &card_a, true, false),
-        SubmitAttempt::Dispatched
-    );
-    assert_eq!(
-        try_submit_question(&cx, &target, &card_q, false),
-        SubmitAttempt::Dispatched
-    );
+    // Case (3): Direct dual-accepted fallback (BOTH A and Q accepted on UiStore) -> Error marks
+    //           BOTH uncertain & requests remote reopen reconciliation, NEVER blindly unlocking both!
+    let tok_a = store
+        .begin_interaction_submission_with_token(key_a.clone())
+        .expect("acquire A");
+    store.mark_interaction_attempt_accepted(key_a.clone(), tok_a);
+    let tok_q = store
+        .begin_interaction_submission_typed(
+            key_q.clone(),
+            crate::store::SharedInteractionKind::Question,
+        )
+        .expect("acquire Q");
+    store.mark_interaction_attempt_accepted(key_q.clone(), tok_q);
     let out_both = drv.process_frames(
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
@@ -2788,6 +2816,7 @@ fn c05_remote_approval_and_question_shared_error_strictly_attributed_without_cro
 
 #[test]
 fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritative_reopen() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -2798,10 +2827,9 @@ fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritati
     use workbench_core::peer::{PairedPeerRecord, RemoteResyncReason, RemoteThreadSummary};
 
     use crate::bridge::dispatch::{
-        dispatch_core_command, dispatch_solicited_interaction_reconcile, handle_intent,
+        dispatch_core_command, dispatch_solicited_interaction_reconcile,
     };
     use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
-    use crate::contracts::ApprovalDecision;
     use crate::store::{SharedInteractionKey, SharedSubmissionState};
 
     let rt = Runtime::default();
@@ -2913,19 +2941,11 @@ fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritati
         thread_id: "thr-r".to_owned(),
         interaction_id: "ia-2".to_owned(),
     };
-    for ia in ["ia-1", "ia-2"] {
-        handle_intent(
-            &store,
-            UiIntent::ResolveApproval(ApprovalDecision {
-                host_id: Some("peer-c06".to_owned()),
-                shared_workspace_id: Some("sw-c06".to_owned()),
-                thread_id: "thr-r".to_owned(),
-                interaction_id: ia.to_owned(),
-                approved: true,
-                for_session: false,
-                note: None,
-            }),
-        );
+    for key in [&key_1, &key_2] {
+        let tok = store
+            .begin_interaction_submission_with_token(key.clone())
+            .expect("acquire remote lock");
+        store.mark_interaction_attempt_accepted(key.clone(), tok);
     }
 
     // Ambiguous remote error -> marks both uncertain & dispatches reconcile OpenRemoteThread
@@ -3093,5 +3113,1293 @@ fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritati
     assert!(
         store.interaction_submission_state(&key_2).is_none(),
         "authoritative reconcile RemoteThreadOpened must clear resolved ia-2"
+    );
+}
+
+#[test]
+fn e01_lagged_recovery_active_thread_reload_no_refcell_panic() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use std::collections::BTreeMap;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::{
+        ActiveRemoteThreadState, InitialStoreSnapshot, PendingInteractionKind,
+        PendingInteractionRef, ThreadSearchPage, TranscriptPage,
+    };
+    use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary};
+
+    use crate::bridge::dispatch::{dispatch_recovery_command, handle_intent};
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+    use crate::bridge::recovery::RecoveryStage;
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_snap =
+        |threads: Vec<ThreadSummary>, peers: Vec<PairedPeerRecord>| InitialStoreSnapshot {
+            projects: Vec::new(),
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                threads,
+                results: Vec::new(),
+                total_matches: 1,
+                page: 0,
+                page_size: 20,
+                has_more: false,
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            long_session_policy: Default::default(),
+            long_session_enabled_threads: Vec::new(),
+            local_host_identity: None,
+            paired_peers: peers,
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            mcp_bridge: Default::default(),
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        };
+
+    // (a) Local active thread: snapshot already cleared interaction BEFORE ThreadSelected completes
+    //     recovery (`pending_lag_active_reload_ticket` is still Some — previously panicked!).
+    let mut model_local = WorkbenchStore::empty_state();
+    let mut thr_l = make_thread("thr-e01-local", HarnessKind::Codex);
+    thr_l.pending_interactions.push(PendingInteractionRef {
+        id: "ia-e01-l".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "local".to_owned(),
+    });
+    model_local.threads.push(thr_l.clone());
+    model_local.active_thread_id = Some("thr-e01-local".to_owned());
+
+    let store_local = Rc::new(UiStore::new(
+        model_local,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    *store_local.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+    let drv_local = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv_local, &store_local, None);
+
+    let key_l = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-e01-local".to_owned(),
+        interaction_id: "ia-e01-l".to_owned(),
+    };
+    handle_intent(
+        &store_local,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-e01-local".to_owned(),
+            interaction_id: "ia-e01-l".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(
+        store_local.interaction_submission_state(&key_l),
+        Some(SharedSubmissionState::InFlight)
+    );
+
+    let lag_out = drv_local.borrow_mut().process_frames(
+        &store_local,
+        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+        1,
+    );
+    for rcmd in lag_out.post_ack_commands {
+        let _ = dispatch_recovery_command(&store_local, rcmd);
+    }
+    let cleared_thr = make_thread("thr-e01-local", HarnessKind::Codex);
+    let init_out = drv_local.borrow_mut().process_frames(
+        &store_local,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::InitialStateLoaded(make_snap(vec![cleared_thr.clone()], Vec::new())),
+        })],
+        2,
+    );
+    assert!(
+        store_local.interaction_submission_state(&key_l).is_none(),
+        "snapshot cleared interaction lock"
+    );
+    for rcmd in init_out.recovery_commands {
+        let _ = dispatch_recovery_command(&store_local, rcmd);
+    }
+    let mut seq_l = 3u64;
+    if matches!(
+        drv_local.borrow().recovery.stage,
+        RecoveryStage::AwaitingPinnedHydration { .. }
+    ) {
+        let hyd_out = drv_local.borrow_mut().process_frames(
+            &store_local,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: seq_l,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                },
+            })],
+            seq_l,
+        );
+        seq_l += 1;
+        for rcmd in hyd_out.recovery_commands {
+            let _ = dispatch_recovery_command(&store_local, rcmd);
+        }
+    }
+    let _ = drv_local.borrow_mut().process_frames(
+        &store_local,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: seq_l,
+            event: CoreEvent::ThreadSelected {
+                thread: cleared_thr,
+                tail_page: TranscriptPage {
+                    thread_id: "thr-e01-local".to_owned(),
+                    items: Vec::new(),
+                    total_items: 0,
+                    earliest_seq: None,
+                    latest_seq: None,
+                    has_more: false,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                },
+                draft: None,
+                usage: None,
+            },
+        })],
+        seq_l,
+    );
+    assert_eq!(drv_local.borrow().recovery.stage, RecoveryStage::Idle);
+
+    // (b) Local active thread still pending through off-page recovery (InitialStateLoaded does
+    //     NOT include `thr-e01-l2`, ThreadSelected carries pending -> unlocks to Failed, 0 panic!).
+    let mut model_l2 = WorkbenchStore::empty_state();
+    let mut thr_l2 = make_thread("thr-e01-l2", HarnessKind::Codex);
+    thr_l2.pending_interactions.push(PendingInteractionRef {
+        id: "ia-e01-l2".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "still pending".to_owned(),
+    });
+    model_l2.threads.push(thr_l2.clone());
+    model_l2.active_thread_id = Some("thr-e01-l2".to_owned());
+    let store_l2 = Rc::new(UiStore::new(
+        model_l2,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    *store_l2.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+    let drv_l2 = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv_l2, &store_l2, None);
+    let key_l2 = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-e01-l2".to_owned(),
+        interaction_id: "ia-e01-l2".to_owned(),
+    };
+    handle_intent(
+        &store_l2,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-e01-l2".to_owned(),
+            interaction_id: "ia-e01-l2".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    let lag_l2 = drv_l2.borrow_mut().process_frames(
+        &store_l2,
+        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+        1,
+    );
+    for rcmd in lag_l2.post_ack_commands {
+        let _ = dispatch_recovery_command(&store_l2, rcmd);
+    }
+    let init_l2 = drv_l2.borrow_mut().process_frames(
+        &store_l2,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::InitialStateLoaded(make_snap(Vec::new(), Vec::new())),
+        })],
+        2,
+    );
+    for rcmd in init_l2.recovery_commands {
+        let _ = dispatch_recovery_command(&store_l2, rcmd);
+    }
+    let mut seq_l2 = 3u64;
+    if matches!(
+        drv_l2.borrow().recovery.stage,
+        RecoveryStage::AwaitingPinnedHydration { .. }
+    ) {
+        let hyd_l2 = drv_l2.borrow_mut().process_frames(
+            &store_l2,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: seq_l2,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                },
+            })],
+            seq_l2,
+        );
+        seq_l2 += 1;
+        for rcmd in hyd_l2.recovery_commands {
+            let _ = dispatch_recovery_command(&store_l2, rcmd);
+        }
+    }
+    let _ = drv_l2.borrow_mut().process_frames(
+        &store_l2,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: seq_l2,
+            event: CoreEvent::ThreadSelected {
+                thread: thr_l2,
+                tail_page: TranscriptPage {
+                    thread_id: "thr-e01-l2".to_owned(),
+                    items: Vec::new(),
+                    total_items: 0,
+                    earliest_seq: None,
+                    latest_seq: None,
+                    has_more: false,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                },
+                draft: None,
+                usage: None,
+            },
+        })],
+        seq_l2,
+    );
+    assert_eq!(drv_l2.borrow().recovery.stage, RecoveryStage::Idle);
+    assert!(matches!(
+        store_l2.interaction_submission_state(&key_l2),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    // (c) Remote active thread recovery completion -> 0 RefCell panic, unlocks still-pending!
+    let peer = PairedPeerRecord {
+        host_id: "peer-e01".to_owned(),
+        display_name: "Peer E01".to_owned(),
+        cert_sha256: "fp".to_owned(),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    };
+    let rem_summary = RemoteThreadSummary {
+        host_id: "peer-e01".to_owned(),
+        shared_workspace_id: "sw-e01".to_owned(),
+        thread_id: "thr-e01-r".to_owned(),
+        title: "远端 E01".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1,
+        total_transcript_items: 10,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 1,
+    };
+    let pending_r = vec![PendingInteractionRef {
+        id: "ia-e01-r".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "remote".to_owned(),
+    }];
+    let empty_r_page = TranscriptPage {
+        thread_id: "thr-e01-r".to_owned(),
+        items: Vec::new(),
+        total_items: 10,
+        earliest_seq: Some(1),
+        latest_seq: Some(10),
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    let mut model_r = WorkbenchStore::empty_state();
+    model_r.paired_peers.push(peer.clone());
+    model_r.active_remote_thread = Some(ActiveRemoteThreadState::from_opened_with_pending(
+        "peer-e01".to_owned(),
+        "Peer E01".to_owned(),
+        rem_summary.clone(),
+        empty_r_page.clone(),
+        pending_r.clone(),
+        1,
+    ));
+    let store_r = Rc::new(UiStore::new(
+        model_r,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    *store_r.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+    let drv_r = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv_r, &store_r, None);
+    let key_r = SharedInteractionKey {
+        host_id: Some("peer-e01".to_owned()),
+        shared_workspace_id: Some("sw-e01".to_owned()),
+        thread_id: "thr-e01-r".to_owned(),
+        interaction_id: "ia-e01-r".to_owned(),
+    };
+    handle_intent(
+        &store_r,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: Some("peer-e01".to_owned()),
+            shared_workspace_id: Some("sw-e01".to_owned()),
+            thread_id: "thr-e01-r".to_owned(),
+            interaction_id: "ia-e01-r".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    let lag_r = drv_r.borrow_mut().process_frames(
+        &store_r,
+        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+        1,
+    );
+    for rcmd in lag_r.post_ack_commands {
+        let _ = dispatch_recovery_command(&store_r, rcmd);
+    }
+    let init_r = drv_r.borrow_mut().process_frames(
+        &store_r,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::InitialStateLoaded(make_snap(Vec::new(), vec![peer])),
+        })],
+        2,
+    );
+    for rcmd in init_r.recovery_commands {
+        let _ = dispatch_recovery_command(&store_r, rcmd);
+    }
+    let mut seq_r = 3u64;
+    if matches!(
+        drv_r.borrow().recovery.stage,
+        RecoveryStage::AwaitingPinnedHydration { .. }
+    ) {
+        let hyd_r = drv_r.borrow_mut().process_frames(
+            &store_r,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: seq_r,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: Vec::new(),
+                },
+            })],
+            seq_r,
+        );
+        seq_r += 1;
+        for rcmd in hyd_r.recovery_commands {
+            let _ = dispatch_recovery_command(&store_r, rcmd);
+        }
+    }
+    let _ = drv_r.borrow_mut().process_frames(
+        &store_r,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: seq_r,
+            event: CoreEvent::RemoteThreadOpened {
+                host_id: "peer-e01".to_owned(),
+                thread: rem_summary,
+                snapshot: empty_r_page,
+                pending_interactions: pending_r,
+                subscription_id: 2,
+            },
+        })],
+        seq_r,
+    );
+    assert_eq!(drv_r.borrow().recovery.stage, RecoveryStage::Idle);
+    assert!(matches!(
+        store_r.interaction_submission_state(&key_r),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+}
+
+#[test]
+fn e04_unsolicited_delegated_child_hydrate_never_steals_reconcile_permit_or_recovery() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use std::collections::BTreeMap;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::{
+        InitialStoreSnapshot, PendingInteractionKind, PendingInteractionRef, ThreadSearchPage,
+    };
+
+    use crate::bridge::dispatch::{
+        dispatch_recovery_command, dispatch_solicited_interaction_reconcile, handle_intent,
+    };
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+    use crate::bridge::recovery::RecoveryStage;
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_snap = |threads: Vec<ThreadSummary>| InitialStoreSnapshot {
+        projects: Vec::new(),
+        threads_page: ThreadSearchPage {
+            query: String::new(),
+            inbox_only: false,
+            threads,
+            results: Vec::new(),
+            total_matches: 2,
+            page: 0,
+            page_size: 20,
+            has_more: false,
+        },
+        drafts: BTreeMap::new(),
+        draft_payloads: BTreeMap::new(),
+        native_session_files: BTreeMap::new(),
+        thread_worktrees: BTreeMap::new(),
+        thread_forks: BTreeMap::new(),
+        background_host_mode: false,
+        long_session_policy: Default::default(),
+        long_session_enabled_threads: Vec::new(),
+        local_host_identity: None,
+        paired_peers: Vec::new(),
+        shared_workspaces: Vec::new(),
+        peer_relay_url: None,
+        mcp_bridge: Default::default(),
+        agy_workspace_commands: BTreeMap::new(),
+        slash_templates: Vec::new(),
+        harness_defaults: BTreeMap::new(),
+    };
+
+    let mut thr_a = make_thread("thr-e04-a", HarnessKind::Codex);
+    thr_a.pending_interactions.push(PendingInteractionRef {
+        id: "ia-a".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "A".to_owned(),
+    });
+    let mut thr_b = make_thread("thr-e04-b", HarnessKind::Codex);
+    thr_b.pending_interactions.push(PendingInteractionRef {
+        id: "ia-b".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "B".to_owned(),
+    });
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(thr_a.clone());
+    model.threads.push(thr_b.clone());
+
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    *store.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+    let drv = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv, &store, None);
+
+    // 1. Complete cold-start hydration so unsolicited Idle PinnedThreadsHydrated is blocked.
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![
+            SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::InitialStateLoaded(make_snap(vec![thr_a.clone(), thr_b.clone()])),
+            }),
+            SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::PinnedThreadsHydrated {
+                    threads: vec![thr_a.clone(), thr_b.clone()],
+                },
+            }),
+        ],
+        1,
+    );
+
+    // 2. Accept approvals on A & B, trigger targetless Error("ResolveApproval") -> arms {A, B} permit.
+    let key_a = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-e04-a".to_owned(),
+        interaction_id: "ia-a".to_owned(),
+    };
+    let key_b = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-e04-b".to_owned(),
+        interaction_id: "ia-b".to_owned(),
+    };
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-e04-a".to_owned(),
+            interaction_id: "ia-a".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-e04-b".to_owned(),
+            interaction_id: "ia-b".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    let err_out = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::Error {
+                operation: "ResolveApproval".to_owned(),
+                message: "ambiguous".to_owned(),
+            },
+        })],
+        2,
+    );
+    for (ticket, local_ids, remote_targets) in err_out.solicited_reconciles {
+        dispatch_solicited_interaction_reconcile(&store, ticket, local_ids, remote_targets);
+    }
+
+    // 3. Unsolicited delegated child thread X summary arrives BEFORE [A, B]!
+    //    MUST NOT steal the {A, B} permit!
+    let child_x = make_thread("child-x", HarnessKind::Codex);
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: vec![child_x.clone()],
+            },
+        })],
+        3,
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::InFlight)
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_b),
+        Some(SharedSubmissionState::InFlight)
+    );
+
+    // 4. Genuine [A, B] hydration arrives (B resolved, A still pending) -> accepted & reconciled!
+    let thr_b_resolved = make_thread("thr-e04-b", HarnessKind::Codex);
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 5,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: vec![thr_a.clone(), thr_b_resolved],
+            },
+        })],
+        4,
+    );
+    assert!(
+        store.interaction_submission_state(&key_b).is_none(),
+        "E04: genuine hydration must settle resolved B"
+    );
+    assert!(
+        matches!(
+            store.interaction_submission_state(&key_a),
+            Some(SharedSubmissionState::Failed(_))
+        ),
+        "E04: genuine hydration must unlock still-pending A after X failed to steal permit"
+    );
+
+    // 5. Recovery phase AwaitingPinnedHydration: unrelated child-x MUST NOT prematurely end stage!
+    let mut prefs_with_pin = UiPreferences::default();
+    prefs_with_pin
+        .pinned_threads
+        .insert("local:thr-e04-a".to_owned());
+    let lag_out = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Lagged { missed_from_seq: 6 }],
+        5,
+    );
+    for rcmd in lag_out.post_ack_commands {
+        let _ = dispatch_recovery_command(&store, rcmd);
+    }
+    let rec_gen = drv.borrow().recovery.current_generation();
+    let hydrate_cmd = drv
+        .borrow_mut()
+        .recovery
+        .on_initial_state_loaded(rec_gen, &prefs_with_pin)
+        .expect("must enter AwaitingPinnedHydration for pinned thr-e04-a");
+    assert!(matches!(
+        drv.borrow().recovery.stage,
+        RecoveryStage::AwaitingPinnedHydration { .. }
+    ));
+    let _ = dispatch_recovery_command(&store, hydrate_cmd);
+    // Unrelated child-x arrives mid-recovery -> stage MUST stay AwaitingPinnedHydration!
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 11,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: vec![child_x],
+            },
+        })],
+        7,
+    );
+    assert!(
+        matches!(
+            drv.borrow().recovery.stage,
+            RecoveryStage::AwaitingPinnedHydration { .. }
+        ),
+        "E04: unrelated child-x must NOT prematurely complete AwaitingPinnedHydration"
+    );
+    // Real pinned hydration arrives -> cleanly completes recovery to Idle!
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 12,
+            event: CoreEvent::PinnedThreadsHydrated {
+                threads: vec![thr_a],
+            },
+        })],
+        8,
+    );
+    assert_eq!(drv.borrow().recovery.stage, RecoveryStage::Idle);
+}
+
+#[test]
+fn e05_background_remote_reconcile_never_closes_active_remote_b_until_user_returns_to_a() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use std::cell::Cell;
+    use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent, UiCommand};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::{
+        ActiveRemoteThreadState, PendingInteractionKind, PendingInteractionRef, TranscriptPage,
+    };
+    use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary};
+
+    use crate::bridge::dispatch::{
+        dispatch_solicited_interaction_reconcile, handle_intent, retry_backpressured_commands,
+    };
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+    use crate::store::{SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let peer = PairedPeerRecord {
+        host_id: "peer-e05".to_owned(),
+        display_name: "Peer E05".to_owned(),
+        cert_sha256: "fp".to_owned(),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    };
+    let make_summary = |tid: &str| RemoteThreadSummary {
+        host_id: "peer-e05".to_owned(),
+        shared_workspace_id: "sw-e05".to_owned(),
+        thread_id: tid.to_owned(),
+        title: format!("远端 {tid}"),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1,
+        total_transcript_items: 10,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let make_page = |tid: &str| TranscriptPage {
+        thread_id: tid.to_owned(),
+        items: Vec::new(),
+        total_items: 10,
+        earliest_seq: Some(1),
+        latest_seq: Some(10),
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+
+    let mut model = WorkbenchStore::empty_state();
+    model.paired_peers.push(peer);
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened_with_pending(
+        "peer-e05".to_owned(),
+        "Peer E05".to_owned(),
+        make_summary("thr-a"),
+        make_page("thr-a"),
+        Vec::new(),
+        1,
+    ));
+
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    let bp_on = Rc::new(Cell::new(false));
+    let open_a_count = Rc::new(Cell::new(0usize));
+    {
+        let bp_c = Rc::clone(&bp_on);
+        let oa_c = Rc::clone(&open_a_count);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            if bp_c.get() {
+                return Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                });
+            }
+            if let UiCommand::OpenRemoteThread {
+                host_id, thread_id, ..
+            } = &cmd
+                && host_id == "peer-e05"
+                && thread_id == "thr-a"
+            {
+                oa_c.set(oa_c.get() + 1);
+            }
+            Ok(SendDisposition::Queued)
+        }));
+    }
+    let drv = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv, &store, None);
+
+    // Direct dual-accepted ambiguity on thr-a.
+    let key_1 = SharedInteractionKey {
+        host_id: Some("peer-e05".to_owned()),
+        shared_workspace_id: Some("sw-e05".to_owned()),
+        thread_id: "thr-a".to_owned(),
+        interaction_id: "ia-1".to_owned(),
+    };
+    let key_2 = SharedInteractionKey {
+        host_id: Some("peer-e05".to_owned()),
+        shared_workspace_id: Some("sw-e05".to_owned()),
+        thread_id: "thr-a".to_owned(),
+        interaction_id: "ia-2".to_owned(),
+    };
+    for key in [&key_1, &key_2] {
+        let tok = store
+            .begin_interaction_submission_with_token(key.clone())
+            .expect("acquire");
+        store.mark_interaction_attempt_accepted(key.clone(), tok);
+    }
+
+    // (a) Path 1: while viewing thr-a, reconcile OpenRemoteThread(thr-a) hits backpressure ->
+    //     user switches to thr-b -> retry_backpressured_commands MUST prune OpenRemoteThread(thr-a)
+    //     and defer its ticket instead of closing thr-b!
+    bp_on.set(true);
+    let err_out = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::Error {
+                operation: "ResolveRemoteInteraction(peer-e05/thr-a)".to_owned(),
+                message: "ambiguous on A".to_owned(),
+            },
+        })],
+        1,
+    );
+    for (ticket, local_ids, remote_targets) in err_out.solicited_reconciles {
+        dispatch_solicited_interaction_reconcile(&store, ticket, local_ids, remote_targets);
+    }
+    bp_on.set(false);
+
+    // User switches to remote B and opens B!
+    handle_intent(
+        &store,
+        UiIntent::SelectThread {
+            host_id: Some("peer-e05".to_owned()),
+            shared_workspace_id: Some("sw-e05".to_owned()),
+            thread_id: "thr-b".to_owned(),
+            target_seq: None,
+        },
+    );
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::RemoteThreadOpened {
+                host_id: "peer-e05".to_owned(),
+                thread: make_summary("thr-b"),
+                snapshot: make_page("thr-b"),
+                pending_interactions: Vec::new(),
+                subscription_id: 2,
+            },
+        })],
+        2,
+    );
+    let _ = retry_backpressured_commands(&store);
+    assert_eq!(
+        open_a_count.get(),
+        0,
+        "E05: backpressured reconcile OpenRemoteThread(thr-a) MUST NOT fire after switching to B"
+    );
+
+    // (b) Path 2: direct background reconcile while user is viewing B MUST also send 0 opens!
+    let ticket_bg = store.next_reconcile_ticket();
+    dispatch_solicited_interaction_reconcile(
+        &store,
+        ticket_bg,
+        Vec::new(),
+        vec![(
+            "peer-e05".to_owned(),
+            Some("sw-e05".to_owned()),
+            "thr-a".to_owned(),
+        )],
+    );
+    assert_eq!(
+        open_a_count.get(),
+        0,
+        "E05: direct background reconcile MUST NOT send OpenRemoteThread(thr-a) while viewing B"
+    );
+    assert_eq!(
+        store
+            .model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .map(|v| v.summary.thread_id.as_str()),
+        Some("thr-b"),
+        "E05: active remote view B must remain intact"
+    );
+    assert!(store.is_interaction_uncertain(&key_1));
+    assert!(store.is_interaction_uncertain(&key_2));
+
+    // (c) User explicitly returns to thr-a -> deferred ticket activates & settles cleanly!
+    handle_intent(
+        &store,
+        UiIntent::SelectThread {
+            host_id: Some("peer-e05".to_owned()),
+            shared_workspace_id: Some("sw-e05".to_owned()),
+            thread_id: "thr-a".to_owned(),
+            target_seq: None,
+        },
+    );
+    assert_eq!(open_a_count.get(), 1);
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::RemoteThreadOpened {
+                host_id: "peer-e05".to_owned(),
+                thread: make_summary("thr-a"),
+                snapshot: make_page("thr-a"),
+                pending_interactions: vec![PendingInteractionRef {
+                    id: "ia-1".to_owned(),
+                    kind: PendingInteractionKind::Approval,
+                    summary: "still pending".to_owned(),
+                }],
+                subscription_id: 3,
+            },
+        })],
+        3,
+    );
+    assert!(store.interaction_submission_state(&key_2).is_none());
+    assert!(matches!(
+        store.interaction_submission_state(&key_1),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+}
+
+#[test]
+fn e06_remote_interactions_serialize_single_flight_and_protect_in_flight_writes() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
+    use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::{
+        ActiveRemoteThreadState, PendingInteractionKind, PendingInteractionRef, TranscriptPage,
+    };
+    use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary};
+
+    use crate::bridge::dispatch::{
+        dispatch_solicited_interaction_reconcile, handle_intent, withdraw_queued_approval,
+    };
+    use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
+    use crate::contracts::{ApprovalDecision, QuestionSubmission};
+    use crate::store::{SharedInteractionKey, SharedInteractionKind, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let peer = PairedPeerRecord {
+        host_id: "peer-e06".to_owned(),
+        display_name: "Peer E06".to_owned(),
+        cert_sha256: "fp".to_owned(),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    };
+    let rem_summary = RemoteThreadSummary {
+        host_id: "peer-e06".to_owned(),
+        shared_workspace_id: "sw-e06".to_owned(),
+        thread_id: "thr-e06".to_owned(),
+        title: "远端 E06".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1,
+        total_transcript_items: 10,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 2,
+    };
+    let empty_page = TranscriptPage {
+        thread_id: "thr-e06".to_owned(),
+        items: Vec::new(),
+        total_items: 10,
+        earliest_seq: Some(1),
+        latest_seq: Some(10),
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    let mut model = WorkbenchStore::empty_state();
+    model.paired_peers.push(peer);
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened_with_pending(
+        "peer-e06".to_owned(),
+        "Peer E06".to_owned(),
+        rem_summary.clone(),
+        empty_page.clone(),
+        Vec::new(),
+        1,
+    ));
+
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1280.0,
+        800.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    let sent_cmds = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+    {
+        let s_c = Rc::clone(&sent_cmds);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            s_c.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+    }
+    let drv = Rc::new(RefCell::new(PumpDriver::new()));
+    install_driver_recovery_hooks(&drv, &store, None);
+
+    let key_a = SharedInteractionKey {
+        host_id: Some("peer-e06".to_owned()),
+        shared_workspace_id: Some("sw-e06".to_owned()),
+        thread_id: "thr-e06".to_owned(),
+        interaction_id: "ia-a".to_owned(),
+    };
+    let key_q = SharedInteractionKey {
+        host_id: Some("peer-e06".to_owned()),
+        shared_workspace_id: Some("sw-e06".to_owned()),
+        thread_id: "thr-e06".to_owned(),
+        interaction_id: "ia-q".to_owned(),
+    };
+
+    // Part 1a (A -> Q): strictly single-flight; A errors -> unlocks ONLY A and promotes Q!
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: Some("peer-e06".to_owned()),
+            shared_workspace_id: Some("sw-e06".to_owned()),
+            thread_id: "thr-e06".to_owned(),
+            interaction_id: "ia-a".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    handle_intent(
+        &store,
+        UiIntent::SubmitQuestion(QuestionSubmission {
+            host_id: Some("peer-e06".to_owned()),
+            shared_workspace_id: Some("sw-e06".to_owned()),
+            thread_id: "thr-e06".to_owned(),
+            interaction_id: "ia-q".to_owned(),
+            selected_options: vec!["opt-1".to_owned()],
+            free_text: None,
+            multi_answers: Vec::new(),
+            cancelled: false,
+        }),
+    );
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        1,
+        "E06: second remote write Q must serialize locally while A is in flight"
+    );
+    assert!(store.is_approval_queued_unaccepted(&key_q));
+
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::Error {
+                operation: "ResolveRemoteInteraction(peer-e06/thr-e06)".to_owned(),
+                message: "A failed".to_owned(),
+            },
+        })],
+        1,
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        2,
+        "E06: Q must auto-promote once A settles"
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_q),
+        Some(SharedSubmissionState::InFlight)
+    );
+    assert!(!store.is_approval_queued_unaccepted(&key_q));
+
+    // Part 1b (Q in-flight -> A queued -> withdraw Q? No, settle Q then test Q->A + F12 withdraw):
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::RemoteInteractionResolved {
+                host_id: "peer-e06".to_owned(),
+                thread_id: "thr-e06".to_owned(),
+                interaction_id: "ia-q".to_owned(),
+                resolved: true,
+                already_resolved: false,
+                resolution: Some(InteractionResolution::Submitted {
+                    selected_options: vec!["opt-1".to_owned()],
+                    free_text: None,
+                }),
+                state: ThreadRunState::Idle,
+                pending_interactions: Vec::new(),
+            },
+        })],
+        2,
+    );
+    assert!(store.interaction_submission_state(&key_q).is_none());
+
+    // Submit Q first, then A -> Q fails -> unlocks ONLY Q and promotes A!
+    let sends_before_qa = sent_cmds.borrow().len();
+    handle_intent(
+        &store,
+        UiIntent::SubmitQuestion(QuestionSubmission {
+            host_id: Some("peer-e06".to_owned()),
+            shared_workspace_id: Some("sw-e06".to_owned()),
+            thread_id: "thr-e06".to_owned(),
+            interaction_id: "ia-q".to_owned(),
+            selected_options: vec!["opt-1".to_owned()],
+            free_text: None,
+            multi_answers: Vec::new(),
+            cancelled: false,
+        }),
+    );
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: Some("peer-e06".to_owned()),
+            shared_workspace_id: Some("sw-e06".to_owned()),
+            thread_id: "thr-e06".to_owned(),
+            interaction_id: "ia-a".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(sent_cmds.borrow().len(), sends_before_qa + 1);
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::Error {
+                operation: "ResolveRemoteInteraction(peer-e06/thr-e06)".to_owned(),
+                message: "Q failed".to_owned(),
+            },
+        })],
+        3,
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key_q),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+    assert_eq!(sent_cmds.borrow().len(), sends_before_qa + 2);
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::InFlight)
+    );
+    // Queue Q behind in-flight A, then withdraw Q -> F12 question copy + 0 network sends!
+    handle_intent(
+        &store,
+        UiIntent::SubmitQuestion(QuestionSubmission {
+            host_id: Some("peer-e06".to_owned()),
+            shared_workspace_id: Some("sw-e06".to_owned()),
+            thread_id: "thr-e06".to_owned(),
+            interaction_id: "ia-q".to_owned(),
+            selected_options: vec!["opt-1".to_owned()],
+            free_text: None,
+            multi_answers: Vec::new(),
+            cancelled: false,
+        }),
+    );
+    assert!(withdraw_queued_approval(&store, &key_q));
+    assert!(matches!(
+        store.interaction_submission_state(&key_q),
+        Some(SharedSubmissionState::Failed(ref msg)) if msg.contains("问答提交")
+    ));
+    // Clear A to prepare Part 2 cleanly.
+    let _ = store.clear_interaction_submission(&key_a);
+    let _ = store.clear_interaction_submission(&key_q);
+
+    // Part 2: Direct dual-accepted injection (A & Q both in flight on wire) -> 1 Error -> early
+    //         RemoteThreadOpened still containing [A, Q] MUST NOT unlock either while Q is still
+    //         in flight -> RemoteInteractionResolved(Q) settles Q AND immediately unlocks A!
+    let tok_a = store
+        .begin_interaction_submission_with_token(key_a.clone())
+        .expect("acquire A");
+    store.mark_interaction_attempt_accepted(key_a.clone(), tok_a);
+    let tok_q = store
+        .begin_interaction_submission_typed(key_q.clone(), SharedInteractionKind::Question)
+        .expect("acquire Q");
+    store.mark_interaction_attempt_accepted(key_q.clone(), tok_q);
+
+    let out_amb = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::Error {
+                operation: "ResolveRemoteInteraction(peer-e06/thr-e06)".to_owned(),
+                message: "A failed while Q in flight".to_owned(),
+            },
+        })],
+        4,
+    );
+    for (ticket, local_ids, remote_targets) in out_amb.solicited_reconciles {
+        dispatch_solicited_interaction_reconcile(&store, ticket, local_ids, remote_targets);
+    }
+
+    // Early reconcile snapshot arrives BEFORE Q reaches peer -> still lists BOTH A and Q!
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 5,
+            event: CoreEvent::RemoteThreadOpened {
+                host_id: "peer-e06".to_owned(),
+                thread: rem_summary,
+                snapshot: empty_page,
+                pending_interactions: vec![
+                    PendingInteractionRef {
+                        id: "ia-a".to_owned(),
+                        kind: PendingInteractionKind::Approval,
+                        summary: "A".to_owned(),
+                    },
+                    PendingInteractionRef {
+                        id: "ia-q".to_owned(),
+                        kind: PendingInteractionKind::Question,
+                        summary: "Q".to_owned(),
+                    },
+                ],
+                subscription_id: 2,
+            },
+        })],
+        5,
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_a),
+        Some(SharedSubmissionState::InFlight),
+        "E06: MUST NOT unlock A prematurely while 1 write is still in flight"
+    );
+    assert_eq!(
+        store.interaction_submission_state(&key_q),
+        Some(SharedSubmissionState::InFlight),
+        "E06: MUST NOT unlock in-flight write Q prematurely on early snapshot"
+    );
+
+    // Q completes on the wire -> Q clears AND A immediately unlocks to Failed!
+    let _ = drv.borrow_mut().process_frames(
+        &store,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 6,
+            event: CoreEvent::RemoteInteractionResolved {
+                host_id: "peer-e06".to_owned(),
+                thread_id: "thr-e06".to_owned(),
+                interaction_id: "ia-q".to_owned(),
+                resolved: true,
+                already_resolved: false,
+                resolution: Some(InteractionResolution::Submitted {
+                    selected_options: vec!["opt-1".to_owned()],
+                    free_text: None,
+                }),
+                state: ThreadRunState::Idle,
+                pending_interactions: Vec::new(),
+            },
+        })],
+        6,
+    );
+    assert!(
+        store.interaction_submission_state(&key_q).is_none(),
+        "E06: resolved Q must clear cleanly"
+    );
+    assert!(
+        matches!(
+            store.interaction_submission_state(&key_a),
+            Some(SharedSubmissionState::Failed(_))
+        ),
+        "E06: once Q settles and unsettled writes hit 0, failed A must immediately unlock"
     );
 }

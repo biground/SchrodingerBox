@@ -20,7 +20,8 @@ use workbench_core::command::{CoreHandle, UiCommand};
 use workbench_core::delegation::DelegationRecord;
 use workbench_core::layout::{LayoutState, RightPanelTab, WindowChromeMode};
 use workbench_core::model::{
-    CodexRateLimitsSnapshot, DraftAnnotation, LocalSessionScanSummary, PendingInteractionRef,
+    CodexRateLimitsSnapshot, DraftAnnotation, HarnessKind, LocalSessionImportItem,
+    LocalSessionImportOutcome, LocalSessionScanSummary, PendingInteractionRef,
     ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, TranscriptPage, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntry};
@@ -359,6 +360,18 @@ pub struct PageCoordinatorState {
     /// Generations of currently in-flight remote page requests that already emitted their single
     /// bounded idempotent confirmation read after an ambiguous late error (`C01`).
     pub remote_disambiguation_retried: HashSet<u64>,
+    /// Full `(host_id, thread_id, direction, generation)` keys of remote page requests that
+    /// already emitted their single bounded confirmation read (`E02`, `R-213i #1`).
+    pub remote_disambiguation_keys: HashSet<(String, String, PageDirection, u64)>,
+    /// Keys of remote page requests currently sitting in `remote_pending_dispatch_pages` awaiting
+    /// confirmation-read dispatch/acceptance (`E02`).
+    pub remote_disambiguating_pending_gens: HashSet<(String, String, PageDirection, u64)>,
+    /// Count of accepted confirmation reads per `(host_id, thread_id)` whose duplicate twin reply
+    /// may still arrive after the original request settles (`E02`).
+    pub remote_duplicate_twin_counts: HashMap<(String, String), usize>,
+    /// Set to `true` when `bridge::reducer::reduce` isolated/suppressed the current frame's page
+    /// reply or pagination error without emitting a terminal `PageOutcomeNotice` (`E03`).
+    pub last_page_event_isolated: bool,
     /// Authoritative local workspace/worktree scope recorded when each local page request was
     /// allocated, preventing cross-root deduplication after worktree/workspace migration (`C02`).
     pub request_workspace_scopes: HashMap<(PageConsumer, PageDirection, u64), Option<String>>,
@@ -639,6 +652,52 @@ impl PageCoordinatorState {
         (cancelled_pending_gens, cancelled_reqs)
     }
 
+    fn prune_remote_aux_maps(&mut self) {
+        const MAX_REMOTE_AUX_TARGET_KEYS: usize = 32;
+        if self.abandoned_remote_in_flight_counts.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+            let mut inactive: Vec<(String, String)> = self
+                .abandoned_remote_in_flight_counts
+                .keys()
+                .filter(|(h, t)| {
+                    !self.has_active_remote_slot_for(h, t)
+                        && !self.remote_queued_pages.iter().any(|(r, _)| {
+                            r.host_id.as_deref() == Some(h.as_str()) && r.thread_id == *t
+                        })
+                })
+                .cloned()
+                .collect();
+            inactive.sort();
+            let excess = self
+                .abandoned_remote_in_flight_counts
+                .len()
+                .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+            for key in inactive.into_iter().take(excess) {
+                self.abandoned_remote_in_flight_counts.remove(&key);
+            }
+        }
+        if self.remote_duplicate_twin_counts.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+            let mut inactive: Vec<(String, String)> = self
+                .remote_duplicate_twin_counts
+                .keys()
+                .filter(|(h, t)| {
+                    !self.has_active_remote_slot_for(h, t)
+                        && !self.remote_queued_pages.iter().any(|(r, _)| {
+                            r.host_id.as_deref() == Some(h.as_str()) && r.thread_id == *t
+                        })
+                })
+                .cloned()
+                .collect();
+            inactive.sort();
+            let excess = self
+                .remote_duplicate_twin_counts
+                .len()
+                .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+            for key in inactive.into_iter().take(excess) {
+                self.remote_duplicate_twin_counts.remove(&key);
+            }
+        }
+    }
+
     pub fn note_abandoned_remote_in_flight(&mut self, host_id: String, thread_id: String) {
         const MAX_ABANDONED_REMOTE_IN_FLIGHT: usize = 16;
         let entry = self
@@ -646,6 +705,100 @@ impl PageCoordinatorState {
             .entry((host_id, thread_id))
             .or_insert(0);
         *entry = entry.saturating_add(1).min(MAX_ABANDONED_REMOTE_IN_FLIGHT);
+        self.prune_remote_aux_maps();
+    }
+
+    pub fn note_remote_duplicate_twin(&mut self, host_id: String, thread_id: String) {
+        const MAX_REMOTE_DUPLICATE_TWINS: usize = 16;
+        let entry = self
+            .remote_duplicate_twin_counts
+            .entry((host_id, thread_id))
+            .or_insert(0);
+        *entry = entry.saturating_add(1).min(MAX_REMOTE_DUPLICATE_TWINS);
+        self.prune_remote_aux_maps();
+    }
+
+    pub fn remote_duplicate_twin_count(&self, host_id: &str, thread_id: &str) -> usize {
+        self.remote_duplicate_twin_counts
+            .iter()
+            .find(|((h, t), _)| h == host_id && t == thread_id)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    }
+
+    pub fn consume_remote_duplicate_twin(&mut self, host_id: &str, thread_id: &str) -> bool {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let Some(count) = self.remote_duplicate_twin_counts.get_mut(&key) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.remote_duplicate_twin_counts.remove(&key);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    pub fn clear_remote_duplicate_twins(&mut self, host_id: &str, thread_id: &str) {
+        self.remote_duplicate_twin_counts
+            .remove(&(host_id.to_owned(), thread_id.to_owned()));
+    }
+
+    pub fn clear_remote_disambiguation_for_req(&mut self, req: &ActivePageRequest) {
+        self.remote_disambiguation_retried.remove(&req.generation);
+        if let Some(ref h) = req.host_id {
+            let key = (
+                h.clone(),
+                req.thread_id.clone(),
+                req.direction,
+                req.generation,
+            );
+            self.remote_disambiguation_keys.remove(&key);
+            self.remote_disambiguating_pending_gens.remove(&key);
+        }
+    }
+
+    pub fn is_remote_disambiguating_pending(&self, req: &ActivePageRequest) -> bool {
+        req.host_id.as_ref().is_some_and(|h| {
+            self.remote_disambiguating_pending_gens.contains(&(
+                h.clone(),
+                req.thread_id.clone(),
+                req.direction,
+                req.generation,
+            ))
+        })
+    }
+
+    pub fn peek_remote_disambiguating_pending(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<&(ActivePageRequest, Option<String>)> {
+        self.remote_pending_dispatch_pages.iter().find(|(r, _)| {
+            r.host_id.as_deref() == Some(host_id)
+                && r.thread_id == thread_id
+                && self.is_remote_disambiguating_pending(r)
+        })
+    }
+
+    pub fn take_remote_disambiguating_pending(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        direction: Option<PageDirection>,
+    ) -> Option<(ActivePageRequest, Option<String>)> {
+        let pos = self
+            .remote_pending_dispatch_pages
+            .iter()
+            .position(|(r, _)| {
+                r.host_id.as_deref() == Some(host_id)
+                    && r.thread_id == thread_id
+                    && direction.is_none_or(|d| r.direction == d)
+                    && self.is_remote_disambiguating_pending(r)
+            })?;
+        let (req, sw) = self.remote_pending_dispatch_pages.remove(pos)?;
+        self.clear_remote_disambiguation_for_req(&req);
+        Some((req, sw))
     }
 
     pub fn abandoned_remote_count(&self, host_id: &str, thread_id: &str) -> usize {
@@ -724,9 +877,12 @@ impl PageCoordinatorState {
             if should_keep(&req) {
                 kept_in_flight.push_back((req, sw));
             } else {
-                self.remote_disambiguation_retried.remove(&req.generation);
-                if record_abandoned && let Some(ref h) = req.host_id {
-                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                self.clear_remote_disambiguation_for_req(&req);
+                if let Some(ref h) = req.host_id {
+                    self.clear_remote_duplicate_twins(h, &req.thread_id);
+                    if record_abandoned {
+                        self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                    }
                 }
                 drained.push((req, sw));
             }
@@ -734,10 +890,19 @@ impl PageCoordinatorState {
         self.remote_in_flight_pages = kept_in_flight;
 
         let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
-        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+        let prev_pending = std::mem::take(&mut self.remote_pending_dispatch_pages);
+        for (req, sw) in prev_pending {
             if should_keep(&req) {
                 kept_pending.push_back((req, sw));
             } else {
+                let was_disambig = self.is_remote_disambiguating_pending(&req);
+                self.clear_remote_disambiguation_for_req(&req);
+                if let Some(ref h) = req.host_id {
+                    self.clear_remote_duplicate_twins(h, &req.thread_id);
+                    if record_abandoned && was_disambig {
+                        self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                    }
+                }
                 drained.push((req, sw));
             }
         }
@@ -752,6 +917,9 @@ impl PageCoordinatorState {
             }
         }
         self.remote_queued_pages = kept_queued;
+
+        self.remote_duplicate_twin_counts
+            .retain(|(h, t), _| keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt));
 
         drained
     }
@@ -776,9 +944,12 @@ impl PageCoordinatorState {
         let prev_in_flight = std::mem::take(&mut self.remote_in_flight_pages);
         for (req, sw) in prev_in_flight {
             if matches_host(&req) {
-                self.remote_disambiguation_retried.remove(&req.generation);
-                if record_abandoned && let Some(ref h) = req.host_id {
-                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                self.clear_remote_disambiguation_for_req(&req);
+                if let Some(ref h) = req.host_id {
+                    self.clear_remote_duplicate_twins(h, &req.thread_id);
+                    if record_abandoned {
+                        self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                    }
                 }
                 drained.push((req, sw));
             } else {
@@ -788,8 +959,17 @@ impl PageCoordinatorState {
         self.remote_in_flight_pages = kept_in_flight;
 
         let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
-        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+        let prev_pending = std::mem::take(&mut self.remote_pending_dispatch_pages);
+        for (req, sw) in prev_pending {
             if matches_host(&req) {
+                let was_disambig = self.is_remote_disambiguating_pending(&req);
+                self.clear_remote_disambiguation_for_req(&req);
+                if let Some(ref h) = req.host_id {
+                    self.clear_remote_duplicate_twins(h, &req.thread_id);
+                    if record_abandoned && was_disambig {
+                        self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                    }
+                }
                 drained.push((req, sw));
             } else {
                 kept_pending.push_back((req, sw));
@@ -806,6 +986,9 @@ impl PageCoordinatorState {
             }
         }
         self.remote_queued_pages = kept_queued;
+
+        self.remote_duplicate_twin_counts
+            .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
 
         drained
     }
@@ -826,7 +1009,7 @@ impl PageCoordinatorState {
         let prev_in_flight = std::mem::take(&mut self.remote_in_flight_pages);
         for (req, sw) in prev_in_flight {
             if matches_target(&req) {
-                self.remote_disambiguation_retried.remove(&req.generation);
+                self.clear_remote_disambiguation_for_req(&req);
                 if record_abandoned && let Some(ref h) = req.host_id {
                     self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
                 }
@@ -838,8 +1021,17 @@ impl PageCoordinatorState {
         self.remote_in_flight_pages = kept_in_flight;
 
         let mut kept_pending = VecDeque::with_capacity(self.remote_pending_dispatch_pages.len());
-        for (req, sw) in self.remote_pending_dispatch_pages.drain(..) {
+        let prev_pending = std::mem::take(&mut self.remote_pending_dispatch_pages);
+        for (req, sw) in prev_pending {
             if matches_target(&req) {
+                let was_disambig = self.is_remote_disambiguating_pending(&req);
+                self.clear_remote_disambiguation_for_req(&req);
+                if record_abandoned
+                    && was_disambig
+                    && let Some(ref h) = req.host_id
+                {
+                    self.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());
+                }
                 drained.push((req, sw));
             } else {
                 kept_pending.push_back((req, sw));
@@ -856,6 +1048,7 @@ impl PageCoordinatorState {
             }
         }
         self.remote_queued_pages = kept_queued;
+        self.clear_remote_duplicate_twins(host_id, thread_id);
 
         drained
     }
@@ -919,6 +1112,10 @@ impl PageCoordinatorState {
         drained.extend(self.remote_pending_dispatch_pages.drain(..));
         drained.extend(self.remote_queued_pages.drain(..));
         self.remote_disambiguation_retried.clear();
+        self.remote_disambiguation_keys.clear();
+        self.remote_disambiguating_pending_gens.clear();
+        self.remote_duplicate_twin_counts.clear();
+        self.last_page_event_isolated = false;
         self.request_workspace_scopes.clear();
         self.invalidated_generations.clear();
         drained
@@ -966,11 +1163,17 @@ impl PageCoordinatorState {
         let had_work = self.has_pending_work();
         let was_fenced = self.lagged_fence_until_initial_snapshot;
         let had_fence_notice = self.fence_notice_active;
-        let abandoned_remotes: Vec<(String, String)> = self
+        let mut abandoned_remotes: Vec<(String, String)> = self
             .remote_in_flight_pages
             .iter()
             .filter_map(|(r, _)| r.host_id.clone().map(|h| (h, r.thread_id.clone())))
             .collect();
+        abandoned_remotes.extend(
+            self.remote_pending_dispatch_pages
+                .iter()
+                .filter(|(r, _)| self.is_remote_disambiguating_pending(r))
+                .filter_map(|(r, _)| r.host_id.clone().map(|h| (h, r.thread_id.clone()))),
+        );
         let drained = self.drain_all_tracked_requests();
         for (h, t) in abandoned_remotes {
             self.note_abandoned_remote_in_flight(h, t);
@@ -1216,6 +1419,18 @@ impl PageCoordinatorState {
         if let Some(idx) = pos
             && let Some(entry) = self.remote_pending_dispatch_pages.remove(idx)
         {
+            let disambig_key = (
+                host_id.to_owned(),
+                thread_id.to_owned(),
+                direction,
+                entry.0.generation,
+            );
+            if self
+                .remote_disambiguating_pending_gens
+                .remove(&disambig_key)
+            {
+                self.note_remote_duplicate_twin(host_id.to_owned(), thread_id.to_owned());
+            }
             self.remote_in_flight_pages.push_back(entry);
             return true;
         }
@@ -1239,7 +1454,13 @@ impl PageCoordinatorState {
                     && req.direction == direction
                     && req.cursor_seq == cursor_seq
             })?;
-        self.remote_pending_dispatch_pages.remove(pos)
+        let entry = self.remote_pending_dispatch_pages.remove(pos)?;
+        let was_disambig = self.is_remote_disambiguating_pending(&entry.0);
+        self.clear_remote_disambiguation_for_req(&entry.0);
+        if was_disambig {
+            self.note_abandoned_remote_in_flight(host_id.to_owned(), thread_id.to_owned());
+        }
+        Some(entry)
     }
 
     /// Pops the oldest matching in-flight remote page request for `(host_id, thread_id, direction)`.
@@ -1381,6 +1602,10 @@ impl PageCoordinatorState {
                 cancelled.extend(self.extra_queued_newer_inspector.drain(..));
             }
         }
+        self.request_workspace_scopes
+            .retain(|(c, _, _), _| *c != consumer);
+        self.invalidated_generations
+            .retain(|(c, _, _)| *c != consumer);
         cancelled
     }
 
@@ -1408,7 +1633,15 @@ impl PageCoordinatorState {
                                 PageDirection::Older,
                                 req.generation,
                             ) {
-                                self.extra_queued_older_transcript.remove(idx);
+                                if let Some(dropped) =
+                                    self.extra_queued_older_transcript.remove(idx)
+                                {
+                                    self.remove_request_tracking(
+                                        dropped.consumer,
+                                        dropped.direction,
+                                        dropped.generation,
+                                    );
+                                }
                                 continue;
                             }
                             if !self.is_transcript_deferred(&req.thread_id) {
@@ -1433,6 +1666,7 @@ impl PageCoordinatorState {
                     ) {
                         return Some(req);
                     }
+                    self.remove_request_tracking(req.consumer, req.direction, req.generation);
                 }
                 // 2. LibraryInspector queue (head + extra FIFO).
                 while let Some(req) = self.queued_older_inspector.take() {
@@ -1444,6 +1678,7 @@ impl PageCoordinatorState {
                     ) {
                         return Some(req);
                     }
+                    self.remove_request_tracking(req.consumer, req.direction, req.generation);
                 }
                 None
             }
@@ -1464,7 +1699,15 @@ impl PageCoordinatorState {
                                 PageDirection::Newer,
                                 req.generation,
                             ) {
-                                self.extra_queued_newer_transcript.remove(idx);
+                                if let Some(dropped) =
+                                    self.extra_queued_newer_transcript.remove(idx)
+                                {
+                                    self.remove_request_tracking(
+                                        dropped.consumer,
+                                        dropped.direction,
+                                        dropped.generation,
+                                    );
+                                }
                                 continue;
                             }
                             if !self.is_transcript_deferred(&req.thread_id) {
@@ -1489,6 +1732,7 @@ impl PageCoordinatorState {
                     ) {
                         return Some(req);
                     }
+                    self.remove_request_tracking(req.consumer, req.direction, req.generation);
                 }
                 // 2. LibraryInspector queue (head + extra FIFO).
                 while let Some(req) = self.queued_newer_inspector.take() {
@@ -1500,6 +1744,7 @@ impl PageCoordinatorState {
                     ) {
                         return Some(req);
                     }
+                    self.remove_request_tracking(req.consumer, req.direction, req.generation);
                 }
                 None
             }
@@ -2060,6 +2305,16 @@ pub struct InteractionErrorAttribution {
     pub remote_targets: Vec<(String, Option<String>, String)>,
 }
 
+/// Target-scoped permit for one Core-accepted `HydratePinnedThreads` reconcile read (`E04`).
+///
+/// Unrelated unsolicited `PinnedThreadsHydrated` frames (such as delegated child thread summaries)
+/// whose thread IDs do not intersect `remaining_thread_ids` NEVER consume this permit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolicitedHydratePermit {
+    pub ticket: u64,
+    pub remaining_thread_ids: BTreeSet<String>,
+}
+
 /// Resolves the normalized authoritative workspace/worktree scope for a local `thread_id`,
 /// matching `features/workspace/files_library.rs` (`C02`).
 pub fn local_thread_workspace_scope(model: &WorkbenchStore, thread_id: &str) -> Option<String> {
@@ -2156,6 +2411,32 @@ pub struct ImportDispatchReceipt {
     pub outcome: ImportDispatchOutcome,
 }
 
+/// Core-accepted local session import batch metadata used to prevent a late completion/error from
+/// an earlier `OutcomeUncertain` batch `A` from settling or stealing focus from a newer active
+/// batch `B` (`E07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedImportBatch {
+    pub seq: u64,
+    pub item_count: usize,
+    pub session_keys: BTreeSet<(HarnessKind, String)>,
+    pub external_ids: BTreeSet<String>,
+    pub marked_uncertain: bool,
+}
+
+/// Classification of an arriving `LocalSessionsImported` or `Error("ImportLocalSessions*")` event
+/// against tracked accepted import batches (`E07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportOutcomeAttribution {
+    /// Matched the currently active (non-uncertain) import batch `seq`.
+    ActiveBatch { seq: u64 },
+    /// Matched an earlier `marked_uncertain` batch `seq` while a newer active batch is in flight.
+    LateUncertainBatch { seq: u64 },
+    /// Both an uncertain earlier batch and an active batch exist, and attribution is indeterminate.
+    AmbiguousWithActiveBatch { uncertain_seq: u64, active_seq: u64 },
+    /// No active batch in flight (or direct event without tracked batch).
+    Unattributed,
+}
+
 /// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`, `F2`, `F4`)
 /// so `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
@@ -2219,12 +2500,46 @@ pub struct TransientPayloads {
     pub accepted_solicited_hydrate_tickets: VecDeque<u64>,
     /// FIFO tickets of backpressured (not yet accepted) solicited `HydratePinnedThreads` reads (`C04`).
     pub queued_solicited_hydrate_tickets: VecDeque<u64>,
+    /// Target-scoped permits for Core-accepted `HydratePinnedThreads` reconcile reads (`E04`).
+    pub accepted_solicited_hydrate_permits: VecDeque<SolicitedHydratePermit>,
+    /// Target-scoped permits for backpressured (not yet accepted) `HydratePinnedThreads` reads (`E04`).
+    pub queued_solicited_hydrate_permits: VecDeque<SolicitedHydratePermit>,
+    /// Matched `(ticket, covered_thread_ids)` handed from `PumpDriver::recovery` to `reduce()`
+    /// for the current `PinnedThreadsHydrated` frame (`E04`).
+    pub current_frame_matched_hydrate_permit: Option<(u64, BTreeSet<String>)>,
     /// Per-`(host_id, thread_id)` queue of `(skip_prior_opens, ticket)` for Core-accepted remote
     /// reconcile `OpenRemoteThread` reads, ensuring pre-existing in-flight opens never unlock newer
     /// uncertain interactions (`C06`).
     pub accepted_remote_reconcile_opens: HashMap<(String, String), VecDeque<(usize, u64)>>,
     /// Per-`(host_id, thread_id)` queue of backpressured (unaccepted) remote reconcile open tickets (`C06`).
     pub queued_remote_reconcile_opens: HashMap<(String, String), VecDeque<u64>>,
+    /// Per-`(host_id, thread_id)` deferred reconcile ticket held when the user is viewing another
+    /// session so background reconciliation NEVER closes the active remote view (`E05`).
+    pub deferred_remote_reconcile_tickets: HashMap<(String, String), u64>,
+    /// Per-`(host_id, thread_id)` single-flight FIFO queue serializing remote interaction writes
+    /// so at most ONE `ResolveRemoteInteraction` is in flight per remote thread (`E06`).
+    pub serialized_remote_interactions:
+        HashMap<(String, String), VecDeque<(SharedInteractionKey, u64, UiCommand)>>,
+    /// Count of Core-accepted remote interaction writes for `(host_id, thread_id)` whose network
+    /// outcome has not yet returned (`E06`: blocks premature unlock while `> 0`).
+    pub remote_unsettled_write_counts: HashMap<(String, String), usize>,
+    /// Count of live-channel ambiguous `ResolveRemoteInteraction(H/T)` errors awaiting attribution
+    /// against remaining accepted writes on `(host_id, thread_id)` (`E06`).
+    pub remote_unattributed_error_counts: HashMap<(String, String), usize>,
+    /// Authoritative `RemoteThreadOpened` pending snapshot deferred strictly while
+    /// `remote_unsettled_write_counts[(host_id, thread_id)] > 0` (`E06`): once unsettled wire
+    /// writes drop to `0`, ONLY keys confirmed still pending by this deferred snapshot with
+    /// `snap_ticket >= marked_ticket` unlock to `Failed` (multi-candidate errors without a
+    /// confirmed snapshot ALWAYS stay fail-closed!).
+    pub deferred_wire_reconcile_snapshots:
+        HashMap<(String, String), (Option<String>, Vec<PendingInteractionRef>, u64)>,
+    /// Bounded (32-entry FIFO) pre-mutation workspace identity captured before
+    /// `apply_remote_interaction_resolved` clears `pending_interactions` (`F09`).
+    pub last_resolved_remote_interaction_workspaces:
+        HashMap<(String, String, String), Option<String>>,
+    /// Deterministic FIFO insertion order enforcing the 32-entry cap on
+    /// [`Self::last_resolved_remote_interaction_workspaces`] (`F09`).
+    pub last_resolved_remote_interaction_workspace_order: VecDeque<(String, String, String)>,
     /// Bounded (64-entry FIFO) cache of the latest authoritative `pending_interactions` carried by
     /// `CoreEvent::RemoteThreadOpened` per `(host_id, thread_id)` so background / off-focus remote
     /// reconciliation does not require `model.active_remote_thread` to hold focus (`C06`).
@@ -2253,6 +2568,13 @@ pub struct TransientPayloads {
     /// Batch sequence of an `ImportLocalSessions` command confirmed accepted by Core and awaiting
     /// `CoreEvent::LocalSessionsImported` or `CoreEvent::Error` (`B05`).
     pub accepted_in_flight_import_seq: Option<u64>,
+    /// FIFO queue of Core-accepted import batches (retaining `marked_uncertain == true` batches
+    /// until their late reply/error arrives so they never hijack a newer active batch `B`, `E07`).
+    pub accepted_import_batches: VecDeque<AcceptedImportBatch>,
+    /// Classification recorded by `bridge::reducer` for the current `LocalSessionsImported` event (`E07`).
+    pub last_import_outcome_attribution: Option<ImportOutcomeAttribution>,
+    /// Classification recorded by `bridge::reducer` for the current `ImportLocalSessions` error (`E07`).
+    pub last_import_error_attribution: Option<ImportOutcomeAttribution>,
     /// True when `SubscriberFrame::Lagged` occurred while `accepted_in_flight_import_seq` was set (`B05`).
     pub import_lagged_while_in_flight: bool,
     /// Uncertain-outcome notice `(batch_seq, reason)` emitted when an accepted import's reply may
@@ -2287,6 +2609,145 @@ pub struct TransientPayloads {
     pub submit_dispatch_seq: u64,
     /// Latest authoritative submit dispatch receipt written by `handle_submit_draft` (`WO-209b`, `P1-05`).
     pub last_submit_dispatch_receipt: Option<SubmitDispatchReceipt>,
+}
+
+impl TransientPayloads {
+    /// Enforces exact per-`(host_id, thread_id)` remote write counter conservation (`E06`):
+    /// - When zero accepted remote interactions remain, clears `remote_unsettled_write_counts`,
+    ///   `remote_unattributed_error_counts`, and `deferred_wire_reconcile_snapshots`.
+    /// - Otherwise clamps `remote_unattributed_error_counts <= uncertain_accepted` (preventing
+    ///   cross-round leakage onto newly submitted non-uncertain keys) and bounds
+    ///   `remote_unsettled_write_counts <= remaining_accepted.saturating_sub(unattributed_errors)`
+    ///   while preserving post-`Lagged` `0` state so `Lagged` recovery is never blocked.
+    pub(crate) fn reconcile_remote_write_counters_for(&mut self, host_id: &str, thread_id: &str) {
+        let rt_key = (host_id.to_owned(), thread_id.to_owned());
+        let mut remaining_accepted = 0usize;
+        let mut uncertain_accepted = 0usize;
+        for key in self.accepted_interaction_attempts.keys() {
+            if key.host_id.as_deref() == Some(host_id) && key.thread_id == thread_id {
+                remaining_accepted += 1;
+                if self.uncertain_accepted_interactions.contains_key(key) {
+                    uncertain_accepted += 1;
+                }
+            }
+        }
+        if remaining_accepted == 0 {
+            self.remote_unsettled_write_counts.remove(&rt_key);
+            self.remote_unattributed_error_counts.remove(&rt_key);
+            self.deferred_wire_reconcile_snapshots.remove(&rt_key);
+            return;
+        }
+        let mut unattributed_errors = self
+            .remote_unattributed_error_counts
+            .get(&rt_key)
+            .copied()
+            .unwrap_or(0);
+        if unattributed_errors > uncertain_accepted {
+            unattributed_errors = uncertain_accepted;
+            if unattributed_errors == 0 {
+                self.remote_unattributed_error_counts.remove(&rt_key);
+            } else {
+                self.remote_unattributed_error_counts
+                    .insert(rt_key.clone(), unattributed_errors);
+            }
+        }
+        let max_in_flight = remaining_accepted.saturating_sub(unattributed_errors);
+        if let Some(cur) = self.remote_unsettled_write_counts.get(&rt_key).copied() {
+            let next_in_flight = cur.min(max_in_flight);
+            if next_in_flight == 0 {
+                self.remote_unsettled_write_counts.remove(&rt_key);
+            } else {
+                self.remote_unsettled_write_counts
+                    .insert(rt_key, next_in_flight);
+            }
+        }
+    }
+
+    /// Applies a deferred authoritative `RemoteThreadOpened` snapshot stored while unsettled wire
+    /// writes were still in flight (`E06`), unlocking ONLY matching same-workspace accepted keys
+    /// confirmed still pending with `snap_ticket >= marked_ticket` once `in_flight_writes == 0`.
+    pub(crate) fn apply_deferred_wire_reconcile_snapshot_if_settled(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        reason: &str,
+    ) -> usize {
+        let rt_key = (host_id.to_owned(), thread_id.to_owned());
+        let in_flight = self
+            .remote_unsettled_write_counts
+            .get(&rt_key)
+            .copied()
+            .unwrap_or(0);
+        if in_flight > 0 {
+            return 0;
+        }
+        let Some((snap_sw, snap_pending, snap_ticket)) =
+            self.deferred_wire_reconcile_snapshots.remove(&rt_key)
+        else {
+            return 0;
+        };
+        let remaining_accepted: Vec<SharedInteractionKey> = self
+            .accepted_interaction_attempts
+            .keys()
+            .filter(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+            .cloned()
+            .collect();
+        if remaining_accepted.is_empty() {
+            self.reconcile_remote_write_counters_for(host_id, thread_id);
+            return 0;
+        }
+        let distinct_ws: BTreeSet<&str> = if snap_sw.is_none() {
+            remaining_accepted
+                .iter()
+                .filter_map(|k| k.shared_workspace_id.as_deref())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let ambiguous_multi_ws = snap_sw.is_none() && distinct_ws.len() > 1;
+        let to_fail: Vec<SharedInteractionKey> = remaining_accepted
+            .into_iter()
+            .filter(|k| {
+                let sw_ok = match (snap_sw.as_deref(), k.shared_workspace_id.as_deref()) {
+                    (Some(sw), Some(ksw)) => sw == ksw,
+                    (None, Some(_)) if ambiguous_multi_ws => false,
+                    _ => true,
+                };
+                let ticket_ok = self
+                    .uncertain_accepted_interactions
+                    .get(k)
+                    .copied()
+                    .is_some_and(|marked| snap_ticket >= marked);
+                let still_pending = snap_pending.iter().any(|p| p.id == k.interaction_id);
+                sw_ok && ticket_ok && still_pending
+            })
+            .collect();
+        let mut unlocked = 0usize;
+        for rem_key in to_fail {
+            self.shared_interaction_attempt_tokens.remove(&rem_key);
+            self.accepted_interaction_attempts.remove(&rem_key);
+            self.uncertain_accepted_interactions.remove(&rem_key);
+            self.shared_interaction_kinds.remove(&rem_key);
+            if matches!(
+                self.shared_interaction_submissions.get(&rem_key),
+                Some(SharedSubmissionState::InFlight)
+            ) {
+                self.shared_interaction_submissions
+                    .insert(rem_key, SharedSubmissionState::Failed(reason.to_owned()));
+                unlocked += 1;
+            }
+        }
+        if unlocked > 0 {
+            if let Some(cnt) = self.remote_unattributed_error_counts.get_mut(&rt_key) {
+                *cnt = cnt.saturating_sub(unlocked);
+                if *cnt == 0 {
+                    self.remote_unattributed_error_counts.remove(&rt_key);
+                }
+            }
+            self.reconcile_remote_write_counters_for(host_id, thread_id);
+        }
+        unlocked
+    }
 }
 
 /// Queued command retained after [`workbench_core::command::CommandSendError::Backpressure`].
@@ -2591,6 +3052,8 @@ pub struct UiStore {
     /// Arms a single-use `Idle` `PinnedThreadsHydrated` permit inside `RecoveryCoordinator` strictly
     /// when a solicited interaction-reconcile `HydratePinnedThreads` is accepted by Core (`C04`).
     pub solicited_hydrate_accepted_hook: RefCell<Option<Rc<dyn Fn(u64)>>>,
+    /// Target-scoped variant arming a [`SolicitedHydratePermit`] inside `RecoveryCoordinator` (`E04`).
+    pub solicited_hydrate_permit_accepted_hook: RefCell<Option<Rc<dyn Fn(SolicitedHydratePermit)>>>,
     pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
     /// Structured observable outcome of the graceful shutdown sequence (`R2-01`).
     pub shutdown_report: RefCell<Option<ShutdownReport>>,
@@ -2832,6 +3295,7 @@ impl UiStore {
             recovery_active_reload_meta_hook: RefCell::new(None),
             read_resync_hook: RefCell::new(None),
             solicited_hydrate_accepted_hook: RefCell::new(None),
+            solicited_hydrate_permit_accepted_hook: RefCell::new(None),
             toast_expiry_hook: RefCell::new(None),
             shutdown_report: RefCell::new(None),
             quit_executor: RefCell::new(None),
@@ -3117,6 +3581,9 @@ impl UiStore {
         let token = tr.approval_attempt_seq;
         tr.accepted_interaction_attempts.remove(&key);
         tr.uncertain_accepted_interactions.remove(&key);
+        if let Some(ref h) = key.host_id {
+            tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+        }
         tr.shared_interaction_submissions
             .insert(key.clone(), SharedSubmissionState::InFlight);
         tr.shared_interaction_kinds.insert(key.clone(), kind);
@@ -3172,6 +3639,174 @@ impl UiStore {
         }
     }
 
+    /// Records a target-scoped Core-accepted solicited `HydratePinnedThreads` permit (`E04`)
+    /// and arms the corresponding permit inside `RecoveryCoordinator`.
+    pub fn record_accepted_solicited_hydrate_permit(&self, ticket: u64, thread_ids: Vec<String>) {
+        let permit = SolicitedHydratePermit {
+            ticket,
+            remaining_thread_ids: thread_ids.into_iter().collect(),
+        };
+        {
+            let mut tr = self.transient.borrow_mut();
+            tr.accepted_solicited_hydrate_permits
+                .push_back(permit.clone());
+            tr.accepted_solicited_hydrate_tickets.push_back(ticket);
+        }
+        if let Some(hook) = self.solicited_hydrate_permit_accepted_hook.borrow().clone() {
+            hook(permit);
+        } else if let Some(hook) = self.solicited_hydrate_accepted_hook.borrow().clone() {
+            hook(ticket);
+        }
+    }
+
+    /// Synchronizes `accepted_solicited_hydrate_permits` after `PumpDriver`'s `RecoveryCoordinator`
+    /// already matched `(ticket, covered)` for the current `PinnedThreadsHydrated` frame (`E04`).
+    pub fn sync_consume_solicited_hydrate_permit(&self, ticket: u64, covered: &BTreeSet<String>) {
+        let mut tr = self.transient.borrow_mut();
+        if let Some(pos) = tr
+            .accepted_solicited_hydrate_permits
+            .iter()
+            .position(|p| p.ticket == ticket)
+        {
+            let became_empty =
+                if let Some(permit) = tr.accepted_solicited_hydrate_permits.get_mut(pos) {
+                    for id in covered {
+                        permit.remaining_thread_ids.remove(id);
+                    }
+                    permit.remaining_thread_ids.is_empty()
+                } else {
+                    false
+                };
+            if became_empty {
+                tr.accepted_solicited_hydrate_permits.remove(pos);
+                if let Some(tpos) = tr
+                    .accepted_solicited_hydrate_tickets
+                    .iter()
+                    .position(|&t| t == ticket)
+                {
+                    tr.accepted_solicited_hydrate_tickets.remove(tpos);
+                }
+            }
+        } else if let Some(tpos) = tr
+            .accepted_solicited_hydrate_tickets
+            .iter()
+            .position(|&t| t == ticket)
+        {
+            tr.accepted_solicited_hydrate_tickets.remove(tpos);
+        }
+    }
+
+    /// Fallback target-scoped permit matcher used when `reduce()` is called directly without
+    /// `PumpDriver` (`E04`): matches ONLY permits whose `remaining_thread_ids` intersect
+    /// `hydrated_ids` (or consumes the front permit on an empty hydration response).
+    pub fn consume_matching_solicited_hydrate_permit(
+        &self,
+        hydrated_ids: &[String],
+    ) -> Option<(u64, Vec<String>)> {
+        let mut tr = self.transient.borrow_mut();
+        if tr.accepted_solicited_hydrate_permits.is_empty() {
+            if let Some(ticket) = tr.accepted_solicited_hydrate_tickets.pop_front() {
+                return Some((ticket, hydrated_ids.to_vec()));
+            }
+            return None;
+        }
+        if hydrated_ids.is_empty() {
+            let permit = tr.accepted_solicited_hydrate_permits.pop_front()?;
+            if let Some(tpos) = tr
+                .accepted_solicited_hydrate_tickets
+                .iter()
+                .position(|&t| t == permit.ticket)
+            {
+                tr.accepted_solicited_hydrate_tickets.remove(tpos);
+            }
+            return Some((
+                permit.ticket,
+                permit.remaining_thread_ids.into_iter().collect(),
+            ));
+        }
+        let pos = tr.accepted_solicited_hydrate_permits.iter().position(|p| {
+            hydrated_ids
+                .iter()
+                .any(|id| p.remaining_thread_ids.contains(id))
+        })?;
+        let mut covered = Vec::new();
+        let ticket = {
+            let permit = tr.accepted_solicited_hydrate_permits.get_mut(pos)?;
+            for id in hydrated_ids {
+                if permit.remaining_thread_ids.remove(id) {
+                    covered.push(id.clone());
+                }
+            }
+            permit.ticket
+        };
+        if tr
+            .accepted_solicited_hydrate_permits
+            .get(pos)
+            .is_some_and(|p| p.remaining_thread_ids.is_empty())
+        {
+            tr.accepted_solicited_hydrate_permits.remove(pos);
+            if let Some(tpos) = tr
+                .accepted_solicited_hydrate_tickets
+                .iter()
+                .position(|&t| t == ticket)
+            {
+                tr.accepted_solicited_hydrate_tickets.remove(tpos);
+            }
+        }
+        Some((ticket, covered))
+    }
+
+    /// Reclaims the oldest orphan solicited hydration permit when `Error("HydratePinnedThreads")`
+    /// arrives (`E04`).
+    pub fn reclaim_front_solicited_hydrate_permit(&self) {
+        let mut tr = self.transient.borrow_mut();
+        if let Some(permit) = tr.accepted_solicited_hydrate_permits.pop_front() {
+            if let Some(tpos) = tr
+                .accepted_solicited_hydrate_tickets
+                .iter()
+                .position(|&t| t == permit.ticket)
+            {
+                tr.accepted_solicited_hydrate_tickets.remove(tpos);
+            }
+        } else {
+            let _ = tr.accepted_solicited_hydrate_tickets.pop_front();
+        }
+    }
+
+    /// Clears lingering accepted local interaction locks for threads proved absent/inactive by an
+    /// empty solicited `PinnedThreadsHydrated` reply (`E04`).
+    pub fn clear_absent_local_thread_interactions(&self, thread_ids: &[String]) -> usize {
+        if thread_ids.is_empty() {
+            return 0;
+        }
+        let absent: BTreeSet<String> = {
+            let model = self.model.borrow();
+            thread_ids
+                .iter()
+                .filter(|tid| {
+                    !model.threads.iter().any(|t| t.id == **tid)
+                        && model
+                            .viewing_archived_thread
+                            .as_ref()
+                            .is_none_or(|t| t.id != **tid)
+                })
+                .cloned()
+                .collect()
+        };
+        if absent.is_empty() {
+            return 0;
+        }
+        let to_clear: Vec<SharedInteractionKey> = self
+            .transient
+            .borrow()
+            .accepted_interaction_attempts
+            .keys()
+            .filter(|k| k.host_id.is_none() && absent.contains(&k.thread_id))
+            .cloned()
+            .collect();
+        self.apply_interaction_reconcile_decisions(to_clear, Vec::new())
+    }
+
     /// Consumes the oldest Core-accepted solicited `HydratePinnedThreads` ticket (`C04`).
     pub fn take_accepted_solicited_hydrate_ticket(&self) -> Option<u64> {
         self.transient
@@ -3181,14 +3816,348 @@ impl UiStore {
     }
 
     /// Clears all pending solicited hydration / remote reconcile open / local select tickets on
-    /// disconnect or `Lagged` supersession (`C04`, `C06`).
+    /// disconnect or `Lagged` supersession (`C04`, `C06`, `E04`).
     pub fn clear_pending_solicited_reconcile_tickets(&self) {
         let mut tr = self.transient.borrow_mut();
         tr.accepted_solicited_hydrate_tickets.clear();
         tr.queued_solicited_hydrate_tickets.clear();
+        tr.accepted_solicited_hydrate_permits.clear();
+        tr.queued_solicited_hydrate_permits.clear();
+        tr.current_frame_matched_hydrate_permit = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
+        tr.deferred_remote_reconcile_tickets.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.accepted_local_select_reconcile_tickets.clear();
+    }
+
+    /// Returns `true` strictly when the user is currently viewing remote thread `(host_id, thread_id)`
+    /// (`E05`: background reconciliation MUST NEVER issue `OpenRemoteThread` for a non-active view).
+    pub fn is_currently_viewing_remote_thread(&self, host_id: &str, thread_id: &str) -> bool {
+        if let Some(sel) = self.latest_selection.borrow().as_ref() {
+            return sel.matches_remote(host_id, thread_id);
+        }
+        let model = self.model.borrow();
+        model.active_thread_id.is_none()
+            && model
+                .active_remote_thread
+                .as_ref()
+                .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+    }
+
+    /// Defers remote reconciliation for `(host_id, thread_id)` until the user explicitly navigates
+    /// back to that remote thread (`E05`).
+    pub fn defer_remote_reconcile_ticket(&self, host_id: String, thread_id: String, ticket: u64) {
+        let mut tr = self.transient.borrow_mut();
+        let entry = tr
+            .deferred_remote_reconcile_tickets
+            .entry((host_id, thread_id))
+            .or_insert(0);
+        *entry = (*entry).max(ticket);
+    }
+
+    /// Consumes any deferred remote reconciliation ticket for `(host_id, thread_id)` (`E05`).
+    pub fn take_deferred_remote_reconcile_ticket(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<u64> {
+        self.transient
+            .borrow_mut()
+            .deferred_remote_reconcile_tickets
+            .remove(&(host_id.to_owned(), thread_id.to_owned()))
+    }
+
+    /// Returns `true` when `(host_id, thread_id)` currently has at least one uncertain accepted
+    /// remote interaction (`E05`).
+    pub fn has_uncertain_remote_interaction(&self, host_id: &str, thread_id: &str) -> bool {
+        self.transient
+            .borrow()
+            .uncertain_accepted_interactions
+            .keys()
+            .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+    }
+
+    /// Moves any backpressured remote reconcile open tickets for `(host_id, thread_id)` into
+    /// `deferred_remote_reconcile_tickets` when the user switches to another session (`E05`).
+    pub fn defer_queued_remote_reconcile_opens_for_target(&self, host_id: &str, thread_id: &str) {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        if let Some(queue) = tr.queued_remote_reconcile_opens.remove(&key)
+            && let Some(max_ticket) = queue.into_iter().max()
+        {
+            let entry = tr.deferred_remote_reconcile_tickets.entry(key).or_insert(0);
+            *entry = (*entry).max(max_ticket);
+        }
+    }
+
+    /// Re-arms a reconcile ticket at the front of `accepted_remote_reconcile_opens` with `skip = 0`
+    /// when an earlier snapshot arrived while unsettled remote writes were still in flight (`E06`).
+    pub fn preserve_remote_reconcile_open_ticket(
+        &self,
+        host_id: String,
+        thread_id: String,
+        ticket: u64,
+    ) {
+        let mut tr = self.transient.borrow_mut();
+        let q = tr
+            .accepted_remote_reconcile_opens
+            .entry((host_id, thread_id))
+            .or_default();
+        if !q.iter().any(|(_, t)| *t == ticket) {
+            q.push_front((0, ticket));
+        }
+    }
+
+    /// Returns `true` when `(host_id, thread_id)` already has at least one Core-accepted in-flight
+    /// remote interaction write (`E06`).
+    pub fn has_accepted_remote_interaction_in_flight(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> bool {
+        self.transient
+            .borrow()
+            .accepted_interaction_attempts
+            .keys()
+            .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+    }
+
+    /// Returns `true` when `(host_id, thread_id)` has any accepted, backpressured, exhausted, or
+    /// serialized remote interaction write pending (`E06`).
+    pub fn has_pending_remote_interaction_for(&self, host_id: &str, thread_id: &str) -> bool {
+        {
+            let tr = self.transient.borrow();
+            if tr
+                .accepted_interaction_attempts
+                .keys()
+                .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+            {
+                return true;
+            }
+            if tr
+                .serialized_remote_interactions
+                .iter()
+                .find(|((h, t), _)| h == host_id && t == thread_id)
+                .is_some_and(|(_, q)| !q.is_empty())
+            {
+                return true;
+            }
+        }
+        let matches_cmd = |cmd: &UiCommand| {
+            matches!(
+                cmd,
+                UiCommand::ResolveRemoteInteraction {
+                    host_id: h,
+                    thread_id: t,
+                    ..
+                } if h == host_id && t == thread_id
+            )
+        };
+        self.pending_backpressure
+            .borrow()
+            .iter()
+            .any(|e| matches_cmd(&e.command))
+            || self
+                .exhausted_backpressure
+                .borrow()
+                .iter()
+                .any(|e| matches_cmd(&e.command))
+    }
+
+    /// Enqueues a remote interaction write behind an active write on `(host_id, thread_id)` so
+    /// Core sees strictly one remote interaction write per `(host_id, thread_id)` at a time (`E06`).
+    pub fn enqueue_serialized_remote_interaction(
+        &self,
+        host_id: String,
+        thread_id: String,
+        key: SharedInteractionKey,
+        attempt_seq: u64,
+        cmd: UiCommand,
+    ) {
+        let mut tr = self.transient.borrow_mut();
+        tr.queued_approval_attempts
+            .push_back((key.clone(), attempt_seq));
+        tr.serialized_remote_interactions
+            .entry((host_id, thread_id))
+            .or_default()
+            .push_back((key, attempt_seq, cmd));
+    }
+
+    /// Pops the next still-active serialized remote interaction write for `(host_id, thread_id)` (`E06`).
+    pub fn take_next_serialized_remote_interaction(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<(SharedInteractionKey, u64, UiCommand)> {
+        let map_key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        let mut chosen = None;
+        loop {
+            let next = tr
+                .serialized_remote_interactions
+                .get_mut(&map_key)
+                .and_then(VecDeque::pop_front);
+            let Some((key, attempt_seq, cmd)) = next else {
+                break;
+            };
+            let active = matches!(
+                tr.shared_interaction_submissions.get(&key),
+                Some(SharedSubmissionState::InFlight)
+            ) && tr.shared_interaction_attempt_tokens.get(&key).copied()
+                == Some(attempt_seq);
+            if active {
+                if let Some(pos) = tr
+                    .queued_approval_attempts
+                    .iter()
+                    .position(|(k, tok)| k == &key && *tok == attempt_seq)
+                {
+                    tr.queued_approval_attempts.remove(pos);
+                }
+                chosen = Some((key, attempt_seq, cmd));
+                break;
+            }
+        }
+        if tr
+            .serialized_remote_interactions
+            .get(&map_key)
+            .is_some_and(VecDeque::is_empty)
+        {
+            tr.serialized_remote_interactions.remove(&map_key);
+        }
+        chosen
+    }
+
+    /// Removes a queued unaccepted remote interaction from `serialized_remote_interactions` (`E06`).
+    pub fn remove_serialized_remote_interaction(&self, key: &SharedInteractionKey) -> bool {
+        let Some(ref host_id) = key.host_id else {
+            return false;
+        };
+        let map_key = (host_id.clone(), key.thread_id.clone());
+        let mut tr = self.transient.borrow_mut();
+        let Some(queue) = tr.serialized_remote_interactions.get_mut(&map_key) else {
+            return false;
+        };
+        let Some(pos) = queue.iter().position(|(k, _, _)| k == key) else {
+            return false;
+        };
+        queue.remove(pos);
+        if queue.is_empty() {
+            tr.serialized_remote_interactions.remove(&map_key);
+        }
+        true
+    }
+
+    /// Drains and fails all serialized remote interactions belonging to any host in `hosts` (`E06`).
+    pub fn drain_serialized_remote_interactions_for_hosts(
+        &self,
+        hosts: &[String],
+        reason: &str,
+    ) -> usize {
+        if hosts.is_empty() {
+            return 0;
+        }
+        let drained: Vec<(SharedInteractionKey, u64)> = {
+            let mut tr = self.transient.borrow_mut();
+            let matching_keys: Vec<(String, String)> = tr
+                .serialized_remote_interactions
+                .keys()
+                .filter(|(h, _)| hosts.iter().any(|target| target == h))
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for mk in matching_keys {
+                if let Some(q) = tr.serialized_remote_interactions.remove(&mk) {
+                    for (k, tok, _) in q {
+                        out.push((k, tok));
+                    }
+                }
+            }
+            out
+        };
+        let mut failed = 0usize;
+        for (key, tok) in drained {
+            if self.fail_interaction_submission_if_attempt(&key, tok, reason.to_owned()) {
+                failed += 1;
+            }
+        }
+        failed
+    }
+
+    /// Drains and fails all serialized remote interactions across every host (`E06`).
+    pub fn drain_all_serialized_remote_interactions(&self, reason: &str) -> usize {
+        let drained: Vec<(SharedInteractionKey, u64)> = {
+            let mut tr = self.transient.borrow_mut();
+            let all = std::mem::take(&mut tr.serialized_remote_interactions);
+            let mut out = Vec::new();
+            for (_, q) in all {
+                for (k, tok, _) in q {
+                    out.push((k, tok));
+                }
+            }
+            out
+        };
+        let mut failed = 0usize;
+        for (key, tok) in drained {
+            if self.fail_interaction_submission_if_attempt(&key, tok, reason.to_owned()) {
+                failed += 1;
+            }
+        }
+        failed
+    }
+
+    /// Records the pre-mutation `shared_workspace_id` resolved for a `RemoteInteractionResolved`
+    /// event before Core's model merge deletes `pending_interactions` (bounded 32 entries, `F09`).
+    pub fn record_resolved_remote_interaction_workspace(
+        &self,
+        host_id: String,
+        thread_id: String,
+        interaction_id: String,
+        shared_workspace_id: Option<String>,
+    ) {
+        const MAX_RESOLVED_REMOTE_WORKSPACES: usize = 32;
+        let key = (host_id, thread_id, interaction_id);
+        let mut tr = self.transient.borrow_mut();
+        if !tr
+            .last_resolved_remote_interaction_workspaces
+            .contains_key(&key)
+        {
+            while tr.last_resolved_remote_interaction_workspaces.len()
+                >= MAX_RESOLVED_REMOTE_WORKSPACES
+            {
+                if let Some(oldest) = tr
+                    .last_resolved_remote_interaction_workspace_order
+                    .pop_front()
+                {
+                    tr.last_resolved_remote_interaction_workspaces
+                        .remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            tr.last_resolved_remote_interaction_workspace_order
+                .push_back(key.clone());
+        }
+        tr.last_resolved_remote_interaction_workspaces
+            .insert(key, shared_workspace_id);
+    }
+
+    /// Reads the pre-mutation `shared_workspace_id` captured for `RemoteInteractionResolved` (`F09`).
+    pub fn resolved_remote_interaction_workspace(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> Option<Option<String>> {
+        self.transient
+            .borrow()
+            .last_resolved_remote_interaction_workspaces
+            .get(&(
+                host_id.to_owned(),
+                thread_id.to_owned(),
+                interaction_id.to_owned(),
+            ))
+            .cloned()
     }
 
     /// Returns the number of currently Core-accepted unconsumed `OpenRemoteThread` calls for
@@ -3343,7 +4312,7 @@ impl UiStore {
             .collect()
     }
 
-    /// Marks `(key, attempt_seq)` as confirmed accepted by Core (`Ok(Queued | Coalesced)`) (`B03`).
+    /// Marks `(key, attempt_seq)` as confirmed accepted by Core (`Ok(Queued | Coalesced)`) (`B03`, `E06`).
     pub fn mark_interaction_attempt_accepted(&self, key: SharedInteractionKey, attempt_seq: u64) {
         let mut tr = self.transient.borrow_mut();
         if matches!(
@@ -3351,7 +4320,19 @@ impl UiStore {
             Some(SharedSubmissionState::InFlight)
         ) && tr.shared_interaction_attempt_tokens.get(&key).copied() == Some(attempt_seq)
         {
-            tr.accepted_interaction_attempts.insert(key, attempt_seq);
+            let remote_target = key.host_id.clone().map(|h| (h, key.thread_id.clone()));
+            let newly_accepted = tr
+                .accepted_interaction_attempts
+                .insert(key, attempt_seq)
+                .is_none();
+            if newly_accepted && let Some(rt) = remote_target {
+                let entry = tr
+                    .remote_unsettled_write_counts
+                    .entry(rt.clone())
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
+                tr.reconcile_remote_write_counters_for(&rt.0, &rt.1);
+            }
         }
     }
 
@@ -3420,6 +4401,9 @@ impl UiStore {
                 .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            if let Some(ref h) = key.host_id {
+                tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+            }
             true
         } else {
             false
@@ -3460,6 +4444,9 @@ impl UiStore {
             tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            if let Some(ref h) = key.host_id {
+                tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+            }
             true
         } else {
             false
@@ -3474,7 +4461,11 @@ impl UiStore {
         tr.uncertain_accepted_interactions.remove(key);
         tr.shared_interaction_kinds.remove(key);
         tr.queued_approval_attempts.retain(|(k, _)| k != key);
-        tr.shared_interaction_submissions.remove(key).is_some()
+        let removed = tr.shared_interaction_submissions.remove(key).is_some();
+        if let Some(ref h) = key.host_id {
+            tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+        }
+        removed
     }
 
     /// Marks all currently Core-accepted interaction attempts as outcome-uncertain with a fresh
@@ -3495,6 +4486,11 @@ impl UiStore {
         for key in keys {
             tr.uncertain_accepted_interactions.insert(key, lag_ticket);
         }
+        // E06: events may have been dropped in `Lagged`, so wire-write counters cannot be relied
+        // upon; rely strictly on post-`Lagged` authoritative snapshots carrying `lag_ticket`.
+        tr.remote_unsettled_write_counts.clear();
+        tr.remote_unattributed_error_counts.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.pending_lag_reconcile_ticket = Some(lag_ticket);
         tr.pending_lag_hydrate_reconcile_ticket = Some(lag_ticket);
         tr.pending_lag_active_reload_ticket = Some(lag_ticket);
@@ -3526,8 +4522,15 @@ impl UiStore {
         tr.pending_lag_active_reload_ticket = None;
         tr.accepted_solicited_hydrate_tickets.clear();
         tr.queued_solicited_hydrate_tickets.clear();
+        tr.accepted_solicited_hydrate_permits.clear();
+        tr.queued_solicited_hydrate_permits.clear();
+        tr.current_frame_matched_hydrate_permit = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
+        tr.deferred_remote_reconcile_tickets.clear();
+        tr.remote_unsettled_write_counts.clear();
+        tr.remote_unattributed_error_counts.clear();
+        tr.deferred_wire_reconcile_snapshots.clear();
         tr.accepted_local_select_reconcile_tickets.clear();
         changed
     }
@@ -3635,6 +4638,16 @@ impl UiStore {
                     authoritative_pending.to_vec(),
                 ),
             );
+            let distinct_ws: BTreeSet<&str> = if shared_workspace_id.is_none() {
+                tr.accepted_interaction_attempts
+                    .keys()
+                    .filter(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+                    .filter_map(|k| k.shared_workspace_id.as_deref())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let ambiguous_multi_ws = shared_workspace_id.is_none() && distinct_ws.len() > 1;
             tr.accepted_interaction_attempts
                 .keys()
                 .filter(|k| {
@@ -3642,6 +4655,7 @@ impl UiStore {
                         && k.thread_id == thread_id
                         && match (shared_workspace_id, k.shared_workspace_id.as_deref()) {
                             (Some(sw), Some(ksw)) => sw == ksw,
+                            (None, Some(_)) if ambiguous_multi_ws => false,
                             _ => true,
                         }
                 })
@@ -3657,20 +4671,79 @@ impl UiStore {
             return 0;
         }
         let mut to_clear = Vec::new();
-        let mut to_fail = Vec::new();
+        let mut still_pending_tracked = Vec::new();
         for (key, marked_ticket) in tracked {
             let still_pending = authoritative_pending
                 .iter()
                 .any(|p| p.id == key.interaction_id);
             if !still_pending {
                 to_clear.push(key);
-            } else if let (Some(marked), Some(confirmed)) = (marked_ticket, confirmed_ticket)
-                && confirmed >= marked
-            {
-                to_fail.push(key);
+            } else {
+                still_pending_tracked.push((key, marked_ticket));
             }
         }
-        self.apply_interaction_reconcile_decisions(to_clear, to_fail)
+        // E06: Pass 1 deducts cleared interactions from `remote_unsettled_write_counts`; Pass 2
+        // NEVER unlocks still-pending uncertain interactions while any accepted write for
+        // `(host_id, thread_id)` is still flying on the wire (`remaining_in_flight > 0`)!
+        let remaining_in_flight = {
+            let rt_key = (host_id.to_owned(), thread_id.to_owned());
+            let mut tr = self.transient.borrow_mut();
+            if !to_clear.is_empty()
+                && let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(&rt_key)
+            {
+                *cnt = cnt.saturating_sub(to_clear.len());
+                if *cnt == 0 {
+                    tr.remote_unsettled_write_counts.remove(&rt_key);
+                }
+            }
+            tr.remote_unsettled_write_counts
+                .get(&rt_key)
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut to_fail = Vec::new();
+        let mut blocked_by_in_flight = false;
+        for (key, marked_ticket) in still_pending_tracked {
+            let ticket_ready = matches!(
+                (marked_ticket, confirmed_ticket),
+                (Some(marked), Some(confirmed)) if confirmed >= marked
+            );
+            if remaining_in_flight == 0 && ticket_ready {
+                to_fail.push(key);
+            } else if remaining_in_flight > 0 && ticket_ready {
+                blocked_by_in_flight = true;
+            }
+        }
+        if blocked_by_in_flight && let Some(ticket) = confirmed_ticket {
+            self.preserve_remote_reconcile_open_ticket(
+                host_id.to_owned(),
+                thread_id.to_owned(),
+                ticket,
+            );
+            self.transient
+                .borrow_mut()
+                .deferred_wire_reconcile_snapshots
+                .insert(
+                    (host_id.to_owned(), thread_id.to_owned()),
+                    (
+                        shared_workspace_id.map(str::to_owned),
+                        authoritative_pending.to_vec(),
+                        ticket,
+                    ),
+                );
+        } else if confirmed_ticket.is_some() {
+            self.transient
+                .borrow_mut()
+                .deferred_wire_reconcile_snapshots
+                .remove(&(host_id.to_owned(), thread_id.to_owned()));
+        }
+        let changed = self.apply_interaction_reconcile_decisions(to_clear, to_fail);
+        if changed > 0 {
+            self.transient
+                .borrow_mut()
+                .reconcile_remote_write_counters_for(host_id, thread_id);
+        }
+        changed
     }
 
     /// Target-scoped, ticket-freshness-checked reconciliation for ONE remote thread (`C06`).
@@ -3733,8 +4806,13 @@ impl UiStore {
             return 0;
         }
         let mut changed = 0usize;
+        let mut touched_remotes: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut failed_remote_counts: HashMap<(String, String), usize> = HashMap::new();
         let mut tr = self.transient.borrow_mut();
         for key in to_clear {
+            if let Some(ref h) = key.host_id {
+                touched_remotes.insert((h.clone(), key.thread_id.clone()));
+            }
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -3744,6 +4822,10 @@ impl UiStore {
             }
         }
         for key in to_fail {
+            let remote_target = key.host_id.clone().map(|h| (h, key.thread_id.clone()));
+            if let Some(ref rt) = remote_target {
+                touched_remotes.insert(rt.clone());
+            }
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -3758,8 +4840,22 @@ impl UiStore {
                         "状态核对后确认该交互仍待处理，请手动重新提交".to_owned(),
                     ),
                 );
+                if let Some(rt) = remote_target {
+                    *failed_remote_counts.entry(rt).or_insert(0) += 1;
+                }
                 changed += 1;
             }
+        }
+        for (rt_key, failed_n) in failed_remote_counts {
+            if let Some(cnt) = tr.remote_unattributed_error_counts.get_mut(&rt_key) {
+                *cnt = cnt.saturating_sub(failed_n);
+                if *cnt == 0 {
+                    tr.remote_unattributed_error_counts.remove(&rt_key);
+                }
+            }
+        }
+        for (h, t) in touched_remotes {
+            tr.reconcile_remote_write_counters_for(&h, &t);
         }
         changed
     }
@@ -3861,15 +4957,37 @@ impl UiStore {
             }
         };
         let mut removed = 0usize;
+        let mut removed_accepted_remote = 0usize;
         for key in target_keys {
             tr.shared_interaction_attempt_tokens.remove(&key);
-            tr.accepted_interaction_attempts.remove(&key);
+            if tr.accepted_interaction_attempts.remove(&key).is_some() && key.host_id.is_some() {
+                removed_accepted_remote += 1;
+            }
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             tr.queued_approval_attempts.retain(|(k, _)| k != &key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
                 removed += 1;
             }
+        }
+        if let Some(hid) = host_id
+            && removed_accepted_remote > 0
+        {
+            let rt_key = (hid.to_owned(), thread_id.to_owned());
+            if let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(&rt_key) {
+                *cnt = cnt.saturating_sub(removed_accepted_remote);
+                if *cnt == 0 {
+                    tr.remote_unsettled_write_counts.remove(&rt_key);
+                }
+            }
+            tr.reconcile_remote_write_counters_for(hid, thread_id);
+            // E06: once unsettled wire writes hit `0`, complete any deferred authoritative
+            // `RemoteThreadOpened` snapshot unlock (never unlocking without a confirmed snapshot!).
+            removed += tr.apply_deferred_wire_reconcile_snapshot_if_settled(
+                hid,
+                thread_id,
+                "同会话其余远端交互已结算，权威快照确认该交互仍待处理，请重试",
+            );
         }
         removed
     }
@@ -3944,6 +5062,22 @@ impl UiStore {
             }
             _ => Vec::new(),
         };
+        let remote_err_key = if base_op == "ResolveRemoteInteraction" {
+            target_arg
+                .and_then(|arg| arg.split_once('/'))
+                .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                .map(|(h, t)| (h.to_owned(), t.to_owned()))
+        } else {
+            None
+        };
+        if let Some(ref rt_key) = remote_err_key
+            && let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(rt_key)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                tr.remote_unsettled_write_counts.remove(rt_key);
+            }
+        }
         if candidates.len() == 1 {
             let key = &candidates[0];
             tr.shared_interaction_attempt_tokens.remove(key);
@@ -3954,11 +5088,40 @@ impl UiStore {
                 key.clone(),
                 SharedSubmissionState::Failed(message.to_owned()),
             );
+            if let Some(ref rt_key) = remote_err_key {
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
+            }
             InteractionErrorAttribution {
                 unlocked: 1,
                 ..Default::default()
             }
         } else if candidates.len() > 1 {
+            // E06 + P1-1: multi-candidate errors WITHOUT a confirmed authoritative reopen snapshot
+            // MUST ALWAYS remain fail-closed (`unlocked == 0`, marked `uncertain`). ONLY when an
+            // earlier authoritative `RemoteThreadOpened` snapshot was deferred strictly because
+            // `remaining_in_flight > 0`, and this error brings `remaining_in_flight == 0`, finish
+            // that deferred snapshot unlock!
+            let mut incremented_remote_err = false;
+            if let Some(ref rt_key) = remote_err_key
+                && tr.deferred_wire_reconcile_snapshots.contains_key(rt_key)
+            {
+                let err_cnt = tr
+                    .remote_unattributed_error_counts
+                    .entry(rt_key.clone())
+                    .or_insert(0);
+                *err_cnt = err_cnt.saturating_add(1);
+                incremented_remote_err = true;
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
+                let unlocked = tr.apply_deferred_wire_reconcile_snapshot_if_settled(
+                    &rt_key.0, &rt_key.1, message,
+                );
+                if unlocked > 0 {
+                    return InteractionErrorAttribution {
+                        unlocked,
+                        ..Default::default()
+                    };
+                }
+            }
             tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
             let ticket = tr.reconcile_ticket_seq;
             let mut local_set = BTreeSet::new();
@@ -3980,6 +5143,16 @@ impl UiStore {
                     local_set.insert(key.thread_id.clone());
                 }
                 tr.uncertain_accepted_interactions.insert(key, ticket);
+            }
+            if let Some(ref rt_key) = remote_err_key {
+                if !incremented_remote_err {
+                    let err_cnt = tr
+                        .remote_unattributed_error_counts
+                        .entry(rt_key.clone())
+                        .or_insert(0);
+                    *err_cnt = err_cnt.saturating_add(1);
+                }
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
             }
             InteractionErrorAttribution {
                 unlocked: 0,
@@ -4048,9 +5221,244 @@ impl UiStore {
 
     /// Records that `batch_seq` has been confirmed accepted by Core and awaits its reply (`B05`).
     pub fn mark_import_batch_accepted(&self, batch_seq: u64) {
+        self.mark_import_batch_accepted_with_items(batch_seq, &[]);
+    }
+
+    /// Records a Core-accepted import batch with its item keys/counts so late replies from an
+    /// earlier `OutcomeUncertain` batch `A` cannot mis-settle a newer active batch `B` (`E07`).
+    pub fn mark_import_batch_accepted_with_items(
+        &self,
+        batch_seq: u64,
+        items: &[LocalSessionImportItem],
+    ) {
+        const MAX_TRACKED_ACCEPTED_IMPORT_BATCHES: usize = 16;
         let mut tr = self.transient.borrow_mut();
         tr.accepted_in_flight_import_seq = Some(batch_seq);
         tr.import_lagged_while_in_flight = false;
+        let mut session_keys = BTreeSet::new();
+        let mut external_ids = BTreeSet::new();
+        for item in items {
+            let clean_id = item.external_session_id.trim().to_owned();
+            session_keys.insert((item.harness, clean_id.clone()));
+            if !clean_id.is_empty() {
+                external_ids.insert(clean_id);
+            }
+        }
+        while tr.accepted_import_batches.len() >= MAX_TRACKED_ACCEPTED_IMPORT_BATCHES {
+            if let Some(pos) = tr
+                .accepted_import_batches
+                .iter()
+                .position(|b| b.marked_uncertain)
+            {
+                tr.accepted_import_batches.remove(pos);
+            } else {
+                let _ = tr.accepted_import_batches.pop_front();
+            }
+        }
+        tr.accepted_import_batches.push_back(AcceptedImportBatch {
+            seq: batch_seq,
+            item_count: items.len(),
+            session_keys,
+            external_ids,
+            marked_uncertain: false,
+        });
+    }
+
+    /// Classifies and consumes one arriving `LocalSessionImportOutcome` against
+    /// `accepted_import_batches` (`E07`).
+    pub fn classify_and_consume_imported_outcome(
+        &self,
+        outcome: &LocalSessionImportOutcome,
+    ) -> ImportOutcomeAttribution {
+        let outcome_keys: BTreeSet<(HarnessKind, String)> = outcome
+            .imported_threads
+            .iter()
+            .filter_map(|t| {
+                t.native_session_id
+                    .as_deref()
+                    .map(|sid| (t.harness, sid.trim().to_owned()))
+            })
+            .collect();
+        let outcome_total = outcome
+            .imported_count
+            .saturating_add(outcome.skipped_duplicate_count)
+            .saturating_add(outcome.failed_count);
+        let mut tr = self.transient.borrow_mut();
+        let active_idx = tr
+            .accepted_import_batches
+            .iter()
+            .rposition(|b| !b.marked_uncertain);
+        let has_uncertain = tr
+            .accepted_import_batches
+            .iter()
+            .any(|b| b.marked_uncertain);
+
+        let Some(b_idx) = active_idx else {
+            if !tr.accepted_import_batches.is_empty() {
+                let matched_u = if !outcome_keys.is_empty() {
+                    tr.accepted_import_batches
+                        .iter()
+                        .position(|b| outcome_keys.iter().any(|k| b.session_keys.contains(k)))
+                } else {
+                    None
+                };
+                if let Some(pos) = matched_u {
+                    tr.accepted_import_batches.remove(pos);
+                } else {
+                    let _ = tr.accepted_import_batches.pop_front();
+                }
+            }
+            return ImportOutcomeAttribution::Unattributed;
+        };
+
+        if !has_uncertain {
+            let seq = tr
+                .accepted_import_batches
+                .remove(b_idx)
+                .map(|b| b.seq)
+                .unwrap_or(0);
+            return ImportOutcomeAttribution::ActiveBatch { seq };
+        }
+
+        // Both an earlier `marked_uncertain` batch `A` AND an active batch `B` exist.
+        let b_seq = tr.accepted_import_batches[b_idx].seq;
+        let b_item_count = tr.accepted_import_batches[b_idx].item_count;
+
+        if !outcome_keys.is_empty() {
+            let b_matches = outcome_keys
+                .iter()
+                .any(|k| tr.accepted_import_batches[b_idx].session_keys.contains(k));
+            let u_match_idx = tr.accepted_import_batches.iter().position(|b| {
+                b.marked_uncertain && outcome_keys.iter().any(|k| b.session_keys.contains(k))
+            });
+            if let Some(u_idx) = u_match_idx
+                && !b_matches
+            {
+                let u_seq = tr
+                    .accepted_import_batches
+                    .remove(u_idx)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
+            }
+            if b_matches && u_match_idx.is_none() {
+                let _ = tr.accepted_import_batches.remove(b_idx);
+                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+            }
+        }
+
+        if !outcome.errors.is_empty() {
+            let b_err_matches = outcome.errors.iter().any(|err| {
+                tr.accepted_import_batches[b_idx]
+                    .external_ids
+                    .iter()
+                    .any(|id| err.contains(id.as_str()))
+            });
+            let u_err_idx = tr.accepted_import_batches.iter().position(|b| {
+                b.marked_uncertain
+                    && outcome
+                        .errors
+                        .iter()
+                        .any(|err| b.external_ids.iter().any(|id| err.contains(id.as_str())))
+            });
+            if let Some(u_idx) = u_err_idx
+                && !b_err_matches
+            {
+                let u_seq = tr
+                    .accepted_import_batches
+                    .remove(u_idx)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
+            }
+            if b_err_matches && u_err_idx.is_none() {
+                let _ = tr.accepted_import_batches.remove(b_idx);
+                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+            }
+        }
+
+        if outcome_total > 0 {
+            let b_count_matches = b_item_count == outcome_total;
+            let u_count_idx = tr
+                .accepted_import_batches
+                .iter()
+                .position(|b| b.marked_uncertain && b.item_count == outcome_total);
+            if let Some(u_idx) = u_count_idx
+                && !b_count_matches
+            {
+                let u_seq = tr
+                    .accepted_import_batches
+                    .remove(u_idx)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                return ImportOutcomeAttribution::LateUncertainBatch { seq: u_seq };
+            }
+            if b_count_matches && u_count_idx.is_none() {
+                let _ = tr.accepted_import_batches.remove(b_idx);
+                return ImportOutcomeAttribution::ActiveBatch { seq: b_seq };
+            }
+        }
+
+        // Indeterminate attribution: mark active `B` uncertain (never steal focus or assert `B`
+        // finished cleanly) and pop the oldest uncertain `A`.
+        if let Some(b_entry) = tr.accepted_import_batches.get_mut(b_idx) {
+            b_entry.marked_uncertain = true;
+        }
+        let u_seq = tr
+            .accepted_import_batches
+            .iter()
+            .position(|b| b.marked_uncertain && b.seq != b_seq)
+            .and_then(|pos| tr.accepted_import_batches.remove(pos))
+            .map(|b| b.seq)
+            .unwrap_or(0);
+        ImportOutcomeAttribution::AmbiguousWithActiveBatch {
+            uncertain_seq: u_seq,
+            active_seq: b_seq,
+        }
+    }
+
+    /// Classifies and consumes a batchless `CoreEvent::Error("ImportLocalSessions*")` against
+    /// `accepted_import_batches` (`E07`).
+    pub fn classify_and_consume_import_error(&self) -> ImportOutcomeAttribution {
+        let mut tr = self.transient.borrow_mut();
+        let active_idx = tr
+            .accepted_import_batches
+            .iter()
+            .rposition(|b| !b.marked_uncertain);
+        let first_uncertain = tr
+            .accepted_import_batches
+            .iter()
+            .position(|b| b.marked_uncertain);
+        match (active_idx, first_uncertain) {
+            (Some(b_idx), Some(u_idx)) => {
+                let active_seq = tr.accepted_import_batches[b_idx].seq;
+                if let Some(b_entry) = tr.accepted_import_batches.get_mut(b_idx) {
+                    b_entry.marked_uncertain = true;
+                }
+                let uncertain_seq = tr
+                    .accepted_import_batches
+                    .remove(u_idx)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                ImportOutcomeAttribution::AmbiguousWithActiveBatch {
+                    uncertain_seq,
+                    active_seq,
+                }
+            }
+            (Some(b_idx), None) => {
+                let seq = tr
+                    .accepted_import_batches
+                    .remove(b_idx)
+                    .map(|b| b.seq)
+                    .unwrap_or(0);
+                ImportOutcomeAttribution::ActiveBatch { seq }
+            }
+            (None, Some(u_idx)) => {
+                let _ = tr.accepted_import_batches.remove(u_idx);
+                ImportOutcomeAttribution::Unattributed
+            }
+            (None, None) => ImportOutcomeAttribution::Unattributed,
+        }
     }
 
     /// Clears any accepted-in-flight import tracking once a terminal event arrives (`B05`).
@@ -4072,7 +5480,9 @@ impl UiStore {
         }
     }
 
-    /// Records an outcome-uncertain unlock notice for an accepted import batch (`B05`).
+    /// Records an outcome-uncertain unlock notice for an accepted import batch (`B05`, `E07`).
+    /// Preserves the batch in `accepted_import_batches` with `marked_uncertain = true` so its
+    /// late completion/error cannot hijack a subsequent active batch `B`.
     pub fn record_import_uncertain_outcome(&self, batch_seq: u64, reason: String) {
         let mut tr = self.transient.borrow_mut();
         let effective_seq = if batch_seq > 0 {
@@ -4081,6 +5491,11 @@ impl UiStore {
             tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
             tr.import_dispatch_seq
         };
+        for batch in tr.accepted_import_batches.iter_mut() {
+            if batch.seq == effective_seq || !batch.marked_uncertain {
+                batch.marked_uncertain = true;
+            }
+        }
         tr.accepted_in_flight_import_seq = None;
         tr.import_lagged_while_in_flight = false;
         tr.last_import_dispatch_receipt = None;
@@ -4643,7 +6058,19 @@ impl UiStore {
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             tr.queued_remote_reconcile_opens
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.deferred_remote_reconcile_tickets
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.remote_unsettled_write_counts
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.remote_unattributed_error_counts
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.deferred_wire_reconcile_snapshots
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
         }
+        let _ = self.drain_serialized_remote_interactions_for_hosts(
+            hosts,
+            "远端主机已移除或吊销，排队等待中的交互已取消",
+        );
         self.maybe_reset_remote_stream_mirror_uncertain();
     }
 

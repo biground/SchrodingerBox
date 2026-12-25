@@ -211,11 +211,8 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
             if !ui.is_remote_host_valid_for_open(host_id) {
                 return false;
             }
-            // C06: preserve backpressured background interaction-reconcile opens even when the
-            // user's active focus moved to another session.
-            if ui.has_queued_remote_reconcile_open(host_id, thread_id) {
-                return true;
-            }
+            // E05: NEVER let a backpressured background reconcile `OpenRemoteThread` preempt a
+            // different active session; if the user switched away, prune it and defer its ticket!
             match ui.latest_selection.borrow().as_ref() {
                 Some(sel) => sel.matches_remote(host_id, thread_id),
                 None => ui
@@ -285,7 +282,11 @@ pub(crate) fn prune_invalid_navigation_backpressure(ui: &UiStore) -> usize {
     };
     for (host_id, thread_id) in removed_remote_opens {
         ui.release_backpressured_remote_open(&host_id, &thread_id);
-        ui.clear_remote_reconcile_opens_for_target(&host_id, &thread_id);
+        if ui.is_remote_host_valid_for_open(&host_id) {
+            ui.defer_queued_remote_reconcile_opens_for_target(&host_id, &thread_id);
+        } else {
+            ui.clear_remote_reconcile_opens_for_target(&host_id, &thread_id);
+        }
     }
     removed
 }
@@ -429,7 +430,7 @@ pub(crate) fn cancel_remote_pages_except(
 }
 
 /// Dispatches targeted read-only reconciliation commands (`HydratePinnedThreads` for local
-/// threads, `OpenRemoteThread` for remote threads) bound to `ticket` (`C04`, `C06`).
+/// threads, `OpenRemoteThread` for remote threads) bound to `ticket` (`C04`, `C06`, `E04`, `E05`).
 /// Permits are armed STRICTLY after Core accepts each command (never while backpressured).
 pub(crate) fn dispatch_solicited_interaction_reconcile(
     ui: &UiStore,
@@ -439,23 +440,32 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
 ) {
     if !local_thread_ids.is_empty() {
         let cmd = UiCommand::HydratePinnedThreads {
-            thread_ids: local_thread_ids,
+            thread_ids: local_thread_ids.clone(),
         };
         match dispatch_core_command(ui, cmd) {
             Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                ui.record_accepted_solicited_hydrate_ticket(ticket);
+                ui.record_accepted_solicited_hydrate_permit(ticket, local_thread_ids);
             }
             Err(CommandSendError::Backpressure { .. }) => {
-                ui.transient
-                    .borrow_mut()
-                    .queued_solicited_hydrate_tickets
-                    .push_back(ticket);
+                let mut tr = ui.transient.borrow_mut();
+                tr.queued_solicited_hydrate_tickets.push_back(ticket);
+                tr.queued_solicited_hydrate_permits.push_back(
+                    crate::store::SolicitedHydratePermit {
+                        ticket,
+                        remaining_thread_ids: local_thread_ids.into_iter().collect(),
+                    },
+                );
             }
             Err(CommandSendError::Disconnected) => {}
         }
     }
     for (host_id, shared_workspace_id, thread_id) in remote_targets {
-        let prior_opens = ui.accepted_remote_opens_count(&host_id, &thread_id);
+        // E05: NEVER issue `OpenRemoteThread(H, A)` for a non-active background session — Core
+        // cancels and closes the user's currently active remote view `B` before opening `A`!
+        if !ui.is_currently_viewing_remote_thread(&host_id, &thread_id) {
+            ui.defer_remote_reconcile_ticket(host_id, thread_id, ticket);
+            continue;
+        }
         let eff_sw = shared_workspace_id.or_else(|| {
             ui.model
                 .borrow()
@@ -478,7 +488,10 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
         };
         match dispatch_core_command(ui, cmd) {
             Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                ui.record_accepted_remote_reconcile_open(host_id, thread_id, prior_opens, ticket);
+                // F13 + E06: Core cancels any superseded open stream, so pass `skip_prior_opens = 0`;
+                // E06's `remote_unsettled_write_counts` guard independently prevents premature
+                // unlocks if a stale snapshot arrives while writes remain in flight.
+                ui.record_accepted_remote_reconcile_open(host_id, thread_id, 0, ticket);
             }
             Err(CommandSendError::Backpressure { .. }) => {
                 ui.transient
@@ -493,7 +506,7 @@ pub(crate) fn dispatch_solicited_interaction_reconcile(
     }
 }
 
-/// Safe read-only state verification trigger exposed to interaction cards (`C06`, `C07`).
+/// Safe read-only state verification trigger exposed to interaction cards (`C06`, `C07`, `E05`, `F13`).
 /// Never replays any write command (`ResolveApproval` / `ResolveQuestion` / `ResolveRemoteInteraction`).
 pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractionKey) -> bool {
     if *ui.transport_disconnected.borrow() || *ui.event_channel_closed.borrow() {
@@ -501,6 +514,32 @@ pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractio
     }
     let ticket = ui.next_reconcile_ticket();
     if let Some(ref host_id) = key.host_id {
+        if !ui.is_remote_host_valid_for_open(host_id) {
+            return false;
+        }
+        // E05: when manually refreshing a remote card that is not the currently viewed remote
+        // thread, explicitly switch `latest_selection` to `(host_id, thread_id)` so the manual
+        // reopen matches user intent cleanly (never silently switching behind the user's back).
+        if !ui.is_currently_viewing_remote_thread(host_id, &key.thread_id) {
+            let generation = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some(host_id.clone()),
+                shared_workspace_id: key.shared_workspace_id.clone(),
+                thread_id: key.thread_id.clone(),
+                target_local_seq: None,
+                generation,
+            });
+            cancel_remote_pages_except(ui, None, true, "远端会话视图已切换或关闭，历史分页已取消");
+            ui.notify_recovery_target(
+                None,
+                None,
+                Some((
+                    host_id.clone(),
+                    key.thread_id.clone(),
+                    key.shared_workspace_id.clone(),
+                )),
+            );
+        }
         dispatch_solicited_interaction_reconcile(
             ui,
             ticket,
@@ -520,6 +559,103 @@ pub fn request_manual_interaction_reconcile(ui: &UiStore, key: &SharedInteractio
         );
     }
     true
+}
+
+/// Advances the per-`(host_id, thread_id)` single-flight remote interaction write queue when the
+/// previous accepted or queued write settles (`E06`).
+pub(crate) fn pump_next_serialized_remote_interaction(
+    ui: &UiStore,
+    host_id: &str,
+    thread_id: &str,
+) {
+    if *ui.shutdown_closing.borrow()
+        || *ui.transport_disconnected.borrow()
+        || *ui.event_channel_closed.borrow()
+    {
+        return;
+    }
+    if ui.has_accepted_remote_interaction_in_flight(host_id, thread_id) {
+        return;
+    }
+    let has_bp_for_target = ui.pending_backpressure.borrow().iter().any(|e| {
+        matches!(
+            &e.command,
+            UiCommand::ResolveRemoteInteraction {
+                host_id: h,
+                thread_id: t,
+                ..
+            } if h == host_id && t == thread_id
+        )
+    }) || ui.exhausted_backpressure.borrow().iter().any(|e| {
+        matches!(
+            &e.command,
+            UiCommand::ResolveRemoteInteraction {
+                host_id: h,
+                thread_id: t,
+                ..
+            } if h == host_id && t == thread_id
+        )
+    });
+    if has_bp_for_target {
+        return;
+    }
+    let Some((key, attempt_seq, cmd)) =
+        ui.take_next_serialized_remote_interaction(host_id, thread_id)
+    else {
+        return;
+    };
+    let is_question = is_question_interaction_command(ui, &key, Some(&cmd));
+    let mut dirty = DirtyFlags::default();
+    match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
+        Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+            ui.mark_interaction_attempt_accepted(key, attempt_seq);
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+        Err(CommandSendError::Backpressure { .. }) => {
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+        Err(CommandSendError::Disconnected) => {
+            let reason = if is_question {
+                "后台核心通道已断开，问答未送达，请重连后重试"
+            } else {
+                "后台核心通道已断开，审批未送达，请重连后重试"
+            };
+            let _ = ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned());
+            let _ = ui.drain_all_serialized_remote_interactions(
+                "后台核心通道已断开，排队等待中的交互未送达，请重连后重试",
+            );
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
+    }
+    if !dirty.is_empty() {
+        ui.commit_dirty(&dirty);
+    }
+}
+
+fn is_question_interaction_command(
+    ui: &UiStore,
+    key: &SharedInteractionKey,
+    cmd: Option<&UiCommand>,
+) -> bool {
+    if ui.interaction_kind(key) == Some(SharedInteractionKind::Question) {
+        return true;
+    }
+    match cmd {
+        Some(
+            UiCommand::ResolveQuestion { .. }
+            | UiCommand::ResolveMultiQuestion { .. }
+            | UiCommand::CancelQuestion { .. },
+        ) => true,
+        Some(UiCommand::ResolveRemoteInteraction { action, .. }) => matches!(
+            action,
+            RemoteInteractionAction::Question { .. }
+                | RemoteInteractionAction::MultiQuestion { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// Explicitly fails and drains all in-flight, pending-dispatch, and queued Search/Page slots
@@ -869,6 +1005,9 @@ fn on_read_track_released(
                             }
                         }
                     };
+                if let Some(ref req) = released_req {
+                    coord.remove_request_tracking(req.consumer, req.direction, req.generation);
+                }
                 if let Some(msg) = reason {
                     coord.fence_notice_active = false;
                     coord.last_error = Some(msg.to_owned());
@@ -990,6 +1129,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             .is_some_and(|r| r.consumer == consumer)
             && let Some(req) = coord.older_pending_dispatch.take()
         {
+            coord.remove_request_tracking(req.consumer, req.direction, req.generation);
             cancelled.push((PageDirection::Older, req.generation));
             cancelled_pages.push((req, None));
         }
@@ -999,6 +1139,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             .is_some_and(|r| r.consumer == consumer)
             && let Some(req) = coord.newer_pending_dispatch.take()
         {
+            coord.remove_request_tracking(req.consumer, req.direction, req.generation);
             cancelled.push((PageDirection::Newer, req.generation));
             cancelled_pages.push((req, None));
         }
@@ -1264,6 +1405,10 @@ pub(crate) fn fail_only_queued_import_and_approvals_on_channel_closed(ui: &UiSto
             dirty.transient = true;
         }
     }
+    if ui.drain_all_serialized_remote_interactions(reason) > 0 {
+        dirty.workspace = true;
+        dirty.transient = true;
+    }
     let removed_import_seqs = ui.drain_all_queued_import_batches();
     if let Some(&batch_seq) = removed_import_seqs.last() {
         ui.clear_import_dispatch_receipt_if_seq(batch_seq);
@@ -1327,27 +1472,35 @@ pub fn withdraw_queued_import_batch(ui: &UiStore, batch_seq: u64) -> bool {
     true
 }
 
-/// Atomically withdraws an unaccepted queued approval command from `pending_backpressure`
-/// without disturbing earlier waiting-manual writes or other queued commands' FIFO order (`B04`).
+/// Atomically withdraws an unaccepted queued approval or question command from
+/// `pending_backpressure` or `serialized_remote_interactions` without disturbing earlier
+/// waiting-manual writes or other queued commands' FIFO order (`B04`, `E06`, `F12`).
 pub fn withdraw_queued_approval(ui: &UiStore, key: &SharedInteractionKey) -> bool {
     if !ui.is_approval_queued_unaccepted(key) {
         return false;
     }
+    let is_question = is_question_interaction_command(ui, key, None);
+    let mut removed_from_bp = false;
     let removed_cmd = {
         let mut pending = ui.pending_backpressure.borrow_mut();
         if let Some(pos) = pending.iter().position(|entry| {
             shared_interaction_key_for_command(&entry.command).as_ref() == Some(key)
         }) {
             pending.remove(pos);
+            removed_from_bp = true;
             true
         } else {
             false
         }
-    };
+    } || ui.remove_serialized_remote_interaction(key);
     if !removed_cmd {
         return false;
     }
-    let reason = "已撤回排队等待中的审批决定，可重新选择".to_owned();
+    let reason = if is_question {
+        "已撤回排队等待中的问答提交，可重新选择".to_owned()
+    } else {
+        "已撤回排队等待中的审批决定，可重新选择".to_owned()
+    };
     let _ = if let Some(token) = ui.take_queued_approval_attempt(key) {
         ui.fail_interaction_submission_if_attempt(key, token, reason)
     } else {
@@ -1357,6 +1510,9 @@ pub fn withdraw_queued_approval(ui: &UiStore, key: &SharedInteractionKey) -> boo
     dirty.workspace = true;
     dirty.transient = true;
     ui.commit_dirty(&dirty);
+    if removed_from_bp && let Some(ref host_id) = key.host_id {
+        pump_next_serialized_remote_interaction(ui, host_id, &key.thread_id);
+    }
     true
 }
 
@@ -1413,6 +1569,11 @@ fn fail_queued_import_and_approvals_on_disconnect(ui: &UiStore, reason: &str) {
             dirty.workspace = true;
             dirty.transient = true;
         }
+    }
+
+    if ui.drain_all_serialized_remote_interactions(reason) > 0 {
+        dirty.workspace = true;
+        dirty.transient = true;
     }
 
     let removed_import_seqs = ui.drain_all_queued_import_batches();
@@ -1625,7 +1786,19 @@ where
         Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
             *ui.transport_disconnected.borrow_mut() = false;
             if let Some((host_id, thread_id)) = open_remote_key {
-                ui.record_accepted_remote_open(host_id, thread_id);
+                ui.record_accepted_remote_open(host_id.clone(), thread_id.clone());
+                // E05: when the user navigates back to a remote thread with a deferred reconcile
+                // ticket, arm this open immediately (`skip = 0`).
+                if let Some(deferred_ticket) =
+                    ui.take_deferred_remote_reconcile_ticket(&host_id, &thread_id)
+                {
+                    ui.record_accepted_remote_reconcile_open(
+                        host_id,
+                        thread_id,
+                        0,
+                        deferred_ticket,
+                    );
+                }
             }
             if let Some((host_id, thread_id, dir, cursor)) = remote_page_key {
                 let _ = ui
@@ -1867,7 +2040,11 @@ where
             } = &entry.command
             {
                 ui.release_backpressured_remote_open(host_id, thread_id);
-                ui.clear_remote_reconcile_opens_for_target(host_id, thread_id);
+                if ui.is_remote_host_valid_for_open(host_id) {
+                    ui.defer_queued_remote_reconcile_opens_for_target(host_id, thread_id);
+                } else {
+                    ui.clear_remote_reconcile_opens_for_target(host_id, thread_id);
+                }
             }
             continue;
         }
@@ -1915,11 +2092,9 @@ where
                 if matches!(entry.command, UiCommand::HydratePinnedThreads { .. })
                     && entry.recovery.is_none()
                 {
-                    let _ = ui
-                        .transient
-                        .borrow_mut()
-                        .queued_solicited_hydrate_tickets
-                        .pop_front();
+                    let mut tr = ui.transient.borrow_mut();
+                    let _ = tr.queued_solicited_hydrate_tickets.pop_front();
+                    let _ = tr.queued_solicited_hydrate_permits.pop_front();
                 }
                 if let UiCommand::LoadRemoteTranscriptPage {
                     host_id,
@@ -1964,10 +2139,10 @@ where
                     ui.mark_interaction_attempt_accepted(key, token);
                     accepted_approval_or_import = true;
                 }
-                if matches!(entry.command, UiCommand::ImportLocalSessions { .. })
+                if let UiCommand::ImportLocalSessions { ref items, .. } = entry.command
                     && let Some(batch_seq) = ui.pop_pending_import_batch()
                 {
-                    ui.mark_import_batch_accepted(batch_seq);
+                    ui.mark_import_batch_accepted_with_items(batch_seq, items);
                     accepted_approval_or_import = true;
                 }
                 if let UiCommand::LoadRemoteTranscriptPage {
@@ -1988,7 +2163,6 @@ where
                     host_id, thread_id, ..
                 } = &entry.command
                 {
-                    let prior_opens = ui.accepted_remote_opens_count(host_id, thread_id);
                     ui.promote_backpressured_remote_open_to_accepted(
                         host_id.clone(),
                         thread_id.clone(),
@@ -2010,26 +2184,41 @@ where
                             }
                             t
                         };
-                        if let Some(ticket) = queued_ticket {
+                        let deferred_ticket =
+                            ui.take_deferred_remote_reconcile_ticket(host_id, thread_id);
+                        let effective_ticket = match (queued_ticket, deferred_ticket) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        if let Some(ticket) = effective_ticket {
                             ui.record_accepted_remote_reconcile_open(
                                 host_id.clone(),
                                 thread_id.clone(),
-                                prior_opens,
+                                0,
                                 ticket,
                             );
                         }
                     }
                 }
-                if matches!(entry.command, UiCommand::HydratePinnedThreads { .. })
+                if let UiCommand::HydratePinnedThreads { ref thread_ids } = entry.command
                     && entry.recovery.is_none()
                 {
-                    let queued_ticket = ui
-                        .transient
-                        .borrow_mut()
-                        .queued_solicited_hydrate_tickets
-                        .pop_front();
-                    if let Some(ticket) = queued_ticket {
-                        ui.record_accepted_solicited_hydrate_ticket(ticket);
+                    let (queued_permit, queued_ticket) = {
+                        let mut tr = ui.transient.borrow_mut();
+                        (
+                            tr.queued_solicited_hydrate_permits.pop_front(),
+                            tr.queued_solicited_hydrate_tickets.pop_front(),
+                        )
+                    };
+                    if let Some(permit) = queued_permit {
+                        ui.record_accepted_solicited_hydrate_permit(
+                            permit.ticket,
+                            permit.remaining_thread_ids.into_iter().collect(),
+                        );
+                    } else if let Some(ticket) = queued_ticket {
+                        ui.record_accepted_solicited_hydrate_permit(ticket, thread_ids.clone());
                     }
                 }
                 if let UiCommand::SelectThread { thread_id, .. }
@@ -2081,11 +2270,9 @@ where
                         if matches!(entry.command, UiCommand::HydratePinnedThreads { .. })
                             && entry.recovery.is_none()
                         {
-                            let _ = ui
-                                .transient
-                                .borrow_mut()
-                                .queued_solicited_hydrate_tickets
-                                .pop_front();
+                            let mut tr = ui.transient.borrow_mut();
+                            let _ = tr.queued_solicited_hydrate_tickets.pop_front();
+                            let _ = tr.queued_solicited_hydrate_permits.pop_front();
                         }
                         if let UiCommand::LoadRemoteTranscriptPage {
                             host_id,
@@ -2271,9 +2458,22 @@ where
         if !terminal_exhausted.is_empty() {
             let mut dirty = DirtyFlags::default();
             let mut toast_msg: Option<(&'static str, String)> = None;
+            let mut remote_targets_to_pump: Vec<(String, String)> = Vec::new();
             for entry in terminal_exhausted {
                 if let Some(key) = shared_interaction_key_for_command(&entry.command) {
-                    let reason = "命令队列背压已耗尽，审批未送达，请重试".to_owned();
+                    let is_question =
+                        is_question_interaction_command(ui, &key, Some(&entry.command));
+                    let (dedup_key, reason) = if is_question {
+                        (
+                            "cmd-backpressure-exhausted:question",
+                            "命令队列背压已耗尽，问答未送达，请重试".to_owned(),
+                        )
+                    } else {
+                        (
+                            "cmd-backpressure-exhausted:approval",
+                            "命令队列背压已耗尽，审批未送达，请重试".to_owned(),
+                        )
+                    };
                     let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key)
                     {
                         ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.clone())
@@ -2284,7 +2484,10 @@ where
                         dirty.workspace = true;
                         dirty.transient = true;
                     }
-                    toast_msg = Some(("cmd-backpressure-exhausted:approval", reason));
+                    if let Some(ref h) = key.host_id {
+                        remote_targets_to_pump.push((h.clone(), key.thread_id.clone()));
+                    }
+                    toast_msg = Some((dedup_key, reason));
                 } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
                     let reason = "命令队列背压已耗尽，导入未送达，请重试".to_owned();
                     let batch_seq = ui
@@ -2319,6 +2522,9 @@ where
             }
             if !dirty.is_empty() {
                 ui.commit_dirty(&dirty);
+            }
+            for (h, t) in remote_targets_to_pump {
+                pump_next_serialized_remote_interaction(ui, &h, &t);
             }
         }
 
@@ -3251,6 +3457,10 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 ui.notify_recovery_target(Some(thread_id.clone()), *target_seq, None);
             }
             if let Some(host_id) = host_id {
+                if ui.has_uncertain_remote_interaction(host_id, thread_id) {
+                    let ticket = ui.next_reconcile_ticket();
+                    ui.defer_remote_reconcile_ticket(host_id.clone(), thread_id.clone(), ticket);
+                }
                 let _ = dispatch_navigation_command(
                     ui,
                     UiCommand::OpenRemoteThread {
@@ -3896,25 +4106,46 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 return;
             };
             let cmd = build_approval_command(decision.clone());
-            match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
-                Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                    ui.mark_interaction_attempt_accepted(key.clone(), attempt_seq);
-                    let _ =
-                        ui.record_approval_dispatch_receipt(key, ApprovalDispatchOutcome::Accepted);
-                }
-                Err(CommandSendError::Backpressure { .. }) => {
-                    let _ = ui.record_approval_dispatch_receipt(
-                        key,
-                        ApprovalDispatchOutcome::QueuedBackpressure,
-                    );
-                }
-                Err(CommandSendError::Disconnected) => {
-                    let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
-                    let _ = ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
-                    let _ = ui.record_approval_dispatch_receipt(
-                        key,
-                        ApprovalDispatchOutcome::Disconnected,
-                    );
+            // E06: serialize remote interaction writes per `(host_id, thread_id)` so at most one
+            // `ResolveRemoteInteraction` is ever in flight on Core per remote thread.
+            if let Some(ref host_id) = key.host_id
+                && ui.has_pending_remote_interaction_for(host_id, &key.thread_id)
+            {
+                ui.enqueue_serialized_remote_interaction(
+                    host_id.clone(),
+                    key.thread_id.clone(),
+                    key.clone(),
+                    attempt_seq,
+                    cmd,
+                );
+                let _ = ui.record_approval_dispatch_receipt(
+                    key,
+                    ApprovalDispatchOutcome::QueuedBackpressure,
+                );
+            } else {
+                match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
+                    Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                        ui.mark_interaction_attempt_accepted(key.clone(), attempt_seq);
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::Accepted,
+                        );
+                    }
+                    Err(CommandSendError::Backpressure { .. }) => {
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::QueuedBackpressure,
+                        );
+                    }
+                    Err(CommandSendError::Disconnected) => {
+                        let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
+                        let _ =
+                            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::Disconnected,
+                        );
+                    }
                 }
             }
             dirty.workspace = true;
@@ -3939,25 +4170,45 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 return;
             };
             let cmd = build_question_command(submission.clone());
-            match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
-                Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                    ui.mark_interaction_attempt_accepted(key.clone(), attempt_seq);
-                    let _ =
-                        ui.record_approval_dispatch_receipt(key, ApprovalDispatchOutcome::Accepted);
-                }
-                Err(CommandSendError::Backpressure { .. }) => {
-                    let _ = ui.record_approval_dispatch_receipt(
-                        key,
-                        ApprovalDispatchOutcome::QueuedBackpressure,
-                    );
-                }
-                Err(CommandSendError::Disconnected) => {
-                    let reason = "后台核心通道已断开，问答未送达，请重连后重试".to_owned();
-                    let _ = ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
-                    let _ = ui.record_approval_dispatch_receipt(
-                        key,
-                        ApprovalDispatchOutcome::Disconnected,
-                    );
+            // E06: serialize remote interaction writes per `(host_id, thread_id)`.
+            if let Some(ref host_id) = key.host_id
+                && ui.has_pending_remote_interaction_for(host_id, &key.thread_id)
+            {
+                ui.enqueue_serialized_remote_interaction(
+                    host_id.clone(),
+                    key.thread_id.clone(),
+                    key.clone(),
+                    attempt_seq,
+                    cmd,
+                );
+                let _ = ui.record_approval_dispatch_receipt(
+                    key,
+                    ApprovalDispatchOutcome::QueuedBackpressure,
+                );
+            } else {
+                match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
+                    Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                        ui.mark_interaction_attempt_accepted(key.clone(), attempt_seq);
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::Accepted,
+                        );
+                    }
+                    Err(CommandSendError::Backpressure { .. }) => {
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::QueuedBackpressure,
+                        );
+                    }
+                    Err(CommandSendError::Disconnected) => {
+                        let reason = "后台核心通道已断开，问答未送达，请重连后重试".to_owned();
+                        let _ =
+                            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
+                        let _ = ui.record_approval_dispatch_receipt(
+                            key,
+                            ApprovalDispatchOutcome::Disconnected,
+                        );
+                    }
                 }
             }
             dirty.workspace = true;
@@ -4334,12 +4585,12 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 );
                 let _ = dispatch_core_command(ui, (**cmd).clone());
             }
-            UiCommand::ImportLocalSessions { .. } => {
+            UiCommand::ImportLocalSessions { items, .. } => {
                 let batch_seq = ui.allocate_import_dispatch_seq();
                 match dispatch_core_command_with_attempt(ui, (**cmd).clone(), None, Some(batch_seq))
                 {
                     Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                        ui.mark_import_batch_accepted(batch_seq);
+                        ui.mark_import_batch_accepted_with_items(batch_seq, items);
                         let _ = ui.record_import_dispatch_receipt_with_seq(
                             batch_seq,
                             ImportDispatchOutcome::Accepted,
