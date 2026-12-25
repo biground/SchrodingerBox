@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_core::element::create_root;
+use nsh_core::element::reactive::Runtime;
 use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
 use workbench_core::delegation::DelegationPhase;
 use workbench_core::layout::{RightPanelTab, WindowChromeMode};
@@ -143,6 +144,13 @@ fn make_peer(host_id: &str, display_name: &str, revoked: bool) -> PairedPeerReco
         revoked,
         updated_at_ms: 1_700_000_000_000,
     }
+}
+
+fn with_reactive_root(f: impl FnOnce()) {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(f);
+    owner.dispose();
 }
 
 fn make_test_ctx(
@@ -466,7 +474,7 @@ fn workspace_root_lazy_pagination_and_child_smart_folding() {
 
 #[test]
 fn search_consumer_sidebar_isolated_from_palette_same_query_same_page() {
-    let (owner, ()) = create_root(|| {
+    with_reactive_root(|| {
         let mut model = WorkbenchStore::empty_state();
         model.workspaces.push(make_workspace("ws-1", "Alpha"));
         model.threads.push(make_thread(
@@ -601,12 +609,11 @@ fn search_consumer_sidebar_isolated_from_palette_same_query_same_page() {
 
         clear_sidebar_state_for(&ui);
     });
-    owner.dispose();
 }
 
 #[test]
 fn new_thread_intent_supports_local_and_remote_targets() {
-    let (owner, ()) = create_root(|| {
+    with_reactive_root(|| {
         let mut model = WorkbenchStore::empty_state();
         model.workspaces.push(make_workspace("ws-1", "Alpha"));
         model.active_workspace_id = "ws-1".to_owned();
@@ -645,13 +652,12 @@ fn new_thread_intent_supports_local_and_remote_targets() {
 
         clear_sidebar_state_for(&ui);
     });
-    owner.dispose();
 }
 
 #[test]
 fn narrow_screen_640_and_759_dip_overlay_reachability_and_auto_close() {
-    let (owner, ()) = create_root(|| {
-        for width in [640.0_f32, 759.0_f32] {
+    for width in [640.0_f32, 759.0_f32] {
+        with_reactive_root(|| {
             let mut model = WorkbenchStore::empty_state();
             model.workspaces.push(make_workspace("ws-1", "Alpha"));
             model.threads.push(make_thread(
@@ -719,9 +725,8 @@ fn narrow_screen_640_and_759_dip_overlay_reachability_and_auto_close() {
             );
 
             clear_sidebar_state_for(&ui);
-        }
-    });
-    owner.dispose();
+        });
+    }
 }
 
 /// Stand-in drop target representing `208` composer's two drop surfaces (empty state & docked composer)
@@ -846,7 +851,7 @@ fn dragged_thread_ref_four_sources_and_stand_in_drop_targets() {
 
 #[test]
 fn rename_archive_modals_overlay_rev_authoritative_cleanup_and_f6_focus() {
-    let (owner, ()) = create_root(|| {
+    with_reactive_root(|| {
         let mut model = WorkbenchStore::empty_state();
         model.workspaces.push(make_workspace("ws-1", "Alpha"));
         model.threads.push(make_thread(
@@ -970,7 +975,6 @@ fn rename_archive_modals_overlay_rev_authoritative_cleanup_and_f6_focus() {
 
         clear_sidebar_state_for(&ui);
     });
-    owner.dispose();
 }
 
 #[test]
