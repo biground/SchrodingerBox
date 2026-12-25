@@ -639,7 +639,7 @@ pub fn install(cx: &FeatureCtx) {
             CoreEvent::RemoteThreadResynced {
                 host_id,
                 thread_id,
-                snapshot,
+                items,
                 reason,
                 ..
             } => {
@@ -648,9 +648,9 @@ pub fn install(cx: &FeatureCtx) {
                     && ctrl_ev.consume_landed_older_outcome(
                         Some(host_id.as_str()),
                         thread_id,
-                        snapshot.earliest_seq,
-                        snapshot.latest_seq,
-                        snapshot.items.len(),
+                        items.first().map(|i| i.item_seq),
+                        items.last().map(|i| i.item_seq),
+                        items.len(),
                     )
                 {
                     ctrl_ev.bump_rail();

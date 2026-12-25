@@ -3580,16 +3580,18 @@ fn make_real_dispatch_ctx(model: WorkbenchStore) -> FeatureCtx {
         Rc::clone(&store.event_observers),
         Rc::clone(&store.intent_handlers),
         store.preflight_review.borrow().clone(),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
     ));
     let store_emit = Rc::clone(&store);
-    let cx = FeatureCtx::new(
+    let cx = FeatureCtx {
         store,
-        ports,
-        Rc::new(move |intent| {
+        emit: Rc::new(move |intent| {
             crate::bridge::dispatch::handle_intent(&store_emit, intent);
         }),
-        WindowScope::Workbench,
-    );
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
     install(&cx);
     crate::features::transcript::install(&cx);
     cx
@@ -3917,21 +3919,14 @@ fn wo213g_b01_real_pipeline_concurrent_preflight_fifo_error_isolation_inspector_
             event: CoreEvent::RemoteThreadResynced {
                 host_id: "peer-r".to_owned(),
                 thread_id: "rthr-1".to_owned(),
-                snapshot: TranscriptPage {
-                    thread_id: "rthr-1".to_owned(),
-                    items: vec![SequencedTranscriptItem {
-                        item_seq: 50,
-                        item: TranscriptItem::assistant("r-50", "远端", "09:50", false),
-                    }],
-                    earliest_seq: Some(50),
-                    latest_seq: Some(50),
-                    total_items: 2,
-                    has_more: false,
-                    has_newer: false,
-                    payload_blobs: Vec::new(),
-                },
-                revision: 2,
-                reason: RemoteResyncReason::OlderHistoryPage { before_seq: 60 },
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 50,
+                    item: TranscriptItem::assistant("r-50", "远端", "09:50", false),
+                }],
+                latest_seq: Some(60),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
             },
         })],
         5,

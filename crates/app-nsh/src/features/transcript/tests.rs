@@ -5116,16 +5116,18 @@ fn wo213g_b01_b02_transcript_page_outcomes_isolation_and_terminal_cleanup() {
                 Rc::clone(&ui.event_observers),
                 Rc::clone(&ui.intent_handlers),
                 ui.preflight_review.borrow().clone(),
+                Rc::clone(&ui.settings_close_interceptors),
+                Rc::clone(&ui.focus_consumers),
             ));
             let ui_emit = Rc::clone(&ui);
-            let cx = FeatureCtx::new(
-                Rc::clone(&ui),
-                ports,
-                Rc::new(move |intent| {
+            let cx = FeatureCtx {
+                store: Rc::clone(&ui),
+                emit: Rc::new(move |intent| {
                     crate::bridge::dispatch::handle_intent(&ui_emit, intent);
                 }),
-                WindowScope::Workbench,
-            );
+                ports,
+                window_scope: WindowScope::Workbench,
+            };
             install_transcript_hooks(&cx);
             (ui, cx)
         };
