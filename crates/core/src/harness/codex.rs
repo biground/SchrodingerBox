@@ -2455,6 +2455,7 @@ pub enum CodexEvent {
         last_input_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
         last_output_tokens: Option<u64>,
+        last_reasoning_output_tokens: Option<u64>,
     },
     ThreadStatusChanged {
         thread_id: String,
@@ -4111,6 +4112,7 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
             let last_input = opt_u64(last_obj, "inputTokens");
             let last_cached_input = opt_u64(last_obj, "cachedInputTokens");
             let last_output = opt_u64(last_obj, "outputTokens");
+            let last_reasoning_output = opt_u64(last_obj, "reasoningOutputTokens");
             let total_tokens = opt_u64(total_obj, "totalTokens");
             let total_input_tokens = opt_u64(total_obj, "inputTokens");
             let total_cached_input_tokens = opt_u64(total_obj, "cachedInputTokens");
@@ -4140,6 +4142,7 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 last_input_tokens: last_input,
                 last_cached_input_tokens: last_cached_input,
                 last_output_tokens: last_output,
+                last_reasoning_output_tokens: last_reasoning_output,
             })
         }
         "account/rateLimits/updated" => parse_codex_rate_limits_update(params)

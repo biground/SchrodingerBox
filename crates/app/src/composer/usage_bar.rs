@@ -116,18 +116,8 @@ impl ComposerLongSessionState {
 
 impl gpui::Global for ComposerLongSessionState {}
 
-/// Local usage cost & token aggregate observed inside one quota window (`WO-101`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct QuotaWindowUsageSample {
-    pub cost_micros: u64,
-    pub tokens: u64,
-}
-
-impl QuotaWindowUsageSample {
-    pub fn cost_usd(self) -> f64 {
-        (self.cost_micros as f64) / 1_000_000.0
-    }
-}
+/// Local usage cost & token aggregate observed inside one quota window (`WO-101`, `WO-152`).
+pub use workbench_core::model::QuotaWindowUsageSample;
 
 /// Per-render quota snap animation clock and cached window back-calculation samples
 /// synchronized via `cx.set_global` from `WorkbenchShell::render` (`WO-101`).
@@ -3529,6 +3519,8 @@ mod tests {
                 latest_request_ttft_ms: Some(1_100),
                 output_tokens_per_sec_x10: Some(845),
                 session_output_tokens_per_sec_x10: Some(845),
+                session_timed_output_tokens: Some(1_500),
+                session_timed_output_ms: Some(17_751),
                 turn_duration_ms: Some(12_000),
                 estimated_cost_micros: Some(94_500),
                 input_cost_micros: Some(60_000),
@@ -4489,5 +4481,142 @@ mod tests {
         assert!(prod.contains("this.toggle_active_thread_long_session(cx)"));
         assert!(prod.contains("UsagePopoverKind::LongSessionHelp"));
         assert!(prod.contains("SettingsSection::Background"));
+    }
+
+    #[test]
+    fn wo152_cold_start_initial_snapshot_restores_tps_cost_and_quota_backcalc() {
+        use workbench_core::model::{
+            AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, QuotaBucket,
+            WorkbenchStore,
+        };
+        use workbench_core::store::WorkbenchDb;
+
+        let now = 1_798_250_000_000_i64;
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let proj = db
+            .open_or_create_project("/tmp/wo152-ui-restore", now)
+            .unwrap();
+        let thread = db
+            .create_thread(
+                &proj.id,
+                "冷恢复展示验证",
+                HarnessKind::Agy,
+                Some("gemini-4-neon-high"),
+                None,
+                Some("native-agy-ui-152"),
+                now + 10,
+            )
+            .unwrap();
+
+        let mut usage = SessionUsageSnapshot {
+            context_used_tokens: Some(120_000),
+            context_window_tokens: Some(1_000_000),
+            context_usage_permille: Some(120),
+            input_tokens: Some(120_000),
+            output_tokens: Some(2_500),
+            total_tokens: Some(122_500),
+            latest_request_ttft_ms: Some(900),
+            turn_duration_ms: Some(18_000),
+            estimated_cost_micros: Some(315_000),
+            cost_source: Some(CostSource::PublicPrice),
+            request_count: 2,
+            ..Default::default()
+        };
+        usage.record_output_speed_sample(1_000, 10_000); // 100.0 tok/s
+        usage.record_output_speed_sample(1_500, 10_000); // 150.0 tok/s latest, 125.0 avg
+        db.update_thread_usage_metrics(&thread.id, &usage).unwrap();
+
+        let bucket = QuotaBucket {
+            id: "gemini-5h".into(),
+            group_name: Some("Gemini Models".into()),
+            group_order: 0,
+            window: "5h".into(),
+            period: QuotaPeriodKind::FiveHour,
+            remaining_permille: 600,
+            used_percent: 40,
+            remaining_percent: 60,
+            reset_time: Some("2099-12-26T10:00:00Z".into()),
+            description: None,
+        };
+        let backcalc_key = agy_quota_backcalc_key(&bucket);
+        let agy_quota = AgyQuotaSnapshot {
+            fetched_at_ms: now + 20,
+            description: None,
+            source: "agy --print=/usage".into(),
+            buckets: vec![bucket],
+        };
+        db.save_last_agy_quota(&agy_quota, now + 20).unwrap();
+
+        let codex_rl = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+            primary: Some(CodexRateLimitWindow {
+                used_percent: Some(50),
+                resets_at: Some((now + 18_000_000) / 1_000),
+                window_duration_mins: Some(300),
+            }),
+            secondary: None,
+        };
+        db.save_last_codex_rate_limits(Some(&codex_rl), now + 25)
+            .unwrap();
+        db.record_live_quota_backcalc_delta(
+            &[
+                (backcalc_key.clone(), Some(now + 18_000_000)),
+                (codex_quota_backcalc_key("primary"), Some(now + 18_000_000)),
+            ],
+            4_000_000, // $4.00 at 40% used => ~$10.00 estimated window total
+            800_000,
+            now + 30,
+        )
+        .unwrap();
+
+        let initial = db.load_initial_snapshot(now + 100).unwrap();
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.apply_initial_snapshot(initial);
+        store.active_thread_id = Some(thread.id.clone());
+
+        let restored = store
+            .active_thread_usage()
+            .expect("active thread usage hydrated from initial snapshot");
+        assert_eq!(restored.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored.session_output_tokens_per_sec_x10, Some(1_250));
+        assert_eq!(restored.estimated_cost_micros, Some(315_000));
+        assert_eq!(store.agy_quota, Some(agy_quota.clone()));
+        assert_eq!(store.codex_rate_limits, Some(codex_rl.clone()));
+
+        let persisted_sample = store
+            .quota_backcalc_samples
+            .get(&backcalc_key)
+            .copied()
+            .expect("persisted backcalc sample hydrated");
+        let est = estimate_quota_backcalc(
+            40.0,
+            60.0,
+            persisted_sample.cost_usd(),
+            persisted_sample.tokens,
+        )
+        .expect("backcalc estimate from persisted sample");
+        assert!((est.estimated_total_usd - 10.0).abs() < 0.05);
+        assert!((est.estimated_remaining_usd - 6.0).abs() < 0.05);
+
+        let ui_state = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon-high".into()),
+            is_remote: false,
+            turn_metrics: TurnMetrics {
+                elapsed_secs: Some(18),
+                context_used_tokens: Some(120_000),
+                context_window_tokens: Some(1_000_000),
+            },
+            usage: Some(restored.clone()),
+            agy_quota: store.agy_quota.clone(),
+            agy_quota_refreshing: false,
+            agy_quota_error: None,
+        };
+        let summary = build_usage_strip_summary_at(&ui_state, store.codex_rate_limits.as_ref(), now + 100);
+        assert_eq!(summary.items[0].text, "额度 60% (5h)");
+        assert_eq!(summary.items[2].text, "费用 $0.315");
+        assert!(summary.context_tooltip_text.contains("150.0 tok/s"));
     }
 }

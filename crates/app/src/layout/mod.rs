@@ -2999,6 +2999,11 @@ impl WorkbenchShell {
             crate::theme::current_theme_mode(cx),
         );
         snap.codex_rate_limits = self.codex_rate_limits.clone();
+        for (key, sample) in &self.quota_backcalc_cache {
+            if !sample.is_empty() || !snap.quota_backcalc_samples.contains_key(key) {
+                snap.quota_backcalc_samples.insert(key.clone(), *sample);
+            }
+        }
         snap.peer_grants = self.peer_grants.clone();
         snap
     }
@@ -3721,8 +3726,32 @@ impl WorkbenchShell {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.quota_backcalc_task = None;
+                let mut to_persist = BTreeMap::new();
                 for (key, sample) in samples {
-                    this.quota_backcalc_cache.insert(key, sample);
+                    if !sample.is_empty() {
+                        let prev = this.quota_backcalc_cache.get(&key).copied();
+                        let merged = match prev {
+                            Some(p) if !p.is_empty() => {
+                                crate::composer::usage_bar::QuotaWindowUsageSample {
+                                    cost_micros: p.cost_micros.max(sample.cost_micros),
+                                    tokens: p.tokens.max(sample.tokens),
+                                }
+                            }
+                            _ => sample,
+                        };
+                        this.quota_backcalc_cache.insert(key.clone(), merged);
+                        if prev != Some(merged) {
+                            to_persist.insert(key, merged);
+                        }
+                    } else if !this.quota_backcalc_cache.contains_key(&key) {
+                        this.quota_backcalc_cache.insert(key, sample);
+                    }
+                }
+                if !to_persist.is_empty() {
+                    this.store.apply_quota_backcalc_updated(to_persist.clone());
+                    this.dispatch_core_command(UiCommand::SaveQuotaBackcalcSamples {
+                        samples: to_persist,
+                    });
                 }
                 cx.notify();
             });

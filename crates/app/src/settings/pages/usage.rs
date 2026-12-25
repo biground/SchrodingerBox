@@ -611,6 +611,26 @@ impl UsageState {
         cx.notify();
     }
 
+    pub(crate) fn merge_persisted_quota_samples(
+        &mut self,
+        samples: &BTreeMap<String, QuotaWindowUsageSample>,
+    ) {
+        for (key, sample) in samples {
+            if !sample.is_empty() {
+                let merged = match self.quota_samples.get(key).copied() {
+                    Some(prev) if !prev.is_empty() => QuotaWindowUsageSample {
+                        cost_micros: prev.cost_micros.max(sample.cost_micros),
+                        tokens: prev.tokens.max(sample.tokens),
+                    },
+                    _ => *sample,
+                };
+                self.quota_samples.insert(key.clone(), merged);
+            } else if !self.quota_samples.contains_key(key) {
+                self.quota_samples.insert(key.clone(), *sample);
+            }
+        }
+    }
+
     pub(crate) fn requery_with_quota(
         &mut self,
         agy_quota: Option<AgyQuotaSnapshot>,
@@ -668,7 +688,33 @@ impl UsageState {
                                 .scroll_to_item(report.data.buckets.len() - 1);
                         }
                         state.report = Some(Arc::new(report));
-                        state.quota_samples = quota_samples;
+                        let mut to_persist = BTreeMap::new();
+                        for (key, sample) in quota_samples {
+                            if !sample.is_empty() {
+                                let prev = state.quota_samples.get(&key).copied();
+                                let merged = match prev {
+                                    Some(p) if !p.is_empty() => QuotaWindowUsageSample {
+                                        cost_micros: p.cost_micros.max(sample.cost_micros),
+                                        tokens: p.tokens.max(sample.tokens),
+                                    },
+                                    _ => sample,
+                                };
+                                state.quota_samples.insert(key.clone(), merged);
+                                if prev != Some(merged) {
+                                    to_persist.insert(key, merged);
+                                }
+                            } else if !state.quota_samples.contains_key(&key) {
+                                state.quota_samples.insert(key, sample);
+                            }
+                        }
+                        if !to_persist.is_empty() {
+                            let _ = crate::dispatch_settings_command(
+                                workbench_core::command::UiCommand::SaveQuotaBackcalcSamples {
+                                    samples: to_persist,
+                                },
+                                cx,
+                            );
+                        }
                     }
                     Err(e) => {
                         state.report = None;

@@ -1931,6 +1931,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
                 thinking_level: None,
                 started_at: Instant::now(),
                 first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
                 last_elapsed_secs: 0,
                 last_action_summary: String::new(),
                 turn_metrics: TurnMetrics::empty(),

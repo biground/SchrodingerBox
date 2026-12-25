@@ -32,7 +32,8 @@ use crate::model::{
     LocalSessionScanRoots, LocalSessionScanSummary, LongSessionPhase, LongSessionPolicyConfig,
     ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
-    PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
+    PinnedMessageCandidate, QuestionPromptAnswer, QuotaWindowUsageSample, SequencedTranscriptItem,
+    SessionUsageSnapshot,
     SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
     ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
     ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
@@ -840,6 +841,10 @@ pub enum UiCommand {
     RefreshAgyQuota {
         force: bool,
     },
+    /// Persists freshly sampled quota window back-calculation values into SQLite (`WO-152`).
+    SaveQuotaBackcalcSamples {
+        samples: BTreeMap<String, QuotaWindowUsageSample>,
+    },
     /// Runs an isolated, read-only `/btw` sidebar explanation request (`WO-120B`).
     /// Never writes SQLite `threads` / `transcript_items` and never touches active main sessions.
     AskBtwSideExplain {
@@ -972,6 +977,7 @@ impl UiCommand {
             Self::ScanLocalSessions { .. } => "ScanLocalSessions",
             Self::ImportLocalSessions { .. } => "ImportLocalSessions",
             Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
+            Self::SaveQuotaBackcalcSamples { .. } => "SaveQuotaBackcalcSamples",
             Self::AskBtwSideExplain { .. } => "AskBtwSideExplain",
             Self::CancelBtwSideExplain { .. } => "CancelBtwSideExplain",
             Self::ConfigureMcpBridge { .. } => "ConfigureMcpBridge",
@@ -1464,6 +1470,8 @@ pub enum CoreEvent {
     /// Live Codex account rate-limit snapshot updated (`account/rateLimits/updated`) or cleared
     /// (`account/updated`) (`WO-088`, `C-05`).
     CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
+    /// Persisted quota window back-calculation samples updated on quota refresh or turn settlement (`WO-152`).
+    QuotaBackcalcUpdated(BTreeMap<String, QuotaWindowUsageSample>),
     /// Streaming text chunk for an isolated `/btw` sidebar explanation request (`WO-120B`).
     BtwExplainDelta {
         request_id: String,

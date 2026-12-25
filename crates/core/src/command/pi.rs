@@ -846,8 +846,10 @@ impl CoreWorker {
                     ActivePiTurn {
                         turn_token,
                         agent_started: false,
+                        model_id: effective_model.clone(),
                         started_at: Instant::now(),
                         first_output_at: None,
+                        stream_meter: StreamGenerationMeter::new(),
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
@@ -1111,11 +1113,9 @@ impl CoreWorker {
                     return;
                 } else {
                     let turn_token = self.next_pi_turn_token();
-                    let metrics = self
-                        .db
-                        .get_thread_metadata(&local_tid, now)
-                        .ok()
-                        .flatten()
+                    let meta = self.db.get_thread_metadata(&local_tid, now).ok().flatten();
+                    let model_id = meta.as_ref().and_then(|m| m.model_id.clone());
+                    let metrics = meta
                         .map(|m| m.turn_metrics)
                         .unwrap_or_else(TurnMetrics::empty);
                     self.active_pi_turns.insert(
@@ -1123,8 +1123,10 @@ impl CoreWorker {
                         ActivePiTurn {
                             turn_token,
                             agent_started: true,
+                            model_id,
                             started_at: Instant::now(),
                             first_output_at: None,
+                            stream_meter: StreamGenerationMeter::new(),
                             last_elapsed_secs: 0,
                             last_action_summary: "Pi 正在执行回合…".to_string(),
                             turn_metrics: TurnMetrics {
@@ -1178,7 +1180,9 @@ impl CoreWorker {
                 let Some(turn) = self.active_pi_turns.get_mut(&local_tid) else {
                     return;
                 };
-                turn.first_output_at.get_or_insert_with(Instant::now);
+                let now_inst = Instant::now();
+                turn.first_output_at.get_or_insert(now_inst);
+                turn.stream_meter.on_text_delta(now_inst);
                 turn.active_message_id = Some(message_id.clone());
                 let (delta, pending) = turn.prediction.push(&message_id, &delta);
                 self.set_prediction_tail(&local_tid, pending);
@@ -1217,7 +1221,9 @@ impl CoreWorker {
                 let Some(turn) = self.active_pi_turns.get_mut(&local_tid) else {
                     return;
                 };
-                turn.first_output_at.get_or_insert_with(Instant::now);
+                let now_inst = Instant::now();
+                turn.first_output_at.get_or_insert(now_inst);
+                turn.stream_meter.on_reasoning_delta(now_inst);
                 let delta = turn
                     .in_flight_thinking
                     .entry(reasoning_id.clone())
@@ -1289,6 +1295,9 @@ impl CoreWorker {
                 }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
+                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 let reasoning_id = format!("{message_id}-thinking");
                 let streamed = self
                     .active_pi_turns
@@ -1375,6 +1384,7 @@ impl CoreWorker {
                 self.record_child_turn_activity(&local_tid);
                 self.set_prediction_tail(&local_tid, false);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
                     turn.prediction.invalidate();
                     turn.active_message_id = None;
                     turn.in_flight_tools.insert(
@@ -1532,6 +1542,9 @@ impl CoreWorker {
             PiEvent::CompactionStarted { reason } => {
                 let reason = reason.as_deref().map(clean_diagnostic);
                 self.cancel_prediction(&local_tid);
+                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 self.pi_compacting_threads.insert(local_tid.clone());
                 if let Some(client) = self.pi_clients.get(&local_tid) {
                     client.set_compacted_tokens_after(None);
@@ -1619,11 +1632,14 @@ impl CoreWorker {
                     now,
                 );
             }
-            PiEvent::TurnEnd { usage_tokens } => {
+            PiEvent::TurnEnd { usage_tokens, usage } => {
                 if self.is_stale_pi_stream_event(&local_tid) {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                if let Some(u) = usage.filter(|u| !u.is_zero()) {
+                    self.apply_pi_turn_usage(&local_tid, u, now);
+                }
                 if usage_tokens.is_some_and(|t| t > 0)
                     && let Some(client) = self.pi_clients.get(&local_tid)
                 {
@@ -1720,6 +1736,9 @@ impl CoreWorker {
             }
             PiEvent::ExtensionUiRequest(req) => {
                 self.touch_pi_activity(&local_tid);
+                if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 if self.active_pi_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
                 }
@@ -1934,6 +1953,10 @@ impl CoreWorker {
                     return;
                 }
 
+                let stats_session_usage = stats
+                    .as_ref()
+                    .and_then(|s| s.session_usage)
+                    .filter(|u| !u.is_zero());
                 let stats_usage = stats.and_then(|s| s.context_usage);
                 let stats_valid = stats_usage
                     .as_ref()
@@ -1961,36 +1984,38 @@ impl CoreWorker {
                     .or_else(|| state_valid.and_then(PiContextUsage::measured_window))
                     .or_else(|| fallback_window_tokens.filter(|&w| w > 0));
 
-                if resolved_used.is_some() || resolved_window.is_some() {
-                    let metrics = if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
-                        if let Some(used) = resolved_used {
-                            turn.turn_metrics.context_used_tokens = Some(used);
-                        }
-                        if let Some(win) = resolved_window {
-                            turn.turn_metrics.context_window_tokens = Some(win);
-                        }
-                        turn.turn_metrics.clone()
-                    } else {
-                        let mut existing = self
-                            .db
-                            .get_thread_metadata(&local_tid, now)
-                            .ok()
-                            .flatten()
-                            .map(|m| m.turn_metrics)
-                            .unwrap_or_else(TurnMetrics::empty);
-                        if let Some(used) = resolved_used {
-                            existing.context_used_tokens = Some(used);
-                        }
-                        if let Some(win) = resolved_window {
-                            existing.context_window_tokens = Some(win);
-                        }
-                        existing
-                    };
-                    let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
-                    self.emit(CoreEvent::TurnMetricsUpdated {
-                        thread_id: local_tid.clone(),
-                        turn_metrics: metrics,
-                    });
+                if resolved_used.is_some() || resolved_window.is_some() || stats_session_usage.is_some() {
+                    if resolved_used.is_some() || resolved_window.is_some() {
+                        let metrics = if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                            if let Some(used) = resolved_used {
+                                turn.turn_metrics.context_used_tokens = Some(used);
+                            }
+                            if let Some(win) = resolved_window {
+                                turn.turn_metrics.context_window_tokens = Some(win);
+                            }
+                            turn.turn_metrics.clone()
+                        } else {
+                            let mut existing = self
+                                .db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .map(|m| m.turn_metrics)
+                                .unwrap_or_else(TurnMetrics::empty);
+                            if let Some(used) = resolved_used {
+                                existing.context_used_tokens = Some(used);
+                            }
+                            if let Some(win) = resolved_window {
+                                existing.context_window_tokens = Some(win);
+                            }
+                            existing
+                        };
+                        let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
+                        self.emit(CoreEvent::TurnMetricsUpdated {
+                            thread_id: local_tid.clone(),
+                            turn_metrics: metrics,
+                        });
+                    }
 
                     let mut snap = self
                         .db
@@ -2003,6 +2028,48 @@ impl CoreWorker {
                     }
                     if let Some(win) = resolved_window {
                         snap.context_window_tokens = Some(win);
+                    }
+                    if let Some(su) = stats_session_usage {
+                        let stats_in = su.total_input_tokens();
+                        let stats_out = su.output_tokens;
+                        let stats_tot = su.total_tokens();
+                        if stats_tot >= snap.total_tokens.unwrap_or(0) && stats_tot > 0 {
+                            snap.input_tokens = Some(stats_in.max(snap.input_tokens.unwrap_or(0)));
+                            snap.cached_read_tokens = Some(
+                                su.cache_read_tokens
+                                    .max(snap.cached_read_tokens.unwrap_or(0)),
+                            );
+                            snap.cached_write_tokens = Some(
+                                su.cache_write_tokens
+                                    .max(snap.cached_write_tokens.unwrap_or(0)),
+                            );
+                            let eff_in = snap.input_tokens.unwrap_or(stats_in);
+                            let eff_cr = snap.cached_read_tokens.unwrap_or(0);
+                            let eff_cw = snap.cached_write_tokens.unwrap_or(0);
+                            snap.uncached_input_tokens =
+                                Some(eff_in.saturating_sub(eff_cr.saturating_add(eff_cw)));
+                            snap.output_tokens =
+                                Some(stats_out.max(snap.output_tokens.unwrap_or(0)));
+                            snap.total_tokens = Some(
+                                snap.input_tokens
+                                    .unwrap_or(0)
+                                    .saturating_add(snap.output_tokens.unwrap_or(0)),
+                            );
+                            snap.session_cache_hit_permille = (eff_in > 0)
+                                .then(|| {
+                                    crate::model::SessionUsageSnapshot::ratio_permille(
+                                        eff_cr, eff_in,
+                                    )
+                                })
+                                .flatten();
+                        }
+                        if let Some(native_cost) = su.cost_micros
+                            && native_cost >= snap.estimated_cost_micros.unwrap_or(0)
+                            && native_cost > 0
+                        {
+                            snap.estimated_cost_micros = Some(native_cost);
+                            snap.cost_source = Some(crate::model::CostSource::Native);
+                        }
                     }
                     snap.recompute_context_permille();
                     snap.data_source = Some("Pi get_session_stats".to_string());
@@ -2021,6 +2088,149 @@ impl CoreWorker {
             } => {
                 self.handle_pi_disconnect(local_tid, reason, recent_stderr, now);
             }
+        }
+    }
+
+    /// Commits one Pi turn's incremental token usage, cache hit rate, cost, and active-streaming
+    /// TPS (`StreamGenerationMeter`, strictly excluding tool execution & approval wait) to SQLite (`WO-152`).
+    fn apply_pi_turn_usage(&mut self, local_tid: &str, usage: PiTokenUsage, now: i64) {
+        let now_inst = Instant::now();
+        let (window, turn_ttft_ms, turn_model_id) =
+            if let Some(turn) = self.active_pi_turns.get_mut(local_tid) {
+                let win = turn.stream_meter.take_window(now_inst);
+                let ttft = turn
+                    .first_output_at
+                    .map(|t| t.saturating_duration_since(turn.started_at).as_millis() as u64);
+                (Some(win), ttft, turn.model_id.clone())
+            } else {
+                (None, None, None)
+            };
+        let model_id = turn_model_id.or_else(|| {
+            self.db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .and_then(|m| m.model_id)
+        });
+        let mut snap = self
+            .db
+            .load_thread_usage_metrics(local_tid)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        let req_in = usage.total_input_tokens();
+        let req_out = usage.output_tokens;
+        let next_in = snap.input_tokens.unwrap_or(0).saturating_add(req_in);
+        let next_cr = snap
+            .cached_read_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.cache_read_tokens);
+        let next_cw = snap
+            .cached_write_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.cache_write_tokens);
+        let next_out = snap.output_tokens.unwrap_or(0).saturating_add(req_out);
+
+        snap.input_tokens = Some(next_in);
+        snap.cached_read_tokens = Some(next_cr);
+        snap.cached_write_tokens = Some(next_cw);
+        snap.uncached_input_tokens =
+            Some(next_in.saturating_sub(next_cr.saturating_add(next_cw)));
+        snap.output_tokens = Some(next_out);
+        snap.total_tokens = Some(next_in.saturating_add(next_out));
+        snap.request_count = snap.request_count.saturating_add(1);
+        if req_in > 0 {
+            snap.latest_cache_hit_permille =
+                crate::model::SessionUsageSnapshot::ratio_permille(usage.cache_read_tokens, req_in);
+        }
+        if next_in > 0 {
+            snap.session_cache_hit_permille =
+                crate::model::SessionUsageSnapshot::ratio_permille(next_cr, next_in);
+        }
+        if let Some(ttft) = turn_ttft_ms {
+            snap.ttft_ms = Some(ttft);
+        }
+        if let Some(win) = window
+            && req_out > 0
+            && win.duration_ms > 0
+        {
+            let eff_out = win.effective_output_tokens(req_out, None);
+            if eff_out > 0 {
+                snap.record_output_speed_sample(eff_out, win.duration_ms);
+            }
+        }
+        if let Some(ref mid) = model_id {
+            snap.last_model_id = Some(mid.clone());
+        }
+
+        if let Some(native_cost) = usage.cost_micros {
+            snap.estimated_cost_micros = Some(
+                snap.estimated_cost_micros
+                    .unwrap_or(0)
+                    .saturating_add(native_cost),
+            );
+            snap.cost_source = Some(crate::model::CostSource::Native);
+        } else if req_in > 0 || req_out > 0 {
+            let (provider_opt, bare_model) = model_id
+                .as_deref()
+                .map(|m| match m.split_once('/') {
+                    Some((p, id)) if !p.trim().is_empty() && !id.trim().is_empty() => {
+                        (Some(p.trim().to_string()), Some(id.trim().to_string()))
+                    }
+                    _ => (None, Some(m.trim().to_string())),
+                })
+                .unwrap_or((None, None));
+            let delta_cost = self.price_catalog.estimate_requests(&[PricedUsageRequest {
+                model: bare_model,
+                provider: provider_opt,
+                input_tokens: req_in,
+                cached_read_tokens: Some(usage.cache_read_tokens),
+                cached_write_tokens: Some(usage.cache_write_tokens),
+                output_tokens: req_out,
+            }]);
+            if let Some(add_total) = delta_cost.total_cost_micros {
+                snap.estimated_cost_micros = Some(
+                    snap.estimated_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(add_total),
+                );
+                snap.input_cost_micros = Some(
+                    snap.input_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(delta_cost.input_cost_micros.unwrap_or(0)),
+                );
+                snap.cache_read_cost_micros = Some(
+                    snap.cache_read_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(delta_cost.cache_read_cost_micros.unwrap_or(0)),
+                );
+                snap.cache_write_cost_micros = Some(
+                    snap.cache_write_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(delta_cost.cache_write_cost_micros.unwrap_or(0)),
+                );
+                snap.output_cost_micros = Some(
+                    snap.output_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(delta_cost.output_cost_micros.unwrap_or(0)),
+                );
+                snap.cost_source = Some(crate::model::CostSource::PublicPrice);
+                snap.pricing_table_source = Some(delta_cost.table_source);
+            }
+            for unpriced in delta_cost.unpriced_models {
+                if !snap.unpriced_models.contains(&unpriced) {
+                    snap.unpriced_models.push(unpriced);
+                }
+            }
+        }
+        snap.data_source = Some("Pi turn_end".to_string());
+        if !snap.is_empty() {
+            let _ = self.db.update_thread_usage_metrics(local_tid, &snap);
+            self.emit(CoreEvent::ThreadUsageUpdated {
+                thread_id: local_tid.to_string(),
+                usage: snap,
+            });
         }
     }
 

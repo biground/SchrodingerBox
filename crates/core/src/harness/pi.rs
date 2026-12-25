@@ -768,10 +768,43 @@ impl PiContextUsage {
     }
 }
 
-/// Snapshot returned by Pi `get_session_stats` (`P-03`).
+/// Structured token & optional native USD cost breakdown reported by Pi `turn_end` /
+/// `message_end` / `get_session_stats` (`WO-152`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PiTokenUsage {
+    /// Uncached prompt input tokens.
+    pub input_tokens: u64,
+    /// Generated output tokens (including thinking & tool call tokens).
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Native USD cost reported by Pi converted to micro-USD (`1_000_000 = $1.00`), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+}
+
+impl PiTokenUsage {
+    pub fn total_input_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    pub fn total_tokens(self) -> u64 {
+        self.total_input_tokens().saturating_add(self.output_tokens)
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.total_tokens() == 0 && self.cost_micros.unwrap_or(0) == 0
+    }
+}
+
+/// Snapshot returned by Pi `get_session_stats` (`P-03`, `WO-152`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PiSessionStats {
     pub context_usage: Option<PiContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_usage: Option<PiTokenUsage>,
     pub raw: Value,
 }
 
@@ -1267,9 +1300,10 @@ pub enum PiEvent {
         tokens_before: Option<u64>,
         estimated_tokens_after: Option<u64>,
     },
-    /// Turn-level boundary emitted on `turn_end` carrying optional non-zero usage tokens (`P-03`).
+    /// Turn-level boundary emitted on `turn_end` carrying optional non-zero usage tokens (`P-03`, `WO-152`).
     TurnEnd {
         usage_tokens: Option<u64>,
+        usage: Option<PiTokenUsage>,
     },
     /// Model-change notification from an adapter. Synchronous set_model returns
     /// its result directly to avoid blocking the queue's own consumer.
@@ -1649,8 +1683,10 @@ impl PiRpcCore {
             .or_else(|| data.get("context_usage"))
             .and_then(parse_context_usage)
             .or_else(|| parse_context_usage(&data));
+        let session_usage = parse_pi_session_stats_usage(&data);
         Ok(PiSessionStats {
             context_usage,
+            session_usage,
             raw: data,
         })
     }
@@ -3139,14 +3175,14 @@ fn handle_inbound_frame(
                 }
             }
             if frame_type == "turn_end" {
-                let usage_tokens = value
+                let usage_val = value
                     .get("usage")
+                    .or_else(|| msg.and_then(|m| m.get("usage")));
+                let usage = usage_val.and_then(parse_pi_token_usage);
+                let usage_tokens = usage_val
                     .and_then(parse_pi_message_usage_total)
-                    .or_else(|| {
-                        msg.and_then(|m| m.get("usage"))
-                            .and_then(parse_pi_message_usage_total)
-                    });
-                push_event(event_tx, PiEvent::TurnEnd { usage_tokens });
+                    .or_else(|| usage.map(PiTokenUsage::total_tokens).filter(|&t| t > 0));
+                push_event(event_tx, PiEvent::TurnEnd { usage_tokens, usage });
             }
         }
         "tool_execution_start" => {
@@ -3545,22 +3581,61 @@ fn parse_pi_session_state(data: Value) -> PiSessionState {
 /// Sums `{ input, output, cacheRead, cacheWrite }` from a Pi message/turn usage object;
 /// returns `None` when all fields are zero or absent (`P-03`: all-zero usage is not a measurement).
 pub(crate) fn parse_pi_message_usage_total(val: &Value) -> Option<u64> {
+    parse_pi_token_usage(val)
+        .map(PiTokenUsage::total_tokens)
+        .filter(|&total| total > 0)
+}
+
+fn usd_value_to_micros(val: &Value) -> Option<u64> {
+    let usd = val
+        .as_f64()
+        .or_else(|| val.get("total").and_then(Value::as_f64))?;
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    Some((usd * 1_000_000.0).round().clamp(0.0, u64::MAX as f64) as u64)
+}
+
+/// Parses structured `{ input, output, cacheRead, cacheWrite, cost }` from a Pi message/turn
+/// usage object (`WO-152`). Returns `None` when all token and cost fields are absent or zero.
+pub(crate) fn parse_pi_token_usage(val: &Value) -> Option<PiTokenUsage> {
     if !val.is_object() {
         return None;
     }
-    let input = u64_field(val, "input").unwrap_or(0);
-    let output = u64_field(val, "output").unwrap_or(0);
-    let cache_read = u64_field(val, "cacheRead")
+    let input_tokens = u64_field(val, "input")
+        .or_else(|| u64_field(val, "inputTokens"))
+        .or_else(|| u64_field(val, "input_tokens"))
+        .unwrap_or(0);
+    let output_tokens = u64_field(val, "output")
+        .or_else(|| u64_field(val, "outputTokens"))
+        .or_else(|| u64_field(val, "output_tokens"))
+        .unwrap_or(0);
+    let cache_read_tokens = u64_field(val, "cacheRead")
         .or_else(|| u64_field(val, "cache_read"))
+        .or_else(|| u64_field(val, "cacheReadTokens"))
         .unwrap_or(0);
-    let cache_write = u64_field(val, "cacheWrite")
+    let cache_write_tokens = u64_field(val, "cacheWrite")
         .or_else(|| u64_field(val, "cache_write"))
+        .or_else(|| u64_field(val, "cacheWriteTokens"))
         .unwrap_or(0);
-    let total = input
-        .saturating_add(output)
-        .saturating_add(cache_read)
-        .saturating_add(cache_write);
-    (total > 0).then_some(total)
+    let cost_micros = val.get("cost").and_then(usd_value_to_micros);
+    let parsed = PiTokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost_micros,
+    };
+    (!parsed.is_zero()).then_some(parsed)
+}
+
+fn parse_pi_session_stats_usage(data: &Value) -> Option<PiTokenUsage> {
+    let tokens_obj = data.get("tokens").filter(|v| v.is_object()).unwrap_or(data);
+    let mut usage = parse_pi_token_usage(tokens_obj).unwrap_or_default();
+    if usage.cost_micros.is_none() {
+        usage.cost_micros = data.get("cost").and_then(usd_value_to_micros);
+    }
+    (!usage.is_zero()).then_some(usage)
 }
 
 fn u64_field(val: &Value, key: &str) -> Option<u64> {
@@ -5709,6 +5784,125 @@ mod tests {
                 assert_eq!(estimated_tokens_after, Some(14_500));
             }
             other => panic!("expected CompactionCompleted, got {other:?}"),
+        }
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn wo152_pi_parses_structured_turn_usage_and_session_stats_usage() {
+        let camel = parse_pi_token_usage(&json!({
+            "input": 8_000,
+            "output": 500,
+            "cacheRead": 3_500,
+            "cacheWrite": 200,
+            "cost": { "total": 0.0425 }
+        }))
+        .expect("camelCase usage parsed");
+        assert_eq!(camel.input_tokens, 8_000);
+        assert_eq!(camel.output_tokens, 500);
+        assert_eq!(camel.cache_read_tokens, 3_500);
+        assert_eq!(camel.cache_write_tokens, 200);
+        assert_eq!(camel.cost_micros, Some(42_500));
+        assert_eq!(camel.total_input_tokens(), 11_700);
+        assert_eq!(camel.total_tokens(), 12_200);
+
+        let snake = parse_pi_session_stats_usage(&json!({
+            "tokens": {
+                "input_tokens": 10_000,
+                "output_tokens": 1_200,
+                "cache_read": 4_000,
+                "cache_write": 0
+            },
+            "cost": 0.125
+        }))
+        .expect("session stats usage parsed");
+        assert_eq!(snake.input_tokens, 10_000);
+        assert_eq!(snake.output_tokens, 1_200);
+        assert_eq!(snake.cache_read_tokens, 4_000);
+        assert_eq!(snake.cost_micros, Some(125_000));
+
+        // Wire roundtrip: `turn_end` structured usage + `get_session_stats` cumulative totals/cost.
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = msg["id"].as_str().unwrap_or("");
+                let cmd = msg["type"].as_str().unwrap_or("");
+                if cmd == "get_session_stats" {
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
+                            "type": "turn_end",
+                            "message": {
+                                "role": "assistant",
+                                "usage": {
+                                    "input": 6_000,
+                                    "output": 400,
+                                    "cacheRead": 2_000,
+                                    "cacheWrite": 100,
+                                    "cost": { "total": 0.031 }
+                                }
+                            }
+                        })
+                    );
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_session_stats",
+                            "success": true,
+                            "data": {
+                                "contextUsage": {
+                                    "tokens": 8_500,
+                                    "contextWindow": 200_000,
+                                    "percent": 4.25
+                                },
+                                "tokens": {
+                                    "input": 6_000,
+                                    "output": 400,
+                                    "cacheRead": 2_000,
+                                    "cacheWrite": 100
+                                },
+                                "cost": { "total": 0.031 }
+                            }
+                        })
+                    );
+                    let _ = s2c_write.flush();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = PiClient::from_io(s2c_read, c2s_write);
+        let stats = client.get_session_stats().expect("get_session_stats");
+        let su = stats.session_usage.expect("session_usage parsed");
+        assert_eq!(su.output_tokens, 400);
+        assert_eq!(su.cost_micros, Some(31_000));
+
+        let ev = client
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("turn_end event");
+        match ev {
+            PiEvent::TurnEnd {
+                usage_tokens,
+                usage,
+            } => {
+                assert_eq!(usage_tokens, Some(8_500));
+                let parsed = usage.expect("structured TurnEnd usage");
+                assert_eq!(parsed.output_tokens, 400);
+                assert_eq!(parsed.cache_read_tokens, 2_000);
+                assert_eq!(parsed.cost_micros, Some(31_000));
+            }
+            other => panic!("expected PiEvent::TurnEnd, got {other:?}"),
         }
 
         let _ = client.shutdown(Duration::from_secs(2));

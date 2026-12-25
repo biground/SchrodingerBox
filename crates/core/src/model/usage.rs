@@ -3,7 +3,180 @@
 //! Aligned with antigravity quota projection, session usage metering, and truthful display
 //! rules: any unmeasured field stays `None` and is never fabricated.
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
+
+/// Local usage cost & token aggregate observed inside one quota window (`WO-101`, `WO-152`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuotaWindowUsageSample {
+    pub cost_micros: u64,
+    pub tokens: u64,
+}
+
+impl QuotaWindowUsageSample {
+    pub fn cost_usd(self) -> f64 {
+        (self.cost_micros as f64) / 1_000_000.0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.cost_micros == 0 && self.tokens == 0
+    }
+}
+
+/// Measured active LLM streaming generation window (`WO-152`), strictly excluding TTFT prefill
+/// wait, tool execution, approval/user wait, compaction, and inter-request idle gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamGenerationWindow {
+    /// Active LLM streaming output duration in milliseconds.
+    pub duration_ms: u64,
+    /// Whether reasoning/thought deltas were streamed during this window.
+    pub has_reasoning_deltas: bool,
+    /// Whether visible assistant text deltas were streamed during this window.
+    pub has_text_deltas: bool,
+}
+
+impl StreamGenerationWindow {
+    /// Matches numerator tokens to the observed streaming window:
+    /// - When reasoning deltas were streamed (`has_reasoning_deltas`), `duration_ms` spans both
+    ///   reasoning and visible text generation, so total generated `output_tokens` is exact.
+    /// - When ONLY visible text deltas were streamed (`!has_reasoning_deltas && has_text_deltas`),
+    ///   any `reasoning_output_tokens` were generated silently before the first visible delta
+    ///   (excluded from `duration_ms`), so subtract them to avoid inflating TPS.
+    /// - When no streaming deltas were observed at all, return `0` so no fabricated TPS is emitted.
+    pub fn effective_output_tokens(
+        self,
+        total_output_tokens: u64,
+        reasoning_output_tokens: Option<u64>,
+    ) -> u64 {
+        if self.duration_ms == 0 || total_output_tokens == 0 {
+            return 0;
+        }
+        if self.has_reasoning_deltas {
+            total_output_tokens
+        } else if self.has_text_deltas {
+            total_output_tokens.saturating_sub(reasoning_output_tokens.unwrap_or(0))
+        } else {
+            0
+        }
+    }
+}
+
+/// Pure, deterministic host-side LLM streaming generation meter (`WO-152`).
+///
+/// Accumulates only active streaming intervals between token deltas and pauses cleanly across
+/// tool calls, user approval waits, context compaction, and inter-request prefill waits so
+/// non-generation latency never pollutes TPS denominators.
+#[derive(Debug, Clone, Default)]
+pub struct StreamGenerationMeter {
+    origin: Option<Instant>,
+    active_segment_start_ms: Option<u64>,
+    accumulated_ms: u64,
+    has_reasoning_deltas: bool,
+    has_text_deltas: bool,
+}
+
+impl StreamGenerationMeter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn elapsed_ms(&mut self, at: Instant) -> u64 {
+        let origin = *self.origin.get_or_insert(at);
+        at.saturating_duration_since(origin).as_millis() as u64
+    }
+
+    /// Records a visible assistant text delta at `at`, opening an active streaming segment if paused.
+    pub fn on_text_delta(&mut self, at: Instant) {
+        let ms = self.elapsed_ms(at);
+        self.on_text_delta_ms(ms);
+    }
+
+    /// Records a reasoning/thought delta at `at`, opening an active streaming segment if paused.
+    pub fn on_reasoning_delta(&mut self, at: Instant) {
+        let ms = self.elapsed_ms(at);
+        self.on_reasoning_delta_ms(ms);
+    }
+
+    /// Pauses active generation timing at `at` (idempotent when already paused).
+    pub fn pause(&mut self, at: Instant) {
+        if self.active_segment_start_ms.is_none() {
+            return;
+        }
+        let ms = self.elapsed_ms(at);
+        self.pause_ms(ms);
+    }
+
+    /// Finalizes the current request's active generation window at `at` and resets the per-request
+    /// accumulator so subsequent LLM requests in a multi-step tool loop start cleanly from zero.
+    pub fn take_window(&mut self, at: Instant) -> StreamGenerationWindow {
+        let ms = self.elapsed_ms(at);
+        self.take_window_ms(ms)
+    }
+
+    /// Non-destructive snapshot of the current active generation window up to `at`.
+    pub fn snapshot_window(&self, at: Instant) -> StreamGenerationWindow {
+        let now_ms = self
+            .origin
+            .map(|origin| at.saturating_duration_since(origin).as_millis() as u64)
+            .unwrap_or(0);
+        self.snapshot_window_ms(now_ms)
+    }
+
+    /// Resets all state cleanly for a brand-new turn.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Deterministic millisecond-clock counterpart of [`Self::on_text_delta`].
+    pub fn on_text_delta_ms(&mut self, at_ms: u64) {
+        self.has_text_deltas = true;
+        if self.active_segment_start_ms.is_none() {
+            self.active_segment_start_ms = Some(at_ms);
+        }
+    }
+
+    /// Deterministic millisecond-clock counterpart of [`Self::on_reasoning_delta`].
+    pub fn on_reasoning_delta_ms(&mut self, at_ms: u64) {
+        self.has_reasoning_deltas = true;
+        if self.active_segment_start_ms.is_none() {
+            self.active_segment_start_ms = Some(at_ms);
+        }
+    }
+
+    /// Deterministic millisecond-clock counterpart of [`Self::pause`].
+    pub fn pause_ms(&mut self, at_ms: u64) {
+        if let Some(start) = self.active_segment_start_ms.take() {
+            self.accumulated_ms = self.accumulated_ms.saturating_add(at_ms.saturating_sub(start));
+        }
+    }
+
+    /// Deterministic millisecond-clock counterpart of [`Self::take_window`].
+    pub fn take_window_ms(&mut self, at_ms: u64) -> StreamGenerationWindow {
+        self.pause_ms(at_ms);
+        let window = StreamGenerationWindow {
+            duration_ms: self.accumulated_ms,
+            has_reasoning_deltas: self.has_reasoning_deltas,
+            has_text_deltas: self.has_text_deltas,
+        };
+        self.accumulated_ms = 0;
+        self.has_reasoning_deltas = false;
+        self.has_text_deltas = false;
+        window
+    }
+
+    /// Deterministic millisecond-clock counterpart of [`Self::snapshot_window`].
+    pub fn snapshot_window_ms(&self, at_ms: u64) -> StreamGenerationWindow {
+        let open_ms = self
+            .active_segment_start_ms
+            .map_or(0, |start| at_ms.saturating_sub(start));
+        StreamGenerationWindow {
+            duration_ms: self.accumulated_ms.saturating_add(open_ms),
+            has_reasoning_deltas: self.has_reasoning_deltas,
+            has_text_deltas: self.has_text_deltas,
+        }
+    }
+}
 
 /// Billing/pricing provenance for [`SessionUsageSnapshot::estimated_cost_micros`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +463,12 @@ pub struct SessionUsageSnapshot {
     /// Session-wide average output generation speed in tenths of tok/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_output_tokens_per_sec_x10: Option<u32>,
+    /// Cumulative generated output tokens across timed streaming windows in this session (`WO-152`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_timed_output_tokens: Option<u64>,
+    /// Cumulative active LLM streaming output duration (ms) across timed windows in this session (`WO-152`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_timed_output_ms: Option<u64>,
     /// Total duration of the latest turn (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_duration_ms: Option<u64>,
@@ -353,16 +532,57 @@ impl SessionUsageSnapshot {
         Some((ratio * 1000.0).round().clamp(0.0, 1000.0) as u16)
     }
 
-    /// Computes tenths of tok/s from `(tokens, duration_ms)`, returning `None` if zero.
+    /// Computes tenths of tok/s from `(tokens, duration_ms)` using exact overflow-safe `u128`
+    /// half-up rounding, returning `None` if `tokens == 0` or `duration_ms == 0`.
     pub fn speed_x10(tokens: u64, duration_ms: u64) -> Option<u32> {
         if tokens == 0 || duration_ms == 0 {
             return None;
         }
-        let tps = (tokens as f64) / (duration_ms as f64 / 1000.0);
-        if !tps.is_finite() || tps <= 0.0 {
-            return None;
-        }
-        Some((tps * 10.0).round().clamp(1.0, u32::MAX as f64) as u32)
+        let dur = u128::from(duration_ms);
+        let scaled = u128::from(tokens)
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_add(dur / 2))
+            .map(|v| v / dur)
+            .unwrap_or(u128::from(u32::MAX));
+        Some(scaled.clamp(1, u128::from(u32::MAX)) as u32)
+    }
+
+    /// Records one freshly measured generation window `(output_tokens, stream_duration_ms)`,
+    /// updating BOTH latest-request TPS (`output_tokens_per_sec_x10`) and persisted cumulative
+    /// session average TPS (`session_output_tokens_per_sec_x10`) (`WO-152`).
+    pub fn record_output_speed_sample(
+        &mut self,
+        output_tokens: u64,
+        stream_duration_ms: u64,
+    ) -> Option<u32> {
+        let speed = Self::speed_x10(output_tokens, stream_duration_ms)?;
+        self.output_tokens_per_sec_x10 = Some(speed);
+        let next_tokens = self
+            .session_timed_output_tokens
+            .unwrap_or(0)
+            .saturating_add(output_tokens);
+        let next_ms = self
+            .session_timed_output_ms
+            .unwrap_or(0)
+            .saturating_add(stream_duration_ms);
+        self.session_timed_output_tokens = Some(next_tokens);
+        self.session_timed_output_ms = Some(next_ms);
+        self.session_output_tokens_per_sec_x10 = Self::speed_x10(next_tokens, next_ms);
+        Some(speed)
+    }
+
+    /// Replaces cumulative session timed output totals from an authoritative multi-step scan
+    /// (e.g. native agy conversation DB), preserving existing session TPS when inputs are zero.
+    pub fn set_session_speed_totals(
+        &mut self,
+        timed_output_tokens: u64,
+        timed_output_ms: u64,
+    ) -> Option<u32> {
+        let speed = Self::speed_x10(timed_output_tokens, timed_output_ms)?;
+        self.session_timed_output_tokens = Some(timed_output_tokens);
+        self.session_timed_output_ms = Some(timed_output_ms);
+        self.session_output_tokens_per_sec_x10 = Some(speed);
+        Some(speed)
     }
 
     /// Refreshes `context_usage_permille` from `context_used_tokens` & `context_window_tokens`.
@@ -573,5 +793,88 @@ mod tests {
         // Overflow boundary checks (P1-4)
         assert!(format_duration_ms(u64::MAX).ends_with('s'));
         assert!(format_speed_x10(u32::MAX).ends_with(" tok/s"));
+    }
+
+    #[test]
+    fn wo152_speed_x10_handles_zero_rounding_and_extreme_values() {
+        assert_eq!(SessionUsageSnapshot::speed_x10(0, 1_000), None);
+        assert_eq!(SessionUsageSnapshot::speed_x10(100, 0), None);
+        assert_eq!(SessionUsageSnapshot::speed_x10(0, 0), None);
+        // 1500 tokens in 10_000 ms => 150.0 tok/s => 1500
+        assert_eq!(SessionUsageSnapshot::speed_x10(1_500, 10_000), Some(1_500));
+        // 642 tokens in 10_000 ms => 64.2 tok/s => 642
+        assert_eq!(SessionUsageSnapshot::speed_x10(642, 10_000), Some(642));
+        // 1 token in 100_000 ms => 0.01 tok/s => clamps cleanly to minimum 1 (0.1 tok/s)
+        assert_eq!(SessionUsageSnapshot::speed_x10(1, 100_000), Some(1));
+        // Overflow-safe clamp to u32::MAX without panic
+        assert_eq!(SessionUsageSnapshot::speed_x10(u64::MAX, 1), Some(u32::MAX));
+    }
+
+    #[test]
+    fn wo152_stream_generation_meter_excludes_ttft_tools_approvals_and_isolates_requests() {
+        let mut meter = StreamGenerationMeter::new();
+
+        // Request #1: 0..1000ms TTFT prefill (ignored), 1000..3000ms reasoning + text streaming,
+        // then 3000..33000ms tool execution (30s) + 33000..93000ms approval wait (60s) (all paused!).
+        meter.on_reasoning_delta_ms(1_000);
+        meter.on_text_delta_ms(2_200);
+        meter.pause_ms(3_000); // tool starts at 3s
+        meter.pause_ms(33_000); // idempotent pause on approval wait
+
+        let w1 = meter.take_window_ms(93_000);
+        assert_eq!(w1.duration_ms, 2_000);
+        assert!(w1.has_reasoning_deltas);
+        assert!(w1.has_text_deltas);
+        // Reasoning deltas were streamed inside [1000, 3000] -> total output tokens (200) match denominator (2s) => 100.0 tok/s.
+        assert_eq!(w1.effective_output_tokens(200, Some(120)), 200);
+        assert_eq!(
+            SessionUsageSnapshot::speed_x10(w1.effective_output_tokens(200, Some(120)), w1.duration_ms),
+            Some(1_000)
+        );
+
+        // Request #2 after tool completes: 93000..95000ms prefill wait (excluded),
+        // 95000..97000ms visible text ONLY (hidden reasoning had NO deltas!).
+        meter.on_text_delta_ms(95_000);
+        let w2 = meter.take_window_ms(97_000);
+        assert_eq!(w2.duration_ms, 2_000);
+        assert!(!w2.has_reasoning_deltas);
+        assert!(w2.has_text_deltas);
+        // Hidden reasoning (1800 tok) occurred before 95000ms -> subtract it so only 200 streamed visible tokens / 2s = 100.0 tok/s!
+        assert_eq!(w2.effective_output_tokens(2_000, Some(1_800)), 200);
+        assert_eq!(
+            SessionUsageSnapshot::speed_x10(
+                w2.effective_output_tokens(2_000, Some(1_800)),
+                w2.duration_ms
+            ),
+            Some(1_000)
+        );
+
+        // Duplicate empty window after take_window returns 0 duration -> no fake TPS.
+        let w_dup = meter.take_window_ms(99_000);
+        assert_eq!(w_dup.duration_ms, 0);
+        assert_eq!(w_dup.effective_output_tokens(200, None), 0);
+    }
+
+    #[test]
+    fn wo152_session_usage_separates_latest_and_cumulative_tps_across_serde_roundtrip() {
+        let mut snap = SessionUsageSnapshot::default();
+        // Turn 1: 500 tokens in 5s => 100.0 tok/s
+        assert_eq!(snap.record_output_speed_sample(500, 5_000), Some(1_000));
+        assert_eq!(snap.output_tokens_per_sec_x10, Some(1_000));
+        assert_eq!(snap.session_output_tokens_per_sec_x10, Some(1_000));
+
+        // Simulate SQLite JSON persistence + cold reload
+        let json = serde_json::to_string(&snap).unwrap();
+        let mut restored: SessionUsageSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.output_tokens_per_sec_x10, Some(1_000));
+        assert_eq!(restored.session_timed_output_tokens, Some(500));
+        assert_eq!(restored.session_timed_output_ms, Some(5_000));
+
+        // Turn 2 after cold reload: 300 tokens in 5s => latest 60.0 tok/s, session avg 800 / 10s = 80.0 tok/s!
+        assert_eq!(restored.record_output_speed_sample(300, 5_000), Some(600));
+        assert_eq!(restored.output_tokens_per_sec_x10, Some(600));
+        assert_eq!(restored.session_output_tokens_per_sec_x10, Some(800));
+        assert_eq!(restored.session_timed_output_tokens, Some(800));
+        assert_eq!(restored.session_timed_output_ms, Some(10_000));
     }
 }

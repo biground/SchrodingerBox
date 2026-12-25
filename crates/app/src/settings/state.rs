@@ -8,7 +8,7 @@ use workbench_core::mcp_bridge::McpBridgeStatusSnapshot;
 use workbench_core::model::{
     AgyQuotaSnapshot, ArchivedThreadRecord, CodexRateLimitsSnapshot, HarnessKind,
     LongSessionPolicyConfig, MemoryReadings, ModelOption, PeerConnectionStatus, PeerTransportKind,
-    SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
+    QuotaWindowUsageSample, SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::grant::{PeerPermissionGrant, decode_pairing_v2_code};
 use workbench_core::peer::{
@@ -615,6 +615,7 @@ pub struct SettingsSnapshot {
     pub archived_threads: Vec<ArchivedThreadRecord>,
     pub agy_quota: Option<AgyQuotaSnapshot>,
     pub codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+    pub quota_backcalc_samples: BTreeMap<String, QuotaWindowUsageSample>,
 }
 
 impl SettingsSnapshot {
@@ -648,6 +649,7 @@ impl SettingsSnapshot {
             archived_threads: Vec::new(),
             agy_quota: None,
             codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
         }
     }
 
@@ -702,7 +704,8 @@ impl SettingsSnapshot {
             process_reclaim,
             archived_threads: store.archived_threads.clone(),
             agy_quota: store.agy_quota.clone(),
-            codex_rate_limits: None,
+            codex_rate_limits: store.codex_rate_limits.clone(),
+            quota_backcalc_samples: store.quota_backcalc_samples.clone(),
         }
     }
 
@@ -1020,6 +1023,20 @@ impl SettingsSnapshot {
                     out.changed = true;
                 }
             }
+            SettingsEvent::QuotaBackcalcUpdated(samples) => {
+                let mut updated = false;
+                for (key, sample) in samples {
+                    if (!sample.is_empty() || !self.quota_backcalc_samples.contains_key(&key))
+                        && self.quota_backcalc_samples.get(&key) != Some(&sample)
+                    {
+                        self.quota_backcalc_samples.insert(key, sample);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    out.changed = true;
+                }
+            }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit = operation == "SetPeerRelayUrl";
                 out.failed_mcp_bridge_submit = operation == "ConfigureMcpBridge";
@@ -1132,6 +1149,7 @@ pub enum SettingsEvent {
     ArchivedThreadsUpdated(Vec<ArchivedThreadRecord>),
     AgyQuotaUpdated(Option<AgyQuotaSnapshot>),
     CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
+    QuotaBackcalcUpdated(BTreeMap<String, QuotaWindowUsageSample>),
     OperationError {
         operation: String,
         message: String,
@@ -1179,7 +1197,8 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::ArchivedThreadsLoaded(_)
         | CoreEvent::ArchivedThreadsPurged { .. }
         | CoreEvent::AgyQuotaUpdated { .. }
-        | CoreEvent::CodexRateLimitsUpdated(_) => true,
+        | CoreEvent::CodexRateLimitsUpdated(_)
+        | CoreEvent::QuotaBackcalcUpdated(_) => true,
         CoreEvent::Error { operation, .. } => {
             matches!(
                 operation.as_str(),
@@ -1366,6 +1385,9 @@ pub fn filter_core_event_for_settings(
         }
         CoreEvent::CodexRateLimitsUpdated(snapshot) => {
             Some(SettingsEvent::CodexRateLimitsUpdated(snapshot.clone()))
+        }
+        CoreEvent::QuotaBackcalcUpdated(samples) => {
+            Some(SettingsEvent::QuotaBackcalcUpdated(samples.clone()))
         }
         CoreEvent::Error { operation, message } => {
             if let Some(host_id) = extract_remote_error_host_id(operation) {
@@ -2547,6 +2569,65 @@ mod tests {
         assert!(
             snap.generated_permissioned_invite.is_none(),
             "matching source_invite_id MUST clear the redeemed permissioned invite"
+        );
+    }
+
+    #[test]
+    fn wo152_settings_snapshot_and_event_forwarding_preserve_codex_limits_and_quota_backcalc() {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        let codex_rl = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            ..Default::default()
+        };
+        let persisted_sample = QuotaWindowUsageSample {
+            cost_micros: 1_500_000,
+            tokens: 450_000,
+        };
+        store.apply_codex_rate_limits_updated(Some(codex_rl.clone()));
+        store.apply_quota_backcalc_updated(BTreeMap::from([(
+            "codex:primary".to_string(),
+            persisted_sample,
+        )]));
+
+        // SettingsSnapshot::from_store must hydrate both persisted Codex rate limits and backcalc samples.
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert_eq!(snap.codex_rate_limits, Some(codex_rl));
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:primary"),
+            Some(&persisted_sample)
+        );
+
+        // Forwarding an empty 0/0 sample for an already-populated key must NEVER wipe it.
+        let empty_ev = CoreEvent::QuotaBackcalcUpdated(BTreeMap::from([(
+            "codex:primary".to_string(),
+            QuotaWindowUsageSample::default(),
+        )]));
+        assert!(should_forward_core_event(&empty_ev));
+        let mapped_empty = filter_core_event_for_settings(&empty_ev, &store, ThemeMode::Dark)
+            .expect("QuotaBackcalcUpdated must forward to Settings");
+        let empty_res = snap.apply_event(mapped_empty);
+        assert!(!empty_res.changed);
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:primary"),
+            Some(&persisted_sample)
+        );
+
+        // Forwarding a non-empty update updates cleanly.
+        let upgraded = QuotaWindowUsageSample {
+            cost_micros: 2_250_000,
+            tokens: 620_000,
+        };
+        let next_ev = CoreEvent::QuotaBackcalcUpdated(BTreeMap::from([(
+            "codex:primary".to_string(),
+            upgraded,
+        )]));
+        let mapped_next = filter_core_event_for_settings(&next_ev, &store, ThemeMode::Dark)
+            .expect("QuotaBackcalcUpdated forwards upgraded sample");
+        assert!(snap.apply_event(mapped_next).changed);
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:primary"),
+            Some(&upgraded)
         );
     }
 }
