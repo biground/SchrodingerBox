@@ -918,6 +918,15 @@ pub struct InitialStoreSnapshot {
     /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
+    /// Persisted system-level scheduled tasks (`Schema v21`, `WO-159`).
+    #[serde(default)]
+    pub scheduled_tasks: Vec<crate::schedule::ScheduledTaskRecord>,
+    /// Recent execution runs keyed by `task_id` (`Schema v21`, `WO-159`).
+    #[serde(default)]
+    pub scheduled_task_runs: BTreeMap<String, Vec<crate::schedule::ScheduledTaskRunRecord>>,
+    /// Map of `thread_id -> task_id` identifying execution threads belonging to scheduled tasks.
+    #[serde(default)]
+    pub scheduled_thread_links: BTreeMap<String, String>,
     /// Persisted per-thread usage/TPS/cost snapshots for initial page threads (`WO-152`).
     #[serde(default)]
     pub thread_usage: BTreeMap<String, SessionUsageSnapshot>,
@@ -2600,6 +2609,12 @@ pub struct WorkbenchStore {
     pub peer_relay_status_message: Option<String>,
     /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A` / `WO-137B`).
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
+    /// Persisted system-level scheduled tasks displayed in the dedicated sidebar section (`WO-159`).
+    pub scheduled_tasks: Vec<crate::schedule::ScheduledTaskRecord>,
+    /// Recent execution history keyed by `task_id` (`WO-159`).
+    pub scheduled_task_runs: BTreeMap<String, Vec<crate::schedule::ScheduledTaskRunRecord>>,
+    /// Map of `thread_id -> task_id` for threads produced by scheduled tasks (`WO-159`).
+    pub scheduled_thread_links: BTreeMap<String, String>,
     /// On-demand remote sidebar state keyed by `host_id` (always empty at boot; populated only on expand).
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
@@ -2718,6 +2733,9 @@ impl WorkbenchStore {
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
+            scheduled_tasks: Vec::new(),
+            scheduled_task_runs: BTreeMap::new(),
+            scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -2815,6 +2833,9 @@ impl WorkbenchStore {
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
+            scheduled_tasks: Vec::new(),
+            scheduled_task_runs: BTreeMap::new(),
+            scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -3533,6 +3554,9 @@ impl WorkbenchStore {
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
+            scheduled_tasks: Vec::new(),
+            scheduled_task_runs: BTreeMap::new(),
+            scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             remote_new_thread_draft: None,
@@ -5074,6 +5098,9 @@ impl WorkbenchStore {
         self.peer_relay_url = snapshot.peer_relay_url;
         self.peer_relay_token = snapshot.peer_relay_token;
         self.mcp_bridge = snapshot.mcp_bridge;
+        self.scheduled_tasks = snapshot.scheduled_tasks;
+        self.scheduled_task_runs = snapshot.scheduled_task_runs;
+        self.scheduled_thread_links = snapshot.scheduled_thread_links;
         self.agy_workspace_commands = snapshot
             .agy_workspace_commands
             .into_iter()
@@ -5136,6 +5163,77 @@ impl WorkbenchStore {
         status: crate::mcp_bridge::McpBridgeStatusSnapshot,
     ) {
         self.mcp_bridge = status;
+    }
+
+    /// Replaces the cached scheduled task list and refreshes `scheduled_thread_links` (`WO-159`).
+    pub fn apply_scheduled_tasks_updated(
+        &mut self,
+        tasks: Vec<crate::schedule::ScheduledTaskRecord>,
+    ) {
+        for task in &tasks {
+            if let Some(ref tid) = task.last_thread_id
+                && !tid.trim().is_empty()
+            {
+                self.scheduled_thread_links
+                    .insert(tid.clone(), task.id.clone());
+            }
+        }
+        let valid_ids: BTreeSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        self.scheduled_task_runs
+            .retain(|tid, _| valid_ids.contains(tid.as_str()));
+        self.scheduled_thread_links
+            .retain(|_, task_id| valid_ids.contains(task_id.as_str()));
+        self.scheduled_tasks = tasks;
+    }
+
+    /// Replaces recent execution runs for `task_id` and records thread links (`WO-159`).
+    pub fn apply_scheduled_task_runs_updated(
+        &mut self,
+        task_id: String,
+        runs: Vec<crate::schedule::ScheduledTaskRunRecord>,
+    ) {
+        for run in &runs {
+            if let Some(ref tid) = run.thread_id
+                && !tid.trim().is_empty()
+            {
+                self.scheduled_thread_links
+                    .insert(tid.clone(), task_id.clone());
+            }
+        }
+        self.scheduled_task_runs.insert(task_id, runs);
+    }
+
+    /// Returns `true` when `thread_id` is an execution session belonging to a scheduled task.
+    pub fn is_scheduled_task_thread(&self, thread_id: &str) -> bool {
+        self.scheduled_thread_links.contains_key(thread_id)
+    }
+
+    /// Resolves the [`crate::schedule::ScheduledTaskRecord`] associated with `thread_id`, if any.
+    pub fn scheduled_task_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Option<&crate::schedule::ScheduledTaskRecord> {
+        let task_id = self.scheduled_thread_links.get(thread_id)?;
+        self.scheduled_tasks.iter().find(|t| &t.id == task_id)
+    }
+
+    /// Looks up a persisted scheduled task by ID.
+    pub fn scheduled_task_by_id(
+        &self,
+        task_id: &str,
+    ) -> Option<&crate::schedule::ScheduledTaskRecord> {
+        self.scheduled_tasks.iter().find(|t| t.id == task_id)
+    }
+
+    /// Returns cached recent execution runs for `task_id` (newest first).
+    pub fn scheduled_runs_for_task(
+        &self,
+        task_id: &str,
+    ) -> &[crate::schedule::ScheduledTaskRunRecord] {
+        self.scheduled_task_runs
+            .get(task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Returns whether long-session auto-maintenance is enabled for `thread_id` (`WO-127`).
@@ -7460,14 +7558,19 @@ impl WorkbenchStore {
         origin: &SubmitOrigin,
     ) -> PromptSubmittedOutcome {
         let thread_id = thread_meta.id.clone();
+        if let Some((task_id, _)) = origin.scheduled_task_ref() {
+            self.scheduled_thread_links
+                .insert(thread_id.clone(), task_id.to_string());
+        }
         self.begin_submitted_task(&thread_meta, &user_item, origin);
         let target_workspace_id = thread_meta.workspace_id.clone();
         // R-010: promote the submitted thread's workspace to the top of `workspaces` to stay
-        // synchronized with SQLite `ORDER BY last_active_at_ms DESC`.
-        if let Some(pos) = self
-            .workspaces
-            .iter()
-            .position(|w| w.id == target_workspace_id)
+        // synchronized with SQLite `ORDER BY last_active_at_ms DESC` (skip silent scheduled tasks).
+        if !matches!(origin, SubmitOrigin::ScheduledTask { .. })
+            && let Some(pos) = self
+                .workspaces
+                .iter()
+                .position(|w| w.id == target_workspace_id)
         {
             let mut ws = self.workspaces.remove(pos);
             ws.last_active_label = "刚刚".to_string();
@@ -11870,6 +11973,9 @@ mod tests {
             long_session_enabled_threads: Vec::new(),
             active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
+            scheduled_tasks: Vec::new(),
+            scheduled_task_runs: BTreeMap::new(),
+            scheduled_thread_links: BTreeMap::new(),
             thread_usage: BTreeMap::new(),
             agy_quota: None,
             codex_rate_limits: None,

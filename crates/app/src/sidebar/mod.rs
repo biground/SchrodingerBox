@@ -1,6 +1,7 @@
 //! Mica navigation tree, compact family rail and cross-host pending requests.
 
 pub mod peer_panel;
+pub mod scheduled_tasks;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -30,6 +31,11 @@ pub use peer_panel::{
     PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, SidebarHostFilter,
     build_sidebar_host_tabs, filter_remote_threads, format_short_host_tag,
     remote_host_accent_color, render_peer_manager_modal, resolve_sidebar_host_filter,
+};
+pub use scheduled_tasks::{
+    ScheduledTaskModalMode, ScheduledTaskModalState, parse_scheduled_task_modal_spec,
+    render_scheduled_task_modal, render_scheduled_task_session_banner,
+    render_scheduled_tasks_section, should_mark_thread_unread_on_turn_finish,
 };
 #[cfg(test)]
 pub use peer_panel::{
@@ -498,7 +504,9 @@ pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWor
                 let ws_threads: Vec<&ThreadSummary> = store
                     .threads
                     .iter()
-                    .filter(|t| t.workspace_id == workspace.id)
+                    .filter(|t| {
+                        t.workspace_id == workspace.id && !store.is_scheduled_task_thread(&t.id)
+                    })
                     .collect();
                 let ws_matches_query = has_query
                     && (workspace.name.to_lowercase().contains(&query)
@@ -523,7 +531,9 @@ pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWor
                         .iter()
                         .filter_map(|id| store.threads.iter().find(|t| t.id == *id))
                         .filter(|t| {
-                            t.workspace_id == workspace.id && set.contains(t.id.as_str())
+                            t.workspace_id == workspace.id
+                                && set.contains(t.id.as_str())
+                                && !store.is_scheduled_task_thread(&t.id)
                         })
                         .collect(),
                     _ => store
@@ -531,6 +541,7 @@ pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWor
                         .iter()
                         .filter(|t| {
                             t.workspace_id == workspace.id
+                                && !store.is_scheduled_task_thread(&t.id)
                                 && search_only_filter.matches_thread(t)
                         })
                         .collect(),
@@ -4155,6 +4166,7 @@ pub struct SidebarRenderProps<'a> {
     pub filter_open: bool,
     pub search_input: &'a Entity<InputState>,
     pub inline_workspace_path_open: bool,
+    pub scheduled_tasks_collapsed: bool,
     pub collapsed_workspaces: &'a BTreeSet<String>,
     pub expanded_workspace_threads: &'a HashSet<String>,
     pub loading_workspace_threads: &'a HashSet<String>,
@@ -5825,6 +5837,10 @@ fn render_threads_body(
         effective_filter,
         SidebarHostFilter::Local | SidebarHostFilter::All
     );
+    let show_scheduled_tasks_section = matches!(
+        effective_filter,
+        SidebarHostFilter::Local | SidebarHostFilter::All
+    );
 
     div()
         .flex()
@@ -6158,8 +6174,21 @@ fn render_threads_body(
                     })),
             )
         })
-        // Hairline separator between「置顶」and「工作区」
-        .when(has_pinned && has_workspaces, |col| {
+        // Hairline separator between「置顶」and「定时任务」/「工作区」
+        .when(has_pinned && (show_scheduled_tasks_section || has_workspaces), |col| {
+            col.child(div().h(px(1.)).mx(px(6.)).my(px(6.)).bg(theme.line))
+        })
+        // WO-159: Dedicated「定时任务」section separated from regular workspace sessions
+        .when(show_scheduled_tasks_section, |col| {
+            col.child(render_scheduled_tasks_section(
+                theme,
+                store,
+                props.scheduled_tasks_collapsed,
+                cx,
+            ))
+        })
+        // Hairline separator between「定时任务」and「工作区」
+        .when(show_scheduled_tasks_section && has_workspaces, |col| {
             col.child(div().h(px(1.)).mx(px(6.)).my(px(6.)).bg(theme.line))
         })
         // WO-018 Section 2: Unified Workspaces & Session Trees (always surfaces empty workspaces)
@@ -14417,6 +14446,9 @@ mod tests {
             long_session_enabled_threads: Vec::new(),
             active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
+            scheduled_tasks: Vec::new(),
+            scheduled_task_runs: BTreeMap::new(),
+            scheduled_thread_links: BTreeMap::new(),
             thread_usage: BTreeMap::new(),
             agy_quota: None,
             codex_rate_limits: None,
@@ -16477,6 +16509,111 @@ mod tests {
                 "context menu must preserve action `{required_id}`"
             );
         }
+    }
+
+    #[test]
+    fn wo_159_scheduled_task_threads_are_separated_from_workspace_groups() {
+        use workbench_core::model::{SequencedTranscriptItem, SubmitOrigin, TranscriptItem};
+
+        let mut store = WorkbenchStore::empty_state();
+        let ws1 = WorkspaceProject::from_local_path("ws-1", r"D:\wo-159\proj");
+        store.workspaces = vec![ws1];
+        store.active_workspace_id = "ws-1".into();
+
+        let mut regular = make_thread("thr-regular", None, None);
+        regular.workspace_id = "ws-1".into();
+        regular.state = ThreadRunState::Running {
+            action_summary: "普通会话执行中".into(),
+        };
+        regular.updated_at_ms = 1_000;
+
+        let mut sched = make_thread("thr-sched-1", None, None);
+        sched.workspace_id = "ws-1".into();
+        sched.state = ThreadRunState::Running {
+            action_summary: "定时任务执行中".into(),
+        };
+        sched.updated_at_ms = 2_000;
+
+        store.threads = vec![regular];
+        // Submitting a prompt with SubmitOrigin::ScheduledTask registers the thread link cleanly.
+        store.apply_prompt_submitted(
+            sched,
+            SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("u-sched-1", "每日巡检", "刚刚"),
+            },
+            true,
+            &SubmitOrigin::ScheduledTask {
+                task_id: "sched-1".into(),
+                run_id: "srun-1".into(),
+            },
+        );
+
+        assert!(store.is_scheduled_task_thread("thr-sched-1"));
+        assert!(!store.is_scheduled_task_thread("thr-regular"));
+
+        // 1. Default unfiltered workspace groups must exclude scheduled-task threads.
+        let groups = sidebar_workspace_groups(&store);
+        assert_eq!(groups.len(), 1);
+        let ids: Vec<&str> = groups[0].threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["thr-regular"]);
+
+        // 2. Active-only (`inbox_only`) filter also excludes scheduled-task threads.
+        store.filter.inbox_only = true;
+        let active_groups = sidebar_workspace_groups(&store);
+        assert_eq!(active_groups.len(), 1);
+        let active_ids: Vec<&str> = active_groups[0]
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(active_ids, vec!["thr-regular"]);
+
+        // 3. SQLite search-result path also excludes scheduled-task threads.
+        store.filter.inbox_only = false;
+        store.sqlite_search_result_ids = Some(vec!["thr-regular".into(), "thr-sched-1".into()]);
+        let sqlite_groups = sidebar_workspace_groups(&store);
+        let sqlite_ids: Vec<&str> = sqlite_groups[0]
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(sqlite_ids, vec!["thr-regular"]);
+
+        // 4. Full sidebar projection keeps scheduled-task threads out of normal workspaces & pinned.
+        let projection = build_sidebar_projection_with_unread(
+            &store,
+            &BTreeSet::new(),
+            &SidebarHostFilter::Local,
+            &BTreeSet::new(),
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        assert!(projection.pinned_entries.is_empty());
+        assert_eq!(projection.workspaces.len(), 1);
+        match &projection.workspaces[0] {
+            SidebarWorkspaceSection::Local(local) => {
+                assert_eq!(local.total_thread_count, 1);
+                assert_eq!(local.families.len(), 1);
+                assert_eq!(local.families[0].family.root.thread.id, "thr-regular");
+            }
+            SidebarWorkspaceSection::Remote(_) => panic!("expected local workspace section"),
+        }
+
+        // 5. Deleting the scheduled task prunes `scheduled_thread_links` so its historical run
+        //    thread cleanly returns to normal workspace lists instead of becoming unreachable (P2-5).
+        store.apply_scheduled_tasks_updated(Vec::new());
+        assert!(!store.is_scheduled_task_thread("thr-sched-1"));
+        let after_del_groups = sidebar_workspace_groups(&store);
+        let after_del_ids: BTreeSet<&str> = after_del_groups[0]
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(after_del_ids.contains("thr-regular"));
+        assert!(after_del_ids.contains("thr-sched-1"));
     }
 
     #[test]

@@ -291,6 +291,8 @@ pub enum SubmitOrigin {
     },
     /// Background wake notification emitted when watched child thread(s) reach terminal state.
     WatchWake { watch_ids: Vec<String> },
+    /// Background execution initiated by a system-level scheduled task (`WO-159`).
+    ScheduledTask { task_id: String, run_id: String },
 }
 
 impl SubmitOrigin {
@@ -312,7 +314,9 @@ impl SubmitOrigin {
                 draft_key,
                 draft_version,
             } => Some((draft_key.as_str(), *draft_version)),
-            Self::Delegation { .. } | Self::WatchWake { .. } => None,
+            Self::Delegation { .. }
+            | Self::WatchWake { .. }
+            | Self::ScheduledTask { .. } => None,
         }
     }
 
@@ -322,7 +326,16 @@ impl SubmitOrigin {
                 request_id,
                 parent_thread_id,
             } => Some((parent_thread_id.as_str(), request_id.as_str())),
-            Self::User { .. } | Self::WatchWake { .. } => None,
+            Self::User { .. }
+            | Self::WatchWake { .. }
+            | Self::ScheduledTask { .. } => None,
+        }
+    }
+
+    pub fn scheduled_task_ref(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::ScheduledTask { task_id, run_id } => Some((task_id.as_str(), run_id.as_str())),
+            _ => None,
         }
     }
 }

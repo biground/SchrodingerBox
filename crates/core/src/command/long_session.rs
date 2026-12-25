@@ -1611,6 +1611,9 @@ mod tests {
             )),
             mcp_bridge_handle: None,
             mcp_bridge_last_error: None,
+            db_file_path: None,
+            enable_os_scheduler_sync: false,
+            schedule_endpoint_path: None,
         };
         (worker, sub)
     }

@@ -1990,6 +1990,9 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         )),
         mcp_bridge_handle: None,
         mcp_bridge_last_error: None,
+        db_file_path: None,
+        enable_os_scheduler_sync: false,
+        schedule_endpoint_path: None,
     };
 
     worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(

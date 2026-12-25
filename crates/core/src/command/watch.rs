@@ -335,6 +335,7 @@ impl CoreWorker {
         reason: Option<&str>,
         now: i64,
     ) {
+        self.settle_scheduled_task_run_for_thread(target_thread_id, outcome, reason, now);
         let has_local_watch = has_armed_watch_for_target(&self.db, target_thread_id);
         let has_remote_watch = self.has_remote_watch_for_target(target_thread_id);
         if !has_local_watch && !has_remote_watch {
@@ -398,6 +399,7 @@ impl CoreWorker {
         }
         self.settle_idle_agy_tools(tid, now);
         self.record_delegation_terminal_for_child(tid, DelegationPhase::Succeeded, None, now);
+        self.settle_scheduled_task_run_for_thread(tid, WatchTerminalOutcome::Succeeded, None, now);
         let has_local_watch = has_armed_watch_for_target(&self.db, tid);
         let has_remote_watch = self.has_remote_watch_for_target(tid);
         if has_local_watch || has_remote_watch {

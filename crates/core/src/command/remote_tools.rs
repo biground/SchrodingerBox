@@ -31,7 +31,11 @@ impl CoreWorker {
             SessionControlCommand::ThreadSend => "thread_send",
             SessionControlCommand::ThreadCancel => "thread_cancel",
             SessionControlCommand::ThreadWatch => "thread_watch",
-            SessionControlCommand::ThreadStatus | SessionControlCommand::ThreadWatches => {
+            SessionControlCommand::ThreadStatus
+            | SessionControlCommand::ThreadWatches
+            | SessionControlCommand::ScheduleTrigger
+            | SessionControlCommand::ScheduleList
+            | SessionControlCommand::ScheduleStatus => {
                 return Some(reply_tx);
             }
         };

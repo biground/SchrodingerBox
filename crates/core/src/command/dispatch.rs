@@ -2856,6 +2856,29 @@ impl CoreWorker {
                 self.handle_remove_mcp_bridge_subscription(&subscription_id, now);
                 Ok(None)
             }
+            UiCommand::UpsertScheduledTask { draft } => {
+                self.handle_upsert_scheduled_task(draft, now).map(|()| None)
+            }
+            UiCommand::SetScheduledTaskEnabled { task_id, enabled } => {
+                self.handle_set_scheduled_task_enabled(&task_id, enabled, now)
+                    .map(|()| None)
+            }
+            UiCommand::DeleteScheduledTask { task_id } => {
+                self.handle_delete_scheduled_task(&task_id, now)
+                    .map(|()| None)
+            }
+            UiCommand::RunScheduledTaskNow { task_id } => {
+                self.trigger_scheduled_task(&task_id, "manual", None, true, now)
+                    .map(|_| None)
+            }
+            UiCommand::LoadScheduledTaskRuns { task_id, limit } => {
+                self.handle_load_scheduled_task_runs(&task_id, limit);
+                Ok(None)
+            }
+            UiCommand::SyncScheduledTasksWithOs => {
+                self.sync_scheduled_tasks_with_os(now);
+                Ok(None)
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -2904,6 +2927,12 @@ impl CoreWorker {
         self.record_delegation_terminal_for_child(
             thread_id,
             DelegationPhase::Cancelled,
+            Some(effective_reason),
+            now,
+        );
+        self.settle_scheduled_task_run_for_thread(
+            thread_id,
+            WatchTerminalOutcome::Cancelled,
             Some(effective_reason),
             now,
         );

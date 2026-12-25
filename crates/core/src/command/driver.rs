@@ -1128,10 +1128,16 @@ pub(super) fn run_worker_loop(
     peer_relay_url_override: Option<String>,
     peer_relay_tls: RelayTlsConfig,
     peer_disable_direct_for_test: bool,
+    enable_os_scheduler_sync: bool,
+    publish_schedule_endpoint: bool,
     peer_shared: Arc<PeerRuntimeShared>,
     mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
 ) {
     let seq_gen = SeqGenerator::new();
+    let db_file_path = match source {
+        DbSource::File(ref path) => Some(path.clone()),
+        DbSource::InMemory => None,
+    };
     let effective_identity_dir = peer_identity_dir.or_else(|| match source {
         DbSource::File(ref path) => path.parent().map(|p| p.join("peer_identity")),
         DbSource::InMemory => None,
@@ -1204,6 +1210,29 @@ pub(super) fn run_worker_loop(
             },
         );
     }
+    let _ = db.reconcile_stale_running_scheduled_runs_on_startup(boot_now);
+
+    let schedule_endpoint_path = if publish_schedule_endpoint
+        && let (Some(db_path), Some(pipe_name)) =
+            (db_file_path.as_ref(), control_pipe_name.as_ref())
+        && let Ok(cred) = session_credentials.issue_system_scheduler_token()
+    {
+        let ep_path = crate::schedule::schedule_endpoint_path_for_db(db_path);
+        let endpoint = crate::schedule::ScheduleEndpointFile {
+            pid: std::process::id(),
+            pipe_name: pipe_name.clone(),
+            token: cred.token,
+            db_path: db_path.to_string_lossy().into_owned(),
+            started_at_ms: boot_now,
+        };
+        if crate::schedule::write_schedule_endpoint_file(&ep_path, &endpoint).is_ok() {
+            Some(ep_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let peer_trust_store = peer_shared.trust_store().clone();
     let _ = peer_trust_store.sync_from_db(&db);
@@ -1374,7 +1403,14 @@ pub(super) fn run_worker_loop(
         mcp_bridge_shared,
         mcp_bridge_handle: None,
         mcp_bridge_last_error: None,
+        db_file_path,
+        enable_os_scheduler_sync,
+        schedule_endpoint_path,
     };
+
+    if worker.enable_os_scheduler_sync {
+        worker.sync_scheduled_tasks_with_os(boot_now);
+    }
 
     if worker.mcp_bridge_config.enabled {
         worker.sync_mcp_bridge_server(boot_now, false);
@@ -1561,6 +1597,12 @@ pub(super) fn run_worker_loop(
                     .shared
                     .shutdown_requested
                     .store(true, Ordering::Release);
+                if let Some(ref ep_path) = worker.schedule_endpoint_path {
+                    crate::schedule::remove_schedule_endpoint_file_if_owned(
+                        ep_path,
+                        std::process::id(),
+                    );
+                }
                 worker.flush_drafts();
                 worker.stop_mcp_bridge_server();
                 worker.close_active_remote_thread_view();
@@ -1698,6 +1740,12 @@ pub(super) fn run_worker_loop(
         worker.tick_timers();
 
         if worker.shared.shutdown_requested.load(Ordering::Acquire) && cmd_rx.is_empty() {
+            if let Some(ref ep_path) = worker.schedule_endpoint_path {
+                crate::schedule::remove_schedule_endpoint_file_if_owned(
+                    ep_path,
+                    std::process::id(),
+                );
+            }
             worker.flush_drafts();
             worker.stop_mcp_bridge_server();
             worker.close_active_remote_thread_view();

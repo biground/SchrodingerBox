@@ -211,6 +211,7 @@ use prediction::{FilteredText, TurnPrediction, clean_harness_text};
 mod reclaim;
 mod remote_tools;
 mod remote_views;
+mod schedule;
 mod session;
 mod watch;
 
@@ -918,6 +919,8 @@ impl CoreRuntime {
         let peer_relay_url = config.peer_relay_url.clone();
         let peer_relay_tls = config.peer_relay_tls.clone();
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
+        let enable_os_scheduler_sync = config.enable_os_scheduler_sync;
+        let publish_schedule_endpoint = config.publish_schedule_endpoint;
         let agy_native_home = config.agy_native_home.clone();
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
@@ -993,6 +996,8 @@ impl CoreRuntime {
                     peer_relay_url,
                     peer_relay_tls,
                     peer_disable_direct_for_test,
+                    enable_os_scheduler_sync,
+                    publish_schedule_endpoint,
                     worker_peer_shared,
                     worker_mcp_bridge_shared,
                 );
@@ -1788,6 +1793,12 @@ struct CoreWorker {
     mcp_bridge_handle: Option<crate::mcp_bridge::McpBridgeServerHandle>,
     /// Last startup/bind/persistence error for the MCP gateway (`WO-137A`).
     mcp_bridge_last_error: Option<String>,
+    /// File path of the SQLite database when running in file-backed mode (`WO-159`).
+    db_file_path: Option<PathBuf>,
+    /// Whether this runtime should synchronize scheduled tasks with the host OS native scheduler (`WO-159`).
+    enable_os_scheduler_sync: bool,
+    /// Path of the runtime `schedule-endpoint.json` descriptor to clean up on shutdown (`WO-159`).
+    schedule_endpoint_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]

@@ -576,6 +576,7 @@ impl WorkbenchShell {
             || self.import_sessions.open
             || self.peer_manager_open
             || self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
             || self.rename_thread_modal.is_some()
             || self.archive_thread_confirm.is_some()
             || self.pending_slash_template_delete_confirm.is_some()
@@ -1047,6 +1048,21 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .scheduled_task_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_schedule_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_prompt_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .user_message_edit_textarea
                 .read(cx)
                 .focus_handle(cx)
@@ -1136,6 +1152,7 @@ impl WorkbenchShell {
             && !self.runtime_monitor_open
             && !self.peer_manager_open
             && !self.slash_template_modal_open
+            && self.scheduled_task_modal.is_none()
             && self.rename_thread_modal.is_none()
             && self.archive_thread_confirm.is_none()
             && self.thread_context_menu.is_none()
@@ -1304,6 +1321,11 @@ impl WorkbenchShell {
             let has_clearable_selection = !self.is_any_text_input_focused(window, cx)
                 && TextSelection::has_selection(window, cx);
 
+            if self.scheduled_task_modal.is_some() && !self.is_any_input_composing(cx) {
+                self.close_scheduled_task_modal(cx);
+                cx.stop_propagation();
+                return;
+            }
             match decide_main_window_esc_action(
                 self.is_any_input_composing(cx),
                 self.palette.open,
@@ -3485,6 +3507,7 @@ impl Render for WorkbenchShell {
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
         let active_scope = if self.peer_manager_open
             || self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
             || self.palette.open
             || self.runtime_monitor_open
             || self.rename_thread_modal.is_some()
@@ -3610,6 +3633,7 @@ impl Render for WorkbenchShell {
             && !self.runtime_monitor_open
             && !self.peer_manager_open
             && !self.slash_template_modal_open
+            && self.scheduled_task_modal.is_none()
             && self.rename_thread_modal.is_none()
             && self.archive_thread_confirm.is_none()
             && self.thread_context_menu.is_none()
@@ -3894,6 +3918,11 @@ impl Render for WorkbenchShell {
         let slash_template_model_input = &self.slash_template_model_input;
         let slash_template_body_textarea = &self.slash_template_body_textarea;
         let slash_template_feedback = self.slash_template_feedback.as_ref();
+        let scheduled_tasks_section_collapsed = self.scheduled_tasks_section_collapsed;
+        let scheduled_task_modal = self.scheduled_task_modal.as_ref();
+        let scheduled_task_name_input = &self.scheduled_task_name_input;
+        let scheduled_task_schedule_input = &self.scheduled_task_schedule_input;
+        let scheduled_task_prompt_textarea = &self.scheduled_task_prompt_textarea;
         let right_files = &self.right_files;
         let core_error = self.last_core_error.as_deref();
         let list_state = self.transcript.list_state.clone();
@@ -3973,6 +4002,14 @@ impl Render for WorkbenchShell {
         );
         let visible_watchdog_alerts = self.visible_watchdog_alerts();
         let watchdog_recovered_notice = self.active_watchdog_recovered_notice();
+        let scheduled_task_banner = store
+            .active_remote_thread()
+            .is_none()
+            .then(|| store.active_thread_id.as_deref())
+            .flatten()
+            .and_then(|tid| {
+                crate::sidebar::render_scheduled_task_session_banner(&theme, store, tid, cx)
+            });
         let shell_top_context: AnyElement = if is_tabs_mode {
             let tab_strip = super::session_tabs::render_session_tab_strip(
                 &theme,
@@ -3989,6 +4026,16 @@ impl Render for WorkbenchShell {
                 .flex_col()
                 .child(tab_strip)
                 .child(context)
+                .when_some(scheduled_task_banner, |col, banner| col.child(banner))
+                .into_any_element()
+        } else if let Some(banner) = scheduled_task_banner {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(context)
+                .child(banner)
                 .into_any_element()
         } else {
             context
@@ -4011,6 +4058,7 @@ impl Render for WorkbenchShell {
             filter_open: self.sidebar_filter_open,
             search_input: &self.search_input,
             inline_workspace_path_open,
+            scheduled_tasks_collapsed: scheduled_tasks_section_collapsed,
             collapsed_workspaces,
             expanded_workspace_threads,
             loading_workspace_threads,
@@ -4581,6 +4629,18 @@ impl Render for WorkbenchShell {
                     annotation_input,
                     vw,
                     vh,
+                    cx,
+                ))
+            })
+            // Root-level system scheduled-task create/edit modal (`WO-159`)
+            .when_some(scheduled_task_modal, |root, modal_state| {
+                root.child(crate::sidebar::render_scheduled_task_modal(
+                    &theme,
+                    store,
+                    modal_state,
+                    scheduled_task_name_input,
+                    scheduled_task_schedule_input,
+                    scheduled_task_prompt_textarea,
                     cx,
                 ))
             })

@@ -1110,6 +1110,14 @@ impl CoreWorker {
         arguments: &serde_json::Value,
         now: i64,
     ) -> SessionToolReply {
+        if matches!(
+            command,
+            SessionControlCommand::ScheduleTrigger
+                | SessionControlCommand::ScheduleList
+                | SessionControlCommand::ScheduleStatus
+        ) {
+            return self.handle_schedule_control_tool(caller_principal, command, arguments, now);
+        }
         let Some(caller_meta) = self
             .db
             .get_thread_metadata(caller_thread_id, now)
@@ -1679,6 +1687,11 @@ impl CoreWorker {
                         "cancelled_delegations": cancelled_delegations,
                     }))
                 }
+            }
+            SessionControlCommand::ScheduleTrigger
+            | SessionControlCommand::ScheduleList
+            | SessionControlCommand::ScheduleStatus => {
+                self.handle_schedule_control_tool(caller_principal, command, arguments, now)
             }
         };
 

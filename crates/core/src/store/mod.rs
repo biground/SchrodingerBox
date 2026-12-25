@@ -11,6 +11,7 @@
 
 pub mod handoff;
 pub mod peer_grants;
+pub mod scheduled_tasks;
 pub mod schema;
 pub mod scratchpad;
 pub mod search;
@@ -245,6 +246,7 @@ impl ThreadCreationMeta {
                 }
             }
             SubmitOrigin::WatchWake { .. } => ThreadCreationOrigin::Unknown,
+            SubmitOrigin::ScheduledTask { .. } => ThreadCreationOrigin::ScheduledRepeat,
         };
         Self::from_origin(creation_origin)
     }
@@ -518,6 +520,39 @@ fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
     Some((year, m, d, hour, min))
+}
+
+pub(crate) fn local_calendar_parts_for_epoch_ms(
+    epoch_ms: i64,
+) -> Option<(i32, u32, u32, u32, u32)> {
+    calendar_parts_for_epoch_ms(epoch_ms)
+}
+
+/// Resolves the platform per-user default SQLite database path (`workbench.db`), shared by
+/// both the desktop `sb` binary and `sb-cli` headless scheduled-task triggers (`WO-159`).
+pub fn default_workbench_db_path() -> PathBuf {
+    #[cfg(windows)]
+    let root = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
+    #[cfg(not(target_os = "macos"))]
+    let data_dir = root.map(|p| p.join("gpui-harness-workbench"));
+    #[cfg(target_os = "macos")]
+    let data_dir = std::env::home_dir().map(|home| {
+        let native = home.join("Library/Application Support/gpui-harness-workbench");
+        let legacy = home.join(".local/share/gpui-harness-workbench");
+        if !native.exists() && legacy.is_dir() {
+            legacy
+        } else {
+            native
+        }
+    });
+    data_dir.unwrap_or_default().join("workbench.db")
 }
 
 /// Formats a transcript message timestamp from its persisted `created_at_ms`:
@@ -1119,6 +1154,10 @@ impl WorkbenchDb {
         )?;
         let _ = tx.execute(
             "UPDATE delegation_requests SET workspace_id = ?1 WHERE workspace_id = ?2",
+            params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
+        )?;
+        let _ = tx.execute(
+            "UPDATE scheduled_tasks SET workspace_id = ?1 WHERE workspace_id = ?2",
             params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
         )?;
         let _ = peer_grants::invalidate_peer_grant_workspaces_for_project_in_conn(
@@ -6715,6 +6754,9 @@ impl WorkbenchDb {
         let harness_defaults = self.load_harness_defaults()?;
         let long_session_policy = self.get_long_session_policy()?;
         let long_session_enabled_threads = self.get_long_session_enabled_threads()?;
+        let scheduled_tasks = self.list_scheduled_tasks()?;
+        let scheduled_task_runs = self.load_recent_runs_for_all_scheduled_tasks(12)?;
+        let scheduled_thread_links = self.list_scheduled_thread_links()?;
         let page_thread_ids: Vec<String> = threads_page
             .threads
             .iter()
@@ -6748,6 +6790,9 @@ impl WorkbenchDb {
             long_session_enabled_threads,
             active_watch_counts,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
+            scheduled_tasks,
+            scheduled_task_runs,
+            scheduled_thread_links,
             thread_usage,
             agy_quota,
             codex_rate_limits,
