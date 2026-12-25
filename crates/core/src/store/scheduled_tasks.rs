@@ -62,6 +62,7 @@ fn parse_scheduled_task_run_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<ScheduledTaskRunRecord> {
     let status_raw: String = row.get(4)?;
+    let owner_pid_raw: Option<i64> = row.get(9)?;
     Ok(ScheduledTaskRunRecord {
         run_id: row.get(0)?,
         task_id: row.get(1)?,
@@ -72,6 +73,7 @@ fn parse_scheduled_task_run_row(
         finished_at_ms: row.get(6)?,
         error_summary: row.get(7)?,
         result_summary: row.get(8)?,
+        owner_pid: owner_pid_raw.and_then(|p| u32::try_from(p).ok()),
     })
 }
 
@@ -345,7 +347,7 @@ impl WorkbenchDb {
         Ok(existing)
     }
 
-    /// Records the start of a new scheduled task execution run and links `thread_id`.
+    /// Records the start of a new scheduled task execution run owned by the current OS PID.
     #[allow(clippy::too_many_arguments)]
     pub fn record_scheduled_task_run_started(
         &mut self,
@@ -356,12 +358,37 @@ impl WorkbenchDb {
         next_run_at_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<ScheduledTaskRunRecord, StoreError> {
+        self.record_scheduled_task_run_started_with_owner_pid(
+            task_id,
+            run_id,
+            thread_id,
+            trigger_source,
+            next_run_at_ms,
+            Some(std::process::id()),
+            now_ms,
+        )
+    }
+
+    /// Records the start of a new scheduled task execution run with an explicit `owner_pid`
+    /// (enables deterministic unit tests for cross-process startup recovery, `WO-159` P1-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scheduled_task_run_started_with_owner_pid(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        thread_id: Option<&str>,
+        trigger_source: &str,
+        next_run_at_ms: Option<i64>,
+        owner_pid: Option<u32>,
+        now_ms: i64,
+    ) -> Result<ScheduledTaskRunRecord, StoreError> {
+        let owner_pid_sql = owner_pid.map(i64::from);
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO scheduled_task_runs (
-                run_id, task_id, thread_id, trigger_source, status, started_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
-            params![run_id, task_id, thread_id, trigger_source, now_ms],
+                run_id, task_id, thread_id, trigger_source, status, started_at_ms, owner_pid
+             ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
+            params![run_id, task_id, thread_id, trigger_source, now_ms, owner_pid_sql],
         )?;
         tx.execute(
             "UPDATE scheduled_tasks
@@ -385,6 +412,7 @@ impl WorkbenchDb {
             finished_at_ms: None,
             error_summary: None,
             result_summary: None,
+            owner_pid,
         })
     }
 
@@ -404,7 +432,7 @@ impl WorkbenchDb {
             .conn
             .query_row(
                 "SELECT run_id, task_id, thread_id, trigger_source, status, started_at_ms,
-                        finished_at_ms, error_summary, result_summary
+                        finished_at_ms, error_summary, result_summary, owner_pid
                  FROM scheduled_task_runs
                  WHERE run_id = ?1",
                 params![run_id],
@@ -500,7 +528,7 @@ impl WorkbenchDb {
         self.conn
             .query_row(
                 "SELECT run_id, task_id, thread_id, trigger_source, status, started_at_ms,
-                        finished_at_ms, error_summary, result_summary
+                        finished_at_ms, error_summary, result_summary, owner_pid
                  FROM scheduled_task_runs
                  WHERE thread_id = ?1 AND status = 'running'
                  ORDER BY started_at_ms DESC
@@ -521,7 +549,7 @@ impl WorkbenchDb {
         let cap = limit.clamp(1, 200) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT run_id, task_id, thread_id, trigger_source, status, started_at_ms,
-                    finished_at_ms, error_summary, result_summary
+                    finished_at_ms, error_summary, result_summary, owner_pid
              FROM scheduled_task_runs
              WHERE task_id = ?1
              ORDER BY started_at_ms DESC, run_id DESC
@@ -554,31 +582,33 @@ impl WorkbenchDb {
         Ok(map)
     }
 
-    /// Returns a map of `thread_id -> task_id` for every thread created by a scheduled task
-    /// (combining `scheduled_task_runs.thread_id`, `scheduled_tasks.last_thread_id`, and
-    /// Schema v19 `threads.creation_origin IN ('scheduled_once', 'scheduled_repeat')`).
+    /// Returns a map of `thread_id -> task_id` for threads linked to **currently existing**
+    /// scheduled tasks (`WO-159` P2-5: once a scheduled task is deleted, its historical execution
+    /// threads cleanly return to normal workspace lists instead of disappearing).
     pub fn list_scheduled_thread_links(&self) -> Result<BTreeMap<String, String>, StoreError> {
         let mut links = BTreeMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, COALESCE(automation_id, '')
-                 FROM threads
-                 WHERE creation_origin IN ('scheduled_once', 'scheduled_repeat')
-                   AND archived_at_ms IS NULL",
+                "SELECT t.id, st.id
+                 FROM threads t
+                 INNER JOIN scheduled_tasks st ON st.id = t.automation_id
+                 WHERE t.creation_origin IN ('scheduled_once', 'scheduled_repeat')
+                   AND t.archived_at_ms IS NULL",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
-                let (tid, aid) = row?;
-                links.insert(tid, aid);
+                let (tid, task_id) = row?;
+                links.insert(tid, task_id);
             }
         }
         {
             let mut stmt = self.conn.prepare(
-                "SELECT thread_id, task_id
-                 FROM scheduled_task_runs
-                 WHERE thread_id IS NOT NULL AND TRIM(thread_id) != ''",
+                "SELECT r.thread_id, r.task_id
+                 FROM scheduled_task_runs r
+                 INNER JOIN scheduled_tasks st ON st.id = r.task_id
+                 WHERE r.thread_id IS NOT NULL AND TRIM(r.thread_id) != ''",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -605,20 +635,43 @@ impl WorkbenchDb {
         Ok(links)
     }
 
-    /// Startup crash recovery: marks any `scheduled_task_runs` still left in `running` from a
-    /// prior crashed process as `failed` so the user immediately sees the strong failure warning.
+    /// Startup crash recovery: marks `scheduled_task_runs` left in `running` whose owning process
+    /// is no longer alive as `failed`, while strictly preserving active runs owned by other live
+    /// processes (e.g. a concurrent headless `sb-cli` run when desktop `sb` opens, `WO-159` P1-2).
     pub fn reconcile_stale_running_scheduled_runs_on_startup(
         &mut self,
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        let stale_runs: Vec<(String, String)> = {
+        self.reconcile_stale_running_scheduled_runs_on_startup_with(
+            now_ms,
+            std::process::id(),
+            crate::process::is_process_alive,
+        )
+    }
+
+    /// Deterministic process-liveness variant of [`Self::reconcile_stale_running_scheduled_runs_on_startup`].
+    pub fn reconcile_stale_running_scheduled_runs_on_startup_with<F>(
+        &mut self,
+        now_ms: i64,
+        current_pid: u32,
+        is_pid_alive: F,
+    ) -> Result<usize, StoreError>
+    where
+        F: Fn(u32) -> bool,
+    {
+        let running_rows: Vec<(String, String, Option<u32>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT run_id, task_id
+                "SELECT run_id, task_id, owner_pid
                  FROM scheduled_task_runs
                  WHERE status = 'running'",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let pid_raw: Option<i64> = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    pid_raw.and_then(|p| u32::try_from(p).ok()),
+                ))
             })?;
             let mut list = Vec::new();
             for r in rows {
@@ -626,12 +679,20 @@ impl WorkbenchDb {
             }
             list
         };
-        if stale_runs.is_empty() {
+        if running_rows.is_empty() {
             return Ok(0);
         }
         let tz = local_tz_offset_minutes_at(now_ms);
         let mut updated = 0usize;
-        for (run_id, task_id) in stale_runs {
+        for (run_id, task_id, owner_pid) in running_rows {
+            // Preserve runs owned by another currently alive process (e.g. headless sb-cli).
+            if let Some(pid) = owner_pid
+                && pid != 0
+                && pid != current_pid
+                && is_pid_alive(pid)
+            {
+                continue;
+            }
             let next_run = self
                 .get_scheduled_task(&task_id)?
                 .and_then(|task| {
@@ -921,5 +982,136 @@ mod tests {
         let t_pa = db.get_scheduled_task("task-paused").unwrap().unwrap();
         assert_eq!(t_pa.os_sync_state, OsSyncState::Disabled);
         assert_eq!(t_pa.os_scheduler_task_id, None);
+
+        // Second reconcile when already synced and present in OS scheduler skips redundant rewrite (P2-7).
+        let report_noop = reconcile_os_scheduler_bidirectional(&mut db, &driver, &ctx, t0 + 1000);
+        assert_eq!(report_noop.registered, 0);
+        assert_eq!(report_noop.drifted, 0);
+
+        // Simulate external OS scheduler drift (task removed outside app) -> detected & self-healed.
+        driver.registered.lock().unwrap().clear();
+        let report_drift = reconcile_os_scheduler_bidirectional(&mut db, &driver, &ctx, t0 + 2000);
+        assert_eq!(report_drift.drifted, 1);
+        assert_eq!(report_drift.registered, 1);
+    }
+
+    #[test]
+    fn wo_159_r1_startup_recovery_preserves_live_external_pid_and_rearms_complex_cron() {
+        use crate::schedule::rearm_triggered_task_with_driver;
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open db");
+        let t0 = local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8);
+        let ws = db
+            .open_or_create_project(r"D:\workspace\sched-r1", t0)
+            .unwrap();
+
+        db.upsert_scheduled_task_with_tz(
+            &ScheduledTaskDraft {
+                id: Some("task-live".into()),
+                workspace_id: ws.id.clone(),
+                name: "活进程运行中任务".into(),
+                prompt: "检查".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                spec: ScheduleSpec::Cron {
+                    expr: "*/5 9-17 * * *".into(),
+                },
+                enabled: true,
+            },
+            t0,
+            UTC8,
+        )
+        .unwrap();
+        db.upsert_scheduled_task_with_tz(
+            &ScheduledTaskDraft {
+                id: Some("task-dead".into()),
+                workspace_id: ws.id,
+                name: "已崩溃任务".into(),
+                prompt: "检查".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+                enabled: true,
+            },
+            t0,
+            UTC8,
+        )
+        .unwrap();
+
+        // Start one run owned by live PID 77777 and one owned by dead PID 88888.
+        db.record_scheduled_task_run_started_with_owner_pid(
+            "task-live",
+            "run-live",
+            None,
+            "os_scheduler",
+            Some(t0 + 5 * 60_000),
+            Some(77777),
+            t0,
+        )
+        .unwrap();
+        db.record_scheduled_task_run_started_with_owner_pid(
+            "task-dead",
+            "run-dead",
+            None,
+            "os_scheduler",
+            Some(t0 + 86_400_000),
+            Some(88888),
+            t0,
+        )
+        .unwrap();
+
+        let recovered = db
+            .reconcile_stale_running_scheduled_runs_on_startup_with(
+                t0 + 10_000,
+                12345,
+                |pid| pid == 77777,
+            )
+            .unwrap();
+        assert_eq!(recovered, 1);
+
+        // Live PID run remains Running and can still settle to Succeeded cleanly!
+        let live_task = db.get_scheduled_task("task-live").unwrap().unwrap();
+        assert_eq!(live_task.last_run_status, Some(ScheduledRunStatus::Running));
+        let (after_ok, fin_live) = db
+            .finish_scheduled_task_run(
+                "run-live",
+                ScheduledRunStatus::Succeeded,
+                None,
+                Some("后台完成"),
+                Some(t0 + 5 * 60_000),
+                t0 + 20_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fin_live.status, ScheduledRunStatus::Succeeded);
+        assert!(!after_ok.is_last_run_failed());
+
+        // Dead PID run was marked Failed.
+        let dead_task = db.get_scheduled_task("task-dead").unwrap().unwrap();
+        assert!(dead_task.is_last_run_failed());
+
+        // Dense Windows Cron re-arms itself via rearm_triggered_task_with_driver.
+        let driver = MockOsDriver::default();
+        let ctx = OsSchedulerContext {
+            cli_path: PathBuf::from(r"C:\bin\sb-cli.exe"),
+            db_path: PathBuf::from(r"C:\data\workbench.db"),
+            state_dir: PathBuf::from(r"C:\data\schedules"),
+            home_dir: None,
+            now_ms: t0 + 20_000,
+            tz_offset_minutes: UTC8,
+        };
+        assert!(
+            rearm_triggered_task_with_driver(&mut db, &driver, &ctx, "task-live", t0 + 20_000)
+                .unwrap()
+        );
+        assert!(driver.registered.lock().unwrap().contains("task-live"));
+        assert!(
+            !rearm_triggered_task_with_driver(&mut db, &driver, &ctx, "task-dead", t0 + 20_000)
+                .unwrap()
+        );
     }
 }

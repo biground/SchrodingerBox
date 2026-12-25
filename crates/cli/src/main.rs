@@ -261,7 +261,8 @@ fn run_schedule_action(
     use workbench_core::schedule::{
         NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver,
         SYSTEM_SCHEDULER_PRINCIPAL, SYSTEM_SCHEDULER_THREAD_ID, ScheduledRunStatus,
-        SystemOsSchedulerDriver, read_schedule_endpoint_file,
+        SystemOsSchedulerDriver, compute_next_run_at_ms, local_tz_offset_minutes_at,
+        read_live_schedule_endpoint_file, rearm_triggered_task_with_driver,
         reconcile_os_scheduler_bidirectional, schedule_endpoint_path_for_db,
     };
     use workbench_core::store::{WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
@@ -355,7 +356,7 @@ fn run_schedule_action(
                     Some((p, t))
                 } else {
                     let ep_path = schedule_endpoint_path_for_db(&db_path);
-                    read_schedule_endpoint_file(&ep_path).map(|ep| (ep.pipe_name, ep.token))
+                    read_live_schedule_endpoint_file(&ep_path).map(|ep| (ep.pipe_name, ep.token))
                 };
 
                 if let Some((pipe_name, token)) = endpoint_pair {
@@ -425,7 +426,8 @@ fn run_schedule_action(
                 .with_pi_auto(None)
                 .with_agy_auto(None)
                 .with_control_pipe(true)
-                .with_os_scheduler_sync(false);
+                .with_os_scheduler_sync(false)
+                .with_publish_schedule_endpoint(false);
             let runtime = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
             let reply = runtime
                 .control()
@@ -456,6 +458,31 @@ fn run_schedule_action(
                 emit_json_value(&tool_reply.body, format)?;
                 return Ok(exit_code_for_status(tool_reply.status_code));
             }
+
+            let rearm_os_if_applicable = |db_path: &PathBuf, task_id: &str| {
+                if headless_only {
+                    return;
+                }
+                if let Ok(mut db) = WorkbenchDb::open(db_path) {
+                    let now = unix_epoch_ms();
+                    let cli_path = std::env::current_exe()
+                        .ok()
+                        .or_else(discover_workbench_cli_binary)
+                        .unwrap_or_else(|| PathBuf::from("sb-cli"));
+                    let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
+                    let _ = rearm_triggered_task_with_driver(
+                        &mut db,
+                        &SystemOsSchedulerDriver,
+                        &ctx,
+                        task_id,
+                        now,
+                    );
+                }
+            };
+
+            // P1-1: Immediately re-arm next occurrence for specs using single-shot OS triggers
+            // (e.g. dense Windows Cron or non-dividing Linux crontab intervals) before waiting.
+            rearm_os_if_applicable(&db_path, &task_id);
 
             let launched_run_id = tool_reply
                 .body
@@ -492,6 +519,9 @@ fn run_schedule_action(
 
             match final_run {
                 Some(run) => {
+                    // Re-sync OS scheduler on completion (e.g. remove disabled one-shot tasks or
+                    // refresh next boundary for re-armable specs).
+                    rearm_os_if_applicable(&db_path, &task_id);
                     let ok = run.status == ScheduledRunStatus::Succeeded;
                     emit_json_value(
                         &json!({
@@ -504,6 +534,43 @@ fn run_schedule_action(
                     Ok(if ok { EXIT_OK } else { EXIT_ERROR })
                 }
                 None => {
+                    // P2-4: Explicitly settle timed-out run as Failed in SQLite so it never stays
+                    // orphaned in `running` and immediately surfaces in the UI failure banner.
+                    let timeout_msg = format!(
+                        "定时任务后台执行超时（已超过 {} 秒等待上限），已中止",
+                        wait_timeout_secs
+                    );
+                    if !launched_run_id.is_empty()
+                        && let Ok(mut db) = WorkbenchDb::open(&db_path)
+                    {
+                        let now = unix_epoch_ms();
+                        let tz = local_tz_offset_minutes_at(now);
+                        let next_run = db
+                            .get_scheduled_task(&task_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|task| {
+                                (task.enabled && !task.spec.is_one_shot())
+                                    .then(|| {
+                                        compute_next_run_at_ms(
+                                            &task.spec,
+                                            now,
+                                            task.last_run_at_ms,
+                                            tz,
+                                        )
+                                    })
+                                    .flatten()
+                            });
+                        let _ = db.finish_scheduled_task_run(
+                            &launched_run_id,
+                            ScheduledRunStatus::Failed,
+                            Some(&timeout_msg),
+                            None,
+                            next_run,
+                            now,
+                        );
+                    }
+                    rearm_os_if_applicable(&db_path, &task_id);
                     emit_json_value(
                         &json!({
                             "ok": false,

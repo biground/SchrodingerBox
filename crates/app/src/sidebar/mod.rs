@@ -33,12 +33,9 @@ pub use peer_panel::{
     remote_host_accent_color, render_peer_manager_modal, resolve_sidebar_host_filter,
 };
 pub use scheduled_tasks::{
-    ScheduledTaskBannerViewModel, ScheduledTaskModalMode, ScheduledTaskModalState,
-    ScheduledTaskRowViewModel, build_scheduled_task_banner_view_model,
-    build_scheduled_task_row_view_model, parse_scheduled_task_modal_spec,
+    ScheduledTaskModalMode, ScheduledTaskModalState, parse_scheduled_task_modal_spec,
     render_scheduled_task_modal, render_scheduled_task_session_banner,
     render_scheduled_tasks_section, should_mark_thread_unread_on_turn_finish,
-    should_notify_scheduled_task_completion,
 };
 #[cfg(test)]
 pub use peer_panel::{
@@ -15991,5 +15988,18 @@ mod tests {
             }
             SidebarWorkspaceSection::Remote(_) => panic!("expected local workspace section"),
         }
+
+        // 5. Deleting the scheduled task prunes `scheduled_thread_links` so its historical run
+        //    thread cleanly returns to normal workspace lists instead of becoming unreachable (P2-5).
+        store.apply_scheduled_tasks_updated(Vec::new());
+        assert!(!store.is_scheduled_task_thread("thr-sched-1"));
+        let after_del_groups = sidebar_workspace_groups(&store);
+        let after_del_ids: BTreeSet<&str> = after_del_groups[0]
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(after_del_ids.contains("thr-regular"));
+        assert!(after_del_ids.contains("thr-sched-1"));
     }
 }

@@ -275,6 +275,7 @@ pub const fn should_mark_thread_unread_on_turn_finish(
 }
 
 /// Pure policy confirming that normal scheduled task completion NEVER emits a popup notification.
+#[cfg(test)]
 pub const fn should_notify_scheduled_task_completion(status: ScheduledRunStatus) -> bool {
     let _ = status;
     false
@@ -936,6 +937,20 @@ fn render_scheduled_task_row(
                                         .child("运行中"),
                                 )
                                 .into_any_element()
+                        } else if vm.os_sync_state == OsSyncState::Error {
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.bad.opacity(0.18))
+                                .border_1()
+                                .border_color(theme.bad.opacity(0.65))
+                                .text_size(font_px)
+                                .text_color(theme.bad_ink)
+                                .whitespace_nowrap()
+                                .child("同步异常")
+                                .into_any_element()
                         } else {
                             // Normal / healthy / paused: completely silent, restrained next-run time only (>= 15px)
                             div()
@@ -1211,8 +1226,15 @@ pub fn render_scheduled_task_session_banner(
                             .text_color(theme.text_muted)
                             .child(format!("{} · {}", vm.schedule_summary, vm.next_run_label)),
                     )
-                    .child(
+                    .child({
+                        let sync_tip = match vm.os_sync_error.as_deref() {
+                            Some(err) if vm.os_sync_is_error => {
+                                format!("{} · 同步失败：{err}", vm.os_backend_label)
+                            }
+                            _ => format!("{} · {}", vm.os_backend_label, vm.os_sync_label),
+                        };
                         div()
+                            .id("sched-banner-os-sync-chip")
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(theme.r_chip)
@@ -1233,8 +1255,11 @@ pub fn render_scheduled_task_session_banner(
                             } else {
                                 theme.text_muted
                             })
-                            .child(vm.os_sync_label),
-                    )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(sync_tip.clone()).build(window, cx)
+                            })
+                            .child(vm.os_sync_label)
+                    })
                     .child(div().flex_1())
                     .child(
                         div()
@@ -1914,6 +1939,7 @@ mod tests {
             finished_at_ms: Some(now - 3_540_000),
             error_summary: Some("MCP 网关连接超时（30s）".into()),
             result_summary: None,
+            owner_pid: None,
         }];
         let banner_vm =
             build_scheduled_task_banner_view_model(&task, &runs, "thr-sched-1", now, UTC8);

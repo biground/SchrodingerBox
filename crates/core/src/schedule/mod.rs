@@ -25,7 +25,8 @@ pub use os_scheduler::{
     build_windows_schtasks_create_args, build_windows_schtasks_delete_args,
     build_windows_schtasks_query_args, build_windows_task_xml, linux_systemd_unit_base,
     list_managed_crontab_task_ids, macos_launchd_label, macos_launchd_plist_path,
-    reconcile_os_scheduler_bidirectional, upsert_crontab_entry, windows_task_name,
+    rearm_triggered_task_with_driver, reconcile_os_scheduler_bidirectional,
+    schedule_spec_requires_os_rearm, upsert_crontab_entry, windows_task_name,
     windows_task_xml_path,
 };
 
@@ -605,6 +606,16 @@ const fn default_enabled_true() -> bool {
     true
 }
 
+/// Validates that a user-supplied scheduled task ID strictly matches `[A-Za-z0-9_-]{1,64}` so
+/// OS scheduler names, plist labels, systemd units, and CLI flags never require lossy escaping.
+pub fn is_valid_schedule_task_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl ScheduledTaskDraft {
     pub fn normalized(&self) -> Result<Self, String> {
         let workspace_id = self.workspace_id.trim().to_string();
@@ -620,12 +631,22 @@ impl ScheduledTaskDraft {
             return Err("定时任务提示词不能为空".into());
         }
         let spec = self.spec.normalized()?;
-        let id = self
+        let id = match self
             .id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        {
+            Some(raw_id) => {
+                if !is_valid_schedule_task_id(raw_id) {
+                    return Err(
+                        "定时任务 ID 仅允许 1-64 位 ASCII 字母、数字、下划线或连字符".into(),
+                    );
+                }
+                Some(raw_id.to_string())
+            }
+            None => None,
+        };
         let model_id = self
             .model_id
             .as_deref()
@@ -745,6 +766,10 @@ pub struct ScheduledTaskRunRecord {
     pub error_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
+    /// OS process ID that launched and owns this execution attempt (used to avoid misclassifying
+    /// active runs from other live processes as crashed during startup recovery, `WO-159`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
 }
 
 /// Summary report emitted after bidirectional SQLite <-> OS scheduler synchronization.
@@ -755,6 +780,8 @@ pub struct ScheduledTaskSyncReport {
     pub registered: usize,
     pub removed: usize,
     pub orphans_removed: usize,
+    #[serde(default)]
+    pub drifted: usize,
     pub errors: Vec<String>,
 }
 
@@ -827,6 +854,16 @@ pub fn read_schedule_endpoint_file(path: &Path) -> Option<ScheduleEndpointFile> 
     let raw = std::fs::read_to_string(path).ok()?;
     let parsed: ScheduleEndpointFile = serde_json::from_str(&raw).ok()?;
     if parsed.pipe_name.trim().is_empty() || parsed.token.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Reads `schedule-endpoint.json` and verifies that its owner desktop PID is still alive so stale
+/// endpoint files left behind after an unclean crash are ignored immediately (`WO-159`).
+pub fn read_live_schedule_endpoint_file(path: &Path) -> Option<ScheduleEndpointFile> {
+    let parsed = read_schedule_endpoint_file(path)?;
+    if parsed.pid == 0 || !crate::process::is_process_alive(parsed.pid) {
         return None;
     }
     Some(parsed)

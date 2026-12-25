@@ -682,6 +682,18 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 20;
     }
 
+    // Idempotently backfill `owner_pid` on development DBs created at v20 before R-1 (`WO-159`).
+    if current >= 20 {
+        let tx = conn.transaction()?;
+        if !table_has_column(&tx, "scheduled_task_runs", "owner_pid")? {
+            tx.execute(
+                "ALTER TABLE scheduled_task_runs ADD COLUMN owner_pid INTEGER",
+                [],
+            )?;
+        }
+        tx.commit()?;
+    }
+
     Ok(current)
 }
 
@@ -729,7 +741,8 @@ CREATE TABLE IF NOT EXISTS scheduled_task_runs (
     started_at_ms INTEGER NOT NULL,
     finished_at_ms INTEGER,
     error_summary TEXT,
-    result_summary TEXT
+    result_summary TEXT,
+    owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task_started
     ON scheduled_task_runs (task_id, started_at_ms DESC);

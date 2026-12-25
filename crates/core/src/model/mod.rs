@@ -4766,6 +4766,8 @@ impl WorkbenchStore {
         let valid_ids: BTreeSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         self.scheduled_task_runs
             .retain(|tid, _| valid_ids.contains(tid.as_str()));
+        self.scheduled_thread_links
+            .retain(|_, task_id| valid_ids.contains(task_id.as_str()));
         self.scheduled_tasks = tasks;
     }
 

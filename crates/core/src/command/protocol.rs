@@ -173,6 +173,11 @@ pub struct CoreRuntimeConfig {
     /// task scheduler (`schtasks` / `launchd` / `systemd` / `crontab`, `WO-159`).
     /// Defaults to `false` so unit/integration tests never mutate the developer's OS scheduler.
     pub enable_os_scheduler_sync: bool,
+    /// When `true`, file-backed `CoreRuntime` publishes `schedule-endpoint.json` beside the DB
+    /// so OS-triggered `sb-cli schedule trigger` calls route into this long-lived desktop instance.
+    /// MUST stay `false` for short-lived headless `sb-cli` workers so concurrent offline triggers
+    /// never attach to or terminate each other (`WO-159` P1-3).
+    pub publish_schedule_endpoint: bool,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -201,6 +206,7 @@ impl Default for CoreRuntimeConfig {
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
             enable_os_scheduler_sync: false,
+            publish_schedule_endpoint: false,
         }
     }
 }
@@ -316,6 +322,11 @@ impl CoreRuntimeConfig {
 
     pub fn with_os_scheduler_sync(mut self, enabled: bool) -> Self {
         self.enable_os_scheduler_sync = enabled;
+        self
+    }
+
+    pub fn with_publish_schedule_endpoint(mut self, enabled: bool) -> Self {
+        self.publish_schedule_endpoint = enabled;
         self
     }
 }

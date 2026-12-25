@@ -191,8 +191,129 @@ fn format_local_iso8601_boundary(epoch_ms: i64, tz_offset_minutes: i32) -> Strin
 }
 
 fn format_windows_cli_args(task_id: &str, db_path: &Path) -> String {
+    let id_str = task_id.replace('"', "\\\"");
     let db_str = db_path.to_string_lossy().replace('"', "\\\"");
-    format!("schedule trigger --task-id {task_id} --db-path \"{db_str}\" --format compact")
+    format!("schedule trigger --task-id \"{id_str}\" --db-path \"{db_str}\" --format compact")
+}
+
+const fn windows_month_tag(month: u8) -> Option<&'static str> {
+    match month {
+        1 => Some("January"),
+        2 => Some("February"),
+        3 => Some("March"),
+        4 => Some("April"),
+        5 => Some("May"),
+        6 => Some("June"),
+        7 => Some("July"),
+        8 => Some("August"),
+        9 => Some("September"),
+        10 => Some("October"),
+        11 => Some("November"),
+        12 => Some("December"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `spec` cannot be natively represented as a lossless self-repeating
+/// trigger on `backend` and therefore MUST re-arm its next occurrence in the OS scheduler after
+/// every trigger / settlement (`WO-159` P1-1 / P2-3).
+pub fn schedule_spec_requires_os_rearm(spec: &ScheduleSpec, backend: OsSchedulerKind) -> bool {
+    let Ok(clean) = spec.normalized() else {
+        return false;
+    };
+    match backend {
+        OsSchedulerKind::WindowsSchtasks => match clean {
+            ScheduleSpec::Cron { expr } => {
+                let Ok(cron) = ParsedCron::parse(&expr) else {
+                    return false;
+                };
+                // Pure uniform minute step (`*/N * * * *`) -> native `<Repetition>`.
+                if cron.hours.len() == 24
+                    && cron.dom_wildcard
+                    && cron.dow_wildcard
+                    && cron.months.len() == 12
+                    && detect_uniform_step(&cron.minutes, 60).is_some()
+                {
+                    return false;
+                }
+                let total_pairs = cron.hours.len().saturating_mul(cron.minutes.len());
+                // Native daily / weekly calendar triggers (`<= 48` hour:minute pairs, all months, DOM wildcard).
+                if cron.dom_wildcard && cron.months.len() == 12 && total_pairs <= 48 {
+                    return false;
+                }
+                // Native monthly calendar triggers (`<ScheduleByMonth>`, DOW wildcard, `<= 16` pairs).
+                if !cron.dom_wildcard && cron.dow_wildcard && total_pairs <= 16 {
+                    return false;
+                }
+                // Dense (>48 pairs), hybrid DOM+DOW OR, or multi-month wildcard DOW specs use a
+                // single exact next `<TimeTrigger>` and MUST re-arm on every trigger.
+                true
+            }
+            _ => false,
+        },
+        OsSchedulerKind::MacosLaunchd => match clean {
+            ScheduleSpec::Cron { expr } => {
+                let Ok(cron) = ParsedCron::parse(&expr) else {
+                    return false;
+                };
+                if cron.hours.len() == 24
+                    && cron.dom_wildcard
+                    && cron.dow_wildcard
+                    && cron.months.len() == 12
+                    && detect_uniform_step(&cron.minutes, 60).is_some()
+                {
+                    return false;
+                }
+                estimate_macos_cron_calendar_entries(&cron) > 128
+            }
+            _ => false,
+        },
+        OsSchedulerKind::LinuxCrontab => match clean {
+            ScheduleSpec::Interval { every_minutes } => !is_exact_crontab_interval(every_minutes),
+            _ => false,
+        },
+        OsSchedulerKind::LinuxSystemd | OsSchedulerKind::None => false,
+    }
+}
+
+const fn is_exact_crontab_interval(every_minutes: u32) -> bool {
+    if every_minutes < 60 {
+        60 % every_minutes == 0
+    } else if every_minutes < 24 * 60 {
+        every_minutes % 60 == 0 && 24 % (every_minutes / 60) == 0
+    } else {
+        every_minutes == 24 * 60
+    }
+}
+
+fn estimate_macos_cron_calendar_entries(cron: &ParsedCron) -> usize {
+    let months = if cron.months.len() == 12 {
+        1
+    } else {
+        cron.months.len()
+    };
+    let hm = cron.hours.len().saturating_mul(cron.minutes.len());
+    if !cron.dom_wildcard && !cron.dow_wildcard {
+        // Vixie OR semantics: DOM-only union DOW-only.
+        let dom_part = months.saturating_mul(cron.days_of_month.len()).saturating_mul(hm);
+        let dow_part = months.saturating_mul(cron.days_of_week.len()).saturating_mul(hm);
+        dom_part.saturating_add(dow_part)
+    } else {
+        let doms = if cron.dom_wildcard {
+            1
+        } else {
+            cron.days_of_month.len()
+        };
+        let dows = if cron.dow_wildcard {
+            1
+        } else {
+            cron.days_of_week.len()
+        };
+        months
+            .saturating_mul(doms)
+            .saturating_mul(dows)
+            .saturating_mul(hm)
+    }
 }
 
 /// Builds a locale-independent Windows Task Scheduler 1.2 XML definition that invokes
@@ -367,9 +488,38 @@ fn build_windows_cron_triggers_xml(
         ));
     }
 
-    // General cron fallback: emit a daily trigger for each (hour, minute) pair (capped at 48),
-    // or a 1-minute repetition if too dense.
+    // Fast-path: monthly calendar trigger (`!dom_wildcard && dow_wildcard && total_pairs <= 16`)
+    // natively represented via Windows Task Scheduler 1.2 `<ScheduleByMonth>`.
     let total_pairs = cron.hours.len().saturating_mul(cron.minutes.len());
+    if !cron.dom_wildcard && cron.dow_wildcard && total_pairs <= 16 {
+        let (y, m, d, _, _, _, _) = epoch_ms_to_local_parts(now_ms, tz_offset_minutes);
+        let days_tags = cron
+            .days_of_month
+            .iter()
+            .map(|day| format!("          <Day>{day}</Day>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let months_tags = cron
+            .months
+            .iter()
+            .filter_map(|&mon| windows_month_tag(mon))
+            .map(|tag| format!("          <{tag} />"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut blocks = Vec::with_capacity(total_pairs);
+        for &hour in &cron.hours {
+            for &minute in &cron.minutes {
+                let boundary = format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:00");
+                blocks.push(format!(
+                    "    <CalendarTrigger>\n      <StartBoundary>{boundary}</StartBoundary>\n      <Enabled>true</Enabled>\n      <ScheduleByMonth>\n        <DaysOfMonth>\n{days_tags}\n        </DaysOfMonth>\n        <Months>\n{months_tags}\n        </Months>\n      </ScheduleByMonth>\n    </CalendarTrigger>"
+                ));
+            }
+        }
+        return Ok(blocks.join("\n"));
+    }
+
+    // General cron fallback: emit a daily/weekly trigger for each (hour, minute) pair (capped at 48),
+    // or a single exact next `<TimeTrigger>` (paired with automatic re-arm on trigger/settlement).
     if total_pairs > 48 || !cron.dom_wildcard || cron.months.len() < 12 {
         let next_ms = compute_next_run_at_ms(
             &ScheduleSpec::Cron {
@@ -587,52 +737,90 @@ pub fn build_macos_launchd_plist(
                 format!("  <key>StartInterval</key>\n  <integer>{secs}</integer>")
             } else {
                 let mut dicts = Vec::new();
-                let dows: Vec<Option<u8>> = if parsed.dow_wildcard {
-                    vec![None]
-                } else {
-                    parsed.days_of_week.iter().copied().map(Some).collect()
-                };
-                let doms: Vec<Option<u8>> = if parsed.dom_wildcard {
-                    vec![None]
-                } else {
-                    parsed.days_of_month.iter().copied().map(Some).collect()
-                };
                 let months: Vec<Option<u8>> = if parsed.months.len() == 12 {
                     vec![None]
                 } else {
                     parsed.months.iter().copied().map(Some).collect()
                 };
-                'outer: for &mon in &months {
-                    for &dom in &doms {
-                        for &dow in &dows {
+                let push_dict = |dicts: &mut Vec<String>,
+                                 mon: Option<u8>,
+                                 dom: Option<u8>,
+                                 dow: Option<u8>,
+                                 hr: u8,
+                                 min: u8| {
+                    let mut entry = String::from("    <dict>\n");
+                    if let Some(v) = mon {
+                        entry.push_str(&format!(
+                            "      <key>Month</key>\n      <integer>{v}</integer>\n"
+                        ));
+                    }
+                    if let Some(v) = dom {
+                        entry.push_str(&format!(
+                            "      <key>Day</key>\n      <integer>{v}</integer>\n"
+                        ));
+                    }
+                    if let Some(v) = dow {
+                        entry.push_str(&format!(
+                            "      <key>Weekday</key>\n      <integer>{v}</integer>\n"
+                        ));
+                    }
+                    entry.push_str(&format!(
+                        "      <key>Hour</key>\n      <integer>{hr}</integer>\n"
+                    ));
+                    entry.push_str(&format!(
+                        "      <key>Minute</key>\n      <integer>{min}</integer>\n"
+                    ));
+                    entry.push_str("    </dict>");
+                    dicts.push(entry);
+                };
+
+                if !parsed.dom_wildcard && !parsed.dow_wildcard {
+                    // Vixie cron OR semantics: match DOM OR match DOW -> emit union of
+                    // DOM-only entries and DOW-only entries (never DOM-AND-DOW cartesian product).
+                    'dom_or: for &mon in &months {
+                        for &dom in &parsed.days_of_month {
                             for &hr in &parsed.hours {
                                 for &min in &parsed.minutes {
-                                    let mut entry = String::from("    <dict>\n");
-                                    if let Some(v) = mon {
-                                        entry.push_str(&format!(
-                                            "      <key>Month</key>\n      <integer>{v}</integer>\n"
-                                        ));
-                                    }
-                                    if let Some(v) = dom {
-                                        entry.push_str(&format!(
-                                            "      <key>Day</key>\n      <integer>{v}</integer>\n"
-                                        ));
-                                    }
-                                    if let Some(v) = dow {
-                                        entry.push_str(&format!(
-                                            "      <key>Weekday</key>\n      <integer>{v}</integer>\n"
-                                        ));
-                                    }
-                                    entry.push_str(&format!(
-                                        "      <key>Hour</key>\n      <integer>{hr}</integer>\n"
-                                    ));
-                                    entry.push_str(&format!(
-                                        "      <key>Minute</key>\n      <integer>{min}</integer>\n"
-                                    ));
-                                    entry.push_str("    </dict>");
-                                    dicts.push(entry);
+                                    push_dict(&mut dicts, mon, Some(dom), None, hr, min);
                                     if dicts.len() >= 128 {
-                                        break 'outer;
+                                        break 'dom_or;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    'dow_or: for &mon in &months {
+                        for &dow in &parsed.days_of_week {
+                            for &hr in &parsed.hours {
+                                for &min in &parsed.minutes {
+                                    if dicts.len() >= 128 {
+                                        break 'dow_or;
+                                    }
+                                    push_dict(&mut dicts, mon, None, Some(dow), hr, min);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let dows: Vec<Option<u8>> = if parsed.dow_wildcard {
+                        vec![None]
+                    } else {
+                        parsed.days_of_week.iter().copied().map(Some).collect()
+                    };
+                    let doms: Vec<Option<u8>> = if parsed.dom_wildcard {
+                        vec![None]
+                    } else {
+                        parsed.days_of_month.iter().copied().map(Some).collect()
+                    };
+                    'outer: for &mon in &months {
+                        for &dom in &doms {
+                            for &dow in &dows {
+                                for &hr in &parsed.hours {
+                                    for &min in &parsed.minutes {
+                                        push_dict(&mut dicts, mon, dom, dow, hr, min);
+                                        if dicts.len() >= 128 {
+                                            break 'outer;
+                                        }
                                     }
                                 }
                             }
@@ -708,7 +896,11 @@ pub fn build_macos_launchctl_bootout_args(uid: u32, label: &str) -> Vec<String> 
 }
 
 fn systemd_quote(arg: &str) -> String {
-    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = arg
+        .replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
     format!("\"{escaped}\"")
 }
 
@@ -866,13 +1058,25 @@ pub fn build_linux_crontab_line(
     let spec = task.spec.normalized()?;
     let cron_expr = match spec {
         ScheduleSpec::Interval { every_minutes } => {
-            if every_minutes < 60 {
+            if every_minutes < 60 && 60 % every_minutes == 0 {
                 format!("*/{every_minutes} * * * *")
-            } else if every_minutes % 60 == 0 && every_minutes < 24 * 60 {
+            } else if every_minutes >= 60
+                && every_minutes < 24 * 60
+                && every_minutes % 60 == 0
+                && 24 % (every_minutes / 60) == 0
+            {
                 format!("0 */{} * * *", every_minutes / 60)
+            } else if every_minutes == 24 * 60 {
+                "0 0 * * *".to_string()
             } else {
-                let days = (every_minutes / (24 * 60)).max(1);
-                format!("0 0 */{days} * *")
+                // Non-dividing intervals (e.g. 45m / 90m / 36h) cannot be expressed as a static
+                // crontab step; emit the exact next occurrence and re-arm on every trigger.
+                let anchor = task.next_run_at_ms.unwrap_or_else(|| {
+                    task.updated_at_ms
+                        .saturating_add(i64::from(every_minutes) * 60_000)
+                });
+                let (_, m, d, hh, mm, _, _) = epoch_ms_to_local_parts(anchor, tz_offset_minutes);
+                format!("{mm} {hh} {d} {m} *")
             }
         }
         ScheduleSpec::Daily { hour, minute } => format!("{minute} {hour} * * *"),
@@ -985,7 +1189,7 @@ pub fn reconcile_os_scheduler_bidirectional(
     };
 
     let mut known_tokens = BTreeSet::new();
-    for task in tasks {
+    for mut task in tasks {
         report.checked += 1;
         let token = sanitize_schedule_task_token(&task.id);
         known_tokens.insert(token.clone());
@@ -1001,6 +1205,7 @@ pub fn reconcile_os_scheduler_bidirectional(
             None
         };
         let _ = db.update_scheduled_task_next_run(&task.id, next_run, now_ms);
+        task.next_run_at_ms = next_run;
 
         let expired_one_shot = task.enabled && task.spec.is_one_shot() && next_run.is_none();
         if !task.enabled || expired_one_shot {
@@ -1045,7 +1250,22 @@ pub fn reconcile_os_scheduler_bidirectional(
             continue;
         }
 
-        // Enabled task: ensure registered in OS scheduler.
+        // Enabled task: check drift & avoid unnecessary rewrites (prevents disturbing active
+        // launchd jobs on macOS when already synced and not requiring next-occurrence re-arm).
+        let already_registered = registered_tokens.contains(&token);
+        let requires_rearm = schedule_spec_requires_os_rearm(&task.spec, backend);
+        if already_registered
+            && task.os_sync_state == OsSyncState::Synced
+            && task.os_scheduler_backend == backend
+            && !requires_rearm
+        {
+            continue;
+        }
+        let detected_drift = !already_registered && task.os_sync_state == OsSyncState::Synced;
+        if detected_drift {
+            report.drifted += 1;
+        }
+
         match driver.register_or_update(&task, ctx) {
             Ok(os_task_id) => {
                 report.registered += 1;
@@ -1060,11 +1280,16 @@ pub fn reconcile_os_scheduler_bidirectional(
             }
             Err(err) => {
                 report.errors.push(format!("注册系统任务 {} 失败：{err}", task.id));
+                let next_state = if detected_drift {
+                    OsSyncState::Drift
+                } else {
+                    OsSyncState::Error
+                };
                 let _ = db.update_scheduled_task_os_sync(
                     &task.id,
                     backend,
                     task.os_scheduler_task_id.as_deref(),
-                    OsSyncState::Error,
+                    next_state,
                     Some(&err),
                     now_ms,
                 );
@@ -1089,6 +1314,67 @@ pub fn reconcile_os_scheduler_bidirectional(
     }
 
     report
+}
+
+/// Re-arms (or disables) a single triggered task in the native OS scheduler when its schedule
+/// representation requires per-occurrence re-registration (e.g. dense Windows Cron, non-dividing
+/// Linux crontab interval, or completed one-shot cleanup, `WO-159` P1-1 / P2-3).
+///
+/// Returns `Ok(true)` when the OS scheduler entry was updated or removed, `Ok(false)` when no
+/// OS update was needed.
+pub fn rearm_triggered_task_with_driver(
+    db: &mut WorkbenchDb,
+    driver: &dyn OsSchedulerDriver,
+    ctx: &OsSchedulerContext,
+    task_id: &str,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let backend = driver.kind();
+    let Some(task) = db.get_scheduled_task(task_id).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if !task.enabled {
+        if task.os_scheduler_task_id.is_some() {
+            driver.remove(&task.id, task.os_scheduler_task_id.as_deref(), ctx)?;
+            let _ = db.update_scheduled_task_os_sync(
+                &task.id,
+                backend,
+                None,
+                OsSyncState::Disabled,
+                None,
+                now_ms,
+            );
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if !schedule_spec_requires_os_rearm(&task.spec, backend) {
+        return Ok(false);
+    }
+    match driver.register_or_update(&task, ctx) {
+        Ok(os_task_id) => {
+            let _ = db.update_scheduled_task_os_sync(
+                &task.id,
+                backend,
+                Some(&os_task_id),
+                OsSyncState::Synced,
+                None,
+                now_ms,
+            );
+            Ok(true)
+        }
+        Err(err) => {
+            let _ = db.update_scheduled_task_os_sync(
+                &task.id,
+                backend,
+                task.os_scheduler_task_id.as_deref(),
+                OsSyncState::Error,
+                Some(&err),
+                now_ms,
+            );
+            Err(err)
+        }
+    }
 }
 
 // ============================================================================
@@ -1537,7 +1823,7 @@ mod tests {
         assert!(xml.contains("<ScheduleByDay>"));
         assert!(xml.contains("<StartBoundary>2026-12-25T09:15:00</StartBoundary>"));
         assert!(xml.contains("&amp; &lt;报告&gt;"));
-        assert!(xml.contains("schedule trigger --task-id sched-daily-1"));
+        assert!(xml.contains("schedule trigger --task-id &quot;sched-daily-1&quot;"));
         assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
 
@@ -1675,5 +1961,96 @@ mod tests {
         let removed = upsert_crontab_entry(&updated, "sched-lin-1", None);
         assert!(removed.contains("0 3 * * * /usr/bin/backup.sh"));
         assert!(list_managed_crontab_task_ids(&removed).is_empty());
+    }
+
+    #[test]
+    fn wo_159_r1_windows_monthly_cron_native_xml_and_dense_cron_rearm() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8);
+        let cli = Path::new(r"C:\Program Files\SchrodingerBox\sb-cli.exe");
+        let db_path = Path::new(r"C:\Users\alice\workbench.db");
+
+        // Monthly cron `0 9 1 * *` uses native `<ScheduleByMonth>` and does NOT need per-run re-arm.
+        let monthly = sample_task(
+            "sched-monthly",
+            ScheduleSpec::Cron {
+                expr: "0 9 1 * *".into(),
+            },
+        );
+        assert!(!schedule_spec_requires_os_rearm(
+            &monthly.spec,
+            OsSchedulerKind::WindowsSchtasks
+        ));
+        let mxml = build_windows_task_xml(&monthly, cli, db_path, now, UTC8).unwrap();
+        assert!(mxml.contains("<ScheduleByMonth>"));
+        assert!(mxml.contains("<Day>1</Day>"));
+        assert!(mxml.contains("<January />"));
+        assert!(mxml.contains("<December />"));
+
+        // Dense cron `*/15 9-17 * * *` (36 pairs -> native <=48); `*/5 9-17 * * *` (108 pairs >48)
+        // requires per-trigger OS re-arm so it NEVER stops silently after the first trigger.
+        let dense = sample_task(
+            "sched-dense",
+            ScheduleSpec::Cron {
+                expr: "*/5 9-17 * * *".into(),
+            },
+        );
+        assert!(schedule_spec_requires_os_rearm(
+            &dense.spec,
+            OsSchedulerKind::WindowsSchtasks
+        ));
+        let xml1 = build_windows_task_xml(&dense, cli, db_path, now, UTC8).unwrap();
+        assert!(xml1.contains("<StartBoundary>2026-12-25T09:05:00</StartBoundary>"));
+        let after_first_fire = local_civil_to_epoch_ms(2026, 12, 25, 9, 5, UTC8);
+        let xml2 = build_windows_task_xml(&dense, cli, db_path, after_first_fire, UTC8).unwrap();
+        assert!(xml2.contains("<StartBoundary>2026-12-25T09:10:00</StartBoundary>"));
+    }
+
+    #[test]
+    fn wo_159_r1_macos_vixie_or_crontab_non_dividing_interval_and_escaping() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 0, UTC8);
+        let cli = Path::new("/usr/local/bin/sb-cli");
+        let db_path = Path::new("/home/alice/100%dir/workbench.db");
+        let logs = Path::new("/tmp/logs");
+
+        // macOS launchd Vixie Cron OR semantics (`0 9 1 * 1`: 1st of month OR Mondays)
+        let or_cron = sample_task(
+            "sched-mac-or",
+            ScheduleSpec::Cron {
+                expr: "0 9 1 * 1".into(),
+            },
+        );
+        let plist = build_macos_launchd_plist(&or_cron, cli, db_path, logs, UTC8).unwrap();
+        // Must have a Day-only dict AND a Weekday-only dict, NOT a combined Day+Weekday dict.
+        assert!(plist.contains("<key>Day</key>\n      <integer>1</integer>\n      <key>Hour</key>"));
+        assert!(
+            plist.contains("<key>Weekday</key>\n      <integer>1</integer>\n      <key>Hour</key>")
+        );
+        assert!(!plist.contains("<key>Day</key>\n      <integer>1</integer>\n      <key>Weekday</key>"));
+
+        // Linux crontab non-dividing interval (90m) must require re-arm & emit exact next time (09:30)
+        // instead of silently collapsing into daily `0 0 */1 * *`.
+        let mut int90 = sample_task("sched-lin-90", ScheduleSpec::Interval { every_minutes: 90 });
+        int90.next_run_at_ms = Some(now + 90 * 60_000);
+        assert!(schedule_spec_requires_os_rearm(
+            &int90.spec,
+            OsSchedulerKind::LinuxCrontab
+        ));
+        let line90 = build_linux_crontab_line(&int90, cli, db_path, UTC8).unwrap();
+        assert!(line90.starts_with("30 9 25 12 * "));
+        assert!(!line90.starts_with("0 0 */1"));
+
+        // Exact divisor interval (30m) does NOT need re-arm.
+        assert!(!schedule_spec_requires_os_rearm(
+            &ScheduleSpec::Interval { every_minutes: 30 },
+            OsSchedulerKind::LinuxCrontab
+        ));
+
+        // systemd `%` escaping & Draft ID validation
+        let svc = build_linux_systemd_service(&int90, cli, db_path).unwrap();
+        assert!(svc.contains("100%%dir/workbench.db"));
+        assert!(crate::schedule::is_valid_schedule_task_id("sched-ok_123"));
+        assert!(!crate::schedule::is_valid_schedule_task_id("bad id with space"));
+        assert!(!crate::schedule::is_valid_schedule_task_id("bad%id"));
+        assert!(!crate::schedule::is_valid_schedule_task_id("bad\"quote"));
     }
 }

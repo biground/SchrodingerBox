@@ -5,7 +5,7 @@ use crate::schedule::{
     NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver, OsSchedulerKind, OsSyncState,
     SYSTEM_SCHEDULER_PRINCIPAL, ScheduledRunStatus, ScheduledTaskDraft, ScheduledTaskRunRecord,
     SystemOsSchedulerDriver, compute_next_run_at_ms, local_tz_offset_minutes_at,
-    reconcile_os_scheduler_bidirectional,
+    rearm_triggered_task_with_driver, reconcile_os_scheduler_bidirectional,
 };
 use crate::store::ThreadCreationMeta;
 
@@ -118,6 +118,17 @@ impl CoreWorker {
                 );
             }
         }
+    }
+
+    fn rearm_task_in_os_if_needed(&mut self, task_id: &str, now: i64) {
+        if !self.enable_os_scheduler_sync {
+            return;
+        }
+        let Some(ctx) = self.build_os_scheduler_context(now) else {
+            return;
+        };
+        let driver = self.os_scheduler_driver();
+        let _ = rearm_triggered_task_with_driver(&mut self.db, driver.as_ref(), &ctx, task_id, now);
     }
 
     pub(super) fn sync_scheduled_tasks_with_os(&mut self, now: i64) {
@@ -307,6 +318,11 @@ impl CoreWorker {
             )
             .map_err(|err| err.to_string())?;
 
+        // P1-1: Immediately re-arm OS scheduler for specs that use a single next-occurrence
+        // trigger (e.g. dense Windows Cron or non-dividing Linux crontab intervals) so the next
+        // firing is armed even if the current run takes a long time or fails.
+        self.rearm_task_in_os_if_needed(&task.id, now);
+
         self.emit(CoreEvent::PromptSubmitted {
             thread: thread.clone(),
             user_item,
@@ -406,6 +422,8 @@ impl CoreWorker {
             if is_one_shot && task.enabled {
                 let _ = self.db.set_scheduled_task_enabled(&task.id, false, None, now);
                 self.sync_single_task_with_os(&task.id, now);
+            } else {
+                self.rearm_task_in_os_if_needed(&task.id, now);
             }
             self.emit_all_scheduled_tasks();
             self.emit_scheduled_task_runs(&task.id, 12);
@@ -413,6 +431,10 @@ impl CoreWorker {
     }
 
     /// Handles local Named Pipe / Unix socket `schedule_*` control calls invoked by `sb-cli`.
+    ///
+    /// Strictly requires [`SYSTEM_SCHEDULER_PRINCIPAL`] across ALL schedule commands (`trigger`,
+    /// `list`, `status`) so ordinary session bearer tokens can never enumerate or trigger tasks
+    /// across workspaces (`WO-159` P1-4).
     pub(super) fn handle_schedule_control_tool(
         &mut self,
         caller_principal: &str,
@@ -420,19 +442,19 @@ impl CoreWorker {
         arguments: &serde_json::Value,
         now: i64,
     ) -> SessionToolReply {
+        if caller_principal != SYSTEM_SCHEDULER_PRINCIPAL {
+            return SessionToolReply::err(
+                403,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "forbidden",
+                    "message": "schedule control commands require the system scheduler endpoint token",
+                }),
+            );
+        }
         match command {
             SessionControlCommand::ScheduleTrigger => {
-                if caller_principal != SYSTEM_SCHEDULER_PRINCIPAL {
-                    return SessionToolReply::err(
-                        403,
-                        serde_json::json!({
-                            "ok": false,
-                            "status_code": 403,
-                            "error": "forbidden",
-                            "message": "schedule_trigger requires the system scheduler endpoint token",
-                        }),
-                    );
-                }
                 let Some(task_id) = arguments
                     .get("task_id")
                     .and_then(serde_json::Value::as_str)
@@ -587,6 +609,7 @@ mod tests {
             ..CoreRuntimeConfig::default()
         };
         assert!(!cfg.enable_os_scheduler_sync);
+        assert!(!cfg.publish_schedule_endpoint);
         let handle = CoreRuntime::spawn_in_memory(cfg);
 
         handle
@@ -624,24 +647,78 @@ mod tests {
         assert!(tasks[0].enabled);
         assert!(tasks[0].next_run_at_ms.is_some());
 
-        // 2. Non-system principal MUST be rejected with 403 on ScheduleTrigger
-        let forbidden = handle
+        // 2. Non-system principal MUST be rejected with 403 on ALL schedule control commands (P1-4)
+        for (cmd, args) in [
+            (
+                SessionControlCommand::ScheduleTrigger,
+                serde_json::json!({ "task_id": task_id }),
+            ),
+            (SessionControlCommand::ScheduleList, serde_json::json!({})),
+            (
+                SessionControlCommand::ScheduleStatus,
+                serde_json::json!({ "task_id": task_id }),
+            ),
+        ] {
+            let forbidden = handle
+                .control()
+                .call(
+                    ControlRequest::ExecuteSessionTool {
+                        caller_thread_id: "thr-untrusted".into(),
+                        harness: HarnessKind::Codex,
+                        caller_principal: "session:thr-untrusted".into(),
+                        command: cmd,
+                        arguments: args,
+                    },
+                    Duration::from_secs(3),
+                )
+                .expect("control call");
+            match forbidden {
+                ControlResponse::SessionToolResult(reply) => {
+                    assert!(!reply.ok);
+                    assert_eq!(reply.status_code, 403);
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+
+        // System principal CAN query ScheduleList & ScheduleStatus cleanly.
+        let list_ok = handle
             .control()
             .call(
                 ControlRequest::ExecuteSessionTool {
-                    caller_thread_id: "thr-untrusted".into(),
+                    caller_thread_id: SYSTEM_SCHEDULER_THREAD_ID.into(),
                     harness: HarnessKind::Codex,
-                    caller_principal: "session:thr-untrusted".into(),
-                    command: SessionControlCommand::ScheduleTrigger,
+                    caller_principal: SYSTEM_SCHEDULER_PRINCIPAL.into(),
+                    command: SessionControlCommand::ScheduleList,
+                    arguments: serde_json::json!({}),
+                },
+                Duration::from_secs(3),
+            )
+            .expect("system list call");
+        match list_ok {
+            ControlResponse::SessionToolResult(reply) => {
+                assert!(reply.ok);
+                assert_eq!(reply.body["tasks"].as_array().map(Vec::len), Some(1));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let status_ok = handle
+            .control()
+            .call(
+                ControlRequest::ExecuteSessionTool {
+                    caller_thread_id: SYSTEM_SCHEDULER_THREAD_ID.into(),
+                    harness: HarnessKind::Codex,
+                    caller_principal: SYSTEM_SCHEDULER_PRINCIPAL.into(),
+                    command: SessionControlCommand::ScheduleStatus,
                     arguments: serde_json::json!({ "task_id": task_id }),
                 },
                 Duration::from_secs(3),
             )
-            .expect("control call");
-        match forbidden {
+            .expect("system status call");
+        match status_ok {
             ControlResponse::SessionToolResult(reply) => {
-                assert!(!reply.ok);
-                assert_eq!(reply.status_code, 403);
+                assert!(reply.ok);
+                assert_eq!(reply.body["task"]["id"].as_str(), Some(task_id.as_str()));
             }
             other => panic!("unexpected response: {other:?}"),
         }

@@ -890,6 +890,7 @@ impl CoreRuntime {
         let peer_relay_tls = config.peer_relay_tls.clone();
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let enable_os_scheduler_sync = config.enable_os_scheduler_sync;
+        let publish_schedule_endpoint = config.publish_schedule_endpoint;
         let agy_native_home = config.agy_native_home.clone();
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
@@ -966,6 +967,7 @@ impl CoreRuntime {
                     peer_relay_tls,
                     peer_disable_direct_for_test,
                     enable_os_scheduler_sync,
+                    publish_schedule_endpoint,
                     worker_peer_shared,
                     worker_mcp_bridge_shared,
                 );

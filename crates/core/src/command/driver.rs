@@ -1092,6 +1092,7 @@ pub(super) fn run_worker_loop(
     peer_relay_tls: RelayTlsConfig,
     peer_disable_direct_for_test: bool,
     enable_os_scheduler_sync: bool,
+    publish_schedule_endpoint: bool,
     peer_shared: Arc<PeerRuntimeShared>,
     mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
 ) {
@@ -1158,8 +1159,9 @@ pub(super) fn run_worker_loop(
     }
     let _ = db.reconcile_stale_running_scheduled_runs_on_startup(boot_now);
 
-    let schedule_endpoint_path = if let (Some(db_path), Some(pipe_name)) =
-        (db_file_path.as_ref(), control_pipe_name.as_ref())
+    let schedule_endpoint_path = if publish_schedule_endpoint
+        && let (Some(db_path), Some(pipe_name)) =
+            (db_file_path.as_ref(), control_pipe_name.as_ref())
         && let Ok(cred) = session_credentials.issue_system_scheduler_token()
     {
         let ep_path = crate::schedule::schedule_endpoint_path_for_db(db_path);
