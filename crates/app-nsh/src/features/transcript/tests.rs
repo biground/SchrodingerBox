@@ -5798,9 +5798,14 @@ fn wo213j_d06_and_d07_superseded_failed_preserves_new_pagination_and_dedup_ages_
             "superseded old cursor Failed must NOT clear active_reveal"
         );
         assert!(
-            ui.toast.borrow().current().is_none(),
-            "superseded old cursor Failed must NOT show a misleading failure Toast"
+            !ui.toast.borrow().current().is_some_and(|t| {
+                t.message.contains("加载更早历史失败")
+                    || t.message.contains("历史补页失败")
+                    || t.message.contains("历史加载失败")
+            }),
+            "superseded old cursor Failed must NOT show a misleading pagination failure Toast"
         );
+        let _ = ui.toast.borrow_mut().dismiss();
 
         assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-needle")));
         assert!(

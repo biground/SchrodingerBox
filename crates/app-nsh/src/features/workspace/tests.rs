@@ -4707,9 +4707,12 @@ fn wo213j_d09_remote_pending_reason_clear_isolates_shared_workspace_id() {
         let shared_ws1 = key_ws1.to_shared_interaction_key();
         let shared_ws2 = key_ws2.to_shared_interaction_key();
 
-        // Seed drafts and submitted backups for BOTH workspaces on the same remote host.
+        // Seed drafts, in-flight submission locks, and submitted backups for BOTH workspaces on
+        // the same remote host.
         ctl.set_pending_reason_draft_for(key_ws1.clone(), "WS1 草稿".to_owned());
         ctl.set_pending_reason_draft_for(key_ws2.clone(), "WS2 重要草稿".to_owned());
+        assert!(cx.store.begin_interaction_submission(shared_ws1.clone()));
+        assert!(cx.store.begin_interaction_submission(shared_ws2.clone()));
         ctl.backup_submitted_pending_reason(&key_ws1, Some(1), "WS1 备份".to_owned());
         ctl.backup_submitted_pending_reason(&key_ws2, Some(2), "WS2 重要备份".to_owned());
 
