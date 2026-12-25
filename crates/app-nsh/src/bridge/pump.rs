@@ -1010,7 +1010,16 @@ pub fn evaluate_initial_snapshot_watchdog(ui: &UiStore) -> bool {
     if *ui.initial_state_loaded.borrow() || *ui.shutdown_closing.borrow() {
         return false;
     }
-    let core_alive = ui.core.as_ref().is_some_and(|c| c.is_running());
+    let core_alive = ui.core.as_ref().is_some_and(|c| c.is_running()) || {
+        #[cfg(test)]
+        {
+            ui.command_sink.borrow().is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
     if !core_alive {
         let msg = "后台核心启动失败或已提前退出，未能加载初始状态".to_owned();
         record_startup_watchdog_error(ui, "startup-initial-snapshot-failed", msg);

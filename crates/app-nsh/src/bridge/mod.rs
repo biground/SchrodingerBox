@@ -2513,9 +2513,11 @@ mod tests {
 
     #[nsh_core::prelude::component]
     fn R201RealQuitRoot() -> impl nsh_core::prelude::IntoElement {
-        use crate::window::{LifecycleMode, sync_quit_mode_for_lifecycle};
+        use crate::window::sync_quit_mode_for_lifecycle;
+        use nsh_core::element::ParentElement;
         use nsh_core::element::desktop::{on_quit_request, window as app_window};
         use nsh_core::prelude::{batch, provide_context, spawn, text, view};
+        use workbench_core::process::LifecycleMode;
 
         let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-r201")));
         if R201_HARNESS_OPEN_SETTINGS.with(Cell::get) {
@@ -4094,7 +4096,7 @@ mod tests {
 
             assert_eq!(
                 parse_operation_and_target("OpenRemoteThread(peer-b/thr-9)"),
-                ("OpenRemoteThread", Some(("peer-b", "thr-9")))
+                ("OpenRemoteThread", Some("peer-b/thr-9"))
             );
             let _ = driver.process_frames(
                 &ui,
@@ -4155,15 +4157,19 @@ mod tests {
         // 4. Two-stage startup watchdog: first timeout triggers retry, second surfaces error.
         {
             let ui = make_test_ui_store(WorkbenchStore::empty_state());
-            assert_eq!(
-                evaluate_initial_snapshot_watchdog(&ui, true, true),
-                Some(true)
-            );
+            let retry_cmds = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let rc = Rc::clone(&retry_cmds);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                rc.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+            assert!(evaluate_initial_snapshot_watchdog(&ui));
             assert!(*ui.startup_retry_dispatched.borrow());
-            assert_eq!(
-                evaluate_initial_snapshot_watchdog(&ui, true, true),
-                Some(false)
-            );
+            assert!(matches!(
+                retry_cmds.borrow().as_slice(),
+                [UiCommand::LoadInitialState { .. }]
+            ));
+            assert!(!evaluate_initial_snapshot_watchdog(&ui));
             assert!(ui.transient.borrow().startup_error.is_some());
         }
 
@@ -4457,6 +4463,9 @@ mod tests {
         // 5. Startup active tab triggers SelectThread body load vs start_in_new_thread_mode stays blank.
         {
             let mut prefs = UiPreferences::default();
+            prefs
+                .manual_default_models
+                .insert(HarnessKind::Codex, "gpt-5.4".to_owned());
             prefs.open_session_tab("local:thr-boot".to_owned(), None);
             prefs.set_session_tab_active(Some("local:thr-boot".to_owned()));
             let cmds_live = build_startup_commands_with_options(&prefs, false);
@@ -4956,8 +4965,9 @@ mod tests {
             cx.register_preflight_reviewer(
                 PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
                 Rc::new(MsgStandIn(PreflightReviewOutcome::StaleLocked {
+                    request_id: 2,
                     stale_annotation_ids: vec!["a-msg".to_owned()],
-                    summary: "msg stale".to_owned(),
+                    reason: "msg stale".to_owned(),
                 })),
             );
             let mixed_req = PreflightReviewRequest {
@@ -4977,8 +4987,9 @@ mod tests {
             cx.register_preflight_reviewer(
                 PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
                 Rc::new(DiffStandIn(PreflightReviewOutcome::StaleLocked {
+                    request_id: 2,
                     stale_annotation_ids: vec!["a-diff".to_owned()],
-                    summary: "diff stale".to_owned(),
+                    reason: "diff stale".to_owned(),
                 })),
             );
             match ui
@@ -5078,7 +5089,7 @@ mod tests {
                 ports,
                 window_scope: WindowScope::Workbench,
             };
-            cx.set_narrow_sidebar_overlay(Rc::new(NarrowSidebarStandIn));
+            cx.set_narrow_sidebar_overlay(Some(Rc::new(NarrowSidebarStandIn)));
             assert!(!ui.signals.narrow_sidebar_drawer_open.get_untracked());
             handle_intent(&ui, UiIntent::ToggleSidebar);
             assert!(ui.signals.narrow_sidebar_drawer_open.get_untracked());
