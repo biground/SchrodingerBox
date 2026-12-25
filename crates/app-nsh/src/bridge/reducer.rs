@@ -1972,19 +1972,21 @@ pub fn reduce(
             let tid = thread.thread_id.clone();
             let sw_id = thread.shared_workspace_id.clone();
 
-            // R2-03 / R2-P2-01: consume strictly ONE accepted remote-open count for `(host, tid)`
-            // so duplicate accepted opens `(U1, U2)` preserve origin marking for `U2` even after
-            // `U1` arrives and the user navigates back to `NewThread(H, W)`. Also record this
-            // stream in `opened_unclosed_streams` so a post-open `RemoteThreadStream` error on
-            // `U1` never consumes `U2`'s accepted open token (`R-205h P1`).
+            // R2-03 / R2-P2-01 / R-205h R2: consume strictly ONE accepted remote-open count for
+            // `(host, tid)` and also check `evicted_remote_open_keys` so even an evicted provenance
+            // key remains conservatively `from_known_open = true`. Also record this stream in
+            // `opened_unclosed_streams` so a post-open `RemoteThreadStream` error on `U1` never
+            // consumes `U2`'s accepted open token (`R-205h P1`).
             let was_accepted_open = ui.consume_accepted_remote_open(&host_id, &tid);
+            let was_evicted_open = ui.is_evicted_remote_open(&host_id, &tid);
             ui.record_opened_remote_stream(host_id.clone(), tid.clone());
             let explicitly_selected_remote = ui
                 .latest_selection
                 .borrow()
                 .as_ref()
                 .is_some_and(|sel| sel.matches_remote(&host_id, &tid));
-            let from_known_open = explicitly_selected_remote || was_accepted_open;
+            let from_known_open =
+                explicitly_selected_remote || was_accepted_open || was_evicted_open;
 
             // R2-03: a reply from a known explicit/tab/recovery `OpenRemoteThread` MUST NEVER
             // clear `ExpiredAwaitingVerification`, pop `unresolved_expired_remote_creates`,
@@ -2471,6 +2473,7 @@ pub fn reduce(
         }
         CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
             let _ = ui.consume_opened_remote_stream(&host_id, &thread_id);
+            let _ = ui.consume_uncertain_opened_stream(&host_id, &thread_id);
             if ui
                 .model
                 .borrow_mut()
@@ -2921,11 +2924,15 @@ pub fn reduce(
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
             {
-                // R2-03 / R-205h P1: a `RemoteThreadStream` error emitted AFTER `RemoteThreadOpened`
-                // belongs to that already-opened stream and must NEVER consume a subsequent
-                // accepted `OpenRemoteThread` token (`U2`); only pre-open stream failures (when
-                // `opened_unclosed_streams` is 0) decrement `accepted_remote_opens`.
-                if !ui.consume_opened_remote_stream(h, t) {
+                // R2-03 / R-205h P1 & R2: a `RemoteThreadStream` error emitted AFTER
+                // `RemoteThreadOpened` (or when an `Opened` frame may have been lost via recovery
+                // `DropStale` / `DropAmbiguousAndRefetch` / `Lagged`) must NEVER consume a
+                // subsequent accepted `OpenRemoteThread` token (`U2`); only certain pre-open stream
+                // failures decrement `accepted_remote_opens`.
+                if !ui.consume_opened_remote_stream(h, t)
+                    && !ui.consume_uncertain_opened_stream(h, t)
+                    && !ui.remote_stream_mirror_uncertain.get()
+                {
                     let _ = ui.consume_accepted_remote_open(h, t);
                 }
             }
@@ -3679,6 +3686,16 @@ fn reconcile_authoritative_paired_peers(
             }
         }
         for (h, _) in ui.opened_unclosed_streams.borrow().keys() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        for (h, _) in ui.evicted_remote_open_keys.borrow().iter() {
+            if !is_valid_host(h) {
+                hosts.insert(h.clone());
+            }
+        }
+        for (h, _) in ui.uncertain_opened_streams.borrow().iter() {
             if !is_valid_host(h) {
                 hosts.insert(h.clone());
             }

@@ -450,6 +450,10 @@ impl PumpDriver {
                     //    in this batch (both `effects` and `outcome.commands`), and hold valid
                     //    queued successors until confirmed post-Lagged `InitialStateLoaded` arrives!
                     reset_in_flight_reads_on_lagged(ui, &mut effects, &mut outcome);
+                    // R2-03 / R-205h R2: an `Opened` frame may have been lost in `Lagged`, so mark
+                    // the opened-stream mirror uncertain to prevent post-open `RemoteThreadStream`
+                    // errors from falsely consuming a newer accepted open token.
+                    ui.mark_remote_stream_mirror_uncertain();
 
                     // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
@@ -924,11 +928,29 @@ impl PumpDriver {
                     current_stage_queued_in_backpressure,
                 ) {
                     RecoveryEventDisposition::DropStale => {
+                        if let CoreEvent::RemoteThreadOpened {
+                            host_id, thread, ..
+                        } = &other
+                        {
+                            ui.record_uncertain_opened_stream(
+                                host_id.clone(),
+                                thread.thread_id.clone(),
+                            );
+                        }
                         let mut metrics = ui.metrics.borrow_mut();
                         self.tracker.mark_applied(seq, &mut metrics);
                         return;
                     }
                     RecoveryEventDisposition::DropAmbiguousAndRefetch(confirm_cmd) => {
+                        if let CoreEvent::RemoteThreadOpened {
+                            host_id, thread, ..
+                        } = &other
+                        {
+                            ui.record_uncertain_opened_stream(
+                                host_id.clone(),
+                                thread.thread_id.clone(),
+                            );
+                        }
                         outcome.recovery_commands.push(confirm_cmd);
                         let mut metrics = ui.metrics.borrow_mut();
                         self.tracker.mark_applied(seq, &mut metrics);

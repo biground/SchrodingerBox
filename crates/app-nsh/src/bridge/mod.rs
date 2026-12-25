@@ -16434,23 +16434,42 @@ mod tests {
                 UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r7-x-v1", v1)),
             );
             assert_eq!(creates.get(), 1);
-            std::thread::sleep(Duration::from_millis(2));
-            let lag = driver.borrow_mut().process_frames(
-                &ui,
-                vec![SubscriberFrame::Lagged {
-                    missed_from_seq: next_seq(),
-                }],
-                2,
-            );
-            assert!(dispatch_recovery_command(&ui, lag.post_ack_commands[0].clone()).is_ok());
-            let _ = driver.borrow_mut().process_frames(
-                &ui,
-                vec![SubscriberFrame::Event(SequencedEvent {
-                    seq: next_seq(),
-                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
-                })],
-                3,
-            );
+            if first_reply_kind == 2 {
+                // Non-Lagged clean stream-mirror state so pre-open `RemoteThreadStream` error
+                // deterministically consumes `accepted_remote_opens` 2 -> 1 (`R-205h R2`).
+                let _ = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                    })],
+                    2,
+                );
+                assert!(check_pending_thread_create_timeout(
+                    &ui,
+                    Instant::now()
+                        + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                        + Duration::from_secs(1),
+                ));
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+                let lag = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Lagged {
+                        missed_from_seq: next_seq(),
+                    }],
+                    2,
+                );
+                assert!(dispatch_recovery_command(&ui, lag.post_ack_commands[0].clone()).is_ok());
+                let _ = driver.borrow_mut().process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                    })],
+                    3,
+                );
+            }
             assert!(
                 ui.pending_thread_create
                     .borrow()
@@ -17504,6 +17523,461 @@ mod tests {
             assert!(
                 ui.accepted_remote_opens.borrow().contains_key(&active_pair),
                 "global key cap eviction must protect the currently active remote thread key"
+            );
+        }
+
+        // 7. R-205h R2 P1: extended 512-key eviction protection set (`active_key`, `selected_key`
+        //    distinct from active, `backpressured`, `pending_effect`, `opened_unclosed_streams`,
+        //    and hosts with pending/unresolved creates) + `evicted_remote_open_keys` conservative
+        //    ring protecting late `Opened(U)` from popping `X` OR hijacking `Y(v2)`!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_ev = make_test_ui_store(make_active_thread_store("thr-r7-evict"));
+            *ui_ev.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let mut drv = PumpDriver::new();
+            let host = "peer-evict";
+            let other_host = "peer-filler";
+            let sw = "sw-evict";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+            let _ = drv.process_frames(
+                &ui_ev,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[
+                        host, other_host,
+                    ])),
+                })],
+                1,
+            );
+
+            // (a) Verify all protected keys survive full-cap eviction (and active != selected)!
+            let k_active = (host.to_owned(), "rem-active".to_owned());
+            let k_selected = (host.to_owned(), "rem-selected".to_owned());
+            let k_bp = (host.to_owned(), "rem-bp".to_owned());
+            let k_pend_eff = (host.to_owned(), "rem-pend-eff".to_owned());
+            let k_opened = (host.to_owned(), "rem-opened".to_owned());
+            let k_unres_host = ("peer-unres".to_owned(), "rem-unres".to_owned());
+
+            ui_ev
+                .model
+                .borrow_mut()
+                .apply_remote_thread_opened_with_pending(
+                    k_active.0.clone(),
+                    make_remote_summary(&k_active.0, sw, &k_active.1),
+                    make_remote_snapshot(&k_active.1, "m-act"),
+                    Vec::new(),
+                    900,
+                );
+            *ui_ev.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some(k_selected.0.clone()),
+                shared_workspace_id: Some(sw.to_owned()),
+                thread_id: k_selected.1.clone(),
+                target_local_seq: None,
+                generation: 99,
+            });
+            ui_ev.record_accepted_remote_open(k_active.0.clone(), k_active.1.clone());
+            ui_ev.record_accepted_remote_open(k_selected.0.clone(), k_selected.1.clone());
+            ui_ev.record_accepted_remote_open(k_bp.0.clone(), k_bp.1.clone());
+            ui_ev.record_backpressured_remote_open(k_bp.0.clone(), k_bp.1.clone());
+            ui_ev.record_accepted_remote_open(k_pend_eff.0.clone(), k_pend_eff.1.clone());
+            ui_ev.record_pending_effect_remote_open(k_pend_eff.0.clone(), k_pend_eff.1.clone());
+            ui_ev.record_accepted_remote_open(k_opened.0.clone(), k_opened.1.clone());
+            ui_ev.record_opened_remote_stream(k_opened.0.clone(), k_opened.1.clone());
+            ui_ev
+                .unresolved_expired_remote_creates
+                .borrow_mut()
+                .entry((k_unres_host.0.clone(), "sw-u".to_owned()))
+                .or_default()
+                .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                    preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                });
+            ui_ev.record_accepted_remote_open(k_unres_host.0.clone(), k_unres_host.1.clone());
+
+            // Also record an unprotected pending key `U` on `host` (currently switched away, no
+            // pending/unresolved on `host` yet), then fill 512 unprotected keys on `other_host`!
+            let k_u = (host.to_owned(), "rem-evicted-u".to_owned());
+            ui_ev.record_accepted_remote_open(k_u.0.clone(), k_u.1.clone());
+            for i in 0..(crate::store::MAX_ACCEPTED_REMOTE_OPEN_KEYS + 16) {
+                ui_ev.record_accepted_remote_open(other_host.to_owned(), format!("rem-fill-{i}"));
+            }
+            // All 6 protected keys MUST remain in `accepted_remote_opens`, while unprotected `U`
+            // was evicted into `evicted_remote_open_keys`!
+            {
+                let acc = ui_ev.accepted_remote_opens.borrow();
+                assert!(acc.contains_key(&k_active));
+                assert!(acc.contains_key(&k_selected));
+                assert!(acc.contains_key(&k_bp));
+                assert!(acc.contains_key(&k_pend_eff));
+                assert!(acc.contains_key(&k_opened));
+                assert!(acc.contains_key(&k_unres_host));
+                assert!(!acc.contains_key(&k_u));
+            }
+            assert!(
+                ui_ev.is_evicted_remote_open(host, "rem-evicted-u"),
+                "R-205h R2 P1: evicted unprotected key U must be preserved in evicted_remote_open_keys"
+            );
+
+            // (b) Now switch to NewThread(host, sw) with unresolved X, then deliver late Opened(U):
+            //     evicted ring MUST keep `from_known_open == true` -> never pop X!
+            ui_ev
+                .unresolved_expired_remote_creates
+                .borrow_mut()
+                .entry((host.to_owned(), sw.to_owned()))
+                .or_default()
+                .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                    preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                });
+            handle_intent(
+                &ui_ev,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let _ = drv.process_frames(
+                &ui_ev,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-evicted-u"),
+                        snapshot: make_remote_snapshot("rem-evicted-u", "m-evicted-u"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 901,
+                    },
+                })],
+                2,
+            );
+            assert_eq!(
+                ui_ev
+                    .unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "R-205h R2 P1: late Opened(U) for evicted key MUST NOT pop unresolved X"
+            );
+            assert!(!ui_ev.is_reconciled_expired_remote_id(host, sw, "rem-evicted-u"));
+            assert!(ui_ev.model.borrow().active_remote_thread.is_none());
+
+            // (c) Even with NO unresolved X (`tainted_at_creation == false`), submitting Y(v2)
+            //     MUST include evicted key `U` in `preexisting_remote_thread_ids` so a late
+            //     Opened(U) can NEVER hijack Y or write a false `record_draft_saved`!
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui_ev, host, sw), 1);
+            // Remove `rem-evicted-u` from sidebar state to isolate the `evicted_remote_open_keys`
+            // snapshot contribution.
+            if let Some(st) = ui_ev.model.borrow_mut().remote_host_states.get_mut(host) {
+                st.threads.retain(|t| t.thread_id != "rem-evicted-u");
+            }
+            let vy0 = ui_ev.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_ev,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(vy0),
+                    mutation: DraftMutation::SetText("r2-evict-y-v2".to_owned()),
+                },
+            );
+            let vy = ui_ev.model.borrow().draft_version_for(Some(&rkey));
+            ui_ev.mark_draft_dirty(rkey.clone(), vy);
+            ui_ev.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            handle_intent(
+                &ui_ev,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r2-evict-y-v2", vy)),
+            );
+            assert!(
+                ui_ev
+                    .pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.preexisting_remote_thread_ids.contains("rem-evicted-u")),
+                "R-205h R2 P1: preexisting_remote_thread_ids must include evicted_remote_open_keys"
+            );
+            let _ = drv.process_frames(
+                &ui_ev,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-evicted-u"),
+                        snapshot: make_remote_snapshot("rem-evicted-u", "m-evicted-u2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 902,
+                    },
+                })],
+                3,
+            );
+            assert!(
+                ui_ev.pending_thread_create.borrow().is_some(),
+                "late Opened(U) must not hijack pending create Y"
+            );
+            assert_eq!(
+                ui_ev.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "r2-evict-y-v2"
+            );
+            assert_eq!(
+                ui_ev.dirty_draft_owners.borrow().get(&rkey).copied(),
+                Some(vy)
+            );
+            assert!(ui_ev.confirmed_draft_versions.borrow().get(&rkey).is_none());
+            assert!(ui_ev.model.borrow().active_remote_thread.is_none());
+
+            // (d) Verify when ALL 512+ keys are protected, cap is temporarily exceeded rather than
+            //     ever evicting a protected key!
+            let ui_all_prot = make_test_ui_store(WorkbenchStore::empty_state());
+            ui_all_prot
+                .unresolved_expired_remote_creates
+                .borrow_mut()
+                .entry(("peer-prot-all".to_owned(), "sw-all".to_owned()))
+                .or_default()
+                .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                    preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                });
+            for i in 0..(crate::store::MAX_ACCEPTED_REMOTE_OPEN_KEYS + 5) {
+                ui_all_prot
+                    .record_accepted_remote_open("peer-prot-all".to_owned(), format!("rem-p-{i}"));
+            }
+            assert_eq!(
+                ui_all_prot.accepted_remote_opens.borrow().len(),
+                crate::store::MAX_ACCEPTED_REMOTE_OPEN_KEYS + 5,
+                "must NEVER evict protected keys even when cap is reached"
+            );
+        }
+
+        // 8. R-205h R2 P2: opened-stream mirror loss via recovery `DropStale` AND `Lagged` on a
+        //    tokenless `CreateRemoteThread` result stream -> user accepts `SelectThread(H, U)` ->
+        //    old stream emits `Error("RemoteThreadStream(H/U)")` -> switch to `NewThread` ->
+        //    `Opened(U)` arrives: accepted token MUST NOT be consumed, X stays unresolved, Y(v2)
+        //    stays protected!
+        for via_lagged in [false, true] {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_m = Rc::new(make_test_ui_store(make_active_thread_store("thr-r7-mir")));
+            *ui_m.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let driver = Rc::new(RefCell::new(PumpDriver::new()));
+            super::pump::install_driver_recovery_hooks(&driver, &ui_m, None);
+
+            let mut seq = 0u64;
+            let mut next_seq = || {
+                seq += 1;
+                seq
+            };
+            let host = "peer-mirror";
+            let sw = "sw-mirror";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+            let u_id = "rem-mirror-u";
+
+            if via_lagged {
+                // Submit X -> tokenless Opened(H, U) lost inside `Lagged` -> InitialStateLoaded ->
+                // finish(X) -> user opens U -> old stream emits Error("RemoteThreadStream(H/U)")!
+                handle_intent(
+                    &ui_m,
+                    UiIntent::NewThread {
+                        workspace_id: None,
+                        harness: Some(HarnessKind::Codex),
+                        host_id: Some(host.to_owned()),
+                        shared_workspace_id: Some(sw.to_owned()),
+                    },
+                );
+                let v1_0 = ui_m.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    &ui_m,
+                    UiIntent::MutateDraft {
+                        target_owner: Some(rkey.clone()),
+                        expected_version: Some(v1_0),
+                        mutation: DraftMutation::SetText("mirror-x-v1".to_owned()),
+                    },
+                );
+                let v1 = ui_m.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    &ui_m,
+                    UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "mirror-x-v1", v1)),
+                );
+                std::thread::sleep(Duration::from_millis(2));
+                let lag = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Lagged {
+                        missed_from_seq: next_seq(),
+                    }],
+                    1,
+                );
+                assert!(ui_m.remote_stream_mirror_uncertain.get());
+                assert!(dispatch_recovery_command(&ui_m, lag.post_ack_commands[0].clone()).is_ok());
+                let _ = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                    })],
+                    2,
+                );
+                assert!(ui_m.finish_expired_pending_create_verification());
+            } else {
+                // Recovery active (`AwaitingActiveThreadReload` for another thread) drops tokenless
+                // `RemoteThreadOpened(H, U)` via `DropStale` -> records `uncertain_opened_streams`!
+                let _ = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                    })],
+                    1,
+                );
+                let lag = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Lagged {
+                        missed_from_seq: next_seq(),
+                    }],
+                    2,
+                );
+                // Clear global lag uncertainty to isolate exact `DropStale` -> `uncertain_opened_streams`!
+                ui_m.remote_stream_mirror_uncertain.set(false);
+                assert!(dispatch_recovery_command(&ui_m, lag.post_ack_commands[0].clone()).is_ok());
+                let init_out = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                    })],
+                    3,
+                );
+                for rcmd in &init_out.recovery_commands {
+                    let _ = dispatch_recovery_command(&ui_m, rcmd.clone());
+                }
+                // Tokenless `RemoteThreadOpened(H, U)` arrives while awaiting local `thr-r7-mir` ->
+                // classified `DropStale` and recorded in `uncertain_opened_streams`!
+                let _ = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::RemoteThreadOpened {
+                            host_id: host.to_owned(),
+                            thread: make_remote_summary(host, sw, u_id),
+                            snapshot: make_remote_snapshot(u_id, "m-dropped-u"),
+                            pending_interactions: Vec::new(),
+                            subscription_id: 910,
+                        },
+                    })],
+                    4,
+                );
+                assert!(
+                    ui_m.uncertain_opened_streams
+                        .borrow()
+                        .contains(&(host.to_owned(), u_id.to_owned())),
+                    "DropStale on RemoteThreadOpened must record uncertain_opened_streams"
+                );
+                // Finish local recovery to Idle, then seed unresolved X.
+                let _ = driver.borrow_mut().process_frames(
+                    &ui_m,
+                    vec![SubscriberFrame::Event(SequencedEvent {
+                        seq: next_seq(),
+                        event: CoreEvent::ThreadSelected {
+                            thread: make_active_thread_store("thr-r7-mir").threads.remove(0),
+                            tail_page: make_remote_snapshot("thr-r7-mir", "m-mir-done"),
+                            draft: None,
+                            usage: None,
+                        },
+                    })],
+                    5,
+                );
+                assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                ui_m.unresolved_expired_remote_creates
+                    .borrow_mut()
+                    .entry((host.to_owned(), sw.to_owned()))
+                    .or_default()
+                    .push_back(crate::store::UnresolvedExpiredRemoteCreate {
+                        preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                    });
+            }
+
+            // User accepts `SelectThread(H, U)` (accepted == 1), then old stream emits
+            // `Error("RemoteThreadStream(H/U)")` -> accepted MUST remain 1!
+            handle_intent(
+                &ui_m,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            let pair = (host.to_owned(), u_id.to_owned());
+            assert_eq!(
+                ui_m.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1)
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui_m,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("RemoteThreadStream({host}/{u_id})"),
+                        message: "old dropped-opened stream error".to_owned(),
+                    },
+                })],
+                6,
+            );
+            assert_eq!(
+                ui_m.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1),
+                "R-205h R2 P2 (via_lagged={via_lagged}): uncertain stream error must NOT consume accepted token"
+            );
+
+            // Switch to NewThread(H, W) -> Opened(U) arrives -> X still unresolved, Y(v2) protected!
+            handle_intent(
+                &ui_m,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui_m,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, u_id),
+                        snapshot: make_remote_snapshot(u_id, "m-u-ok"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 911,
+                    },
+                })],
+                7,
+            );
+            assert!(ui_m.accepted_remote_opens.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui_m.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            let v2_0 = ui_m.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_m,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v2_0),
+                    mutation: DraftMutation::SetText("mirror-y-v2".to_owned()),
+                },
+            );
+            let v2 = ui_m.model.borrow().draft_version_for(Some(&rkey));
+            ui_m.mark_draft_dirty(rkey.clone(), v2);
+            ui_m.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            handle_intent(
+                &ui_m,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "mirror-y-v2", v2)),
+            );
+            assert!(
+                ui_m.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
+                "R-205h R2 P2 (via_lagged={via_lagged}): Y(v2) must retain tainted_at_creation"
             );
         }
 

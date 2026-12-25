@@ -3153,6 +3153,11 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                     preexisting_remote_thread_ids.insert(tid.clone());
                 }
             }
+            for (h, tid) in ui.evicted_remote_open_keys.borrow().iter() {
+                if h == hid {
+                    preexisting_remote_thread_ids.insert(tid.clone());
+                }
+            }
         }
         // R2-03 / R3 P2-3: `build_submit_command` rejects empty/None `remote_shared_workspace_id`
         // on real remote creates; normalizing `shared_workspace_id.as_deref().unwrap_or("")`
@@ -3528,6 +3533,7 @@ pub fn acknowledge_unresolved_remote_creates(
             false
         }
     };
+    ui.maybe_reset_remote_stream_mirror_uncertain();
     if cleared > 0 || cleared_notice {
         let mut dirty = DirtyFlags::default();
         dirty.composer = true;

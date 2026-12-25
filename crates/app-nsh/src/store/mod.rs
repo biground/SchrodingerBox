@@ -581,6 +581,69 @@ pub const MAX_REMOTE_OPEN_COUNT_PER_KEY: usize = 1024;
 /// sessions when superseded streams are silently cancelled without terminal replies (`R2-03`).
 pub const MAX_ACCEPTED_REMOTE_OPEN_KEYS: usize = 512;
 
+/// Bounded global key cap on `evicted_remote_open_keys`, `opened_unclosed_streams`, and
+/// `uncertain_opened_streams` (`R2-03`, R-205h R2).
+pub const MAX_REMOTE_STREAM_AUX_KEYS: usize = 512;
+
+/// Bounded deterministic FIFO deduplication ring of `(host_id, thread_id)` remote keys
+/// (`R2-03`, R-205h R2). Evicts the oldest inserted entry when `max_len` is reached and supports
+/// host-scoped purging.
+#[derive(Debug, Clone, Default)]
+pub struct BoundedRemoteKeyRing {
+    order: VecDeque<(String, String)>,
+    set: HashSet<(String, String)>,
+}
+
+impl BoundedRemoteKeyRing {
+    pub fn contains(&self, key: &(String, String)) -> bool {
+        self.set.contains(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub fn insert(&mut self, key: (String, String), max_len: usize) {
+        if self.set.contains(&key) {
+            return;
+        }
+        while self.order.len() >= max_len {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+    }
+
+    pub fn remove(&mut self, key: &(String, String)) -> bool {
+        if self.set.remove(key) {
+            self.order.retain(|k| k != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain_hosts<F>(&mut self, mut keep_host: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.set.retain(|(h, _)| keep_host(h));
+        self.order.retain(|(h, _)| keep_host(h));
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(String, String)> {
+        self.set.iter()
+    }
+}
+
 /// Bounded deterministic FIFO deduplication ring of `(host_id, shared_workspace_id, thread_id)`
 /// triples already consumed by expired-remote-create reconciliation/disambiguation (`R2-03`,
 /// `R3 P2-2`). When capacity is reached, evicts the oldest inserted entry rather than an
@@ -1159,12 +1222,30 @@ pub struct UiStore {
     /// (`R2-03`, `P2-1`).
     pub accepted_remote_opens: RefCell<HashMap<(String, String), usize>>,
     /// Deterministic FIFO insertion order for keys in [`Self::accepted_remote_opens`] so global
-    /// key capping (`MAX_ACCEPTED_REMOTE_OPEN_KEYS`) evicts the oldest inactive key (`R2-03`).
+    /// key capping (`MAX_ACCEPTED_REMOTE_OPEN_KEYS`) evicts the oldest unprotected key (`R2-03`).
     accepted_remote_open_order: RefCell<VecDeque<(String, String)>>,
+    /// Bounded conservative FIFO ring of `(host_id, thread_id)` keys evicted from
+    /// [`Self::accepted_remote_opens`] (`R2-03`, R-205h R2): late `RemoteThreadOpened` replies
+    /// for keys in this ring are still treated as `from_known_open` and included in
+    /// `preexisting_remote_thread_ids` so eviction never drops provenance protection.
+    pub evicted_remote_open_keys: RefCell<BoundedRemoteKeyRing>,
     /// Count of remote streams that have already emitted `RemoteThreadOpened` without a matching
     /// `RemoteThreadClosed` or post-open `RemoteThreadStream` error, preventing post-open stream
     /// errors on an older stream from consuming a newer accepted open token (`R2-03`, R-205h P1).
     pub opened_unclosed_streams: RefCell<HashMap<(String, String), usize>>,
+    /// Deterministic FIFO insertion order for keys in [`Self::opened_unclosed_streams`] to bound
+    /// long-session memory growth (`R2-03`, R-205h R2).
+    opened_unclosed_stream_order: RefCell<VecDeque<(String, String)>>,
+    /// Bounded ring of `(host_id, thread_id)` streams whose `RemoteThreadOpened` was dropped by
+    /// recovery (`DropStale` / `DropAmbiguousAndRefetch`) or evicted from `opened_unclosed_streams`,
+    /// preventing subsequent `RemoteThreadStream` errors from consuming an accepted open token
+    /// (`R2-03`, R-205h R2).
+    pub uncertain_opened_streams: RefCell<BoundedRemoteKeyRing>,
+    /// Set on `SubscriberFrame::Lagged` when an `Opened` frame may have been lost in transit;
+    /// conservatively prevents `Error("RemoteThreadStream")` from consuming `accepted_remote_opens`
+    /// until all tracked remote opens, opened streams, and pending/unresolved remote creates clear
+    /// (`R2-03`, R-205h R2).
+    pub remote_stream_mirror_uncertain: Cell<bool>,
     /// Exact count of `OpenRemoteThread(host_id, thread_id)` commands currently queued in
     /// `pending_backpressure` awaiting Core channel capacity (`R2-03`, `P2-1`).
     pub backpressured_remote_opens: RefCell<HashMap<(String, String), usize>>,
@@ -1427,7 +1508,11 @@ impl UiStore {
             in_flight_remote_opens: RefCell::new(HashSet::new()),
             accepted_remote_opens: RefCell::new(HashMap::new()),
             accepted_remote_open_order: RefCell::new(VecDeque::new()),
+            evicted_remote_open_keys: RefCell::new(BoundedRemoteKeyRing::default()),
             opened_unclosed_streams: RefCell::new(HashMap::new()),
+            opened_unclosed_stream_order: RefCell::new(VecDeque::new()),
+            uncertain_opened_streams: RefCell::new(BoundedRemoteKeyRing::default()),
+            remote_stream_mirror_uncertain: Cell::new(false),
             backpressured_remote_opens: RefCell::new(HashMap::new()),
             pending_effect_remote_opens: RefCell::new(HashMap::new()),
             paired_peers_authoritative: Cell::new(false),
@@ -1720,22 +1805,42 @@ impl UiStore {
                 None
             }
         });
+        let mut protected_hosts: HashSet<String> = HashSet::new();
+        if let Some(p) = self.pending_thread_create.borrow().as_ref()
+            && let Some(ref h) = p.host_id
+        {
+            protected_hosts.insert(h.clone());
+        }
+        for ((h, _), q) in self.unresolved_expired_remote_creates.borrow().iter() {
+            if !q.is_empty() {
+                protected_hosts.insert(h.clone());
+            }
+        }
         let mut evicted: Vec<(String, String)> = Vec::new();
         {
             let mut accepted = self.accepted_remote_opens.borrow_mut();
             let mut order = self.accepted_remote_open_order.borrow_mut();
+            let bp = self.backpressured_remote_opens.borrow();
+            let pending_eff = self.pending_effect_remote_opens.borrow();
+            let opened = self.opened_unclosed_streams.borrow();
             if let Some(count) = accepted.get_mut(&key) {
                 *count = count.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
             } else {
                 while accepted.len() >= MAX_ACCEPTED_REMOTE_OPEN_KEYS {
-                    let evict_pos = order
-                        .iter()
-                        .position(|k| {
-                            accepted.contains_key(k)
-                                && active_key.as_ref() != Some(k)
-                                && selected_key.as_ref() != Some(k)
-                        })
-                        .or_else(|| order.iter().position(|k| accepted.contains_key(k)));
+                    // R-205h R2 P1: NEVER evict any key that is active, selected, linked to
+                    // backpressured/pending-effect/opened-stream tracking, or belongs to a host
+                    // with an active `pending_thread_create` or non-empty
+                    // `unresolved_expired_remote_creates`. If all keys are protected, allow
+                    // temporary growth above the cap until an unprotected key exists.
+                    let evict_pos = order.iter().position(|k| {
+                        accepted.contains_key(k)
+                            && active_key.as_ref() != Some(k)
+                            && selected_key.as_ref() != Some(k)
+                            && !bp.contains_key(k)
+                            && !pending_eff.contains_key(k)
+                            && !opened.contains_key(k)
+                            && !protected_hosts.contains(&k.0)
+                    });
                     let Some(pos) = evict_pos else {
                         break;
                     };
@@ -1751,9 +1856,20 @@ impl UiStore {
             }
         }
         for old_key in evicted {
+            self.evicted_remote_open_keys
+                .borrow_mut()
+                .insert(old_key.clone(), MAX_REMOTE_STREAM_AUX_KEYS);
             self.sync_in_flight_remote_open_key(&old_key);
         }
         self.sync_in_flight_remote_open_key(&key);
+    }
+
+    /// Returns whether `(host_id, thread_id)` was previously evicted from `accepted_remote_opens`
+    /// and retained in the bounded conservative provenance ring (`R2-03`, R-205h R2).
+    pub fn is_evicted_remote_open(&self, host_id: &str, thread_id: &str) -> bool {
+        self.evicted_remote_open_keys
+            .borrow()
+            .contains(&(host_id.to_owned(), thread_id.to_owned()))
     }
 
     /// Records one Core-accepted `OpenRemoteThread` (`Queued | Coalesced`), transferring any
@@ -1831,6 +1947,7 @@ impl UiStore {
         };
         if consumed {
             self.sync_in_flight_remote_open_key(&key);
+            self.maybe_reset_remote_stream_mirror_uncertain();
         }
         consumed
     }
@@ -1838,23 +1955,133 @@ impl UiStore {
     /// Records that a remote stream for `(host_id, thread_id)` has emitted `RemoteThreadOpened`
     /// so any subsequent `Error("RemoteThreadStream(host/tid)")` on that already-opened stream
     /// decrements `opened_unclosed_streams` instead of consuming a newer accepted open token
-    /// (`R2-03`, R-205h P1).
+    /// (`R2-03`, R-205h P1). Enforces `MAX_REMOTE_STREAM_AUX_KEYS` by evicting the oldest
+    /// non-active, non-selected key into `uncertain_opened_streams`.
     pub fn record_opened_remote_stream(&self, host_id: String, thread_id: String) {
         let key = (host_id, thread_id);
-        let mut opened = self.opened_unclosed_streams.borrow_mut();
-        let entry = opened.entry(key).or_insert(0);
-        *entry = entry.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+        let active_key = self
+            .model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .map(|v| (v.host_id.clone(), v.summary.thread_id.clone()));
+        let selected_key = self.latest_selection.borrow().as_ref().and_then(|sel| {
+            if let LatestSelectionTarget::Thread {
+                host_id: Some(h),
+                thread_id,
+                ..
+            } = sel
+            {
+                Some((h.clone(), thread_id.clone()))
+            } else {
+                None
+            }
+        });
+        let mut evicted: Vec<(String, String)> = Vec::new();
+        {
+            let mut opened = self.opened_unclosed_streams.borrow_mut();
+            let mut order = self.opened_unclosed_stream_order.borrow_mut();
+            if let Some(count) = opened.get_mut(&key) {
+                *count = count.saturating_add(1).min(MAX_REMOTE_OPEN_COUNT_PER_KEY);
+            } else {
+                while opened.len() >= MAX_REMOTE_STREAM_AUX_KEYS {
+                    let evict_pos = order.iter().position(|k| {
+                        opened.contains_key(k)
+                            && active_key.as_ref() != Some(k)
+                            && selected_key.as_ref() != Some(k)
+                    });
+                    let Some(pos) = evict_pos else {
+                        break;
+                    };
+                    if let Some(old_key) = order.remove(pos)
+                        && opened.remove(&old_key).is_some()
+                    {
+                        evicted.push(old_key);
+                    }
+                }
+                opened.insert(key.clone(), 1);
+                order.retain(|k| k != &key);
+                order.push_back(key);
+            }
+        }
+        if !evicted.is_empty() {
+            let mut uncertain = self.uncertain_opened_streams.borrow_mut();
+            for old_key in evicted {
+                uncertain.insert(old_key, MAX_REMOTE_STREAM_AUX_KEYS);
+            }
+        }
     }
 
     /// Consumes one already-opened stream count on `RemoteThreadClosed` or post-open
     /// `CoreEvent::Error("RemoteThreadStream(host/tid)")` (`R2-03`, R-205h P1).
     pub fn consume_opened_remote_stream(&self, host_id: &str, thread_id: &str) -> bool {
         let key = (host_id.to_owned(), thread_id.to_owned());
-        decrement_remote_open_count(&mut self.opened_unclosed_streams.borrow_mut(), &key)
+        let (consumed, removed_key) = {
+            let mut opened = self.opened_unclosed_streams.borrow_mut();
+            let c = decrement_remote_open_count(&mut opened, &key);
+            (c, c && !opened.contains_key(&key))
+        };
+        if removed_key {
+            self.opened_unclosed_stream_order
+                .borrow_mut()
+                .retain(|k| k != &key);
+        }
+        if consumed {
+            self.maybe_reset_remote_stream_mirror_uncertain();
+        }
+        consumed
     }
 
-    /// Clears all accepted, opened-stream, backpressured, pending-effect, and derived in-flight
-    /// remote open markers belonging to any host in `hosts` (`R2-03`, `R2-06`).
+    /// Records a remote stream whose `RemoteThreadOpened` event was dropped by recovery (`DropStale`
+    /// or `DropAmbiguousAndRefetch`) so a subsequent `Error("RemoteThreadStream(host/tid)")` never
+    /// consumes a newer accepted open token (`R2-03`, R-205h R2).
+    pub fn record_uncertain_opened_stream(&self, host_id: String, thread_id: String) {
+        self.uncertain_opened_streams
+            .borrow_mut()
+            .insert((host_id, thread_id), MAX_REMOTE_STREAM_AUX_KEYS);
+    }
+
+    /// Consumes a recorded uncertain opened-stream marker for `(host_id, thread_id)` (`R2-03`,
+    /// R-205h R2).
+    pub fn consume_uncertain_opened_stream(&self, host_id: &str, thread_id: &str) -> bool {
+        self.uncertain_opened_streams
+            .borrow_mut()
+            .remove(&(host_id.to_owned(), thread_id.to_owned()))
+    }
+
+    /// Marks the opened-stream mirror uncertain after `SubscriberFrame::Lagged` (`R2-03`, R-205h R2).
+    pub fn mark_remote_stream_mirror_uncertain(&self) {
+        self.remote_stream_mirror_uncertain.set(true);
+    }
+
+    /// Automatically resets [`Self::remote_stream_mirror_uncertain`] once no tracked remote opens,
+    /// opened streams, or pending/unresolved remote creations remain (`R2-03`, R-205h R2).
+    pub fn maybe_reset_remote_stream_mirror_uncertain(&self) {
+        if !self.remote_stream_mirror_uncertain.get() {
+            return;
+        }
+        let no_pending_remote_create = self
+            .pending_thread_create
+            .borrow()
+            .as_ref()
+            .is_none_or(|p| p.origin != PendingCreateOrigin::Remote);
+        let no_unresolved = self
+            .unresolved_expired_remote_creates
+            .borrow()
+            .values()
+            .all(VecDeque::is_empty);
+        if self.accepted_remote_opens.borrow().is_empty()
+            && self.opened_unclosed_streams.borrow().is_empty()
+            && no_pending_remote_create
+            && no_unresolved
+        {
+            self.remote_stream_mirror_uncertain.set(false);
+        }
+    }
+
+    /// Clears all accepted, evicted, opened-stream, uncertain-stream, backpressured,
+    /// pending-effect, and derived in-flight remote open markers belonging to any host in `hosts`
+    /// (`R2-03`, `R2-06`).
     pub fn clear_remote_opens_for_hosts(&self, hosts: &[String]) {
         if hosts.is_empty() {
             return;
@@ -1865,9 +2092,18 @@ impl UiStore {
         self.accepted_remote_open_order
             .borrow_mut()
             .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+        self.evicted_remote_open_keys
+            .borrow_mut()
+            .retain_hosts(|h| !hosts.iter().any(|target| target == h));
         self.opened_unclosed_streams
             .borrow_mut()
             .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.opened_unclosed_stream_order
+            .borrow_mut()
+            .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+        self.uncertain_opened_streams
+            .borrow_mut()
+            .retain_hosts(|h| !hosts.iter().any(|target| target == h));
         self.backpressured_remote_opens
             .borrow_mut()
             .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
@@ -1877,6 +2113,7 @@ impl UiStore {
         self.in_flight_remote_opens
             .borrow_mut()
             .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+        self.maybe_reset_remote_stream_mirror_uncertain();
     }
 
     /// Single authoritative session-tab undo restore (`R2-06`): discards any closed undo entries
