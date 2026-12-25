@@ -125,6 +125,32 @@ mod tests {
         }
     }
 
+    struct LatencyTestGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl LatencyTestGuard {
+        /// Serializes access to process-global latency telemetry & viewport hooks across parallel
+        /// `cargo test` threads. Always acquire AFTER `PrefsTestGuard` when both are used.
+        fn acquire() -> Self {
+            let lock = crate::contracts::viewport::test_latency_telemetry_lock();
+            reset_render_latency_telemetry();
+            set_replay_enqueue_time_lookup(None);
+            crate::contracts::set_render_latency_sink(None);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for LatencyTestGuard {
+        fn drop(&mut self) {
+            reset_render_latency_telemetry();
+            set_replay_enqueue_time_lookup(None);
+            crate::contracts::set_render_latency_sink(None);
+            set_table_viewport_context_hook(None);
+            crate::contracts::set_table_viewport_hook(None);
+        }
+    }
+
     fn empty_initial_snapshot() -> InitialStoreSnapshot {
         InitialStoreSnapshot {
             projects: Vec::new(),
@@ -230,6 +256,7 @@ mod tests {
 
     #[test]
     fn sixty_tps_stream_coalescing_matches_sync_reference_byte_for_byte() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -367,6 +394,7 @@ mod tests {
         let mut prefs = UiPreferences::default();
         prefs.pinned_threads.insert("local:thr-pin".to_owned());
         let _prefs_guard = PrefsTestGuard::with_prefs(prefs.clone());
+        let _latency_guard = LatencyTestGuard::acquire();
         let ui = UiStore::new(
             model,
             None,
@@ -569,6 +597,7 @@ mod tests {
 
     #[test]
     fn p1_2_remote_open_and_stream_deltas_in_same_batch_preserve_all_tokens() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -673,6 +702,7 @@ mod tests {
 
     #[test]
     fn p1_3_non_resident_stream_flush_marks_needs_page_reload_without_advancing_last_applied() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -712,6 +742,7 @@ mod tests {
         let (owner, ()) = create_root(|| {});
 
         let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let _latency_guard = LatencyTestGuard::acquire();
         let ui = make_test_ui_store(make_active_thread_store("thr-a"));
         let mut driver = PumpDriver::new();
 
@@ -817,6 +848,7 @@ mod tests {
 
     #[test]
     fn p1_5_graceful_quit_seals_new_commands_and_flushes_buffered_streams() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1219,6 +1251,7 @@ mod tests {
         let (owner, ()) = create_root(|| {});
 
         let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let _latency_guard = LatencyTestGuard::acquire();
         let thread_id = "thr-same-batch";
         let ui = make_test_ui_store(make_active_thread_store(thread_id));
         let mut driver = PumpDriver::new();
@@ -1973,6 +2006,7 @@ mod tests {
         prefs.session_tabs.push("local:thr-offpage".to_owned());
         prefs.session_tab_active = Some("local:thr-offpage".to_owned());
         let _prefs_guard = PrefsTestGuard::with_prefs(prefs.clone());
+        let _latency_guard = LatencyTestGuard::acquire();
 
         let ui = UiStore::new(
             WorkbenchStore::empty_for_persistence(),
@@ -2083,6 +2117,7 @@ mod tests {
 
     #[test]
     fn f7_f8_narrow_right_drawer_reachability_and_budget_yield_with_unified_latency() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -3208,6 +3243,7 @@ mod tests {
         let (owner, ()) = create_root(|| {});
 
         let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+        let _latency_guard = LatencyTestGuard::acquire();
 
         // 1. Blank local new-thread edit (`Some("")`) -> switch to same-version B -> late edit
         //    targeting `Some("")` MUST NEVER tamper with B's draft!
@@ -4570,6 +4606,7 @@ mod tests {
 
     #[test]
     fn r2_07_pump_128_yield_2ms_budget_ab_timestamps_tail_flush_and_scoped_latency_present() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -4829,6 +4866,7 @@ mod tests {
 
     #[test]
     fn prep_a_b_c_e_per_event_transitions_composite_preflight_host_contexts_and_narrow_overlay() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -7621,6 +7659,7 @@ mod tests {
 
     #[test]
     fn r3_prep_b_e_shutdown_draft_seal_and_empty_visible_scope_guards() {
+        let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});

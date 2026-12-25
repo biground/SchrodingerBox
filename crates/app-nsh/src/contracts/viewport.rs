@@ -519,6 +519,23 @@ struct LatencyTelemetryState {
 
 static LATENCY_STATE: OnceLock<Mutex<LatencyTelemetryState>> = OnceLock::new();
 
+#[cfg(test)]
+static GLOBAL_LATENCY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes unit tests that touch process-global latency telemetry (`LATENCY_STATE`,
+/// `REPLAY_ENQUEUE_LOOKUP`) or viewport/ghost hooks (`TABLE_VIEWPORT_*_HOOK`,
+/// `GHOST_PRESENT_*_HOOK`), including `PumpDriver` tests that flush streaming deltas into
+/// [`record_render_latency`].
+///
+/// Lock-order invariant: any test that also holds `test_preferences_lock()` / `PrefsTestGuard`
+/// MUST acquire it BEFORE calling `test_latency_telemetry_lock()`.
+#[cfg(test)]
+pub(crate) fn test_latency_telemetry_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_LATENCY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn latency_state_cell() -> &'static Mutex<LatencyTelemetryState> {
     LATENCY_STATE.get_or_init(|| Mutex::new(LatencyTelemetryState::default()))
 }
@@ -865,6 +882,7 @@ mod tests {
 
     #[test]
     fn latency_presented_backfill_scopes_strictly_by_window_id_and_visible_content() {
+        let _latency_guard = test_latency_telemetry_lock();
         reset_render_latency_telemetry();
         let t0 = Instant::now();
         record_render_latency(RenderLatencySample {
