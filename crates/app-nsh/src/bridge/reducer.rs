@@ -631,7 +631,7 @@ pub fn reduce(
                 return;
             }
             let tid = page.thread_id.clone();
-            let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
+            let (matched_req, is_valid_gen, unsolicited_fallback) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
                 let matches_older = |req: &crate::store::ActivePageRequest| {
                     req.thread_id == tid && page.latest_seq.is_none_or(|s| s < req.cursor_seq)

@@ -19662,16 +19662,22 @@ mod tests {
 
         let mk_remote_payload =
             |host: &str, sw: &str, key: &str, text: &str, ver: u64| SendDraftPayload {
-                draft_key: key.to_owned(),
-                draft_version: ver,
-                host_id: Some(host.to_owned()),
-                shared_workspace_id: Some(sw.to_owned()),
+                workspace_id: String::new(),
                 thread_id: None,
-                text: text.to_owned(),
+                remote_host_id: Some(host.to_owned()),
+                remote_shared_workspace_id: Some(sw.to_owned()),
+                content: text.to_owned(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
-                attachments: Vec::new(),
-                submit_source: DraftSubmitSource::Composer,
+                files: Vec::new(),
+                request_next_prompts: false,
+                draft_key: key.to_owned(),
+                draft_version: ver,
+                submit_source: DraftSubmitSource::Direct,
             };
 
         // Cover R8 §2 exact `V -> X -> U -> Y -> Z` counterexample in both single-accept (`U1`)
