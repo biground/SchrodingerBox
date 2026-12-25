@@ -3013,6 +3013,7 @@ impl WorkbenchShell {
             crate::theme::current_theme_mode(cx),
         );
         snap.codex_rate_limits = self.codex_rate_limits.clone();
+        snap.quota_backcalc_samples = self.quota_backcalc_cache.clone();
         snap.peer_grants = self.peer_grants.clone();
         snap
     }
@@ -3735,8 +3736,33 @@ impl WorkbenchShell {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.quota_backcalc_task = None;
+                let mut to_persist = BTreeMap::new();
                 for (key, sample) in samples {
-                    this.quota_backcalc_cache.insert(key, sample);
+                    let prev = this.quota_backcalc_cache.get(&key).copied();
+                    let next =
+                        crate::composer::usage_bar::QuotaWindowUsageSample::merge_local_query(
+                            prev, sample,
+                        );
+                    match next {
+                        Some(v) => {
+                            this.quota_backcalc_cache.insert(key.clone(), v);
+                        }
+                        None => {
+                            this.quota_backcalc_cache.remove(&key);
+                        }
+                    }
+                    if next != prev {
+                        // Send the raw fresh ledger sample (with its `reset_at_ms`), never stale `prev`,
+                        // so Core/SQLite cleanly rolls over expired windows without poisoning.
+                        to_persist.insert(key, sample);
+                    }
+                }
+                if !to_persist.is_empty() {
+                    this.store
+                        .apply_quota_backcalc_updated(this.quota_backcalc_cache.clone());
+                    this.dispatch_core_command(UiCommand::SaveQuotaBackcalcSamples {
+                        samples: to_persist,
+                    });
                 }
                 cx.notify();
             });
@@ -3870,6 +3896,7 @@ fn query_quota_windows_backcalc(
             crate::composer::usage_bar::QuotaWindowUsageSample {
                 cost_micros,
                 tokens,
+                reset_at_ms: spec.reset_at_ms,
             },
         );
     }

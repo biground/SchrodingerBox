@@ -14216,6 +14216,10 @@ mod tests {
             long_session_enabled_threads: Vec::new(),
             active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
+            thread_usage: BTreeMap::new(),
+            agy_quota: None,
+            codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
         });
 
         // 2. Hydration delivers `thr-old-55` + active child `thr-old-56` (and ignores archived `thr-archived-99`).

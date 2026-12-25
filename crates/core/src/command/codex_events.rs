@@ -394,6 +394,8 @@ impl CoreWorker {
                 let (metrics, conn_gen) = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.turn_id = turn_id.clone();
                     turn.started_at = Instant::now();
+                    turn.first_output_at = None;
+                    turn.stream_meter.reset();
                     turn.last_elapsed_secs = 0;
                     turn.last_action_summary = summary.clone();
                     turn.turn_metrics.elapsed_secs = Some(0);
@@ -456,6 +458,10 @@ impl CoreWorker {
                 } else {
                     if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                         turn.prediction.invalidate();
+                        if !matches!(item, CodexThreadItem::Reasoning { .. }) {
+                            // Pause active LLM output timing while tools/compaction execute (`WO-152`).
+                            turn.stream_meter.pause(Instant::now());
+                        }
                     }
                     self.set_prediction_tail(&local_tid, false);
                     item.to_transcript_item(false, None)
@@ -529,7 +535,9 @@ impl CoreWorker {
                 let Some(turn) = self.active_turns.get_mut(&local_tid) else {
                     return;
                 };
-                turn.first_output_at.get_or_insert_with(Instant::now);
+                let now_inst = Instant::now();
+                turn.first_output_at.get_or_insert(now_inst);
+                turn.stream_meter.on_text_delta(now_inst);
                 let first_visible = turn
                     .prediction
                     .messages
@@ -590,6 +598,11 @@ impl CoreWorker {
                 let Some(turn) = self.active_turns.get_mut(&local_tid) else {
                     return;
                 };
+                if !delta.is_empty() {
+                    let now_inst = Instant::now();
+                    turn.first_output_at.get_or_insert(now_inst);
+                    turn.stream_meter.on_reasoning_delta(now_inst);
+                }
                 let buf = turn
                     .in_flight_reasoning
                     .entry(item_id.clone())
@@ -632,7 +645,11 @@ impl CoreWorker {
                 let Some(turn) = self.active_turns.get_mut(&local_tid) else {
                     return;
                 };
-                turn.first_output_at.get_or_insert_with(Instant::now);
+                if !delta.is_empty() {
+                    let now_inst = Instant::now();
+                    turn.first_output_at.get_or_insert(now_inst);
+                    turn.stream_meter.on_reasoning_delta(now_inst);
+                }
                 let delta = turn
                     .in_flight_reasoning
                     .entry(item_id.clone())
@@ -770,6 +787,12 @@ impl CoreWorker {
                 let item_id = item.id().to_string();
                 let completed = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.pending_file_previews.remove(&item_id);
+                    if matches!(
+                        item,
+                        CodexThreadItem::AgentMessage { .. } | CodexThreadItem::Reasoning { .. }
+                    ) {
+                        turn.stream_meter.pause(Instant::now());
+                    }
                     if let CodexThreadItem::AgentMessage { text, phase, .. } = &item {
                         let final_answer = phase.as_deref().map_or_else(
                             || {
@@ -907,12 +930,14 @@ impl CoreWorker {
                 last_input_tokens,
                 last_cached_input_tokens,
                 last_output_tokens,
+                last_reasoning_output_tokens,
                 turn_id,
             } => {
                 let Some(local_tid) = self.resolve_codex_turn(&native_tid, &turn_id) else {
                     return;
                 };
-                let (metrics, turn_model, turn_ttft_ms, turn_stream_ms) =
+                let now_inst = Instant::now();
+                let (metrics, turn_model, turn_ttft_ms) =
                     if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                         if let Some(used) = context_used_tokens {
                             turn.turn_metrics.context_used_tokens = Some(used);
@@ -923,15 +948,7 @@ impl CoreWorker {
                         let ttft = turn.first_output_at.map(|t| {
                             t.saturating_duration_since(turn.started_at).as_millis() as u64
                         });
-                        let stream = turn.first_output_at.map(|t| {
-                            Instant::now().saturating_duration_since(t).as_millis() as u64
-                        });
-                        (
-                            turn.turn_metrics.clone(),
-                            turn.model_id.clone(),
-                            ttft,
-                            stream,
-                        )
+                        (turn.turn_metrics.clone(), turn.model_id.clone(), ttft)
                     } else {
                         let mut existing = self
                             .db
@@ -944,7 +961,7 @@ impl CoreWorker {
                             existing.context_used_tokens = Some(used);
                         }
                         existing.context_window_tokens = context_window_tokens;
-                        (existing, None, None, None)
+                        (existing, None, None)
                     };
                 let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
                 self.emit(CoreEvent::TurnMetricsUpdated {
@@ -977,63 +994,43 @@ impl CoreWorker {
                 snap.context_used_tokens = metrics.context_used_tokens;
                 snap.context_window_tokens = metrics.context_window_tokens;
                 snap.recompute_context_permille();
-                if let Some(inp) = total_input_tokens {
-                    snap.input_tokens = Some(inp);
-                    if let Some(cached) = total_cached_input_tokens {
-                        snap.cached_read_tokens = Some(cached);
-                        snap.uncached_input_tokens = Some(inp.saturating_sub(cached));
-                        snap.session_cache_hit_permille =
-                            crate::model::SessionUsageSnapshot::ratio_permille(cached, inp);
-                    }
-                }
                 if let (Some(li), Some(lc)) = (last_input_tokens, last_cached_input_tokens) {
                     snap.latest_cache_hit_permille =
                         crate::model::SessionUsageSnapshot::ratio_permille(lc, li);
                 }
-                if let Some(out) = total_output_tokens {
-                    snap.output_tokens = Some(out);
-                }
-                if let Some(reason) = total_reasoning_output_tokens {
-                    snap.reasoning_output_tokens = Some(reason);
-                }
-                if let Some(tot) = total_tokens {
-                    snap.total_tokens = Some(tot);
-                } else if let (Some(i), Some(o)) = (snap.input_tokens, snap.output_tokens) {
-                    snap.total_tokens = Some(i.saturating_add(o));
-                }
                 if let Some(ttft) = turn_ttft_ms {
                     snap.ttft_ms = Some(ttft);
-                }
-                if let (Some(out), Some(dur)) = (last_output_tokens, turn_stream_ms)
-                    && let Some(speed) = crate::model::SessionUsageSnapshot::speed_x10(out, dur)
-                {
-                    snap.output_tokens_per_sec_x10 = Some(speed);
                 }
                 if let Some(ref mid) = model_id {
                     snap.last_model_id = Some(mid.clone());
                 }
 
-                // P1-6: Bill strictly on incremental token deltas using the active model so
-                // switching models mid-session never reprices earlier historical tokens.
+                // P1-6 & WO-152: Bill & accumulate strictly on incremental token deltas so
+                // switching models mid-session never reprices earlier historical tokens AND
+                // post-reclaim/cold-resume wire counter resets NEVER regress persisted session totals.
+                let mut speed_req_output: Option<u64> = None;
+                let mut speed_req_reasoning: Option<u64> = last_reasoning_output_tokens;
+                let mut billed_delta_cost_micros: u64 = 0;
+                let mut billed_delta_tokens: u64 = 0;
                 if let (Some(cur_in), Some(cur_out)) = (total_input_tokens, total_output_tokens) {
                     let cur_cached = total_cached_input_tokens.unwrap_or(0);
-                    let (delta_in, delta_cached, delta_out) =
-                        if cur_in >= prev_totals.input_tokens && cur_out >= prev_totals.output_tokens
-                        {
-                            let d_in = cur_in - prev_totals.input_tokens;
-                            let d_out = cur_out - prev_totals.output_tokens;
-                            let d_cached = cur_cached
-                                .saturating_sub(prev_totals.cached_input_tokens)
-                                .min(d_in);
-                            (d_in, d_cached, d_out)
-                        } else {
-                            let d_in = last_input_tokens.unwrap_or(cur_in);
-                            let d_out = last_output_tokens.unwrap_or(cur_out);
-                            let d_cached = last_cached_input_tokens
-                                .unwrap_or(cur_cached)
-                                .min(d_in);
-                            (d_in, d_cached, d_out)
-                        };
+                    let is_counter_reset =
+                        cur_in < prev_totals.input_tokens || cur_out < prev_totals.output_tokens;
+                    let (delta_in, delta_cached, delta_out) = if !is_counter_reset {
+                        let d_in = cur_in - prev_totals.input_tokens;
+                        let d_out = cur_out - prev_totals.output_tokens;
+                        let d_cached = cur_cached
+                            .saturating_sub(prev_totals.cached_input_tokens)
+                            .min(d_in);
+                        (d_in, d_cached, d_out)
+                    } else {
+                        let d_in = last_input_tokens.unwrap_or(cur_in);
+                        let d_out = last_output_tokens.unwrap_or(cur_out);
+                        let d_cached = last_cached_input_tokens
+                            .unwrap_or(cur_cached)
+                            .min(d_in);
+                        (d_in, d_cached, d_out)
+                    };
                     self.codex_last_billed_totals.insert(
                         local_tid.clone(),
                         CodexBilledTotals {
@@ -1042,7 +1039,65 @@ impl CoreWorker {
                             output_tokens: cur_out,
                         },
                     );
+
+                    let prev_snap_in = snap.input_tokens.unwrap_or(0);
+                    let prev_snap_out = snap.output_tokens.unwrap_or(0);
+                    let prev_snap_cached = snap.cached_read_tokens.unwrap_or(0);
+                    let next_in = if is_counter_reset || cur_in < prev_snap_in {
+                        prev_snap_in.saturating_add(delta_in)
+                    } else {
+                        cur_in.max(prev_snap_in)
+                    };
+                    let next_out = if is_counter_reset || cur_out < prev_snap_out {
+                        prev_snap_out.saturating_add(delta_out)
+                    } else {
+                        cur_out.max(prev_snap_out)
+                    };
+                    snap.input_tokens = Some(next_in);
+                    snap.output_tokens = Some(next_out);
+                    if total_cached_input_tokens.is_some() || last_cached_input_tokens.is_some() {
+                        let next_cached = if is_counter_reset || cur_cached < prev_snap_cached {
+                            prev_snap_cached.saturating_add(delta_cached)
+                        } else {
+                            cur_cached.max(prev_snap_cached)
+                        }
+                        .min(next_in);
+                        snap.cached_read_tokens = Some(next_cached);
+                        snap.uncached_input_tokens = Some(next_in.saturating_sub(next_cached));
+                        snap.session_cache_hit_permille =
+                            crate::model::SessionUsageSnapshot::ratio_permille(next_cached, next_in);
+                    }
+                    if let Some(reason) = total_reasoning_output_tokens {
+                        let prev_reason = snap.reasoning_output_tokens.unwrap_or(0);
+                        let delta_reason = if is_counter_reset || reason < prev_reason {
+                            last_reasoning_output_tokens.unwrap_or(reason).min(delta_out)
+                        } else {
+                            reason.saturating_sub(prev_reason).min(delta_out)
+                        };
+                        // Prefer cumulative delta_reason across all requests covered by `delta_out`
+                        // rather than `last_reasoning_output_tokens` alone when a frame aggregates
+                        // multiple requests (`WO-152`).
+                        speed_req_reasoning = Some(delta_reason);
+                        snap.reasoning_output_tokens =
+                            Some(if is_counter_reset || reason < prev_reason {
+                                prev_reason.saturating_add(delta_reason)
+                            } else {
+                                reason.max(prev_reason)
+                            });
+                    }
+                    snap.total_tokens = if is_counter_reset {
+                        Some(next_in.saturating_add(next_out))
+                    } else if let Some(tot) = total_tokens {
+                        Some(tot.max(next_in.saturating_add(next_out)))
+                    } else {
+                        Some(next_in.saturating_add(next_out))
+                    };
+
+                    if delta_out > 0 {
+                        speed_req_output = Some(delta_out);
+                    }
                     if delta_in > 0 || delta_out > 0 {
+                        billed_delta_tokens = delta_in.saturating_add(delta_out);
                         snap.request_count = snap.request_count.saturating_add(1);
                         let delta_cost = self.price_catalog.estimate_requests(&[PricedUsageRequest {
                             model: model_id.clone(),
@@ -1053,6 +1108,7 @@ impl CoreWorker {
                             output_tokens: delta_out,
                         }]);
                         if let Some(add_total) = delta_cost.total_cost_micros {
+                            billed_delta_cost_micros = add_total;
                             snap.estimated_cost_micros = Some(
                                 snap.estimated_cost_micros
                                     .unwrap_or(0)
@@ -1087,7 +1143,47 @@ impl CoreWorker {
                             }
                         }
                     }
+                } else {
+                    if let Some(inp) = total_input_tokens {
+                        snap.input_tokens = Some(inp.max(snap.input_tokens.unwrap_or(0)));
+                        if let Some(cached) = total_cached_input_tokens {
+                            let eff_in = snap.input_tokens.unwrap_or(inp);
+                            let eff_cached = cached.min(eff_in);
+                            snap.cached_read_tokens = Some(eff_cached);
+                            snap.uncached_input_tokens = Some(eff_in.saturating_sub(eff_cached));
+                            snap.session_cache_hit_permille =
+                                crate::model::SessionUsageSnapshot::ratio_permille(
+                                    eff_cached, eff_in,
+                                );
+                        }
+                    }
+                    if let Some(out) = total_output_tokens {
+                        snap.output_tokens = Some(out.max(snap.output_tokens.unwrap_or(0)));
+                    }
+                    if let Some(reason) = total_reasoning_output_tokens {
+                        snap.reasoning_output_tokens =
+                            Some(reason.max(snap.reasoning_output_tokens.unwrap_or(0)));
+                    }
+                    if let Some(tot) = total_tokens {
+                        snap.total_tokens = Some(tot.max(snap.total_tokens.unwrap_or(0)));
+                    } else if let (Some(i), Some(o)) = (snap.input_tokens, snap.output_tokens) {
+                        snap.total_tokens = Some(i.saturating_add(o));
+                    }
+                    speed_req_output = last_output_tokens.filter(|&v| v > 0);
                 }
+
+                // WO-152: Measure TPS strictly on active streaming generation window for THIS
+                // request (excluding tool execution, approval wait, TTFT, and duplicate zero-delta frames).
+                if let Some(req_out) = speed_req_output
+                    && let Some(turn) = self.active_turns.get_mut(&local_tid)
+                {
+                    let window = turn.stream_meter.take_window(now_inst);
+                    let eff_out = window.effective_output_tokens(req_out, speed_req_reasoning);
+                    if eff_out > 0 && window.duration_ms > 0 {
+                        snap.record_output_speed_sample(eff_out, window.duration_ms);
+                    }
+                }
+
                 snap.data_source = Some("Codex tokenUsage".to_string());
                 if !snap.is_empty() {
                     let usage_permille = snap.context_usage_permille;
@@ -1097,6 +1193,15 @@ impl CoreWorker {
                         usage: snap,
                     });
                     self.on_long_session_usage_updated(&local_tid, usage_permille, now);
+                }
+                if billed_delta_cost_micros > 0 || billed_delta_tokens > 0 {
+                    self.record_turn_cost_into_quota_backcalc(
+                        HarnessKind::Codex,
+                        model_id.as_deref(),
+                        billed_delta_cost_micros,
+                        billed_delta_tokens,
+                        now,
+                    );
                 }
             }
             CodexEvent::ThreadStatusChanged {
@@ -1529,10 +1634,13 @@ impl CoreWorker {
             }
             CodexEvent::RateLimitsUpdated(update) => {
                 let snapshot = self.shared.apply_codex_rate_limits_update(&update);
+                let _ = self.db.save_last_codex_rate_limits(Some(&snapshot), now);
                 self.emit(CoreEvent::CodexRateLimitsUpdated(Some(snapshot)));
+                self.refresh_and_persist_quota_backcalc_from_ledger(HarnessKind::Codex, now);
             }
             CodexEvent::AccountUpdated => {
                 self.shared.clear_codex_rate_limits();
+                let _ = self.db.save_last_codex_rate_limits(None, now);
                 self.emit(CoreEvent::CodexRateLimitsUpdated(None));
             }
             CodexEvent::Warning {
@@ -1564,6 +1672,9 @@ impl CoreWorker {
                     return;
                 };
                 self.record_child_turn_activity(&local_tid);
+                if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 if let CodexServerRequestKind::CommandExecutionApproval {
                     command: Some(cmd),
                     cwd,

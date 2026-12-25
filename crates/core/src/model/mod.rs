@@ -140,8 +140,10 @@ pub use transcript::{
     snap_to_char_boundary, word_range_at,
 };
 pub use usage::{
-    AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot,
-    format_cost_micros, format_duration_ms, format_permille_percent, format_speed_x10,
+    AgyQuotaSnapshot, CostSource, QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaBucket,
+    QuotaPeriodKind, QuotaWindowUsageSample, SessionUsageSnapshot, StreamGenerationMeter,
+    StreamGenerationWindow, format_cost_micros, format_duration_ms, format_permille_percent,
+    format_speed_x10,
 };
 
 /// Supported local agent harnesses.
@@ -896,6 +898,18 @@ pub struct InitialStoreSnapshot {
     /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
+    /// Persisted per-thread usage/TPS/cost snapshots for initial page threads (`WO-152`).
+    #[serde(default)]
+    pub thread_usage: BTreeMap<String, SessionUsageSnapshot>,
+    /// Last persisted `agy` account quota snapshot (`WO-152`).
+    #[serde(default)]
+    pub agy_quota: Option<AgyQuotaSnapshot>,
+    /// Last persisted `Codex` account rate-limit snapshot (`WO-152`).
+    #[serde(default)]
+    pub codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+    /// Last persisted quota window back-calculation samples keyed by window ID (`WO-152`).
+    #[serde(default)]
+    pub quota_backcalc_samples: BTreeMap<String, QuotaWindowUsageSample>,
 }
 
 /// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
@@ -2570,6 +2584,10 @@ pub struct WorkbenchStore {
     pub thread_usage: HashMap<String, SessionUsageSnapshot>,
     /// Cached `agy` account quota snapshot queried from `agy --print=/usage` (`WO-007`).
     pub agy_quota: Option<AgyQuotaSnapshot>,
+    /// Cached `Codex` account rate-limit snapshot persisted across reclaim & restart (`WO-152`).
+    pub codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+    /// Persisted local window spend samples used for quota dollar back-calculation (`WO-152`).
+    pub quota_backcalc_samples: BTreeMap<String, QuotaWindowUsageSample>,
     /// Whether an `agy` quota refresh is currently in flight (`WO-007`).
     pub agy_quota_refreshing: bool,
     /// Last `agy` quota fetch error message when unavailable or stale (`WO-007`).
@@ -2668,6 +2686,8 @@ impl WorkbenchStore {
             prompt_anchors: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
+            codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
             agy_quota_refreshing: false,
             agy_quota_error: None,
             workspaces,
@@ -2757,6 +2777,8 @@ impl WorkbenchStore {
             prompt_anchors: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
+            codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
             agy_quota_refreshing: false,
             agy_quota_error: None,
             workspaces: Vec::new(),
@@ -3467,6 +3489,8 @@ impl WorkbenchStore {
             prompt_anchors: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
+            codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
             agy_quota_refreshing: false,
             agy_quota_error: None,
             workspaces,
@@ -4726,6 +4750,14 @@ impl WorkbenchStore {
             .collect();
         self.slash_templates = snapshot.slash_templates;
         self.harness_defaults = snapshot.harness_defaults;
+        for (tid, usage) in snapshot.thread_usage {
+            self.thread_usage.insert(tid, usage);
+        }
+        if snapshot.agy_quota.is_some() {
+            self.agy_quota = snapshot.agy_quota;
+        }
+        self.codex_rate_limits = snapshot.codex_rate_limits;
+        self.quota_backcalc_samples = snapshot.quota_backcalc_samples;
         self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
     }
@@ -8323,6 +8355,23 @@ impl WorkbenchStore {
         self.agy_quota_error = error;
     }
 
+    /// Updates or clears the cached `Codex` account rate-limit snapshot (`WO-152`).
+    pub fn apply_codex_rate_limits_updated(
+        &mut self,
+        snapshot: Option<CodexRateLimitsSnapshot>,
+    ) {
+        self.codex_rate_limits = snapshot;
+    }
+
+    /// Replaces the cached quota window back-calculation snapshot with the authoritative map
+    /// persisted in SQLite (`WO-152`), ensuring rolled-over & cleared windows are dropped cleanly.
+    pub fn apply_quota_backcalc_updated(
+        &mut self,
+        samples: BTreeMap<String, QuotaWindowUsageSample>,
+    ) {
+        self.quota_backcalc_samples = samples;
+    }
+
     /// Inserts or updates a finalized/started transcript item from `CoreRuntime` by `item.id()`.
     pub fn apply_transcript_item_upserted(
         &mut self,
@@ -11434,6 +11483,10 @@ mod tests {
             long_session_enabled_threads: Vec::new(),
             active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
+            thread_usage: BTreeMap::new(),
+            agy_quota: None,
+            codex_rate_limits: None,
+            quota_backcalc_samples: BTreeMap::new(),
         };
 
         store.apply_initial_snapshot(snapshot);

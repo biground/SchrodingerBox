@@ -80,6 +80,10 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         long_session_enabled_threads: Vec::new(),
         active_watch_counts: BTreeMap::new(),
         mcp_bridge: Default::default(),
+        thread_usage: BTreeMap::new(),
+        agy_quota: None,
+        codex_rate_limits: None,
+        quota_backcalc_samples: BTreeMap::new(),
     };
     store.apply_initial_snapshot(snap);
     assert!(store.background_host_mode);

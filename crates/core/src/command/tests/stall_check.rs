@@ -1920,6 +1920,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
                 thinking_level: None,
                 started_at: Instant::now() - Duration::from_secs(120),
                 first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
                 last_elapsed_secs: 0,
                 last_action_summary: "working".into(),
                 turn_metrics: TurnMetrics::empty(),

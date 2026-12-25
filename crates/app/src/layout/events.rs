@@ -168,6 +168,8 @@ impl WorkbenchShell {
                 let explicit_override = self
                     .lifecycle_mode_explicit
                     .then_some(self.store.background_host_mode);
+                self.codex_rate_limits = snapshot.codex_rate_limits.clone();
+                self.quota_backcalc_cache = snapshot.quota_backcalc_samples.clone();
                 self.sync_pinned_threads_to_store(cx);
                 self.store.apply_initial_snapshot(snapshot);
                 if let Some(bg_override) = explicit_override {
@@ -2626,8 +2628,14 @@ impl WorkbenchShell {
                 }
             }
             CoreEvent::CodexRateLimitsUpdated(snapshot) => {
-                self.codex_rate_limits = snapshot;
+                self.codex_rate_limits = snapshot.clone();
+                self.store.apply_codex_rate_limits_updated(snapshot);
                 self.on_quota_snapshot_updated(cx);
+                true
+            }
+            CoreEvent::QuotaBackcalcUpdated(samples) => {
+                self.quota_backcalc_cache = samples.clone();
+                self.store.apply_quota_backcalc_updated(samples);
                 true
             }
             CoreEvent::Error { operation, message } => {

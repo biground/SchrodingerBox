@@ -706,6 +706,7 @@ impl CoreWorker {
                 thinking_level: effective_thinking,
                 started_at: Instant::now(),
                 first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
                 last_elapsed_secs: 0,
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,

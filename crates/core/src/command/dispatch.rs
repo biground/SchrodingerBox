@@ -1427,6 +1427,15 @@ impl CoreWorker {
                     if snap.peer_relay_token.is_none() {
                         snap.peer_relay_token = self.peer_relay_token.clone();
                     }
+                    if snap.agy_quota.is_none() {
+                        snap.agy_quota = self.agy_quota.clone();
+                    }
+                    if snap.codex_rate_limits.is_none() {
+                        snap.codex_rate_limits = self.shared.current_codex_rate_limits();
+                    }
+                    if snap.quota_backcalc_samples.is_empty() {
+                        snap.quota_backcalc_samples = self.shared.current_quota_backcalc_samples();
+                    }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
@@ -2721,6 +2730,10 @@ impl CoreWorker {
             }
             UiCommand::RefreshAgyQuota { force } => {
                 self.trigger_agy_quota_refresh(force);
+                Ok(None)
+            }
+            UiCommand::SaveQuotaBackcalcSamples { samples } => {
+                self.handle_save_quota_backcalc_samples(samples, now);
                 Ok(None)
             }
             UiCommand::SetWatchdogConfig { config } => {

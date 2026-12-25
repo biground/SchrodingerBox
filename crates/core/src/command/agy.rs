@@ -1762,6 +1762,7 @@ impl CoreWorker {
                         executed_model_id,
                         started_at: Instant::now(),
                         first_output_at: None,
+                        stream_meter: StreamGenerationMeter::new(),
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
@@ -2402,8 +2403,12 @@ impl CoreWorker {
         };
         let (item_id, text, pending) = if let Some(turn) = self.active_agy_turns.get_mut(local_tid)
         {
-            if turn.first_output_at.is_none() && !text.is_empty() {
-                turn.first_output_at = Some(Instant::now());
+            if !text.is_empty() {
+                let now_inst = Instant::now();
+                if turn.first_output_at.is_none() {
+                    turn.first_output_at = Some(now_inst);
+                }
+                turn.stream_meter.on_text_delta(now_inst);
             }
             let id = match turn.active_text_item_id {
                 Some(ref id) => id.clone(),
@@ -2570,8 +2575,12 @@ impl CoreWorker {
                     };
                     let (item_id, latest_summary, text) =
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                            if turn.first_output_at.is_none() && !text.is_empty() {
-                                turn.first_output_at = Some(Instant::now());
+                            if !text.is_empty() {
+                                let now_inst = Instant::now();
+                                if turn.first_output_at.is_none() {
+                                    turn.first_output_at = Some(now_inst);
+                                }
+                                turn.stream_meter.on_reasoning_delta(now_inst);
                             }
                             let id = match turn.active_thought_item_id {
                                 Some(ref id) => id.clone(),
@@ -2667,6 +2676,12 @@ impl CoreWorker {
                     self.touch_agy_activity(&local_tid);
                     if has_turn {
                         self.record_child_turn_activity(&local_tid);
+                        if (starts_tool || incoming.tool_status().is_running())
+                            && let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
+                        {
+                            // Pause active LLM output timing while tools execute (`WO-152`).
+                            turn.stream_meter.pause(Instant::now());
+                        }
                     }
 
                     // V3-12: only the owner survives the turn. Keep the full tool
@@ -3345,6 +3360,9 @@ impl CoreWorker {
                 }
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
+                if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 if self.active_agy_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
                 }
@@ -3411,6 +3429,9 @@ impl CoreWorker {
                 }
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
+                if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                    turn.stream_meter.pause(Instant::now());
+                }
                 if self.active_agy_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
                 }
@@ -3533,7 +3554,11 @@ impl CoreWorker {
                     }
                     if !turn.in_flight_prompt_ids.is_empty() {
                         // Even on intermediate steered prompt completions, commit any reported
-                        // ACP usage immediately so per-turn fees are never lost (R-007 final).
+                        // ACP usage immediately so per-turn fees & TPS are never lost (`R-007`, `WO-152`).
+                        let steered_window = turn.stream_meter.take_window(Instant::now());
+                        let host_stream_window =
+                            (steered_window.duration_ms > 0).then_some(steered_window);
+                        let mut steered_delta: Option<(Option<String>, u64, u64)> = None;
                         if let Some(ref u) = usage {
                             let active_model_id = turn.executed_model_id.clone().or_else(|| {
                                 self.db
@@ -3547,18 +3572,38 @@ impl CoreWorker {
                                 .load_thread_usage_metrics(&local_tid)
                                 .ok()
                                 .flatten();
-                            let committed = apply_agy_acp_turn_completion(
+                            let prev_cost = previous_usage
+                                .as_ref()
+                                .and_then(|p| p.estimated_cost_micros)
+                                .unwrap_or(0);
+                            let prev_tokens = previous_usage
+                                .as_ref()
+                                .and_then(|p| p.total_tokens)
+                                .unwrap_or(0);
+                            let committed = apply_agy_acp_turn_completion_with_window(
                                 previous_usage,
                                 active_model_id.as_deref(),
                                 turn.turn_metrics.context_used_tokens,
                                 turn.turn_metrics.context_window_tokens,
                                 Some(u),
                                 None,
-                                None,
+                                host_stream_window,
                                 None,
                                 &self.price_catalog,
                             );
                             if !committed.is_empty() {
+                                let delta_cost = committed
+                                    .estimated_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_sub(prev_cost);
+                                let delta_tokens = committed
+                                    .total_tokens
+                                    .unwrap_or(0)
+                                    .saturating_sub(prev_tokens);
+                                if delta_cost > 0 || delta_tokens > 0 {
+                                    steered_delta =
+                                        Some((active_model_id, delta_cost, delta_tokens));
+                                }
                                 let gen_entry = self
                                     .agy_usage_generations
                                     .entry(local_tid.clone())
@@ -3575,6 +3620,15 @@ impl CoreWorker {
                                 self.on_long_session_usage_updated(&local_tid, usage_permille, now);
                             }
                         }
+                        if let Some((mid, d_cost, d_tokens)) = steered_delta {
+                            self.record_turn_cost_into_quota_backcalc(
+                                HarnessKind::Agy,
+                                mid.as_deref(),
+                                d_cost,
+                                d_tokens,
+                                now,
+                            );
+                        }
                         self.record_child_turn_activity(&local_tid);
                         return;
                     }
@@ -3582,7 +3636,7 @@ impl CoreWorker {
 
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
-                let finished_turn = self.active_agy_turns.remove(&local_tid);
+                let mut finished_turn = self.active_agy_turns.remove(&local_tid);
                 self.clear_child_turn_activity(&local_tid);
                 if let (Some(msg_id), Some(item_id)) = (
                     message_id.as_deref(),
@@ -3628,35 +3682,48 @@ impl CoreWorker {
                     .load_thread_usage_metrics(&local_tid)
                     .ok()
                     .flatten();
-                let (host_ttft_ms, host_stream_duration_ms, turn_duration_ms) =
-                    if let Some(ref turn) = finished_turn {
+                let prev_cost = previous_usage
+                    .as_ref()
+                    .and_then(|p| p.estimated_cost_micros)
+                    .unwrap_or(0);
+                let prev_tokens = previous_usage
+                    .as_ref()
+                    .and_then(|p| p.total_tokens)
+                    .unwrap_or(0);
+                let prev_timed_ms = previous_usage
+                    .as_ref()
+                    .and_then(|p| p.session_timed_output_ms)
+                    .unwrap_or(0);
+                let (host_ttft_ms, host_stream_window, turn_duration_ms) =
+                    if let Some(ref mut turn) = finished_turn {
                         let total_ms = completed_instant
                             .saturating_duration_since(turn.started_at)
                             .as_millis() as u64;
                         let ttft = turn.first_output_at.map(|t| {
                             t.saturating_duration_since(turn.started_at).as_millis() as u64
                         });
-                        let stream_ms = turn.first_output_at.map(|t| {
-                            completed_instant
-                                .saturating_duration_since(t)
-                                .as_millis() as u64
-                        });
-                        (ttft, stream_ms, Some(total_ms))
+                        // WO-152: Use `StreamGenerationMeter` active streaming duration (strictly
+                        // excluding tool execution, permission wait, and inter-request TTFT) instead
+                        // of whole-turn `completed_instant - first_output_at`.
+                        let window = turn.stream_meter.take_window(completed_instant);
+                        let valid_window = (window.duration_ms > 0).then_some(window);
+                        (ttft, valid_window, Some(total_ms))
                     } else {
                         (None, None, None)
                     };
+                let host_stream_duration_ms = host_stream_window.map(|w| w.duration_ms);
                 // R-007 final: synchronously commit THIS turn's deterministic ACP tokens, cost
                 // (priced under THIS turn's model), TTFT, and duration to SQLite before scheduling
                 // background native transcript/DB enrichment, so no completed turn is ever lost or
                 // summed across models if superseded by a subsequent SelectThread/UsageContext.
-                let committed_usage = apply_agy_acp_turn_completion(
+                let committed_usage = apply_agy_acp_turn_completion_with_window(
                     previous_usage,
                     active_model_id.as_deref(),
                     metrics.context_used_tokens,
                     metrics.context_window_tokens,
                     usage.as_ref(),
                     host_ttft_ms,
-                    host_stream_duration_ms,
+                    host_stream_window,
                     turn_duration_ms,
                     &self.price_catalog,
                 );
@@ -3669,6 +3736,23 @@ impl CoreWorker {
                         thread_id: local_tid.clone(),
                         usage: committed_usage.clone(),
                     });
+                    let delta_cost = committed_usage
+                        .estimated_cost_micros
+                        .unwrap_or(0)
+                        .saturating_sub(prev_cost);
+                    let delta_tokens = committed_usage
+                        .total_tokens
+                        .unwrap_or(0)
+                        .saturating_sub(prev_tokens);
+                    if delta_cost > 0 || delta_tokens > 0 {
+                        self.record_turn_cost_into_quota_backcalc(
+                            HarnessKind::Agy,
+                            active_model_id.as_deref(),
+                            delta_cost,
+                            delta_tokens,
+                            now,
+                        );
+                    }
                 }
                 let prompt_was_compact = finished_turn
                     .as_ref()
@@ -3677,13 +3761,17 @@ impl CoreWorker {
                     .context_used_tokens
                     .or(metrics.context_used_tokens)
                     .filter(|&v| v > 0);
+                let host_speed_already_recorded =
+                    committed_usage.session_timed_output_ms.unwrap_or(0) > prev_timed_ms;
                 let obs = AgyTurnObservation {
                     active_model_id,
                     acp_context_used: metrics.context_used_tokens,
                     acp_context_window: metrics.context_window_tokens,
                     prompt_usage: None,
                     host_ttft_ms,
-                    host_stream_duration_ms,
+                    host_stream_duration_ms: (!host_speed_already_recorded)
+                        .then_some(host_stream_duration_ms)
+                        .flatten(),
                     turn_duration_ms,
                     previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
                     is_turn_completion: false,

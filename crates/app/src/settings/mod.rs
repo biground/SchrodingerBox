@@ -840,6 +840,8 @@ impl SettingsWindow {
         if initial_section == SettingsSection::Usage {
             let agy = me.snapshot.agy_quota.clone();
             let codex = me.snapshot.codex_rate_limits.clone();
+            me.usage
+                .replace_persisted_quota_samples(&me.snapshot.quota_backcalc_samples);
             me.usage.refresh(agy, codex, cx);
             let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
         } else if initial_section == SettingsSection::Peers {
@@ -1122,6 +1124,8 @@ impl SettingsWindow {
         if section == SettingsSection::Usage {
             let agy = self.snapshot.agy_quota.clone();
             let codex = self.snapshot.codex_rate_limits.clone();
+            self.usage
+                .replace_persisted_quota_samples(&self.snapshot.quota_backcalc_samples);
             self.usage.refresh(agy, codex, cx);
         }
         if section == SettingsSection::Engines {
@@ -1183,7 +1187,13 @@ impl SettingsWindow {
                 | SettingsEvent::CodexRateLimitsUpdated(_)
                 | SettingsEvent::SnapshotReplaced(_)
         );
+        let is_backcalc_sync = is_quota_update
+            || matches!(event, SettingsEvent::QuotaBackcalcUpdated(_));
         let outcome = self.snapshot.apply_event(event);
+        if is_backcalc_sync {
+            self.usage
+                .replace_persisted_quota_samples(&self.snapshot.quota_backcalc_samples);
+        }
         if is_quota_update && self.active_section == SettingsSection::Usage {
             let agy = self.snapshot.agy_quota.clone();
             let codex = self.snapshot.codex_rate_limits.clone();
@@ -5247,6 +5257,7 @@ mod tests {
             QuotaWindowUsageSample {
                 cost_micros: 4_000_000, // $4.00 at 20% -> $20 total, $16 rem
                 tokens: 2_000_000,
+                reset_at_ms: None,
             },
         );
         samples.insert(
@@ -5254,6 +5265,7 @@ mod tests {
             QuotaWindowUsageSample {
                 cost_micros: 40_000_000, // $40.00 at 40% -> $100 total, $60 rem
                 tokens: 18_000_000,
+                reset_at_ms: None,
             },
         );
         samples.insert(
@@ -5261,6 +5273,7 @@ mod tests {
             QuotaWindowUsageSample {
                 cost_micros: 6_000_000, // $6.00 at 10% -> $60 total, $54 rem
                 tokens: 3_000_000,
+                reset_at_ms: None,
             },
         );
 
