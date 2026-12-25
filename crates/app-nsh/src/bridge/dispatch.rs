@@ -1227,6 +1227,26 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             thread_id,
             target_seq,
         } => {
+            // R2-P2-02: evaluate remote create single-flight guard BEFORE mutating
+            // `latest_selection`, `page_coordinator`, or `recovery_target` so a blocked
+            // open never corrupts the active creation selection or recovery state!
+            if let Some(host_id) = host_id {
+                let _ = check_pending_thread_create_timeout(ui, Instant::now());
+                if is_remote_open_blocked_by_pending_create(
+                    ui,
+                    host_id,
+                    shared_workspace_id.as_deref(),
+                ) {
+                    let msg =
+                        "该远端共享工作区正在创建新会话，请稍候完成后再打开其他远端会话".to_owned();
+                    let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                    ui.signals.toast_action.set(None);
+                    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                    dirty.toast = true;
+                    ui.commit_dirty(&dirty);
+                    return;
+                }
+            }
             // F2: flush dirty drafts before switching target so unconfirmed edits are saved.
             let _ = flush_all_dirty_drafts(ui);
             let generation = ui.next_request_generation();
@@ -1251,32 +1271,25 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 ui.notify_recovery_target(Some(thread_id.clone()), None);
             }
             if let Some(host_id) = host_id {
-                // P2-01: keep remote `OpenRemoteThread` single-flight with an active remote
-                // creation on the same `(host_id, shared_workspace_id)` so an unrelated open
-                // cannot race `CreateRemoteThread` on the same shared workspace.
-                let _ = check_pending_thread_create_timeout(ui, Instant::now());
-                if is_remote_open_blocked_by_pending_create(
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .insert((host_id.clone(), thread_id.clone()));
+                let send_res = dispatch_core_command(
                     ui,
-                    host_id,
-                    shared_workspace_id.as_deref(),
-                ) {
-                    let msg =
-                        "该远端共享工作区正在创建新会话，请稍候完成后再打开其他远端会话".to_owned();
-                    let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
-                    ui.signals.toast_action.set(None);
-                    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
-                    dirty.toast = true;
-                } else {
-                    let _ = dispatch_core_command(
-                        ui,
-                        UiCommand::OpenRemoteThread {
-                            host_id: host_id.clone(),
-                            thread_id: thread_id.clone(),
-                            shared_workspace_id: shared_workspace_id.clone(),
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                            stream_queue_capacity: None,
-                        },
-                    );
+                    UiCommand::OpenRemoteThread {
+                        host_id: host_id.clone(),
+                        thread_id: thread_id.clone(),
+                        shared_workspace_id: shared_workspace_id.clone(),
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        stream_queue_capacity: None,
+                    },
+                );
+                if matches!(send_res, Err(CommandSendError::Disconnected))
+                    && has_live_command_transport(ui)
+                {
+                    ui.in_flight_remote_opens
+                        .borrow_mut()
+                        .remove(&(host_id.clone(), thread_id.clone()));
                 }
             } else if let Some(seq) = target_seq {
                 let _ = dispatch_core_command(
@@ -2038,6 +2051,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
             UiCommand::OpenRemoteThread {
                 host_id,
+                thread_id,
                 shared_workspace_id,
                 ..
             } => {
@@ -2054,7 +2068,17 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
                     dirty.toast = true;
                 } else {
-                    let _ = dispatch_core_command(ui, (**cmd).clone());
+                    ui.in_flight_remote_opens
+                        .borrow_mut()
+                        .insert((host_id.clone(), thread_id.clone()));
+                    let send_res = dispatch_core_command(ui, (**cmd).clone());
+                    if matches!(send_res, Err(CommandSendError::Disconnected))
+                        && has_live_command_transport(ui)
+                    {
+                        ui.in_flight_remote_opens
+                            .borrow_mut()
+                            .remove(&(host_id.clone(), thread_id.clone()));
+                    }
                 }
             }
             _ => {
@@ -2128,26 +2152,49 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 }
             }
         };
+        let host_id = payload
+            .remote_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let shared_workspace_id = payload
+            .remote_shared_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // R2-P2-01 / R2-P2-05: snapshot pre-existing remote thread IDs for `host_id` (both
+        // known sidebar entries and any already-dispatched in-flight `OpenRemoteThread` calls)
+        // at creation dispatch time so pre-existing opens can never hijack creation, while a
+        // brand-new thread `T` that arrives in `RemoteHostThreadsLoaded` before `RemoteThreadOpened`
+        // is still claimed properly!
+        let mut preexisting_remote_thread_ids = std::collections::HashSet::new();
+        if origin == PendingCreateOrigin::Remote
+            && let Some(ref hid) = host_id
+        {
+            if let Some(st) = ui.model.borrow().remote_host_states.get(hid) {
+                for t in &st.threads {
+                    preexisting_remote_thread_ids.insert(t.thread_id.clone());
+                }
+            }
+            for (h, tid) in ui.in_flight_remote_opens.borrow().iter() {
+                if h == hid {
+                    preexisting_remote_thread_ids.insert(tid.clone());
+                }
+            }
+        }
         Some(PendingThreadCreate {
             origin,
             selection_gen,
-            host_id: payload
-                .remote_host_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            shared_workspace_id: payload
-                .remote_shared_workspace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            host_id,
+            shared_workspace_id,
             workspace_id: payload.workspace_id.clone(),
             draft_key: payload.draft_key.clone(),
             draft_version: payload.draft_version,
             is_queued_submit: payload.submit_source.is_queued(),
             created_at: Instant::now(),
+            preexisting_remote_thread_ids,
         })
     } else {
         None
@@ -2246,10 +2293,25 @@ pub fn check_pending_thread_create_timeout(ui: &UiStore, now: Instant) -> bool {
     true
 }
 
-/// Releases an unresolved [`PendingThreadCreate`] after `Lagged` recovery completes without
-/// delivering its creation reply, marking the outcome ambiguous while preserving the draft (`P2-09`).
-pub(crate) fn release_ambiguous_pending_create_after_recovery(ui: &UiStore) -> bool {
-    let stale = ui.pending_thread_create.borrow_mut().take();
+/// Releases an unresolved [`PendingThreadCreate`] created at or before `recovery_started_at`
+/// after `Lagged` recovery completes without delivering its creation reply, marking the outcome
+/// ambiguous while preserving the draft and leaving creations submitted **during** recovery
+/// untouched (`P2-09`, `R2-P2-04`).
+pub(crate) fn release_ambiguous_pending_create_after_recovery(
+    ui: &UiStore,
+    recovery_started_at: Instant,
+) -> bool {
+    let stale = {
+        let mut slot = ui.pending_thread_create.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.created_at <= recovery_started_at)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
     if stale.is_none() {
         return false;
     }
@@ -2544,6 +2606,17 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
     } else if let Some(rest) = tab_key.strip_prefix("remote:")
         && let Some((host_id, thread_id)) = rest.split_once(':')
     {
+        let _ = check_pending_thread_create_timeout(ui, Instant::now());
+        if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
+            let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();
+            let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+            ui.signals.toast_action.set(None);
+            ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+            let mut dirty = DirtyFlags::default();
+            dirty.toast = true;
+            ui.commit_dirty(&dirty);
+            return;
+        }
         let generation = ui.next_request_generation();
         *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
             host_id: Some(host_id.to_owned()),
@@ -2555,7 +2628,10 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             .borrow_mut()
             .invalidate_consumer(PageConsumer::Transcript);
         ui.notify_recovery_target(None, Some((host_id.to_owned(), thread_id.to_owned(), None)));
-        let _ = dispatch_core_command(
+        ui.in_flight_remote_opens
+            .borrow_mut()
+            .insert((host_id.to_owned(), thread_id.to_owned()));
+        let send_res = dispatch_core_command(
             ui,
             UiCommand::OpenRemoteThread {
                 host_id: host_id.to_owned(),
@@ -2565,6 +2641,12 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
                 stream_queue_capacity: None,
             },
         );
+        if matches!(send_res, Err(CommandSendError::Disconnected)) && has_live_command_transport(ui)
+        {
+            ui.in_flight_remote_opens
+                .borrow_mut()
+                .remove(&(host_id.to_owned(), thread_id.to_owned()));
+        }
     }
 }
 

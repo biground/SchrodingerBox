@@ -5237,8 +5237,24 @@ mod tests {
             assert_eq!(sent.borrow().len(), 1);
             assert!(ui.pending_thread_create.borrow().is_some());
 
-            // P2-01a: Concurrent DispatchCore(OpenRemoteThread) on same (peer-p2, sw-p2) blocked!
+            // P2-01a + R2-P2-02: Concurrent SelectThread & DispatchCore(OpenRemoteThread) on same
+            // (peer-p2, sw-p2) are blocked WITHOUT mutating `latest_selection` or recovery target!
+            let sel_before_blocked = ui.latest_selection.borrow().clone();
             sent.borrow_mut().clear();
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some("peer-p2".to_owned()),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                    thread_id: "rem-existing".to_owned(),
+                    target_seq: None,
+                },
+            );
+            assert_eq!(
+                *ui.latest_selection.borrow(),
+                sel_before_blocked,
+                "blocked SelectThread must NOT tamper with latest_selection"
+            );
             handle_intent(
                 &ui,
                 UiIntent::DispatchCore(Box::new(UiCommand::OpenRemoteThread {
@@ -5308,7 +5324,10 @@ mod tests {
             );
             assert!(ui.transient.borrow().last_submit_rejection.is_some());
 
-            // P2-09b: Completing Lagged recovery releases unresolved pending create as ambiguous.
+            // P2-09b + R2-P2-04: Completing Lagged recovery releases pre-recovery pending create
+            // (`created_at <= recovery_started_at`), while a creation submitted *during* recovery
+            // (`created_at > recovery_started_at`) is NOT prematurely released!
+            let pre_recovery_at = Instant::now();
             *ui.pending_thread_create.borrow_mut() = Some(crate::store::PendingThreadCreate {
                 origin: crate::store::PendingCreateOrigin::Remote,
                 selection_gen: 99,
@@ -5318,8 +5337,10 @@ mod tests {
                 draft_key: rkey.clone(),
                 draft_version: 1,
                 is_queued_submit: false,
-                created_at: Instant::now(),
+                created_at: pre_recovery_at,
+                preexisting_remote_thread_ids: std::collections::HashSet::new(),
             });
+            std::thread::sleep(Duration::from_millis(2));
             let _ = driver.process_frames(
                 &ui,
                 vec![SubscriberFrame::Lagged { missed_from_seq: 3 }],
@@ -5335,11 +5356,230 @@ mod tests {
             );
             assert!(
                 ui.pending_thread_create.borrow().is_none(),
-                "post-Lagged recovery completion must clear unresolved pending create"
+                "post-Lagged recovery completion must clear pre-recovery pending create"
             );
             assert_eq!(
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
                 "重要远端新稿"
+            );
+
+            // R2-P2-04: Pending create submitted AFTER Lagged started survives recovery completion!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged {
+                    missed_from_seq: 11,
+                }],
+                20,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            *ui.pending_thread_create.borrow_mut() = Some(crate::store::PendingThreadCreate {
+                origin: crate::store::PendingCreateOrigin::Remote,
+                selection_gen: 100,
+                host_id: Some("peer-p2".to_owned()),
+                shared_workspace_id: Some("sw-p2".to_owned()),
+                workspace_id: String::new(),
+                draft_key: rkey.clone(),
+                draft_version: 1,
+                is_queued_submit: false,
+                created_at: Instant::now(),
+                preexisting_remote_thread_ids: std::collections::HashSet::new(),
+            });
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 20,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                25,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_some(),
+                "pending create submitted during recovery must NOT be released when recovery finishes"
+            );
+            *ui.pending_thread_create.borrow_mut() = None;
+
+            // R2-P2-01 + R2-P2-05: In-flight OpenRemoteThread(X) dispatched BEFORE create (even
+            // when X is not yet in remote_host_states) is captured in preexisting_remote_thread_ids
+            // and CANNOT hijack creation; meanwhile brand-new thread T inserted into
+            // remote_host_states AFTER create starts IS still claimed cleanly!
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some("peer-p2".to_owned()),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                    thread_id: "rem-inflight-x".to_owned(),
+                    target_seq: None,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some("peer-p2".to_owned()),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                },
+            );
+            let ver_t = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: String::new(),
+                    thread_id: None,
+                    remote_host_id: Some("peer-p2".to_owned()),
+                    remote_shared_workspace_id: Some("sw-p2".to_owned()),
+                    content: "重要远端新稿".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: rkey.clone(),
+                    draft_version: ver_t,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            // Simulate RemoteHostThreadsLoaded inserting brand-new `rem-fresh-t` BEFORE RemoteThreadOpened!
+            ui.model
+                .borrow_mut()
+                .remote_host_states
+                .entry("peer-p2".to_owned())
+                .or_default()
+                .threads
+                .push(make_remote_summary("peer-p2", "sw-p2", "rem-fresh-t"));
+            // Late pre-existing in-flight `rem-inflight-x` arrives first -> must NOT hijack!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 21,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-p2".to_owned(),
+                        thread: make_remote_summary("peer-p2", "sw-p2", "rem-inflight-x"),
+                        snapshot: make_remote_snapshot("rem-inflight-x", "m-ix"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 101,
+                    },
+                })],
+                30,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_some(),
+                "pre-existing in-flight OpenRemoteThread(X) must NOT hijack creation"
+            );
+            // True brand-new `rem-fresh-t` arrives -> MUST be claimed despite already being in remote_host_states!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 22,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-p2".to_owned(),
+                        thread: make_remote_summary("peer-p2", "sw-p2", "rem-fresh-t"),
+                        snapshot: make_remote_snapshot("rem-fresh-t", "m-ft"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 102,
+                    },
+                })],
+                35,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert!(matches!(
+                &*ui.latest_selection.borrow(),
+                Some(LatestSelectionTarget::Thread {
+                    host_id: Some(h),
+                    thread_id,
+                    ..
+                }) if h == "peer-p2" && thread_id == "rem-fresh-t"
+            ));
+            assert!(
+                ui.model
+                    .borrow()
+                    .draft_payload_for(Some(&rkey))
+                    .text
+                    .is_empty(),
+                "claiming rem-fresh-t with matching version must clear draft"
+            );
+
+            // R2-P2-02: Switching away to local thread B while remote create is in flight STILL
+            // clears the original draft when version matches (without stealing B)!
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some("peer-p2".to_owned()),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                },
+            );
+            let ver_sw0 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(ver_sw0),
+                    mutation: DraftMutation::SetText("切走仍需版本匹配清稿".to_owned()),
+                },
+            );
+            let ver_sw1 = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: String::new(),
+                    thread_id: None,
+                    remote_host_id: Some("peer-p2".to_owned()),
+                    remote_shared_workspace_id: Some("sw-p2".to_owned()),
+                    content: "切走仍需版本匹配清稿".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: rkey.clone(),
+                    draft_version: ver_sw1,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            // Switch away to local thread WITHOUT editing draft further (version stays == ver_sw1).
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-local".to_owned(),
+                    target_seq: None,
+                },
+            );
+            ui.model.borrow_mut().active_thread_id = Some("thr-local".to_owned());
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 23,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-p2".to_owned(),
+                        thread: make_remote_summary("peer-p2", "sw-p2", "rem-switched-clear"),
+                        snapshot: make_remote_snapshot("rem-switched-clear", "m-sc"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 103,
+                    },
+                })],
+                40,
+            );
+            assert_eq!(
+                ui.model.borrow().active_thread_id.as_deref(),
+                Some("thr-local")
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .draft_payload_for(Some(&rkey))
+                    .text
+                    .is_empty(),
+                "switched-away remote create with unchanged draft version must still clear draft"
             );
         }
 

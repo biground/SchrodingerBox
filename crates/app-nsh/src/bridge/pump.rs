@@ -173,7 +173,8 @@ impl PumpDriver {
         budget: Duration,
     ) -> PumpStepOutcome {
         self.flush_pending_recovery_target(ui);
-        let was_recovering = self.recovery.is_recovering();
+        let mut entered_recovery = self.recovery.is_recovering();
+        let recovery_started_at = self.recovery.recovery_started_at();
 
         let mut dirty = DirtyFlags::default();
         let mut effects = Vec::new();
@@ -188,6 +189,7 @@ impl PumpDriver {
             }
             match frame {
                 SubscriberFrame::Lagged { missed_from_seq } => {
+                    entered_recovery = true;
                     // 1. Flush all already-received buffered deltas BEFORE entering recovery.
                     self.flush_all_streams_with_kind(
                         ui,
@@ -389,11 +391,17 @@ impl PumpDriver {
             }
         }
 
-        // P2-09: if a Lagged recovery cycle just completed back to Idle and an earlier
-        // `PendingThreadCreate` is still unresolved, release its single-flight lock with an
-        // ambiguous-outcome notice while keeping the draft intact (never auto-resending).
-        if was_recovering && !self.recovery.is_recovering() {
-            let _ = release_ambiguous_pending_create_after_recovery(ui);
+        // P2-09 / R2-P2-04: if a Lagged recovery cycle just completed back to Idle, release any
+        // unresolved `PendingThreadCreate` created at or before `recovery_started_at` (leaving
+        // creations submitted *during* recovery untouched!).
+        if entered_recovery
+            && !self.recovery.is_recovering()
+            && let Some(started_at) = self
+                .recovery
+                .last_finished_recovery_started_at()
+                .or(recovery_started_at)
+        {
+            let _ = release_ambiguous_pending_create_after_recovery(ui, started_at);
         }
         let _ = check_pending_thread_create_timeout(ui, Instant::now());
 

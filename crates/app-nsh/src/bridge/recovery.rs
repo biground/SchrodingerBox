@@ -230,6 +230,10 @@ pub struct RecoveryCoordinator {
     stage_deadline: Option<Instant>,
     /// Configurable per-stage timeout duration (defaults to [`RECOVERY_STAGE_TIMEOUT`]).
     stage_timeout: Duration,
+    /// Timestamp when the active recovery cycle began (`R2-P2-04`).
+    recovery_started_at: Option<Instant>,
+    /// Start timestamp of the most recently completed recovery cycle (`R2-P2-04`).
+    last_finished_recovery_started_at: Option<Instant>,
 }
 
 impl Default for RecoveryCoordinator {
@@ -251,6 +255,8 @@ impl Default for RecoveryCoordinator {
             stale_remote_to_drain: Vec::new(),
             stage_deadline: None,
             stage_timeout: RECOVERY_STAGE_TIMEOUT,
+            recovery_started_at: None,
+            last_finished_recovery_started_at: None,
         }
     }
 }
@@ -270,6 +276,14 @@ impl RecoveryCoordinator {
 
     pub fn stage_timeout(&self) -> Duration {
         self.stage_timeout
+    }
+
+    pub fn recovery_started_at(&self) -> Option<Instant> {
+        self.recovery_started_at
+    }
+
+    pub fn last_finished_recovery_started_at(&self) -> Option<Instant> {
+        self.last_finished_recovery_started_at
     }
 
     /// Overrides the per-stage recovery timeout (primarily for deterministic timeout tests).
@@ -588,6 +602,7 @@ impl RecoveryCoordinator {
         self.pending_local_thread = active_local_thread;
         self.pending_remote_thread = active_remote_thread;
         self.current_stage_command_accepted = false;
+        self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
             generation: self.generation,
@@ -819,6 +834,7 @@ impl RecoveryCoordinator {
         self.pending_local_thread = None;
         self.pending_remote_thread = None;
         self.current_stage_command_accepted = false;
+        self.last_finished_recovery_started_at = self.recovery_started_at.take();
         self.stage_deadline = None;
         // P2-02: always clear stale drain counters on recovery completion/failure so an
         // unreturned earlier response can never swallow a subsequent valid snapshot or open.

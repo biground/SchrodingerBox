@@ -1509,24 +1509,27 @@ pub fn reduce(
             let tid = thread.thread_id.clone();
             let sw_id = thread.shared_workspace_id.clone();
 
-            // R2-03 / P2-01: claim an in-flight `CreateRemoteThread` ONLY when `(host_id,
-            // shared_workspace_id)` matches, `tid` is NOT already known in `remote_host_states`
-            // (so an existing thread's concurrent open can never hijack creation), AND
-            // `latest_selection` still points to this exact `NewThread(selection_gen)`.
-            let already_known_remote = ui
-                .model
-                .borrow()
-                .remote_host_states
-                .get(&host_id)
-                .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == tid));
+            // R2-P2-01: remove completed remote open from in-flight tracking.
+            ui.in_flight_remote_opens
+                .borrow_mut()
+                .remove(&(host_id.clone(), tid.clone()));
+
+            // R2-03 / R2-P2-01 / R2-P2-02 / R2-P2-05: claim an in-flight `CreateRemoteThread`
+            // ONLY when `(host_id, shared_workspace_id)` matches AND `tid` was NOT in the
+            // creation-time snapshot `preexisting_remote_thread_ids` (so pre-existing / in-flight
+            // opens never hijack creation, while a genuinely new thread `T` that appeared in
+            // `RemoteHostThreadsLoaded` after creation started is still claimed!).
+            // If the user switched away to thread B while `T` was creating, release the lock
+            // and keep `released_switched_create` so version-matching draft cleanup still runs
+            // without stealing focus or rebinding B's stream.
             let (matched_pending_create, released_switched_create) = {
                 let mut slot = ui.pending_thread_create.borrow_mut();
-                let matches_target = !already_known_remote
-                    && slot.as_ref().is_some_and(|p| {
-                        p.origin == PendingCreateOrigin::Remote
-                            && p.host_id.as_deref() == Some(host_id.as_str())
-                            && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
-                    });
+                let matches_target = slot.as_ref().is_some_and(|p| {
+                    p.origin == PendingCreateOrigin::Remote
+                        && p.host_id.as_deref() == Some(host_id.as_str())
+                        && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                        && !p.preexisting_remote_thread_ids.contains(&tid)
+                });
                 if matches_target {
                     let still_on_new_thread = {
                         let p = slot.as_ref().expect("checked matches_target");
@@ -1536,21 +1539,18 @@ pub fn reduce(
                             .is_none_or(|sel| sel.is_new_thread_with_gen(p.selection_gen))
                     };
                     if still_on_new_thread {
-                        (slot.take(), false)
+                        (slot.take(), None)
                     } else {
-                        // User switched away to thread B while this brand-new thread was creating:
-                        // release single-flight lock without claiming focus or clearing draft.
-                        let _ = slot.take();
-                        (None, true)
+                        (None, slot.take())
                     }
                 } else {
-                    (None, false)
+                    (None, None)
                 }
             };
 
             let accept_active = if matched_pending_create.is_some() {
                 true
-            } else if released_switched_create {
+            } else if released_switched_create.is_some() {
                 false
             } else {
                 ui.latest_selection
@@ -1561,8 +1561,9 @@ pub fn reduce(
 
             if !accept_active {
                 // Stale remote open OR remote create completed after user switched to thread B:
-                // update sidebar summary only, clear original draft only if version matches,
-                // NEVER steal active view or rebind remote stream!
+                // update sidebar summary only, clear original draft only if version matches
+                // (preserving `b7908a7` semantics for `released_switched_create`), NEVER steal
+                // active view or rebind remote stream!
                 let mut model = ui.model.borrow_mut();
                 let entry = model.remote_host_states.entry(host_id.clone()).or_default();
                 if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
@@ -1570,7 +1571,7 @@ pub fn reduce(
                 } else {
                     entry.threads.insert(0, thread);
                 }
-                if let Some(ref p) = matched_pending_create
+                if let Some(ref p) = released_switched_create
                     && !p.is_queued_submit
                 {
                     let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
@@ -2137,6 +2138,14 @@ pub fn reduce(
             // the pending creation's origin & target (never let an unrelated `SubmitPrompt` error
             // on another session clear a remote pending create!).
             let (base_op, target_arg) = super::recovery::parse_operation_and_target(&operation);
+            if base_op == "OpenRemoteThread"
+                && let Some(arg) = target_arg
+                && let Some((h, t)) = arg.split_once('/')
+            {
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .remove(&(h.to_owned(), t.to_owned()));
+            }
             let mut cleared = false;
             {
                 let mut slot = ui.pending_thread_create.borrow_mut();

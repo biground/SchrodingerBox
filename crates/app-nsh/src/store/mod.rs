@@ -335,7 +335,7 @@ pub enum PendingCreateOrigin {
     Remote,
 }
 
-/// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`).
+/// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`, `R2-P2-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingThreadCreate {
     pub origin: PendingCreateOrigin,
@@ -347,6 +347,11 @@ pub struct PendingThreadCreate {
     pub draft_version: u64,
     pub is_queued_submit: bool,
     pub created_at: std::time::Instant,
+    /// Snapshot at creation time of thread IDs already known in `remote_host_states` for `host_id`
+    /// plus any in-flight `OpenRemoteThread` targets on `host_id`. Excludes pre-existing/in-flight
+    /// opens from hijacking creation without false-negatives if `RemoteHostThreadsLoaded` arrives
+    /// before `RemoteThreadOpened` (`R2-P2-01`, `R2-P2-05`).
+    pub preexisting_remote_thread_ids: HashSet<String>,
 }
 
 impl PendingThreadCreate {
@@ -671,6 +676,9 @@ pub struct UiStore {
     pub latest_selection: RefCell<Option<LatestSelectionTarget>>,
     /// Registered in-flight local/remote thread creation identity (`R2-03`).
     pub pending_thread_create: RefCell<Option<PendingThreadCreate>>,
+    /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
+    /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-P2-01`).
+    pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
     /// Pending user recovery target buffered if `PumpDriver` was momentarily borrowed (`R2-05`).
     pub pending_recovery_target:
         RefCell<Option<(Option<String>, Option<(String, String, Option<String>)>)>>,
@@ -909,6 +917,7 @@ impl UiStore {
             page_coordinator: RefCell::new(PageCoordinatorState::default()),
             latest_selection: RefCell::new(None),
             pending_thread_create: RefCell::new(None),
+            in_flight_remote_opens: RefCell::new(HashSet::new()),
             pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
             hydration_guard_gen: RefCell::new(u64::from(needs_hydration)),
