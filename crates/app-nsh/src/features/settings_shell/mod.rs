@@ -1,94 +1,108 @@
-//! Stage 2 Slot — Independent Settings Window Shell & Core Pages (`WO-214`).
+//! Stage 2 — Independent Settings Window Shell & 5 Core Pages (`WO-214`).
 //!
 //! Exclusive writable subtree for WO-214: `crates/app-nsh/src/features/settings_shell/**`.
 //! Owns 3-group / 8-section navigation, Appearance, Engines, Background, Workspaces, Archived,
-//! and delegates Peers / Usage / Monitor to `cx.ports.settings_extra`.
+//! automatic update state machine (`SB_APP_VERSION`), and delegates Peers / Usage / Monitor
+//! strictly to `cx.ports.settings_extra`.
 
+pub mod appearance;
+pub mod archived;
+pub mod background;
+pub mod engines;
+pub mod shell;
+pub mod state;
+pub mod updater;
+pub mod workspaces;
+
+#[cfg(test)]
+mod tests;
+
+use std::rc::Rc;
+
+use nsh_core::element::try_os;
 use nsh_core::prelude::*;
+use workbench_core::command::CoreEvent;
 
-use crate::contracts::{FeatureCtx, SettingsExtraSection, UiIntent};
-use crate::theme::current_theme;
-use crate::window::SettingsSection;
+use crate::contracts::FeatureCtx;
+use crate::store::UiStore;
+use crate::theme::ToastTone;
+
+use state::{SettingsConfirmModal, ensure_settings_state};
 
 /// One-time root installation hook for WO-214.
-pub fn install(_cx: &FeatureCtx) {}
+///
+/// - Registers `settings_close_interceptors` so `Esc` / `mod+w` dismiss Settings sub-overlays,
+///   handle dirty unsaved forms, and clear Settings-scoped Toasts before allowing window close.
+/// - Registers a read-only `CoreEvent` observer keeping slash templates (`SlashTemplatesUpdated`)
+///   and archived/workspace confirmation modals synchronized without mutating `UiStore::model`.
+/// - Schedules an optional silent startup update check when `auto_check_updates` is enabled in
+///   live desktop runs (never during headless/unit tests or automation replay).
+pub fn install(cx: &FeatureCtx) {
+    let state = ensure_settings_state(&cx.store);
 
-/// Mounts the independent Settings window body (replaced in full by WO-214).
+    // Register Settings window Esc / mod+w close interceptor (`F6` / `R2 §四`).
+    {
+        let st_close = Rc::clone(&state);
+        cx.register_settings_close_interceptor(
+            "settings_shell",
+            move |ui: &UiStore, is_escape: bool| st_close.intercept_close(ui, is_escape),
+        );
+    }
+
+    // Observe relevant CoreEvents without touching `bridge/reducer.rs` or `UiStore::model`.
+    {
+        let st_obs = Rc::clone(&state);
+        cx.register_event_observer("settings_shell", move |ui: &UiStore, event: &CoreEvent| {
+            match event {
+                CoreEvent::SlashTemplatesUpdated { templates } => {
+                    st_obs.sync_from_slash_templates_updated(templates);
+                }
+                CoreEvent::ArchivedThreadsPurged { .. } => {
+                    if matches!(
+                        st_obs.confirm_modal.borrow().as_ref(),
+                        Some(SettingsConfirmModal::PurgeAllArchived { .. })
+                    ) {
+                        st_obs.set_confirm_modal(None);
+                    }
+                    st_obs.bump();
+                }
+                CoreEvent::WorkspaceOpened { .. } | CoreEvent::WorkspaceRemoved { .. } => {
+                    let prefs = ui.preferences.get_untracked();
+                    st_obs.refresh_engine_probes(&prefs);
+                    st_obs.bump();
+                }
+                CoreEvent::Error { operation, message } => {
+                    if matches!(
+                        operation.as_str(),
+                        "UpsertSlashTemplate"
+                            | "DeleteSlashTemplate"
+                            | "OpenWorkspace"
+                            | "RemoveWorkspaceMigrateToUncategorized"
+                            | "SetProjectWorktreePolicy"
+                            | "UnarchiveThread"
+                            | "PurgeAllArchivedThreads"
+                            | "UpdateLongSessionPolicy"
+                    ) {
+                        st_obs.set_feedback(true, message.clone());
+                        st_obs.show_toast(ToastTone::Error, message.clone());
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    // Startup silent update check (guarded strictly against unit tests & automation runs).
+    let auto_check = cx.store.preferences.get_untracked().auto_check_updates;
+    let polling_disabled = *cx.store.automation_disable_polling.borrow();
+    if auto_check && !polling_disabled && try_os().is_some() {
+        let st_upd = Rc::clone(&state);
+        let ui_upd = Rc::clone(&cx.store);
+        st_upd.updater.trigger_check(st_upd.clone(), ui_upd, true);
+    }
+}
+
+/// Mounts the independent Settings window body (`WindowScope::Settings`).
 pub fn mount(cx: FeatureCtx) -> AnyElement {
-    let store = cx.store.clone();
-    dynamic(move || {
-        let section = store.signals.settings_section.get();
-        let _ = store.signals.settings_rev.get();
-        let _ = store.signals.theme_mode.get();
-        let theme = current_theme();
-
-        let page_body: AnyElement = match SettingsExtraSection::from_section(section) {
-            Some(extra) => cx.ports.settings_extra.render_extra_section(&cx, extra),
-            None => view()
-                .test_id("slot-settings-page-214")
-                .flex_1()
-                .p(px(20.))
-                .child(
-                    text(SharedString::from(format!(
-                        "设置页插槽 (WO-214) · {}",
-                        section.label()
-                    )))
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text),
-                )
-                .into_element(),
-        };
-
-        let mut nav = view()
-            .w(px(220.))
-            .h_full()
-            .flex_shrink_0()
-            .p(px(12.))
-            .border_r_1()
-            .border_color(theme.line)
-            .bg(theme.inset)
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-
-        for sec in SettingsSection::ALL {
-            let active = sec == section;
-            let cx_nav = cx.clone();
-            let hover_bg = theme.hover;
-            nav = nav.child(
-                view()
-                    .test_id(sec.nav_element_id())
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(theme.r_control)
-                    .bg(if active {
-                        theme.accent_soft
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_press(move || cx_nav.dispatch(UiIntent::OpenSettings(sec)))
-                    .child(text(sec.label()).text_size(px(15.)).text_color(if active {
-                        theme.accent_ink
-                    } else {
-                        theme.text
-                    })),
-            );
-        }
-
-        view()
-            .test_id("slot-settings-shell-214")
-            .size_full()
-            .bg(theme.bg)
-            .flex()
-            .flex_row()
-            .child(nav)
-            .child(page_body)
-            .into_element()
-    })
-    .into_element()
+    shell::mount_settings_shell(cx)
 }
