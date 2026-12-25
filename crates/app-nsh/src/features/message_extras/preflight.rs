@@ -772,11 +772,10 @@ pub fn notify_preflight_page_error_for_target(
                 // emits `PageOutcomeKind::Failed` for the replaced old request. Preserve any
                 // waiter whose own requested cursor is STILL active in `PageCoordinatorState`!
                 let cursor_still_active = item.last_requested_cursor.is_some_and(|cursor| {
-                    ui.page_coordinator.borrow().is_page_active_for(
-                        PageConsumer::Transcript,
+                    super::coord_has_active_transcript_older_cursor(
+                        &ui.page_coordinator.borrow(),
                         host_id,
                         thread_id,
-                        PageDirection::Older,
                         cursor,
                     )
                 });
@@ -1005,6 +1004,31 @@ pub fn notify_preflight_page_error(
                     }
             };
             if matches {
+                // E03 + F07: if parent `PageCoordinatorState` STILL holds an active,
+                // pending-dispatch, or queued `Transcript` older-page request for this waiter's
+                // cursor/target, the parent reducer deliberately isolated this raw
+                // `CoreEvent::Error` (or issued a disambiguation confirmation read) and did NOT
+                // terminate the current request -> preserve the waiter and emit zero errors!
+                let still_active_in_coord = {
+                    let coord = ui.page_coordinator.borrow();
+                    let item_host = item.host_id.as_deref();
+                    item.last_requested_cursor.is_some_and(|cursor| {
+                        super::coord_has_active_transcript_older_cursor(
+                            &coord,
+                            item_host,
+                            &item.thread_id,
+                            cursor,
+                        )
+                    }) || super::coord_has_active_transcript_older(
+                        &coord,
+                        item_host,
+                        &item.thread_id,
+                    )
+                };
+                if still_active_in_coord {
+                    remaining.push(item);
+                    continue;
+                }
                 let budget_key = PreflightBudgetKey::from_pending(&item);
                 ctrl.record_preflight_budget(
                     budget_key,
@@ -1025,20 +1049,33 @@ pub fn notify_preflight_page_error(
         (failed, resolved_local_target, resolved_remote_target)
     };
 
-    let should_clear_local = clear_last_local.as_deref().is_some_and(|tid| {
-        ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(tid)
-    });
+    let should_clear_local = !drained.is_empty()
+        && clear_last_local.as_deref().is_some_and(|tid| {
+            ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(tid)
+                && !super::coord_has_active_transcript_older(
+                    &ui.page_coordinator.borrow(),
+                    None,
+                    tid,
+                )
+        });
     if should_clear_local {
         *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
     }
-    let should_clear_remote = match clear_last_remote.as_ref() {
-        Some((Some(h), Some(t))) => ctrl
-            .last_dispatched_remote_older_target
-            .borrow()
-            .as_ref()
-            .is_some_and(|(lh, lt)| lh == h && lt == t),
-        _ => false,
-    };
+    let should_clear_remote = !drained.is_empty()
+        && match clear_last_remote.as_ref() {
+            Some((Some(h), Some(t))) => {
+                ctrl.last_dispatched_remote_older_target
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(lh, lt)| lh == h && lt == t)
+                    && !super::coord_has_active_transcript_older(
+                        &ui.page_coordinator.borrow(),
+                        Some(h.as_str()),
+                        t,
+                    )
+            }
+            _ => false,
+        };
     if should_clear_remote {
         *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
     }
@@ -1187,8 +1224,34 @@ pub fn notify_preflight_page_loaded_with_outcome(
                 ctrl.preflight_budgets.borrow_mut().remove(&budget_key);
                 continue;
             }
+            // E03: if this is an unauthenticated raw `CoreEvent` observer fallback
+            // (`outcome_token.is_none()`) while parent `PageCoordinatorState` STILL holds an
+            // active, pending-dispatch, or queued request for this waiter's cursor/target, the
+            // parent reducer deliberately isolated this late reply and did NOT claim it as the
+            // landing response for the active request. Downgrade strictly to a read-only residency
+            // check so we NEVER decrement pagination budget or falsely latch `CursorStalled`!
+            let effective_kind = if event_kind == PreflightPageEventKind::OlderPageReply
+                && outcome_token.is_none()
+            {
+                let coord_still_active = {
+                    let coord = ui.page_coordinator.borrow();
+                    item.last_requested_cursor.is_some_and(|cursor| {
+                        super::coord_has_active_transcript_older_cursor(
+                            &coord, host_id, thread_id, cursor,
+                        )
+                    }) || (item.last_requested_cursor.is_none()
+                        && super::coord_has_active_transcript_older(&coord, host_id, thread_id))
+                };
+                if coord_still_active {
+                    PreflightPageEventKind::PassiveRefresh
+                } else {
+                    event_kind
+                }
+            } else {
+                event_kind
+            };
             // B01: deduplicate identical `(generation, cursor_seq)` outcome replay.
-            if event_kind == PreflightPageEventKind::OlderPageReply
+            if effective_kind == PreflightPageEventKind::OlderPageReply
                 && let Some(token) = outcome_token
             {
                 if item.last_consumed_outcome == Some(token) {
@@ -1197,7 +1260,7 @@ pub fn notify_preflight_page_loaded_with_outcome(
                 }
                 item.last_consumed_outcome = Some(token);
             }
-            match event_kind {
+            match effective_kind {
                 PreflightPageEventKind::ThreadClosed => {
                     ctrl.preflight_budgets.borrow_mut().remove(&budget_key);
                     drained.push(item);
@@ -1323,7 +1386,14 @@ pub fn notify_preflight_page_loaded_with_outcome(
         (drained, to_continue)
     };
 
-    if event_kind == PreflightPageEventKind::OlderPageReply {
+    if event_kind == PreflightPageEventKind::OlderPageReply
+        && (outcome_token.is_some()
+            || !super::coord_has_active_transcript_older(
+                &ui.page_coordinator.borrow(),
+                host_id,
+                thread_id,
+            ))
+    {
         if let Some(hid) = host_id {
             let matches_last = ctrl
                 .last_dispatched_remote_older_target

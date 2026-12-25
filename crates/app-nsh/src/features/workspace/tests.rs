@@ -4797,3 +4797,382 @@ fn wo213j_d09_remote_pending_reason_clear_isolates_shared_workspace_id() {
     });
     owner.dispose();
 }
+
+#[test]
+fn wo213l_f06_real_library_root_migration_same_cursor_binds_new_gen_and_caches_first_try() {
+    use workbench_core::command::SequencedEvent;
+    use workbench_core::control::SubscriberFrame;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-f06", "RepoF06", "D:/repo-r1"));
+        let mut t = make_basic_thread("thr-f06", "ws-f06", "F06 迁根同游标会话");
+        t.earliest_loaded_seq = Some(50);
+        model.threads.push(t);
+        model.active_thread_id = Some("thr-f06".to_owned());
+
+        let cx = make_real_dispatch_ctx(model);
+        *cx.store.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        let target_r1 = local_library_target_key_for_thread(&cx.store.model.borrow(), "thr-f06");
+
+        // 1. Dispatch real `request_library_older_history` under old root R1 (before_seq=50) ->
+        //    `gen 1` in flight, bound to R1.
+        assert!(request_library_older_history(&cx, &ctl));
+        assert_eq!(
+            ctl.library_history_loading
+                .borrow()
+                .as_ref()
+                .expect("R1 loading state")
+                .generation,
+            1
+        );
+
+        // 2. Migrate thread worktree root R1 -> R2 and immediately call REAL
+        //    `request_library_older_history` at the SAME cursor `before_seq=50` without any
+        //    manual generation rebinding!
+        cx.store.model.borrow_mut().set_thread_worktree(
+            "thr-f06",
+            ThreadWorktreeInfo {
+                path: "D:/repo-r2".to_owned(),
+                branch: "wt-r2".to_owned(),
+                base_ref: None,
+            },
+        );
+        let target_r2 = local_library_target_key_for_thread(&cx.store.model.borrow(), "thr-f06");
+        assert_ne!(target_r1, target_r2);
+        ctl.sync_on_active_thread_change(&cx);
+        assert!(!ctl.is_library_history_loading());
+
+        assert!(
+            request_library_older_history(&cx, &ctl),
+            "F06: immediate same-cursor retry under R2 must succeed"
+        );
+        assert_eq!(
+            ctl.library_history_loading
+                .borrow()
+                .as_ref()
+                .expect("R2 loading state")
+                .generation,
+            2,
+            "F06: 211 must skip invalidated gen 1 and bind valid gen 2 for R2"
+        );
+        assert!(ctl.is_library_history_loading_for(&target_r2));
+
+        // 3. Old root R1 page returns -> parent reducer marks gen 1 invalid, emits `Failed(gen 1)`,
+        //    does NOT populate `library_inspector_page`, and promotes R2 (`gen 2`)!
+        let mut drv = crate::bridge::pump::PumpDriver::new();
+        let out_r1 = drv.process_frames(
+            &cx.store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                    thread_id: "thr-f06".to_owned(),
+                    items: vec![SequencedTranscriptItem {
+                        item_seq: 40,
+                        item: TranscriptItem::assistant(
+                            "m-r1-old",
+                            "旧根生成了 `assets/r1.png`",
+                            "09:00",
+                            false,
+                        ),
+                    }],
+                    total_items: 100,
+                    earliest_seq: Some(40),
+                    latest_seq: Some(49),
+                    has_more: true,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                }),
+            })],
+            1,
+        );
+        assert!(
+            ctl.is_library_history_loading_for(&target_r2),
+            "F06: Failed(gen 1) from R1 must preserve R2's gen 2 loading state"
+        );
+        assert!(
+            ctl.inspector_pages_for(&target_r2).is_empty(),
+            "F06: R1 page must NEVER enter R2 cache"
+        );
+        assert_eq!(out_r1.commands.len(), 1);
+        let meta_r2 = out_r1.command_read_metas[0]
+            .clone()
+            .expect("promoted R2 read meta");
+        assert!(
+            crate::bridge::dispatch::dispatch_tracked_read_command(
+                &cx.store,
+                out_r1.commands[0].clone(),
+                meta_r2,
+            )
+            .is_ok()
+        );
+
+        // 4. R2's gen 2 real page returns -> parent emits `Landed(gen 2)`, 211 merges into R2
+        //    cache on the VERY FIRST TRY and clears loading cleanly!
+        let _ = drv.process_frames(
+            &cx.store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                    thread_id: "thr-f06".to_owned(),
+                    items: vec![SequencedTranscriptItem {
+                        item_seq: 40,
+                        item: TranscriptItem::assistant(
+                            "m-r2-fresh",
+                            "新根生成了 `assets/r2.png`",
+                            "09:10",
+                            false,
+                        ),
+                    }],
+                    total_items: 100,
+                    earliest_seq: Some(40),
+                    latest_seq: Some(49),
+                    has_more: true,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                }),
+            })],
+            2,
+        );
+        assert!(
+            !ctl.is_library_history_loading(),
+            "F06: landing gen 2 must clear library_history_loading cleanly"
+        );
+        let r2_pages = ctl.inspector_pages_for(&target_r2);
+        assert_eq!(
+            r2_pages.len(),
+            1,
+            "F06: R2 gen 2 page must be cached into R2 on the first try"
+        );
+        assert_eq!(r2_pages[0].items[0].item.id(), "m-r2-fresh");
+        assert!(ctl.inspector_pages_for(&target_r1).is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213l_f09_real_pump_dual_workspace_remote_interaction_resolved_preserves_both_without_active_view()
+ {
+    use workbench_core::command::SequencedEvent;
+    use workbench_core::control::SubscriberFrame;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut host_state = RemoteHostSidebarState::default();
+        host_state
+            .pending_interactions
+            .push(RemotePendingInteraction {
+                host_id: "host-f09".to_owned(),
+                shared_workspace_id: "ws-1".to_owned(),
+                thread_id: "thr-f09".to_owned(),
+                thread_title: "共享空间 1".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "int-f09".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "WS1 审批".to_owned(),
+                updated_at_ms: 100,
+            });
+        host_state
+            .pending_interactions
+            .push(RemotePendingInteraction {
+                host_id: "host-f09".to_owned(),
+                shared_workspace_id: "ws-2".to_owned(),
+                thread_id: "thr-f09".to_owned(),
+                thread_title: "共享空间 2".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "int-f09".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "WS2 审批".to_owned(),
+                updated_at_ms: 101,
+            });
+        model
+            .remote_host_states
+            .insert("host-f09".to_owned(), host_state);
+
+        let cx = make_real_dispatch_ctx(model);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        let key_ws1 = PendingTarget {
+            remote: true,
+            host: "host-f09".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-f09".to_owned(),
+            interaction: "int-f09".to_owned(),
+        };
+        let key_ws2 = PendingTarget {
+            remote: true,
+            host: "host-f09".to_owned(),
+            workspace: "ws-2".to_owned(),
+            thread: "thr-f09".to_owned(),
+            interaction: "int-f09".to_owned(),
+        };
+        let shared_ws1 = key_ws1.to_shared_interaction_key();
+        let shared_ws2 = key_ws2.to_shared_interaction_key();
+
+        ctl.set_pending_reason_draft_for(key_ws1.clone(), "WS1 拒绝草稿".to_owned());
+        ctl.set_pending_reason_draft_for(key_ws2.clone(), "WS2 拒绝草稿".to_owned());
+        assert!(cx.store.begin_interaction_submission(shared_ws1.clone()));
+        assert!(cx.store.begin_interaction_submission(shared_ws2.clone()));
+        ctl.backup_submitted_pending_reason(&key_ws1, Some(1), "WS1 备份".to_owned());
+        ctl.backup_submitted_pending_reason(&key_ws2, Some(2), "WS2 备份".to_owned());
+
+        // 1. No active remote view -> deliver fieldless `RemoteInteractionResolved` through REAL
+        //    `PumpDriver` (reducer clears `host_state.pending_interactions` for `thr-f09` BEFORE
+        //    211's observer runs). With 2 colliding workspaces and no disambiguating active view,
+        //    211 MUST conservatively preserve BOTH drafts & backups rather than blindly double-deleting!
+        let mut drv = crate::bridge::pump::PumpDriver::new();
+        let _ = drv.process_frames(
+            &cx.store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::RemoteInteractionResolved {
+                    host_id: "host-f09".to_owned(),
+                    thread_id: "thr-f09".to_owned(),
+                    interaction_id: "int-f09".to_owned(),
+                    resolved: true,
+                    already_resolved: false,
+                    resolution: None,
+                    state: ThreadRunState::Idle,
+                    pending_interactions: Vec::new(),
+                },
+            })],
+            1,
+        );
+        assert!(
+            cx.store
+                .model
+                .borrow()
+                .remote_host_states
+                .get("host-f09")
+                .is_none_or(|st| st.pending_interactions.is_empty()),
+            "real reducer should have cleared host_state.pending_interactions for thr-f09"
+        );
+        assert_eq!(
+            ctl.pending_reason_draft_for(&key_ws1),
+            "WS1 拒绝草稿",
+            "F09: ambiguous fieldless RemoteInteractionResolved must NOT blindly delete ws-1 draft"
+        );
+        assert_eq!(
+            ctl.pending_reason_draft_for(&key_ws2),
+            "WS2 拒绝草稿",
+            "F09: ambiguous fieldless RemoteInteractionResolved must NOT blindly delete ws-2 draft"
+        );
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws1),
+            "F09: ws-1 backup must be conservatively preserved when ambiguous"
+        );
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws2),
+            "F09: ws-2 backup must be conservatively preserved when ambiguous"
+        );
+
+        // 2. When `active_remote_thread` IS viewing `ws-1`, a fieldless `RemoteInteractionResolved`
+        //    clears ONLY `ws-1` and preserves `ws-2`.
+        let summary_ws1 = RemoteThreadSummary {
+            host_id: "host-f09".to_owned(),
+            shared_workspace_id: "ws-1".to_owned(),
+            thread_id: "thr-f09".to_owned(),
+            title: "共享空间 1".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 100,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let snap_ws1 = TranscriptPage {
+            thread_id: "thr-f09".to_owned(),
+            items: Vec::new(),
+            total_items: 0,
+            earliest_seq: None,
+            latest_seq: None,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        cx.store.model.borrow_mut().active_remote_thread =
+            Some(ActiveRemoteThreadState::from_opened(
+                "host-f09".to_owned(),
+                "Host F09".to_owned(),
+                summary_ws1,
+                snap_ws1,
+                1,
+            ));
+        let _ = drv.process_frames(
+            &cx.store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 2,
+                event: CoreEvent::RemoteInteractionResolved {
+                    host_id: "host-f09".to_owned(),
+                    thread_id: "thr-f09".to_owned(),
+                    interaction_id: "int-f09".to_owned(),
+                    resolved: true,
+                    already_resolved: false,
+                    resolution: None,
+                    state: ThreadRunState::Idle,
+                    pending_interactions: Vec::new(),
+                },
+            })],
+            2,
+        );
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws1), "");
+        assert!(
+            !ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws1)
+        );
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws2), "WS2 拒绝草稿");
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws2)
+        );
+
+        // 3. Now only ONE workspace (`ws-2`) remains stored -> clearing `active_remote_thread` and
+        //    delivering `RemoteInteractionResolved` clears the unique remaining `ws-2` normally!
+        cx.store.model.borrow_mut().active_remote_thread = None;
+        let _ = drv.process_frames(
+            &cx.store,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 3,
+                event: CoreEvent::RemoteInteractionResolved {
+                    host_id: "host-f09".to_owned(),
+                    thread_id: "thr-f09".to_owned(),
+                    interaction_id: "int-f09".to_owned(),
+                    resolved: true,
+                    already_resolved: false,
+                    resolution: None,
+                    state: ThreadRunState::Idle,
+                    pending_interactions: Vec::new(),
+                },
+            })],
+            3,
+        );
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws2), "");
+        assert!(
+            !ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws2)
+        );
+    });
+    owner.dispose();
+}

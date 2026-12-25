@@ -74,33 +74,117 @@ pub struct RecentFailedPageOutcome {
     pub recorded_at: Instant,
 }
 
-/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or queued
-/// `PageConsumer::Transcript` older-page request for `(host_id, thread_id)` (`D06`, `D13`).
+/// Returns `true` when `PageCoordinatorState` still tracks ANY valid active, pending-dispatch, or
+/// queued `PageConsumer::Transcript` older-page request for `(host_id, thread_id)`
+/// (`D06`, `D13`, `F07`).
 pub(crate) fn coord_has_active_transcript_older(
     coord: &PageCoordinatorState,
     host_id: Option<&str>,
     thread_id: &str,
 ) -> bool {
-    let matches = |req: &crate::store::ActivePageRequest| {
-        req.consumer == PageConsumer::Transcript
-            && req.host_id.as_deref() == host_id
-            && req.thread_id == thread_id
-            && req.direction == PageDirection::Older
-    };
-    if host_id.is_some() {
+    if let Some(hid) = host_id {
+        let matches_remote = |req: &crate::store::ActivePageRequest| {
+            req.consumer == PageConsumer::Transcript
+                && req.host_id.as_deref() == Some(hid)
+                && req.thread_id == thread_id
+                && req.direction == PageDirection::Older
+                && !coord.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
+        };
         return coord
             .remote_in_flight_pages
             .iter()
-            .any(|(req, _)| matches(req))
+            .any(|(req, _)| matches_remote(req))
             || coord
                 .remote_pending_dispatch_pages
                 .iter()
-                .any(|(req, _)| matches(req));
+                .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_queued_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req));
     }
-    coord.older_in_flight.as_ref().is_some_and(matches)
-        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-        || coord.queued_older_transcript.as_ref().is_some_and(matches)
-        || coord.extra_queued_older_transcript.iter().any(matches)
+    let matches_local = |req: &crate::store::ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.is_none()
+            && req.thread_id == thread_id
+            && req.direction == PageDirection::Older
+            && coord.is_generation_valid(req.consumer, req.direction, req.generation)
+    };
+    coord.older_in_flight.as_ref().is_some_and(matches_local)
+        || coord
+            .older_pending_dispatch
+            .as_ref()
+            .is_some_and(matches_local)
+        || coord
+            .queued_older_transcript
+            .as_ref()
+            .is_some_and(matches_local)
+        || coord
+            .extra_queued_older_transcript
+            .iter()
+            .any(matches_local)
+}
+
+/// Returns `true` when `PageCoordinatorState` still tracks a valid active, pending-dispatch, or
+/// queued `PageConsumer::Transcript` older-page request matching `(host_id, thread_id, cursor_seq)`
+/// (`E03`, `F07`).
+pub(crate) fn coord_has_active_transcript_older_cursor(
+    coord: &PageCoordinatorState,
+    host_id: Option<&str>,
+    thread_id: &str,
+    cursor_seq: i64,
+) -> bool {
+    if let Some(hid) = host_id {
+        let matches_remote = |req: &crate::store::ActivePageRequest| {
+            req.consumer == PageConsumer::Transcript
+                && req.host_id.as_deref() == Some(hid)
+                && req.thread_id == thread_id
+                && req.direction == PageDirection::Older
+                && req.cursor_seq == cursor_seq
+                && !coord.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
+        };
+        return coord
+            .remote_in_flight_pages
+            .iter()
+            .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_pending_dispatch_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_queued_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req));
+    }
+    let matches_local = |req: &crate::store::ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.is_none()
+            && req.thread_id == thread_id
+            && req.direction == PageDirection::Older
+            && req.cursor_seq == cursor_seq
+            && coord.is_generation_valid(req.consumer, req.direction, req.generation)
+    };
+    coord.older_in_flight.as_ref().is_some_and(matches_local)
+        || coord
+            .older_pending_dispatch
+            .as_ref()
+            .is_some_and(matches_local)
+        || coord
+            .queued_older_transcript
+            .as_ref()
+            .is_some_and(matches_local)
+        || coord
+            .extra_queued_older_transcript
+            .iter()
+            .any(matches_local)
 }
 
 /// Canonical UI prose/label/button font floor for `features/message_extras/**` (`>= 15.0px`).
@@ -947,12 +1031,20 @@ fn popover_matches_unpersisted_close_filter(
     payload: Option<&str>,
 ) -> bool {
     let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
+        return false;
     };
     let mut parts = raw.splitn(3, '|');
     let origin_tag = parts.next().unwrap_or("").trim();
     let thread_filter = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let items_filter = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let Some(items_csv_raw) = parts.next() else {
+        // F10: require explicit item-level scope (`origin|thread|items_csv`); never degrade to
+        // wildcard-closing unrelated unpersisted popovers on other messages in the same thread.
+        return false;
+    };
+    let items_csv = items_csv_raw.trim();
+    if items_csv.is_empty() {
+        return false;
+    }
 
     let origin_ok = if origin_tag.is_empty() {
         true
@@ -961,7 +1053,7 @@ fn popover_matches_unpersisted_close_filter(
     } else if let Some(host) = origin_tag.strip_prefix("remote:") {
         matches!(&pop.row_key.origin, Origin::Remote { host: h } if h == host)
     } else {
-        true
+        false
     };
     if !origin_ok {
         return false;
@@ -972,25 +1064,26 @@ fn popover_matches_unpersisted_close_filter(
     {
         return false;
     }
-    if let Some(items_csv) = items_filter {
-        let mut any_non_empty = false;
-        let mut matched_item = false;
-        for item_id in items_csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let mut any_non_empty = false;
+    let mut matched_item = false;
+    for item_id in items_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        any_non_empty = true;
+        if pop.row_key.item == item_id
+            || pop.primary_row_key.item == item_id
+            || pop
+                .extra_ranges
+                .iter()
+                .any(|span| span.target_item_id == item_id)
         {
-            any_non_empty = true;
-            if pop.row_key.item == item_id || pop.primary_row_key.item == item_id {
-                matched_item = true;
-                break;
-            }
-        }
-        if any_non_empty && !matched_item {
-            return false;
+            matched_item = true;
+            break;
         }
     }
-    true
+    any_non_empty && matched_item
 }
 
 fn resolve_active_row_key(ui: &UiStore, item_id: String) -> RowKey {

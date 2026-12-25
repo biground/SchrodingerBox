@@ -121,42 +121,155 @@ pub struct RecentFailedPageOutcome {
     pub recorded_at: Instant,
 }
 
-/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or queued
-/// `PageConsumer::Transcript` request matching `(host_id, thread_id, direction)` (`D06`).
+/// Returns `true` when `PageCoordinatorState` still tracks ANY valid active, pending-dispatch, or
+/// queued `PageConsumer::Transcript` request matching `(host_id, thread_id, direction)`
+/// (`D06`, `F07`).
 fn coord_has_active_transcript_page(
     coord: &PageCoordinatorState,
     host_id: Option<&str>,
     thread_id: &str,
     direction: PageDirection,
 ) -> bool {
-    let matches = |req: &ActivePageRequest| {
-        req.consumer == PageConsumer::Transcript
-            && req.host_id.as_deref() == host_id
-            && req.thread_id == thread_id
-            && req.direction == direction
-    };
-    if host_id.is_some() {
+    if let Some(hid) = host_id {
+        let matches_remote = |req: &ActivePageRequest| {
+            req.consumer == PageConsumer::Transcript
+                && req.host_id.as_deref() == Some(hid)
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && !coord.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
+        };
         return coord
             .remote_in_flight_pages
             .iter()
-            .any(|(req, _)| matches(req))
+            .any(|(req, _)| matches_remote(req))
             || coord
                 .remote_pending_dispatch_pages
                 .iter()
-                .any(|(req, _)| matches(req));
+                .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_queued_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req));
     }
+    let matches_local = |req: &ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.is_none()
+            && req.thread_id == thread_id
+            && req.direction == direction
+            && coord.is_generation_valid(req.consumer, req.direction, req.generation)
+    };
     match direction {
         PageDirection::Older => {
-            coord.older_in_flight.as_ref().is_some_and(matches)
-                || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-                || coord.queued_older_transcript.as_ref().is_some_and(matches)
-                || coord.extra_queued_older_transcript.iter().any(matches)
+            coord.older_in_flight.as_ref().is_some_and(matches_local)
+                || coord
+                    .older_pending_dispatch
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .queued_older_transcript
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .extra_queued_older_transcript
+                    .iter()
+                    .any(matches_local)
         }
         PageDirection::Newer => {
-            coord.newer_in_flight.as_ref().is_some_and(matches)
-                || coord.newer_pending_dispatch.as_ref().is_some_and(matches)
-                || coord.queued_newer_transcript.as_ref().is_some_and(matches)
-                || coord.extra_queued_newer_transcript.iter().any(matches)
+            coord.newer_in_flight.as_ref().is_some_and(matches_local)
+                || coord
+                    .newer_pending_dispatch
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .queued_newer_transcript
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .extra_queued_newer_transcript
+                    .iter()
+                    .any(matches_local)
+        }
+    }
+}
+
+/// Returns `true` when `PageCoordinatorState` still tracks a valid active, pending-dispatch, or
+/// queued `PageConsumer::Transcript` request matching `(host_id, thread_id, direction, cursor_seq)`
+/// (`E03`, `F07`).
+fn coord_has_active_transcript_cursor(
+    coord: &PageCoordinatorState,
+    host_id: Option<&str>,
+    thread_id: &str,
+    direction: PageDirection,
+    cursor_seq: i64,
+) -> bool {
+    if let Some(hid) = host_id {
+        let matches_remote = |req: &ActivePageRequest| {
+            req.consumer == PageConsumer::Transcript
+                && req.host_id.as_deref() == Some(hid)
+                && req.thread_id == thread_id
+                && req.direction == direction
+                && req.cursor_seq == cursor_seq
+                && !coord.invalidated_generations.contains(&(
+                    req.consumer,
+                    req.direction,
+                    req.generation,
+                ))
+        };
+        return coord
+            .remote_in_flight_pages
+            .iter()
+            .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_pending_dispatch_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req))
+            || coord
+                .remote_queued_pages
+                .iter()
+                .any(|(req, _)| matches_remote(req));
+    }
+    let matches_local = |req: &ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.is_none()
+            && req.thread_id == thread_id
+            && req.direction == direction
+            && req.cursor_seq == cursor_seq
+            && coord.is_generation_valid(req.consumer, req.direction, req.generation)
+    };
+    match direction {
+        PageDirection::Older => {
+            coord.older_in_flight.as_ref().is_some_and(matches_local)
+                || coord
+                    .older_pending_dispatch
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .queued_older_transcript
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .extra_queued_older_transcript
+                    .iter()
+                    .any(matches_local)
+        }
+        PageDirection::Newer => {
+            coord.newer_in_flight.as_ref().is_some_and(matches_local)
+                || coord
+                    .newer_pending_dispatch
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .queued_newer_transcript
+                    .as_ref()
+                    .is_some_and(matches_local)
+                || coord
+                    .extra_queued_newer_transcript
+                    .iter()
+                    .any(matches_local)
         }
     }
 }
@@ -172,14 +285,18 @@ fn format_unpersisted_popover_close_payload(
         None => String::new(),
     };
     let tid = thread_id.unwrap_or("").trim();
-    if origin_tag.is_empty() && tid.is_empty() && item_ids.is_empty() {
+    let non_empty_items: Vec<&str> = item_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // F10: never emit an empty-items wildcard payload that could close an unrelated unpersisted
+    // selection popover on another message in the same thread!
+    if non_empty_items.is_empty() {
         return None;
     }
-    if item_ids.is_empty() {
-        Some(format!("{origin_tag}|{tid}"))
-    } else {
-        Some(format!("{origin_tag}|{tid}|{}", item_ids.join(",")))
-    }
+    Some(format!("{origin_tag}|{tid}|{}", non_empty_items.join(",")))
 }
 
 /// UTF-16 separator length (`"\n\n"`) inserted by NSH `copied_utf16_len_up_to`
@@ -834,12 +951,13 @@ impl TranscriptController {
                     sel_items.push(id);
                 }
             }
-            let payload = format_unpersisted_popover_close_payload(
+            if let Some(payload) = format_unpersisted_popover_close_payload(
                 origin.as_ref(),
                 thread.as_deref(),
                 &sel_items,
-            );
-            let _ = self.dispatch_close_unpersisted_selection_popover(ui, payload);
+            ) {
+                let _ = self.dispatch_close_unpersisted_selection_popover(ui, Some(payload));
+            }
         }
         Self::bump(self.expand_rev);
     }
@@ -847,31 +965,47 @@ impl TranscriptController {
     fn invalidate_stale_outer_selection(&self, ui: &UiStore) {
         let close_payload = {
             let sel = self.outer_selection.borrow();
-            sel.frozen_spans.first().and_then(|first| {
-                format_unpersisted_popover_close_payload(
-                    Some(&first.row_key.origin),
-                    Some(&first.row_key.thread),
-                    &[],
-                )
-            })
+            let mut origin: Option<Origin> = None;
+            let mut thread: Option<String> = None;
+            let mut item_ids: Vec<String> = Vec::new();
+            for span in &sel.frozen_spans {
+                if origin.is_none() {
+                    origin = Some(span.row_key.origin.clone());
+                    thread = Some(span.row_key.thread.clone());
+                }
+                if !span.row_key.item.is_empty() && !item_ids.contains(&span.row_key.item) {
+                    item_ids.push(span.row_key.item.clone());
+                }
+            }
+            if item_ids.is_empty()
+                && let Some(ref rk) = sel.row_key
+                && !rk.item.is_empty()
+            {
+                origin = Some(rk.origin.clone());
+                thread = Some(rk.thread.clone());
+                item_ids.push(rk.item.clone());
+            }
+            format_unpersisted_popover_close_payload(origin.as_ref(), thread.as_deref(), &item_ids)
         };
         self.clear_outer_selection(ui);
-        // D11: delegate unpersisted selection popover cleanup to `210` so both the controller's
-        // `annotation_popover` object and `overlays.annotation_popover_open` stay unified while
-        // preserving editing popovers for already-saved annotations.
-        let handled_by_extras =
-            self.dispatch_close_unpersisted_selection_popover(ui, close_payload);
-        if !handled_by_extras {
-            let cleared_popover = {
-                let mut overlays = ui.overlays.borrow_mut();
-                let prev = overlays.annotation_popover_open;
-                overlays.annotation_popover_open = false;
-                prev
-            };
-            if cleared_popover {
-                let mut dirty = DirtyFlags::default();
-                dirty.overlay = true;
-                ui.commit_dirty(&dirty);
+        // D11 + F10: delegate item-scoped unpersisted selection popover cleanup to `210` ONLY when
+        // exact selection item IDs are known so we never close unrelated unpersisted popovers on
+        // other messages in the same thread.
+        if let Some(payload) = close_payload {
+            let handled_by_extras =
+                self.dispatch_close_unpersisted_selection_popover(ui, Some(payload));
+            if !handled_by_extras {
+                let cleared_popover = {
+                    let mut overlays = ui.overlays.borrow_mut();
+                    let prev = overlays.annotation_popover_open;
+                    overlays.annotation_popover_open = false;
+                    prev
+                };
+                if cleared_popover {
+                    let mut dirty = DirtyFlags::default();
+                    dirty.overlay = true;
+                    ui.commit_dirty(&dirty);
+                }
             }
         }
     }
@@ -2200,19 +2334,20 @@ impl TranscriptController {
         direction: PageDirection,
         reason: &str,
     ) {
-        // D06: when a newer same-thread request supersedes an older pending-dispatch/queued
-        // request, the parent layer registers the new request first and synchronously emits
-        // `PageOutcomeKind::Failed` for the replaced old request. If `PageCoordinatorState` still
-        // holds an active `(Transcript, host_id, thread_id, direction)` request, preserve the
-        // live loading/locate/reveal state and suppress any misleading failure Toast!
-        if coord_has_active_transcript_page(
-            &ui.page_coordinator.borrow(),
-            host_id,
-            thread_id,
-            direction,
-        ) {
-            return;
-        }
+        // D06 + F07: check coordinator activity with cursor precision (including
+        // `remote_queued_pages` and local `is_generation_valid`) so superseded old-cursor failures
+        // preserve active waits while a genuine failure of our own cursor is NEVER masked by an
+        // unrelated cursor in the coordinator!
+        let coord = ui.page_coordinator.borrow();
+        let has_any_active_for_dir =
+            coord_has_active_transcript_page(&coord, host_id, thread_id, direction);
+        let cursor_still_active = |cursor: Option<i64>, dir: PageDirection| -> bool {
+            match cursor {
+                Some(c) => coord_has_active_transcript_cursor(&coord, host_id, thread_id, dir, c),
+                None => has_any_active_for_dir,
+            }
+        };
+
         let target_origin = match host_id {
             Some(h) => Origin::Remote { host: h.to_owned() },
             None => Origin::Local,
@@ -2225,26 +2360,32 @@ impl TranscriptController {
             }
         };
 
-        let mut cleared_pag = false;
-        {
+        let (cleared_pag, reveal_still_active) = {
             let mut pag = self.pagination.borrow_mut();
+            let mut cleared = false;
+            let older_cursor_snapshot = pag.pending_older_cursor;
+            let reveal_active = cursor_still_active(older_cursor_snapshot, PageDirection::Older);
             match direction {
                 PageDirection::Older => {
                     if pag
                         .pending_older
                         .as_ref()
                         .is_some_and(|p| matches_pag_key(&p.thread_key))
+                        && !cursor_still_active(pag.pending_older_cursor, PageDirection::Older)
                     {
                         pag.pending_older = None;
-                        cleared_pag = true;
+                        pag.pending_older_cursor = None;
+                        cleared = true;
                     }
                     if pag
                         .pending_until_seq
                         .as_ref()
                         .is_some_and(|(t, _)| matches_pag_key(t))
+                        && !cursor_still_active(pag.pending_until_seq_cursor, PageDirection::Older)
                     {
                         pag.pending_until_seq = None;
-                        cleared_pag = true;
+                        pag.pending_until_seq_cursor = None;
+                        cleared = true;
                     }
                 }
                 PageDirection::Newer => {
@@ -2252,25 +2393,36 @@ impl TranscriptController {
                         .pending_newer_thread_key
                         .as_deref()
                         .is_some_and(matches_pag_key)
+                        && !cursor_still_active(pag.pending_newer_cursor, PageDirection::Newer)
                     {
                         pag.pending_newer_thread_key = None;
-                        cleared_pag = true;
+                        pag.pending_newer_cursor = None;
+                        cleared = true;
                     }
                 }
             }
-        }
+            (cleared, reveal_active)
+        };
+
+        let focus_should_clear = direction == PageDirection::Older
+            && self
+                .pending_focus_locate
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| {
+                    p.origin == target_origin
+                        && p.thread_id == thread_id
+                        && !cursor_still_active(p.last_cursor, PageDirection::Older)
+                });
+        drop(coord);
 
         let detail = reason.trim();
         let mut toast_shown = false;
 
         if direction == PageDirection::Older {
-            // Clear pending cross-page focus locate ONLY for this exact `(origin, thread)`.
-            let focus_matches = self
-                .pending_focus_locate
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.origin == target_origin && p.thread_id == thread_id);
-            if focus_matches
+            // Clear pending cross-page focus locate ONLY for this exact `(origin, thread)` when
+            // its own requested cursor is no longer active in `PageCoordinatorState`.
+            if focus_should_clear
                 && let Some(failed_focus) = self.pending_focus_locate.borrow_mut().take()
             {
                 let msg = if detail.is_empty() {
@@ -2285,17 +2437,21 @@ impl TranscriptController {
                 toast_shown = true;
             }
 
-            // Clear active reveal ONLY when it targets this exact `(origin, thread)`.
-            let reveal_ann_id = self
-                .active_reveal
-                .borrow()
-                .as_ref()
-                .filter(|r| {
-                    !r.is_cancelled()
-                        && r.row_key.origin == target_origin
-                        && r.row_key.thread == thread_id
+            // Clear active reveal ONLY when it targets this exact `(origin, thread)` and no active
+            // coordinator request remains for its older-history load.
+            let reveal_ann_id = (!reveal_still_active)
+                .then(|| {
+                    self.active_reveal
+                        .borrow()
+                        .as_ref()
+                        .filter(|r| {
+                            !r.is_cancelled()
+                                && r.row_key.origin == target_origin
+                                && r.row_key.thread == thread_id
+                        })
+                        .map(|r| r.annotation_id.clone())
                 })
-                .map(|r| r.annotation_id.clone());
+                .flatten();
             if let Some(ann_id) = reveal_ann_id {
                 self.cancel_active_reveal_only(ui);
                 let target_desc = if ann_id.starts_with("tool-jump:") {
@@ -2372,6 +2528,7 @@ impl TranscriptController {
                         .is_some_and(|p| p.thread_key == tid)
                     {
                         pag.pending_older = None;
+                        pag.pending_older_cursor = None;
                     }
                     if pag
                         .pending_until_seq
@@ -2379,6 +2536,7 @@ impl TranscriptController {
                         .is_some_and(|(t, _)| t == &tid)
                     {
                         pag.pending_until_seq = None;
+                        pag.pending_until_seq_cursor = None;
                     }
                 }
                 // Migrate expanded tool groups & turn processes after prepend.
@@ -2444,6 +2602,7 @@ impl TranscriptController {
                     let mut pag = self.pagination.borrow_mut();
                     if pag.pending_newer_thread_key.as_deref() == Some(tid.as_str()) {
                         pag.pending_newer_thread_key = None;
+                        pag.pending_newer_cursor = None;
                     }
                 }
                 Self::bump(self.projection_rev);
@@ -2453,15 +2612,46 @@ impl TranscriptController {
             CoreEvent::RemoteThreadResynced {
                 host_id,
                 thread_id,
+                items,
                 reason,
                 ..
             } => {
+                // E03: detect late abandoned remote page replies that the parent reducer
+                // deliberately isolated (no `PageOutcomeKind::Landed` emitted AND the active
+                // coordinator slot for `(host_id, thread_id, dir)` is still alive). Never clear
+                // live `pending_older`/`pending_newer` or stall `pending_focus_locate` on an
+                // isolated late reply!
+                let remote_dir = match reason {
+                    RemoteResyncReason::OlderHistoryPage { .. } => Some(PageDirection::Older),
+                    RemoteResyncReason::NewerHistoryPage { .. } => Some(PageDirection::Newer),
+                    RemoteResyncReason::Lagged { .. } | RemoteResyncReason::Reconnected => None,
+                };
+                let confirmed_by_bus = remote_dir.is_some_and(|dir| {
+                    self.consume_landed_page_outcome(
+                        Some(host_id.as_str()),
+                        thread_id,
+                        dir,
+                        items.first().map(|i| i.item_seq),
+                        items.last().map(|i| i.item_seq),
+                        items.len(),
+                    )
+                });
+                let isolated_late_remote_page = remote_dir.is_some_and(|dir| {
+                    !confirmed_by_bus
+                        && coord_has_active_transcript_page(
+                            &ui.page_coordinator.borrow(),
+                            Some(host_id.as_str()),
+                            thread_id,
+                            dir,
+                        )
+                });
+
                 // P1-3: clear remote bidirectional pagination pending markers using the exact
                 // remote draft key & `RemoteResyncReason` so consecutive remote page loads never
                 // stall permanently in "loading".
                 let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
                 let matches_key = |k: &str| k == draft_key || k == thread_id;
-                {
+                if !isolated_late_remote_page {
                     let mut pag = self.pagination.borrow_mut();
                     match reason {
                         RemoteResyncReason::OlderHistoryPage { .. } => {
@@ -2471,6 +2661,7 @@ impl TranscriptController {
                                 .is_some_and(|p| matches_key(&p.thread_key))
                             {
                                 pag.pending_older = None;
+                                pag.pending_older_cursor = None;
                             }
                             if pag
                                 .pending_until_seq
@@ -2478,6 +2669,7 @@ impl TranscriptController {
                                 .is_some_and(|(t, _)| matches_key(t))
                             {
                                 pag.pending_until_seq = None;
+                                pag.pending_until_seq_cursor = None;
                             }
                         }
                         RemoteResyncReason::NewerHistoryPage { .. } => {
@@ -2487,6 +2679,7 @@ impl TranscriptController {
                                 .is_some_and(matches_key)
                             {
                                 pag.pending_newer_thread_key = None;
+                                pag.pending_newer_cursor = None;
                             }
                         }
                         RemoteResyncReason::Lagged { .. } | RemoteResyncReason::Reconnected => {
@@ -2496,6 +2689,7 @@ impl TranscriptController {
                                 .is_some_and(|p| matches_key(&p.thread_key))
                             {
                                 pag.pending_older = None;
+                                pag.pending_older_cursor = None;
                             }
                             if pag
                                 .pending_newer_thread_key
@@ -2503,6 +2697,7 @@ impl TranscriptController {
                                 .is_some_and(matches_key)
                             {
                                 pag.pending_newer_thread_key = None;
+                                pag.pending_newer_cursor = None;
                             }
                             if pag
                                 .pending_until_seq
@@ -2510,6 +2705,7 @@ impl TranscriptController {
                                 .is_some_and(|(t, _)| matches_key(t))
                             {
                                 pag.pending_until_seq = None;
+                                pag.pending_until_seq_cursor = None;
                             }
                         }
                     }
@@ -2546,7 +2742,8 @@ impl TranscriptController {
                 let _ = self.resume_pending_reveal_if_matching(cx);
                 let _ = self.resume_pending_focus_locate_if_matching(
                     cx,
-                    matches!(reason, RemoteResyncReason::OlderHistoryPage { .. }),
+                    matches!(reason, RemoteResyncReason::OlderHistoryPage { .. })
+                        && !isolated_late_remote_page,
                 );
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
@@ -2571,6 +2768,7 @@ impl TranscriptController {
                         .is_some_and(|p| matches_key(&p.thread_key))
                     {
                         pag.pending_older = None;
+                        pag.pending_older_cursor = None;
                     }
                     if pag
                         .pending_newer_thread_key
@@ -2578,6 +2776,7 @@ impl TranscriptController {
                         .is_some_and(matches_key)
                     {
                         pag.pending_newer_thread_key = None;
+                        pag.pending_newer_cursor = None;
                     }
                     if pag
                         .pending_until_seq
@@ -2585,6 +2784,7 @@ impl TranscriptController {
                         .is_some_and(|(t, _)| matches_key(t))
                     {
                         pag.pending_until_seq = None;
+                        pag.pending_until_seq_cursor = None;
                     }
                 }
                 self.release_all_protections_for_thread(
@@ -2951,16 +3151,51 @@ impl TranscriptController {
                         }
                     };
 
+                    // E03 + F07: if parent `PageCoordinatorState` STILL holds an active,
+                    // pending-dispatch, or queued `Transcript` request (including
+                    // `remote_queued_pages`) for this target/direction, the parent reducer
+                    // deliberately isolated this raw `CoreEvent::Error` (or issued a confirmation
+                    // read) and did NOT fail the live request -> skip fallback cleanup completely!
+                    let coord_active_for_target = |dir: PageDirection| -> bool {
+                        let coord = ui.page_coordinator.borrow();
+                        if is_local_older || is_local_newer {
+                            let local_tid = explicit_target.or(active_local_tid.as_deref());
+                            local_tid.is_some_and(|tid| {
+                                coord_has_active_transcript_page(&coord, None, tid, dir)
+                            })
+                        } else if let Some(arg) = explicit_target
+                            && let Some((h, t)) = arg.split_once('/')
+                        {
+                            coord_has_active_transcript_page(&coord, Some(h), t, dir)
+                        } else if let Some((ref ah, ref at)) = active_remote_pair
+                            && matches_remote_pair(ah, at)
+                        {
+                            coord_has_active_transcript_page(
+                                &coord,
+                                Some(ah.as_str()),
+                                at.as_str(),
+                                dir,
+                            )
+                        } else {
+                            false
+                        }
+                    };
+                    let older_guarded_by_coord = (is_local_older || is_remote_page)
+                        && coord_active_for_target(PageDirection::Older);
+                    let newer_guarded_by_coord = (is_local_newer || is_remote_page)
+                        && coord_active_for_target(PageDirection::Newer);
+
                     let mut cleared_pag = false;
                     {
                         let mut pag = self.pagination.borrow_mut();
-                        if is_local_older || is_remote_page {
+                        if (is_local_older || is_remote_page) && !older_guarded_by_coord {
                             if pag
                                 .pending_older
                                 .as_ref()
                                 .is_some_and(|p| matches_pag_key(&p.thread_key))
                             {
                                 pag.pending_older = None;
+                                pag.pending_older_cursor = None;
                                 cleared_pag = true;
                             }
                             if pag
@@ -2969,34 +3204,40 @@ impl TranscriptController {
                                 .is_some_and(|(t, _)| matches_pag_key(t))
                             {
                                 pag.pending_until_seq = None;
+                                pag.pending_until_seq_cursor = None;
                                 cleared_pag = true;
                             }
                         }
                         if (is_local_newer || is_remote_page)
+                            && !newer_guarded_by_coord
                             && pag
                                 .pending_newer_thread_key
                                 .as_deref()
                                 .is_some_and(matches_pag_key)
                         {
                             pag.pending_newer_thread_key = None;
+                            pag.pending_newer_cursor = None;
                             cleared_pag = true;
                         }
                     }
 
-                    // P2-1 / P2-3: clear failed `tool-jump:` reveal ONLY when the failed page
-                    // belongs to that exact `(origin, thread)` and notify with an explicit toast.
-                    let tool_jump_matches = self.active_reveal.borrow().as_ref().is_some_and(|r| {
-                        !r.is_cancelled()
-                            && r.annotation_id.starts_with("tool-jump:")
-                            && match &r.row_key.origin {
-                                Origin::Local => {
-                                    is_local_older && matches_local_tid(&r.row_key.thread)
+                    // P2-1 / P2-3 / E03: clear failed `tool-jump:` reveal ONLY when the failed page
+                    // belongs to that exact `(origin, thread)` and parent coordinator no longer
+                    // tracks an active `Older` request for it.
+                    let tool_jump_matches = !older_guarded_by_coord
+                        && self.active_reveal.borrow().as_ref().is_some_and(|r| {
+                            !r.is_cancelled()
+                                && r.annotation_id.starts_with("tool-jump:")
+                                && match &r.row_key.origin {
+                                    Origin::Local => {
+                                        is_local_older && matches_local_tid(&r.row_key.thread)
+                                    }
+                                    Origin::Remote { host } => {
+                                        is_remote_page
+                                            && matches_remote_pair(host, &r.row_key.thread)
+                                    }
                                 }
-                                Origin::Remote { host } => {
-                                    is_remote_page && matches_remote_pair(host, &r.row_key.thread)
-                                }
-                            }
-                    });
+                        });
                     if tool_jump_matches {
                         self.cancel_active_reveal_only(ui);
                         let detail = message.trim();
@@ -3008,9 +3249,11 @@ impl TranscriptController {
                         Self::show_transcript_toast(ui, ToastTone::Warning, toast_msg);
                     }
 
-                    // P2-1: strictly isolate `pending_focus_locate` by exact `(origin, thread)`.
-                    let focus_matches =
-                        self.pending_focus_locate
+                    // P2-1 / E03: strictly isolate `pending_focus_locate` by exact `(origin, thread)`
+                    // and skip fallback cleanup while parent coordinator still tracks active work.
+                    let focus_matches = !older_guarded_by_coord
+                        && self
+                            .pending_focus_locate
                             .borrow()
                             .as_ref()
                             .is_some_and(|p| match &p.origin {

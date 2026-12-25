@@ -1484,14 +1484,20 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
     let Some((target_key, thread_id, before_seq)) = target else {
         return false;
     };
-    // C02: self-healing guard — if `library_history_loading` is still set while
-    // `PageCoordinatorState` no longer holds ANY active, pending-dispatch, or queued
+    // C02 / F06: self-healing guard — if `library_history_loading` belongs to a stale target
+    // (e.g. thread migrated workspace/worktree root R1 -> R2 before a reactive sync fired) OR
+    // `PageCoordinatorState` no longer holds ANY valid active, pending-dispatch, or queued
     // `PageConsumer::LibraryInspector` request (orphaned loading lock), clear it automatically
     // before dispatching the fresh request.
     if ctl.is_library_history_loading() {
+        let loading_target_stale = ctl
+            .library_history_loading
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.target != target_key);
         let coord_has_inspector =
             super::coord_has_any_inspector_work(&cx.store.page_coordinator.borrow());
-        if !coord_has_inspector {
+        if loading_target_stale || !coord_has_inspector {
             ctl.clear_library_history_loading();
         }
     }

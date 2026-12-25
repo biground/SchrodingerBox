@@ -4952,3 +4952,471 @@ fn wo213j_d13_prompt_rail_exits_loading_on_sync_disconnect_and_async_page_failur
         );
     }
 }
+
+#[test]
+fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply() {
+    use crate::contracts::{DraftSubmitSource, SendDraftPayload};
+    use crate::features::composer::preflight::{ComposerSubmitDecision, submit_with_preflight};
+    use crate::features::composer::state::runtime_for_store as composer_runtime_for_store;
+    use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+    use workbench_core::model::ThinkingLevel;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-e03".to_owned(),
+        shared_workspace_id: "sw-e03".to_owned(),
+        thread_id: "thr-e03".to_owned(),
+        title: "Remote E03".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 40,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let make_remote_tail = || TranscriptPage {
+        thread_id: "thr-e03".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 40,
+            item: TranscriptItem::assistant("r-40", "远端最新尾页", "10:00", false),
+        }],
+        earliest_seq: Some(40),
+        latest_seq: Some(40),
+        total_items: 40,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+
+    let mut model = WorkbenchStore::empty_state();
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-e03".to_owned(),
+        "Peer E03".to_owned(),
+        remote_summary.clone(),
+        make_remote_tail(),
+        1,
+    ));
+    let remote_draft_key = WorkbenchStore::remote_draft_key("peer-e03", "thr-e03");
+    let ann = DraftAnnotation::new("ann-e03", "m-25", 0..15, "目标旧正文", "核对");
+    let _ = model.upsert_draft_annotation(Some(&remote_draft_key), ann.clone());
+    let draft_version = model.draft_version_for(Some(&remote_draft_key));
+
+    // Mount REAL 207 (`transcript::install`) + 208 (`composer::install`) + 210 (`install`)!
+    let cx = make_real_dispatch_ctx(model);
+    crate::features::composer::install(&cx);
+    let ui = Rc::clone(&cx.store);
+    let extras_ctrl = ensure_controller(&ui);
+    let transcript_ctrl = crate::features::transcript::stream::ensure_controller(&cx);
+    let composer_rt = composer_runtime_for_store(&ui);
+
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let mode = Rc::new(Cell::new(0u8)); // 0 = Queued, 1 = Backpressure
+    {
+        let cmds_c = Rc::clone(&sent_cmds);
+        let mode_c = Rc::clone(&mode);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            if mode_c.get() == 1 {
+                Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                })
+            } else {
+                cmds_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }
+        }));
+    }
+
+    let revalidate_notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let rn_c = Rc::clone(&revalidate_notices);
+    cx.register_preflight_revalidate_listener("test_213l_e03_observer", move |_, n| {
+        rn_c.borrow_mut().push(n.clone());
+    });
+
+    // 1. Organically produce `abandoned_remote_count("peer-e03", "thr-e03") == 1`:
+    //    dispatch an older page and close remote thread while in flight, then re-open it.
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: "peer-e03".to_owned(),
+            shared_workspace_id: Some("sw-e03".to_owned()),
+            thread_id: "thr-e03".to_owned(),
+            before_seq: Some(50),
+            after_seq: None,
+            limit: 50,
+        },
+    )));
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::CloseRemoteThread,
+    )));
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .abandoned_remote_count("peer-e03", "thr-e03"),
+        1
+    );
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-e03".to_owned(),
+        "Peer E03".to_owned(),
+        remote_summary,
+        make_remote_tail(),
+        2,
+    ));
+    sent_cmds.borrow_mut().clear();
+
+    // 2. Scenario A1 (new request in `remote_pending_dispatch_pages` via Backpressure):
+    //    arm 208+210 preflight, 207 tool reveal + pending_older, and 210 PromptRail LoadingTarget.
+    mode.set(1);
+    let payload = SendDraftPayload {
+        workspace_id: "sw-e03".to_owned(),
+        thread_id: Some("thr-e03".to_owned()),
+        remote_host_id: Some("peer-e03".to_owned()),
+        remote_shared_workspace_id: Some("sw-e03".to_owned()),
+        content: "请检查目标旧正文".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.3-codex".to_owned()),
+        thinking_level: Some(ThinkingLevel::High),
+        references: Vec::new(),
+        annotations: vec![ann],
+        images: Vec::new(),
+        files: Vec::new(),
+        request_next_prompts: false,
+        draft_key: remote_draft_key.clone(),
+        draft_version,
+        submit_source: DraftSubmitSource::Direct,
+    };
+    let submit_req_id = match submit_with_preflight(&ui, &composer_rt, payload, None) {
+        ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
+        other => panic!("expected AwaitingPage from 208+210 preflight, got {other:?}"),
+    };
+    assert_eq!(extras_ctrl.pending_preflights.borrow().len(), 1);
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .remote_pending_dispatch_pages
+            .len(),
+        1
+    );
+
+    let unloaded_anchor = ThreadPromptAnchor {
+        item_seq: 25,
+        item_id: "u-25".to_owned(),
+        turn_index: 1,
+        prompt_preview: "早期远端提问".to_owned(),
+        reply_preview: None,
+        timestamp: "09:25".to_owned(),
+    };
+    let rail_host = PromptRailHostContext {
+        viewport_width: 1440.0,
+        main_width: 960.0,
+        scroll_to_anchor: Rc::new(|_, _| {}),
+    };
+    assert!(dispatch_prompt_anchor_jump(
+        &cx,
+        &extras_ctrl,
+        &rail_host,
+        CardTargetContext::remote("peer-e03", Some("sw-e03".to_owned()), "thr-e03"),
+        &unloaded_anchor,
+        false,
+    ));
+    assert_eq!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .as_deref(),
+        Some("u-25")
+    );
+
+    assert!(transcript_ctrl.handle_jump_tool_item(&cx, &ui, Some("thr-e03|tool-25")));
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_some());
+    assert!(transcript_ctrl.active_reveal.borrow().is_some());
+
+    // Deliver late abandoned `CoreEvent::Error("LoadRemoteTranscriptPage(peer-e03/thr-e03)")`
+    // through REAL `PumpDriver`! Parent reducer absorbs it against abandoned=1 without emitting
+    // `PageOutcomeKind::Failed`, then runs `NotifyObservers(CoreEvent::Error)`.
+    let mut drv = crate::bridge::pump::PumpDriver::new();
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::Error {
+                operation: "LoadRemoteTranscriptPage(peer-e03/thr-e03)".to_owned(),
+                message: "late abandoned remote error".to_owned(),
+            },
+        })],
+        1,
+    );
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .abandoned_remote_count("peer-e03", "thr-e03"),
+        0
+    );
+    assert_eq!(
+        ui.page_coordinator
+            .borrow()
+            .remote_pending_dispatch_pages
+            .len(),
+        1
+    );
+    assert!(
+        transcript_ctrl.pagination.borrow().pending_older.is_some(),
+        "E03: isolated late remote error must NOT clear 207 pending_older"
+    );
+    assert!(
+        transcript_ctrl.active_reveal.borrow().is_some(),
+        "E03: isolated late remote error must NOT clear 207 active_reveal"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow().len(),
+        1,
+        "E03: isolated late remote error must NOT kill 210 pending preflight"
+    );
+    assert!(
+        revalidate_notices.borrow().is_empty(),
+        "E03: isolated late remote error must emit 0 PreflightRevalidateNotice"
+    );
+    assert_eq!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .as_deref(),
+        Some("u-25"),
+        "E03: isolated late remote error must NOT clear PromptRail LoadingTarget"
+    );
+    assert!(
+        composer_rt
+            .state
+            .borrow()
+            .pending_preflight_submits
+            .contains_key(&submit_req_id),
+        "E03: 208 pending preflight submit must stay intact"
+    );
+
+    // 3. Scenario A2 (F07: active Older request sitting strictly in `remote_queued_pages` behind
+    //    an active Newer slot): another isolated late error MUST ALSO preserve 207, 210, and Rail!
+    {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        let older_entry = coord
+            .remote_pending_dispatch_pages
+            .pop_front()
+            .expect("pending cursor 40");
+        coord.remote_queued_pages.push_back(older_entry);
+        let gen_newer = coord.bump_generation(PageConsumer::Transcript, PageDirection::Newer);
+        coord.remote_pending_dispatch_pages.push_back((
+            ActivePageRequest {
+                consumer: PageConsumer::Transcript,
+                host_id: Some("peer-e03".to_owned()),
+                thread_id: "thr-e03".to_owned(),
+                direction: PageDirection::Newer,
+                cursor_seq: 40,
+                limit: 50,
+                until_seq: None,
+                generation: gen_newer,
+            },
+            Some("sw-e03".to_owned()),
+        ));
+        coord.note_abandoned_remote_in_flight("peer-e03".to_owned(), "thr-e03".to_owned());
+    }
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::Error {
+                operation: "LoadRemoteTranscriptPage(peer-e03/thr-e03)".to_owned(),
+                message: "late error while queued".to_owned(),
+            },
+        })],
+        2,
+    );
+    assert!(
+        transcript_ctrl.pagination.borrow().pending_older.is_some(),
+        "F07: remote_queued_pages must guard 207 pending_older"
+    );
+    assert!(
+        transcript_ctrl.active_reveal.borrow().is_some(),
+        "F07: remote_queued_pages must guard 207 active_reveal"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow().len(),
+        1,
+        "F07: remote_queued_pages must guard 210 pending preflight"
+    );
+    assert_eq!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .as_deref(),
+        Some("u-25"),
+        "F07: remote_queued_pages must guard PromptRail LoadingTarget"
+    );
+    assert!(revalidate_notices.borrow().is_empty());
+
+    // Restore cursor 40 into `remote_in_flight_pages` (and drop synthetic Newer slot & old
+    // backpressure entry from `mode == 1`).
+    {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        coord.remote_pending_dispatch_pages.clear();
+        let older_entry = coord
+            .remote_queued_pages
+            .pop_front()
+            .expect("queued cursor 40");
+        coord.remote_in_flight_pages.push_back(older_entry);
+        coord.note_abandoned_remote_in_flight("peer-e03".to_owned(), "thr-e03".to_owned());
+    }
+    ui.pending_backpressure.borrow_mut().clear();
+    mode.set(0);
+
+    // 4. Scenario B (in-flight `before_seq=40` + abandoned=1, late abandoned success
+    //    `OlderHistoryPage` 40..=49 `has_more=true` does NOT advance cursor):
+    //    parent isolates it (no Landed), 210 MUST NOT decrement budget or enter `CursorStalled`,
+    //    208 MUST NOT prematurely fail or send!
+    let pages_loaded_before = extras_ctrl.pending_preflights.borrow()[0].pages_loaded;
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-e03".to_owned(),
+                thread_id: "thr-e03".to_owned(),
+                items: (40..=49)
+                    .map(|s| SequencedTranscriptItem {
+                        item_seq: s,
+                        item: TranscriptItem::assistant(
+                            format!("r-{s}"),
+                            format!("旧重发页 {s}"),
+                            "09:50",
+                            false,
+                        ),
+                    })
+                    .collect(),
+                latest_seq: Some(49),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        3,
+    );
+    assert_eq!(
+        ui.page_coordinator.borrow().remote_in_flight_pages.len(),
+        1,
+        "parent reducer must keep P_new (before_seq=40) in flight after unadvancing abandoned reply"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow().len(),
+        1,
+        "E03: late abandoned OlderHistoryPage must NOT drain 210 pending preflight into CursorStalled"
+    );
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow()[0].pages_loaded,
+        pages_loaded_before,
+        "E03: late abandoned OlderHistoryPage must NOT consume preflight pagination budget"
+    );
+    assert!(
+        extras_ctrl
+            .preflight_budgets
+            .borrow()
+            .values()
+            .all(|b| b.terminal.is_none()),
+        "E03: late abandoned OlderHistoryPage must NOT latch CursorStalled terminal"
+    );
+    assert!(
+        revalidate_notices.borrow().is_empty(),
+        "E03: 210 must NOT prematurely notify 208 on isolated late OlderHistoryPage"
+    );
+    assert!(
+        transcript_ctrl.pagination.borrow().pending_older.is_some(),
+        "E03: 207 pending_older must remain armed while P_new is still in flight"
+    );
+    assert!(
+        sent_cmds
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, UiCommand::SendRemoteAnnotatedPrompt { .. })),
+        "E03: 208 must NOT send before the real page arrives"
+    );
+
+    // 5. Real new page 20..=39 (containing `tool-25`, `m-25`, and `u-25`) arrives ->
+    //    `PageOutcomeNotice::Landed` drives 207/210/PromptRail to settle cleanly and 208
+    //    dispatches ONCE!
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-e03".to_owned(),
+                thread_id: "thr-e03".to_owned(),
+                items: vec![
+                    SequencedTranscriptItem {
+                        item_seq: 20,
+                        item: TranscriptItem::assistant("r-20", "更早正文", "09:20", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 24,
+                        item: TranscriptItem::assistant("tool-25", "工具定位目标", "09:24", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 25,
+                        item: TranscriptItem::assistant("m-25", "目标旧正文", "09:25", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 26,
+                        item: TranscriptItem::user("u-25", "早期远端提问", "09:25"),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 39,
+                        item: TranscriptItem::assistant("r-39", "邻接正文", "09:39", false),
+                    },
+                ],
+                latest_seq: Some(49),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+            },
+        })],
+        4,
+    );
+    assert!(
+        ui.page_coordinator
+            .borrow()
+            .remote_in_flight_pages
+            .is_empty()
+    );
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_none());
+    assert!(extras_ctrl.pending_preflights.borrow().is_empty());
+    assert_eq!(
+        revalidate_notices.borrow().len(),
+        1,
+        "real P_new landing must drive 210 revalidation EXACTLY once"
+    );
+    assert_eq!(revalidate_notices.borrow()[0].request_id, submit_req_id);
+    assert!(
+        extras_ctrl
+            .prompt_rail
+            .borrow()
+            .pending_jump_item_id
+            .is_none(),
+        "real P_new landing containing u-25 must exit PromptRail LoadingTarget"
+    );
+    let remote_send_count = sent_cmds
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, UiCommand::SendRemoteAnnotatedPrompt { .. }))
+        .count();
+    assert_eq!(
+        remote_send_count, 1,
+        "208 must relay SendRemoteAnnotatedPrompt EXACTLY once after real P_new lands"
+    );
+}
