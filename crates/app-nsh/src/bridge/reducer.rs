@@ -634,10 +634,12 @@ pub fn reduce(
                     }
                 }
             } else if unsolicited_fallback {
+                let sidebar_gen = ui.search_coordinator.borrow().sidebar_generation;
                 {
                     let mut tr = ui.transient.borrow_mut();
                     tr.sidebar_search_results = Some(page.clone());
                     tr.sidebar_search_result_seq = tr.sidebar_search_result_seq.saturating_add(1);
+                    tr.sidebar_search_result_generation = sidebar_gen;
                     tr.sidebar_search_error = None;
                 }
                 let append = page.page > 0;
@@ -2932,6 +2934,7 @@ pub fn reduce(
                     errors: outcome.errors,
                 });
                 tr.import_terminal_failure = None;
+                tr.last_import_dispatch_receipt = None;
             }
             ui.model
                 .borrow_mut()
@@ -3176,6 +3179,14 @@ pub fn reduce(
                     tr.remote_create_verification_notice = None;
                 }
                 dirty.composer = true;
+                dirty.transient = true;
+            }
+            // P1-2: clear active import receipt on terminal Core error so subsequent unrelated
+            // disconnects never fabricate spurious import terminal failures.
+            if base_op == "ImportLocalSessions" {
+                let mut tr = ui.transient.borrow_mut();
+                tr.import_terminal_failure = None;
+                tr.last_import_dispatch_receipt = None;
                 dirty.transient = true;
             }
             // P1-07: unlock uniquely matched in-flight shared approval submission on error.

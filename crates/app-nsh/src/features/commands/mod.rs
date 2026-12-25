@@ -197,7 +197,12 @@ pub(crate) fn consume_import_terminal_failure(ui: &UiStore, state: &CommandsFeat
     };
     let should_apply = {
         let imp = state.import_sessions.borrow();
-        imp.importing && fail_seq > imp.last_consumed_terminal_failure_seq
+        imp.importing
+            && fail_seq > imp.last_consumed_terminal_failure_seq
+            && imp
+                .import_origin_target
+                .as_ref()
+                .is_none_or(|origin| fail_seq == origin.batch_seq)
     };
     if !should_apply {
         return false;
@@ -236,6 +241,35 @@ fn try_consume_palette_search_result(ui: &UiStore, state: &CommandsFeatureState)
         state.bump_ui();
     }
     applied
+}
+
+/// Consumes a consumer-isolated `palette_search_error` (whether emitted by `CoreEvent::Error`
+/// or recorded directly by transport disconnect / unconfirmed recovery abort, `P2-4`).
+fn try_consume_palette_search_error(ui: &UiStore, state: &CommandsFeatureState) -> bool {
+    let palette_err = ui.transient.borrow().palette_search_error.clone();
+    let Some((err_gen, err_msg)) = palette_err else {
+        return false;
+    };
+    let should_clear = {
+        let pal = state.palette.borrow();
+        let coord = ui.search_coordinator.borrow();
+        let matches_palette_err = pal
+            .awaiting_request
+            .as_ref()
+            .and_then(|r| r.coordinator_generation)
+            .is_none_or(|g| g == err_gen);
+        matches_palette_err && should_clear_palette_awaiting_on_search_error(&pal, &coord)
+    };
+    if !should_clear {
+        return false;
+    }
+    {
+        let mut pal = state.palette.borrow_mut();
+        pal.awaiting_request = None;
+        pal.search_error = Some(err_msg);
+    }
+    state.bump_ui();
+    true
 }
 
 /// Synchronizes open/close transitions and transient Core replies between `UiStore` and
@@ -299,9 +333,10 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         sync_overlay_composing_flag(&cx.store, state);
     }
 
-    // Consume any freshly landed Palette search page at most once (`P1-14`).
+    // Consume any freshly landed Palette search page or disconnect/abort error (`P1-14` / `P2-4`).
     if overlays.palette_open {
         let _ = try_consume_palette_search_result(&cx.store, state);
+        let _ = try_consume_palette_search_error(&cx.store, state);
     }
 
     // Always keep registered external commands synchronized with `PaletteCommandRegistry`.
@@ -456,30 +491,7 @@ pub fn install(cx: &FeatureCtx) {
                         .fail_import_batch(format!("导入本地会话失败：{message}"));
                     state.bump_ui();
                 } else if op.starts_with("SearchThreads") && ui.overlays.borrow().palette_open {
-                    let palette_err = ui.transient.borrow().palette_search_error.clone();
-                    let should_clear = {
-                        let pal = state.palette.borrow();
-                        let coord = ui.search_coordinator.borrow();
-                        let matches_palette_err =
-                            palette_err.as_ref().is_some_and(|(err_gen, _)| {
-                                pal.awaiting_request
-                                    .as_ref()
-                                    .and_then(|r| r.coordinator_generation)
-                                    .is_none_or(|g| g == *err_gen)
-                            });
-                        matches_palette_err
-                            && should_clear_palette_awaiting_on_search_error(&pal, &coord)
-                    };
-                    if should_clear {
-                        let err_msg = palette_err
-                            .map(|(_, m)| m)
-                            .unwrap_or_else(|| message.clone());
-                        let mut pal = state.palette.borrow_mut();
-                        pal.awaiting_request = None;
-                        pal.search_error = Some(err_msg);
-                        drop(pal);
-                        state.bump_ui();
-                    }
+                    let _ = try_consume_palette_search_error(ui, &state);
                 }
             }
             _ => {}

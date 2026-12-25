@@ -314,13 +314,7 @@ fn palette_search_consumer_isolation_stale_generation_invalidation_and_paginatio
 
         let gen_old = state.palette.borrow_mut().mark_awaiting("旧".to_owned(), 0);
         state.palette.borrow_mut().query = "旧".to_owned();
-        h.cx.dispatch(UiIntent::SearchThreads {
-            consumer: SearchConsumer::Palette,
-            query: "旧".to_owned(),
-            inbox_only: false,
-            page: 0,
-            page_size: PALETTE_SEARCH_PAGE_SIZE,
-        });
+        dispatch_palette_search(&h.cx, &state, "旧".to_owned(), 0);
         let palette_gen_after_old = h.ui.search_coordinator.borrow().palette_generation;
         let sidebar_gen_before = h.ui.search_coordinator.borrow().sidebar_generation;
         assert!(palette_gen_after_old >= 1);
@@ -330,13 +324,7 @@ fn palette_search_consumer_isolation_stale_generation_invalidation_and_paginatio
         let gen_new = state.palette.borrow_mut().mark_awaiting("新".to_owned(), 0);
         state.palette.borrow_mut().query = "新".to_owned();
         assert!(gen_new > gen_old);
-        h.cx.dispatch(UiIntent::SearchThreads {
-            consumer: SearchConsumer::Palette,
-            query: "新".to_owned(),
-            inbox_only: false,
-            page: 0,
-            page_size: PALETTE_SEARCH_PAGE_SIZE,
-        });
+        dispatch_palette_search(&h.cx, &state, "新".to_owned(), 0);
         assert!(h.ui.search_coordinator.borrow().palette_generation > palette_gen_after_old);
 
         // Deliver late reply for "旧" -> MUST be ignored by reducer & palette state!
@@ -2227,5 +2215,252 @@ fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font
         );
         assert!(import_src.contains("text(\"当前工作区过滤：\")"));
         assert!(import_src.contains("text(\"样本：\")"));
+    });
+}
+
+#[test]
+fn p1_2_import_backpressure_disconnect_atomic_removal_batch_isolation_and_error_unlock() {
+    use workbench_core::command::CommandSendError;
+
+    use crate::bridge::{MAX_MUTATING_BACKPRESSURE_RETRIES, retry_backpressured_commands};
+    use crate::store::ImportDispatchOutcome;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/p12"));
+    store.active_workspace_id = "ws-1".to_owned();
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        // Mode: 0 = Ok(Queued), 1 = Backpressure, 2 = Disconnected
+        let mode = Rc::new(Cell::new(1u8));
+        let import_sent_count = Rc::new(Cell::new(0usize));
+        {
+            let mode_c = Rc::clone(&mode);
+            let cnt_c = Rc::clone(&import_sent_count);
+            *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| match mode_c.get() {
+                0 => {
+                    if matches!(cmd, UiCommand::ImportLocalSessions { .. }) {
+                        cnt_c.set(cnt_c.get() + 1);
+                    }
+                    Ok(SendDisposition::Queued)
+                }
+                1 => Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                }),
+                _ => Err(CommandSendError::Disconnected),
+            }));
+        }
+
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-p12-1",
+                    "导入原子性测试会话",
+                    "/repo/p12",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-p12-1");
+
+        // 1. Backpressure -> Disconnect must atomically remove queued import and unlock modal,
+        //    so reconnecting & retrying sends ONLY 1 import (zero duplicate import!).
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().importing);
+        assert_eq!(h.ui.pending_backpressure.borrow().len(), 1);
+
+        mode.set(2);
+        let _ = retry_backpressured_commands(&h.ui);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            h.ui.pending_backpressure.borrow().is_empty(),
+            "disconnect must atomically remove queued ImportLocalSessions"
+        );
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "disconnect must unlock import modal"
+        );
+
+        mode.set(0);
+        submit_import_selected_sessions(&h.cx, &state);
+        assert_eq!(retry_backpressured_commands(&h.ui), 0);
+        assert_eq!(
+            import_sent_count.get(),
+            1,
+            "retry after disconnect must send exactly 1 import with zero old-queue replay"
+        );
+
+        // 2. CoreEvent::Error(ImportLocalSessions) unlocks modal & clears receipt.
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "ImportLocalSessions".to_owned(),
+                message: "sqlite write failed".to_owned(),
+            },
+        );
+        assert!(!state.import_sessions.borrow().importing);
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_target
+                .is_none()
+        );
+        assert!(
+            h.ui.transient
+                .borrow()
+                .last_import_dispatch_receipt
+                .is_none(),
+            "terminal ImportLocalSessions error must clear last_import_dispatch_receipt"
+        );
+
+        // 3. Backpressure exhaustion keeps importing=true until Cancel; cancelling old batch A
+        //    (seq=A) MUST NEVER clobber a newer active batch B (seq=B)!
+        mode.set(1);
+        submit_import_selected_sessions(&h.cx, &state);
+        let batch_a_seq = state
+            .import_sessions
+            .borrow()
+            .import_origin_target
+            .as_ref()
+            .expect("batch A origin recorded")
+            .batch_seq;
+        for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
+            let _ = retry_backpressured_commands(&h.ui);
+        }
+        sync_overlay_transitions(&h.cx, &state);
+        assert_eq!(h.ui.exhausted_backpressure.borrow().len(), 1);
+        assert!(
+            state.import_sessions.borrow().importing,
+            "exhausted import still waiting in exhausted_backpressure must stay locked until Cancel"
+        );
+
+        // Simulate a newer active batch B while old batch A sits in exhausted_backpressure[0].
+        let batch_b_seq = h.ui.allocate_import_dispatch_seq();
+        assert!(batch_b_seq > batch_a_seq);
+        let _ = h
+            .ui
+            .record_import_dispatch_receipt_with_seq(batch_b_seq, ImportDispatchOutcome::Accepted);
+        if let Some(ref mut origin) = state.import_sessions.borrow_mut().import_origin_target {
+            origin.batch_seq = batch_b_seq;
+        }
+        // Cancel old batch A -> must NOT clear batch B's receipt or unlock batch B!
+        h.cx.dispatch(UiIntent::CancelBackpressuredCommand { index: 0 });
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(h.ui.exhausted_backpressure.borrow().is_empty());
+        assert!(
+            state.import_sessions.borrow().importing,
+            "cancelling old exhausted batch A must NEVER unlock newer active batch B"
+        );
+        assert_eq!(
+            h.ui.transient
+                .borrow()
+                .last_import_dispatch_receipt
+                .as_ref()
+                .map(|r| r.seq),
+            Some(batch_b_seq)
+        );
+
+        // 4. Complete batch B -> subsequent unrelated disconnect must NOT fabricate spurious failure!
+        let mut imported = sample_thread("thr-p12-ok", "ws-1", "完成会话", HarnessKind::Codex);
+        imported.native_session_id = Some("ext-p12-1".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/p12")],
+                imported_threads: vec![imported],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(
+            h.ui.transient
+                .borrow()
+                .last_import_dispatch_receipt
+                .is_none()
+        );
+        mode.set(2);
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::ScanLocalSessions { roots: None },
+        )));
+        assert!(
+            h.ui.transient.borrow().import_terminal_failure.is_none(),
+            "unrelated disconnect after LocalSessionsImported must never fabricate spurious import failure"
+        );
+    });
+}
+
+#[test]
+fn p2_4_and_p2_6_palette_disconnect_error_consumption_and_close_focus_restore() {
+    use workbench_core::command::CommandSendError;
+
+    with_test_harness(WorkbenchStore::with_demo_data(), |h| {
+        let state = state_for_store(&h.ui);
+        let composer_focus_hits = Rc::new(Cell::new(0usize));
+        {
+            let hits = Rc::clone(&composer_focus_hits);
+            h.cx.register_focus_region_consumer(ShellFocusRegion::Composer, move || {
+                hits.set(hits.get() + 1);
+                true
+            });
+        }
+
+        // P2-4: Dispatched palette search awaiting reply -> transport disconnect writes
+        // `palette_search_error` -> `sync_overlay_transitions` clears `awaiting_request` & surfaces error!
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        state.palette.borrow_mut().query = "dc-query".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting("dc-query".to_owned(), 0);
+        dispatch_palette_search(&h.cx, &state, "dc-query".to_owned(), 0);
+        assert!(state.palette.borrow().awaiting_request.is_some());
+
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Err(CommandSendError::Disconnected)));
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::ScanLocalSessions { roots: None },
+        )));
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            state.palette.borrow().awaiting_request.is_none(),
+            "disconnect-recorded palette_search_error must clear awaiting_request"
+        );
+        assert!(
+            state.palette.borrow().search_error.is_some(),
+            "disconnect-recorded palette_search_error must surface in palette.search_error"
+        );
+
+        // P2-6: AcceptSelected on a closing command restores workbench focus to Composer.
+        on_palette_query_changed(&h.cx, &state, "> 主题".to_owned());
+        let hits_before = composer_focus_hits.get();
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "Enter", false, false, false, None),
+            PaletteKeyAction::AcceptSelected
+        );
+        assert!(!h.ui.overlays.borrow().palette_open);
+        assert_eq!(
+            composer_focus_hits.get(),
+            hits_before + 1,
+            "AcceptSelected closing palette must restore focus to live workbench region"
+        );
     });
 }

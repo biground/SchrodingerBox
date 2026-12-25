@@ -1513,3 +1513,201 @@ fn p1_07_shared_interaction_lock_unifies_cards_209_and_pending_211_across_direct
     assert_eq!(sent_cmds.borrow().len(), 3);
     assert!(store.is_interaction_submitting(&key_3));
 }
+
+#[test]
+fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_remote_core_error() {
+    use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
+
+    use crate::bridge::{
+        MAX_MUTATING_BACKPRESSURE_RETRIES, handle_intent, reduce, retry_backpressured_commands,
+    };
+    use crate::contracts::ApprovalDecision;
+    use crate::store::{DirtyFlags, SharedInteractionKey, SharedSubmissionState};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model
+        .threads
+        .push(make_thread("thr-bp", HarnessKind::Codex));
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1440.0,
+        900.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+
+    // Mode: 0 = Ok(Queued), 1 = Backpressure, 2 = Disconnected
+    let mode = Rc::new(std::cell::Cell::new(1u8));
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let mode_c = Rc::clone(&mode);
+        let cmds_c = Rc::clone(&sent_cmds);
+        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd| match mode_c.get() {
+            0 => {
+                cmds_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }
+            1 => Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            }),
+            _ => Err(CommandSendError::Disconnected),
+        }));
+    }
+
+    let ports = Rc::new(build_feature_ports(
+        Rc::clone(&store.event_observers),
+        Rc::clone(&store.intent_handlers),
+        store.preflight_review.borrow().clone(),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
+    ));
+    let ui_emit = Rc::clone(&store);
+    let cx = FeatureCtx {
+        store: Rc::clone(&store),
+        emit: Rc::new(move |intent| handle_intent(&ui_emit, intent)),
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
+    install(&cx);
+
+    let target = CardTargetContext::local("thr-bp");
+    let card = sample_approval_card("ia-bp-1", None);
+    let key = SharedInteractionKey {
+        host_id: None,
+        shared_workspace_id: None,
+        thread_id: "thr-bp".to_owned(),
+        interaction_id: "ia-bp-1".to_owned(),
+    };
+
+    // Case A: Backpressure -> Disconnect must atomically REMOVE queued approval AND unlock lock,
+    // so retrying with opposite decision sends ONLY 1 command (never replays old Approve!).
+    assert_eq!(
+        try_submit_approval(&cx, &target, &card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    assert_eq!(store.pending_backpressure.borrow().len(), 1);
+    assert!(store.is_interaction_submitting(&key));
+
+    // Trigger disconnect during retry -> must atomically remove queued Approve + transition to Failed!
+    mode.set(2);
+    let _ = retry_backpressured_commands(&store);
+    assert!(
+        store.pending_backpressure.borrow().is_empty(),
+        "disconnect must atomically remove undelivered ResolveApproval from pending_backpressure"
+    );
+    assert!(
+        store.exhausted_backpressure.borrow().is_empty(),
+        "disconnect must leave zero undelivered ResolveApproval in exhausted_backpressure"
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&key),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    // Reconnect and retry with opposite decision (Reject): must deliver ONLY the single Reject!
+    mode.set(0);
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: "thr-bp".to_owned(),
+            interaction_id: "ia-bp-1".to_owned(),
+            approved: false,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert_eq!(retry_backpressured_commands(&store), 0);
+    assert_eq!(sent_cmds.borrow().len(), 1);
+    assert!(matches!(
+        &sent_cmds.borrow()[0],
+        UiCommand::ResolveApproval {
+            approved: false,
+            ..
+        }
+    ));
+
+    // Case B: Remote approval hits backpressure exhaustion -> stays InFlight while retryable in
+    // `exhausted_backpressure`; stale attempt token cannot unlock it; explicit Cancel unlocks it!
+    let remote_target = CardTargetContext::remote("peer-r", Some("sw-r".to_owned()), "thr-rem");
+    let remote_card = sample_approval_card("ia-rem-1", None);
+    let remote_key = SharedInteractionKey {
+        host_id: Some("peer-r".to_owned()),
+        shared_workspace_id: Some("sw-r".to_owned()),
+        thread_id: "thr-rem".to_owned(),
+        interaction_id: "ia-rem-1".to_owned(),
+    };
+    mode.set(1);
+    assert_eq!(
+        try_submit_approval(&cx, &remote_target, &remote_card, true, false),
+        SubmitAttempt::Dispatched
+    );
+    let attempt_token = store
+        .interaction_submission_attempt_token(&remote_key)
+        .expect("InFlight approval must record attempt token");
+    for _ in 0..=MAX_MUTATING_BACKPRESSURE_RETRIES {
+        let _ = retry_backpressured_commands(&store);
+    }
+    assert_eq!(store.exhausted_backpressure.borrow().len(), 1);
+    assert!(
+        store.is_interaction_submitting(&remote_key),
+        "exhausted approval waiting for manual Retry/Cancel must stay InFlight"
+    );
+    // Wrong attempt token must NOT unlock the active lock.
+    assert!(!store.fail_interaction_submission_if_attempt(
+        &remote_key,
+        attempt_token.saturating_add(99),
+        "stale".to_owned(),
+    ));
+    assert!(store.is_interaction_submitting(&remote_key));
+
+    // Explicit Cancel removes from exhausted_backpressure and unlocks the matching attempt token.
+    handle_intent(&store, UiIntent::CancelBackpressuredCommand { index: 0 });
+    assert!(store.exhausted_backpressure.borrow().is_empty());
+    assert!(matches!(
+        store.interaction_submission_state(&remote_key),
+        Some(SharedSubmissionState::Failed(_))
+    ));
+
+    // Case C: Retry remote approval on healthy transport, then CoreEvent::Error unlocks shared lock.
+    mode.set(0);
+    handle_intent(
+        &store,
+        UiIntent::ResolveApproval(ApprovalDecision {
+            host_id: Some("peer-r".to_owned()),
+            shared_workspace_id: Some("sw-r".to_owned()),
+            thread_id: "thr-rem".to_owned(),
+            interaction_id: "ia-rem-1".to_owned(),
+            approved: true,
+            for_session: false,
+            note: None,
+        }),
+    );
+    assert!(store.is_interaction_submitting(&remote_key));
+    let mut dirty = DirtyFlags::default();
+    let mut effects = Vec::new();
+    reduce(
+        &store,
+        CoreEvent::Error {
+            operation: "ResolveRemoteInteraction(peer-r/thr-rem)".to_owned(),
+            message: "remote peer timeout".to_owned(),
+        },
+        &mut dirty,
+        &mut effects,
+    );
+    assert!(matches!(
+        store.interaction_submission_state(&remote_key),
+        Some(SharedSubmissionState::Failed(ref msg)) if msg == "remote peer timeout"
+    ));
+}

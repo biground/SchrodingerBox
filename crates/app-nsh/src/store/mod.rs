@@ -1149,6 +1149,12 @@ pub struct TransientPayloads {
     pub preflight_request_contexts: HashMap<u64, PreflightRequestContext>,
     /// Shared interaction submission lock table unifying `209` cards and `211` Pending (`P1-07`).
     pub shared_interaction_submissions: HashMap<SharedInteractionKey, SharedSubmissionState>,
+    /// Monotonic attempt counter assigning a unique token to every acquired approval lock (`P1-1`).
+    pub approval_attempt_seq: u64,
+    /// Active attempt token for each `InFlight` [`SharedInteractionKey`] (`P1-1`).
+    pub shared_interaction_attempt_tokens: HashMap<SharedInteractionKey, u64>,
+    /// Parallel FIFO tracking of `(key, attempt_seq)` for backpressured/exhausted approval commands (`P1-1`).
+    pub queued_approval_attempts: VecDeque<(SharedInteractionKey, u64)>,
     /// Monotonic sequence counter for `UiIntent::ResolveApproval` dispatch receipts (`P1-07`).
     pub approval_dispatch_seq: u64,
     /// Latest authoritative approval dispatch receipt (`P1-07`).
@@ -1157,6 +1163,10 @@ pub struct TransientPayloads {
     pub import_dispatch_seq: u64,
     /// Latest authoritative import dispatch receipt (`P1-13`).
     pub last_import_dispatch_receipt: Option<ImportDispatchReceipt>,
+    /// Parallel FIFO batch_seq list 1:1 with `ImportLocalSessions` in `pending_backpressure` (`P1-2`).
+    pub pending_import_batches: VecDeque<u64>,
+    /// Parallel FIFO batch_seq list 1:1 with `ImportLocalSessions` in `exhausted_backpressure` (`P1-2`).
+    pub exhausted_import_batches: VecDeque<u64>,
     /// Terminal disconnect/backpressure-cancel failure for an in-flight import batch `(seq, reason)` (`P1-13`).
     pub import_terminal_failure: Option<(u64, String)>,
     /// Last typed draft mutation outcome (`F2`).
@@ -1951,16 +1961,80 @@ impl UiStore {
     /// Atomically acquires the shared interaction submission lock for `key` (`P1-07`).
     /// Returns `false` if `key` is already `InFlight`; transitions `None | Failed -> InFlight` and returns `true`.
     pub fn begin_interaction_submission(&self, key: SharedInteractionKey) -> bool {
+        self.begin_interaction_submission_with_token(key).is_some()
+    }
+
+    /// Atomically acquires the shared interaction submission lock for `key` and returns its
+    /// unique monotonic `attempt_seq` token (`P1-1`). Returns `None` if already `InFlight`.
+    pub fn begin_interaction_submission_with_token(
+        &self,
+        key: SharedInteractionKey,
+    ) -> Option<u64> {
         let mut tr = self.transient.borrow_mut();
         if matches!(
             tr.shared_interaction_submissions.get(&key),
             Some(SharedSubmissionState::InFlight)
         ) {
-            return false;
+            return None;
         }
+        tr.approval_attempt_seq = tr.approval_attempt_seq.saturating_add(1);
+        let token = tr.approval_attempt_seq;
         tr.shared_interaction_submissions
-            .insert(key, SharedSubmissionState::InFlight);
-        true
+            .insert(key.clone(), SharedSubmissionState::InFlight);
+        tr.shared_interaction_attempt_tokens.insert(key, token);
+        Some(token)
+    }
+
+    /// Returns the active `attempt_seq` token for `key` if currently `InFlight` (`P1-1`).
+    pub fn interaction_submission_attempt_token(&self, key: &SharedInteractionKey) -> Option<u64> {
+        self.transient
+            .borrow()
+            .shared_interaction_attempt_tokens
+            .get(key)
+            .copied()
+    }
+
+    /// Transitions `key` to `Failed(reason)` ONLY when the active lock still carries
+    /// `expected_attempt` (`P1-1`: prevents stale queue cancellation from clobbering newer attempts).
+    pub fn fail_interaction_submission_if_attempt(
+        &self,
+        key: &SharedInteractionKey,
+        expected_attempt: u64,
+        reason: String,
+    ) -> bool {
+        let mut tr = self.transient.borrow_mut();
+        if matches!(
+            tr.shared_interaction_submissions.get(key),
+            Some(SharedSubmissionState::InFlight)
+        ) && tr.shared_interaction_attempt_tokens.get(key).copied() == Some(expected_attempt)
+        {
+            tr.shared_interaction_attempt_tokens.remove(key);
+            tr.shared_interaction_submissions
+                .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a backpressured approval command's `(key, attempt_seq)` in FIFO order (`P1-1`).
+    pub fn record_queued_approval_attempt(&self, key: SharedInteractionKey, attempt_seq: u64) {
+        self.transient
+            .borrow_mut()
+            .queued_approval_attempts
+            .push_back((key, attempt_seq));
+    }
+
+    /// Pops the oldest queued `attempt_seq` recorded for `key` (`P1-1`).
+    pub fn take_queued_approval_attempt(&self, key: &SharedInteractionKey) -> Option<u64> {
+        let mut tr = self.transient.borrow_mut();
+        let pos = tr
+            .queued_approval_attempts
+            .iter()
+            .position(|(k, _)| k == key)?;
+        tr.queued_approval_attempts
+            .remove(pos)
+            .map(|(_, token)| token)
     }
 
     /// Transitions `key` to `Failed(reason)` so the user can explicitly retry (`P1-07`).
@@ -1970,6 +2044,7 @@ impl UiStore {
             tr.shared_interaction_submissions.get(key),
             Some(SharedSubmissionState::InFlight)
         ) {
+            tr.shared_interaction_attempt_tokens.remove(key);
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
             true
@@ -1980,11 +2055,9 @@ impl UiStore {
 
     /// Removes `key` from the shared interaction submission lock table (`P1-07`).
     pub fn clear_interaction_submission(&self, key: &SharedInteractionKey) -> bool {
-        self.transient
-            .borrow_mut()
-            .shared_interaction_submissions
-            .remove(key)
-            .is_some()
+        let mut tr = self.transient.borrow_mut();
+        tr.shared_interaction_attempt_tokens.remove(key);
+        tr.shared_interaction_submissions.remove(key).is_some()
     }
 
     /// Returns `true` when `key` currently has an in-flight submission (`P1-07`).
@@ -2072,6 +2145,7 @@ impl UiStore {
         };
         let mut removed = 0usize;
         for key in target_keys {
+            tr.shared_interaction_attempt_tokens.remove(&key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
                 removed += 1;
             }
@@ -2116,6 +2190,7 @@ impl UiStore {
             _ => Vec::new(),
         };
         if candidates.len() == 1 {
+            tr.shared_interaction_attempt_tokens.remove(&candidates[0]);
             tr.shared_interaction_submissions.insert(
                 candidates[0].clone(),
                 SharedSubmissionState::Failed(message.to_owned()),
@@ -2126,20 +2201,104 @@ impl UiStore {
         }
     }
 
+    /// Allocates the next monotonic `import_dispatch_seq` before dispatching an import batch (`P1-2`).
+    pub fn allocate_import_dispatch_seq(&self) -> u64 {
+        let mut tr = self.transient.borrow_mut();
+        tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
+        tr.import_terminal_failure = None;
+        tr.import_dispatch_seq
+    }
+
     /// Records a monotonic `UiCommand::ImportLocalSessions` dispatch receipt (`P1-13`).
     pub fn record_import_dispatch_receipt(
         &self,
         outcome: ImportDispatchOutcome,
     ) -> ImportDispatchReceipt {
+        let seq = self.allocate_import_dispatch_seq();
+        self.record_import_dispatch_receipt_with_seq(seq, outcome)
+    }
+
+    /// Records an import dispatch receipt bound to pre-allocated `seq` (`P1-2`).
+    pub fn record_import_dispatch_receipt_with_seq(
+        &self,
+        seq: u64,
+        outcome: ImportDispatchOutcome,
+    ) -> ImportDispatchReceipt {
         let mut tr = self.transient.borrow_mut();
-        tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
-        let receipt = ImportDispatchReceipt {
-            seq: tr.import_dispatch_seq,
-            outcome,
-        };
+        if seq > tr.import_dispatch_seq {
+            tr.import_dispatch_seq = seq;
+        }
+        let receipt = ImportDispatchReceipt { seq, outcome };
         tr.last_import_dispatch_receipt = Some(receipt.clone());
-        tr.import_terminal_failure = None;
         receipt
+    }
+
+    /// Clears `last_import_dispatch_receipt` after an import batch reaches a terminal state (`P1-2`).
+    pub fn clear_import_dispatch_receipt(&self) {
+        self.transient.borrow_mut().last_import_dispatch_receipt = None;
+    }
+
+    /// Clears `last_import_dispatch_receipt` ONLY when its `seq == expected_seq` (`P1-2`).
+    pub fn clear_import_dispatch_receipt_if_seq(&self, expected_seq: u64) {
+        let mut tr = self.transient.borrow_mut();
+        if tr
+            .last_import_dispatch_receipt
+            .as_ref()
+            .is_some_and(|r| r.seq == expected_seq)
+        {
+            tr.last_import_dispatch_receipt = None;
+        }
+    }
+
+    /// Records a queued `ImportLocalSessions` batch_seq in `pending_import_batches` (`P1-2`).
+    pub fn push_pending_import_batch(&self, batch_seq: u64) {
+        self.transient
+            .borrow_mut()
+            .pending_import_batches
+            .push_back(batch_seq);
+    }
+
+    /// Pops the oldest pending import batch_seq when accepted by Core (`P1-2`).
+    pub fn pop_pending_import_batch(&self) -> Option<u64> {
+        self.transient
+            .borrow_mut()
+            .pending_import_batches
+            .pop_front()
+    }
+
+    /// Moves the oldest pending import batch_seq into `exhausted_import_batches` (`P1-2`).
+    pub fn move_pending_import_batch_to_exhausted(&self) -> Option<u64> {
+        let mut tr = self.transient.borrow_mut();
+        let seq = tr.pending_import_batches.pop_front()?;
+        tr.exhausted_import_batches.push_back(seq);
+        Some(seq)
+    }
+
+    /// Prepends all `exhausted_import_batches` back onto `pending_import_batches` on manual retry (`P1-2`).
+    pub fn prepend_exhausted_import_batches_to_pending(&self) {
+        let mut tr = self.transient.borrow_mut();
+        let mut restored = std::mem::take(&mut tr.exhausted_import_batches);
+        restored.append(&mut tr.pending_import_batches);
+        tr.pending_import_batches = restored;
+    }
+
+    /// Removes and returns the `ordinal`-th exhausted import batch_seq (falling back to pending if
+    /// moved manually in tests) (`P1-2`).
+    pub fn remove_exhausted_import_batch_at(&self, ordinal: usize) -> Option<u64> {
+        let mut tr = self.transient.borrow_mut();
+        if ordinal < tr.exhausted_import_batches.len() {
+            tr.exhausted_import_batches.remove(ordinal)
+        } else {
+            tr.pending_import_batches.pop_front()
+        }
+    }
+
+    /// Drains all queued import batch_seqs across both pending and exhausted queues (`P1-2`).
+    pub fn drain_all_queued_import_batches(&self) -> Vec<u64> {
+        let mut tr = self.transient.borrow_mut();
+        let mut out: Vec<u64> = tr.exhausted_import_batches.drain(..).collect();
+        out.extend(tr.pending_import_batches.drain(..));
+        out
     }
 
     /// Records a terminal disconnect or backpressure-cancellation failure for an import batch (`P1-13`).

@@ -264,8 +264,8 @@ pub struct BtwSelectionPayload {
 }
 
 impl BtwSelectionPayload {
-    pub fn encode(&self) -> Option<String> {
-        let value = serde_json::json!({
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
             "host_id": self.host_id,
             "shared_workspace_id": self.shared_workspace_id,
             "thread_id": self.thread_id,
@@ -274,12 +274,10 @@ impl BtwSelectionPayload {
             "start_utf16": self.start_utf16,
             "end_utf16": self.end_utf16,
             "selected_text": self.selected_text,
-        });
-        serde_json::to_string(&value).ok()
+        })
     }
 
-    pub fn decode(raw: &str) -> Option<Self> {
-        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
         let obj = val.as_object()?;
         let opt_str = |key: &str| -> Option<Option<String>> {
             match obj.get(key) {
@@ -310,6 +308,15 @@ impl BtwSelectionPayload {
             selected_text,
         })
     }
+
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(&self.to_json_value()).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&val)
+    }
 }
 
 /// Shared custom-intent domain for `211` (`features/workspace`, `P1-06`).
@@ -328,18 +335,16 @@ pub struct InspectApprovalPayload {
 }
 
 impl InspectApprovalPayload {
-    pub fn encode(&self) -> Option<String> {
-        let value = serde_json::json!({
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
             "host_id": self.host_id,
             "shared_workspace_id": self.shared_workspace_id,
             "thread_id": self.thread_id,
             "interaction_id": self.interaction_id,
-        });
-        serde_json::to_string(&value).ok()
+        })
     }
 
-    pub fn decode(raw: &str) -> Option<Self> {
-        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
         let obj = val.as_object()?;
         let opt_str = |key: &str| -> Option<Option<String>> {
             match obj.get(key) {
@@ -358,6 +363,15 @@ impl InspectApprovalPayload {
             thread_id,
             interaction_id,
         })
+    }
+
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(&self.to_json_value()).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&val)
     }
 }
 
@@ -1295,7 +1309,11 @@ mod tests {
             selected_text: "selected 中文 excerpt".to_owned(),
         };
         let encoded_btw = btw.encode().expect("encode BtwSelectionPayload");
-        assert_eq!(BtwSelectionPayload::decode(&encoded_btw), Some(btw));
+        assert_eq!(BtwSelectionPayload::decode(&encoded_btw), Some(btw.clone()));
+        let btw_val: serde_json::Value =
+            serde_json::from_str(&encoded_btw).expect("valid JSON value");
+        assert_eq!(btw.to_json_value(), btw_val);
+        assert_eq!(BtwSelectionPayload::from_json_value(&btw_val), Some(btw));
 
         let btw_local = BtwSelectionPayload {
             host_id: None,
@@ -1322,6 +1340,13 @@ mod tests {
         let encoded_inspect = inspect.encode().expect("encode InspectApprovalPayload");
         assert_eq!(
             InspectApprovalPayload::decode(&encoded_inspect),
+            Some(inspect.clone())
+        );
+        let inspect_val: serde_json::Value =
+            serde_json::from_str(&encoded_inspect).expect("valid inspect JSON value");
+        assert_eq!(inspect.to_json_value(), inspect_val);
+        assert_eq!(
+            InspectApprovalPayload::from_json_value(&inspect_val),
             Some(inspect)
         );
         assert_eq!(InspectApprovalPayload::decode("{\"thread_id\": 123}"), None);

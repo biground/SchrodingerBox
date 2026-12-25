@@ -909,18 +909,39 @@ fn shared_interaction_key_for_command(cmd: &UiCommand) -> Option<SharedInteracti
     }
 }
 
-fn release_terminal_command_locks(ui: &UiStore, cmd: &UiCommand, reason: &str) {
+fn release_terminal_command_locks(
+    ui: &UiStore,
+    cmd: &UiCommand,
+    exhausted_import_ordinal: Option<usize>,
+    reason: &str,
+) {
     let mut dirty = DirtyFlags::default();
-    if let Some(key) = shared_interaction_key_for_command(cmd)
-        && ui.fail_interaction_submission(&key, reason.to_owned())
-    {
-        dirty.workspace = true;
-        dirty.transient = true;
+    if let Some(key) = shared_interaction_key_for_command(cmd) {
+        let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key) {
+            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned())
+        } else {
+            ui.fail_interaction_submission(&key, reason.to_owned())
+        };
+        if unlocked {
+            dirty.workspace = true;
+            dirty.transient = true;
+        }
     }
     if matches!(cmd, UiCommand::ImportLocalSessions { .. }) {
-        let seq = ui.transient.borrow().import_dispatch_seq;
-        ui.record_import_terminal_failure(seq, reason.to_owned());
-        dirty.overlay = true;
+        let batch_seq = exhausted_import_ordinal
+            .and_then(|ord| ui.remove_exhausted_import_batch_at(ord))
+            .unwrap_or_else(|| ui.transient.borrow().import_dispatch_seq);
+        let active_receipt_matches = ui
+            .transient
+            .borrow()
+            .last_import_dispatch_receipt
+            .as_ref()
+            .is_none_or(|r| r.seq == batch_seq);
+        ui.clear_import_dispatch_receipt_if_seq(batch_seq);
+        if active_receipt_matches {
+            ui.record_import_terminal_failure(batch_seq, reason.to_owned());
+            dirty.overlay = true;
+        }
         dirty.transient = true;
     }
     if !dirty.is_empty() {
@@ -930,49 +951,114 @@ fn release_terminal_command_locks(ui: &UiStore, cmd: &UiCommand, reason: &str) {
 
 fn fail_queued_import_and_approvals_on_disconnect(ui: &UiStore, reason: &str) {
     let mut dirty = DirtyFlags::default();
-    let has_queued_import = ui
-        .pending_backpressure
-        .borrow()
-        .iter()
-        .any(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
-        || ui
-            .exhausted_backpressure
-            .borrow()
-            .iter()
-            .any(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
-        || ui
-            .transient
-            .borrow()
-            .last_import_dispatch_receipt
-            .as_ref()
-            .is_some_and(|r| {
-                matches!(
-                    r.outcome,
-                    ImportDispatchOutcome::Accepted | ImportDispatchOutcome::QueuedBackpressure
-                )
-            });
-    if has_queued_import {
-        let seq = ui.transient.borrow().import_dispatch_seq;
-        ui.record_import_terminal_failure(seq, reason.to_owned());
-        dirty.overlay = true;
-        dirty.transient = true;
+
+    // P1-1 / P1-2: atomically REMOVE undelivered queued approval & import commands from BOTH
+    // `pending_backpressure` and `exhausted_backpressure` BEFORE unlocking their locks/modal,
+    // guaranteeing old commands can NEVER replay after retry or produce duplicate/opposite actions.
+    let mut removed_approval_keys: Vec<SharedInteractionKey> = Vec::new();
+    let mut removed_import_count = 0usize;
+    {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        let mut kept = Vec::with_capacity(pending.len());
+        for entry in pending.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                removed_import_count += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        *pending = kept;
     }
-    let approval_keys: Vec<SharedInteractionKey> = ui
-        .pending_backpressure
-        .borrow()
-        .iter()
-        .chain(ui.exhausted_backpressure.borrow().iter())
-        .filter_map(|e| shared_interaction_key_for_command(&e.command))
-        .collect();
-    for key in approval_keys {
-        if ui.fail_interaction_submission(&key, reason.to_owned()) {
+    let removed_exhausted = {
+        let mut exhausted = ui.exhausted_backpressure.borrow_mut();
+        let before = exhausted.len();
+        let mut kept = Vec::with_capacity(before);
+        for entry in exhausted.drain(..) {
+            if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                removed_approval_keys.push(key);
+            } else if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                removed_import_count += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        let changed = kept.len() != before;
+        *exhausted = kept;
+        changed
+    };
+    if removed_exhausted {
+        dirty.exhausted_commands = true;
+    }
+
+    for key in removed_approval_keys {
+        let unlocked = if let Some(attempt_seq) = ui.take_queued_approval_attempt(&key) {
+            ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason.to_owned())
+        } else {
+            ui.fail_interaction_submission(&key, reason.to_owned())
+        };
+        if unlocked {
             dirty.workspace = true;
             dirty.transient = true;
         }
     }
+
+    let removed_import_seqs = ui.drain_all_queued_import_batches();
+    let in_flight_accepted_import_seq = ui
+        .transient
+        .borrow()
+        .last_import_dispatch_receipt
+        .as_ref()
+        .and_then(|r| {
+            matches!(
+                r.outcome,
+                ImportDispatchOutcome::Accepted | ImportDispatchOutcome::QueuedBackpressure
+            )
+            .then_some(r.seq)
+        });
+    let fail_import_seq = removed_import_seqs.last().copied().or_else(|| {
+        if removed_import_count > 0 {
+            in_flight_accepted_import_seq
+                .or_else(|| Some(ui.transient.borrow().import_dispatch_seq))
+        } else {
+            in_flight_accepted_import_seq
+        }
+    });
+    if let Some(batch_seq) = fail_import_seq {
+        ui.clear_import_dispatch_receipt();
+        ui.record_import_terminal_failure(batch_seq, reason.to_owned());
+        dirty.overlay = true;
+        dirty.transient = true;
+    }
+
     if !dirty.is_empty() {
         ui.commit_dirty(&dirty);
     }
+}
+
+fn dispatch_core_command_with_attempt(
+    ui: &UiStore,
+    cmd: UiCommand,
+    approval_attempt_seq: Option<u64>,
+    import_batch_seq: Option<u64>,
+) -> Result<SendDisposition, CommandSendError> {
+    if !has_live_command_transport(ui) {
+        fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
+        return Err(CommandSendError::Disconnected);
+    }
+    let approval_key = approval_attempt_seq
+        .and_then(|seq| shared_interaction_key_for_command(&cmd).map(|k| (k, seq)));
+    let res = dispatch_core_command_with(ui, cmd, |c| try_send_to_transport(ui, c));
+    if matches!(res, Err(CommandSendError::Backpressure { .. })) {
+        if let Some((key, attempt_seq)) = approval_key {
+            ui.record_queued_approval_attempt(key, attempt_seq);
+        }
+        if let Some(batch_seq) = import_batch_seq {
+            ui.push_pending_import_batch(batch_seq);
+        }
+    }
+    res
 }
 
 fn dispatch_core_command_with_tracking<F>(
@@ -1346,6 +1432,12 @@ where
             Ok(_) => {
                 *ui.transport_disconnected.borrow_mut() = false;
                 sent += 1;
+                if let Some(key) = shared_interaction_key_for_command(&entry.command) {
+                    let _ = ui.take_queued_approval_attempt(&key);
+                }
+                if matches!(entry.command, UiCommand::ImportLocalSessions { .. }) {
+                    let _ = ui.pop_pending_import_batch();
+                }
                 if let UiCommand::OpenRemoteThread {
                     host_id, thread_id, ..
                 } = &entry.command
@@ -1486,9 +1578,13 @@ where
     }
 
     if !newly_exhausted.is_empty() {
-        let has_exhausted_import = newly_exhausted
+        let exhausted_import_count = newly_exhausted
             .iter()
-            .any(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }));
+            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+            .count();
+        for _ in 0..exhausted_import_count {
+            let _ = ui.move_pending_import_batch_to_exhausted();
+        }
         let last_kind = newly_exhausted
             .last()
             .map(|e| e.command.kind_name())
@@ -1496,17 +1592,6 @@ where
         ui.exhausted_backpressure
             .borrow_mut()
             .extend(newly_exhausted);
-        if has_exhausted_import {
-            let seq = ui.transient.borrow().import_dispatch_seq;
-            ui.record_import_terminal_failure(
-                seq,
-                "导入命令重试多次仍拥塞，已暂停投递，可关闭弹窗或手动重试/取消".to_owned(),
-            );
-            let mut dirty = DirtyFlags::default();
-            dirty.overlay = true;
-            dirty.transient = true;
-            ui.commit_dirty(&dirty);
-        }
         let next_ex = ui
             .signals
             .exhausted_commands_rev
@@ -1591,6 +1676,7 @@ where
         restored.extend(pending.drain(..));
         *pending = restored;
     }
+    ui.prepend_exhausted_import_batches_to_pending();
     let next_ex = ui
         .signals
         .exhausted_commands_rev
@@ -1610,12 +1696,18 @@ pub(crate) fn cancel_exhausted_command_with<F>(
 where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
 {
-    let removed = {
+    let (removed, import_ordinal) = {
         let mut list = ui.exhausted_backpressure.borrow_mut();
         if index < list.len() {
-            Some(list.remove(index))
+            let ord = list[..index]
+                .iter()
+                .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+                .count();
+            let entry = list.remove(index);
+            let is_imp = matches!(entry.command, UiCommand::ImportLocalSessions { .. });
+            (Some(entry), is_imp.then_some(ord))
         } else {
-            None
+            (None, None)
         }
     };
     let Some(removed_entry) = removed else {
@@ -1629,6 +1721,7 @@ where
     release_terminal_command_locks(
         ui,
         &removed_entry.command,
+        import_ordinal,
         "命令背压队列已取消，未送达后台核心",
     );
     let next_ex = ui
@@ -3017,39 +3110,38 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 thread_id: decision.thread_id.clone(),
                 interaction_id: decision.interaction_id.clone(),
             };
-            if !ui.begin_interaction_submission(key.clone()) {
+            let Some(attempt_seq) = ui.begin_interaction_submission_with_token(key.clone()) else {
                 let _ = ui.record_approval_dispatch_receipt(
                     key,
                     ApprovalDispatchOutcome::Rejected("审批提交中".to_owned()),
                 );
                 dirty.transient = true;
-            } else {
-                let cmd = build_approval_command(decision.clone());
-                match dispatch_core_command(ui, cmd) {
-                    Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                        let _ = ui.record_approval_dispatch_receipt(
-                            key,
-                            ApprovalDispatchOutcome::Accepted,
-                        );
-                    }
-                    Err(CommandSendError::Backpressure { .. }) => {
-                        let _ = ui.record_approval_dispatch_receipt(
-                            key,
-                            ApprovalDispatchOutcome::QueuedBackpressure,
-                        );
-                    }
-                    Err(CommandSendError::Disconnected) => {
-                        let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
-                        let _ = ui.fail_interaction_submission(&key, reason);
-                        let _ = ui.record_approval_dispatch_receipt(
-                            key,
-                            ApprovalDispatchOutcome::Disconnected,
-                        );
-                    }
+                ui.commit_dirty(&dirty);
+                return;
+            };
+            let cmd = build_approval_command(decision.clone());
+            match dispatch_core_command_with_attempt(ui, cmd, Some(attempt_seq), None) {
+                Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+                    let _ =
+                        ui.record_approval_dispatch_receipt(key, ApprovalDispatchOutcome::Accepted);
                 }
-                dirty.workspace = true;
-                dirty.transient = true;
+                Err(CommandSendError::Backpressure { .. }) => {
+                    let _ = ui.record_approval_dispatch_receipt(
+                        key,
+                        ApprovalDispatchOutcome::QueuedBackpressure,
+                    );
+                }
+                Err(CommandSendError::Disconnected) => {
+                    let reason = "后台核心通道已断开，审批未送达，请重连后重试".to_owned();
+                    let _ = ui.fail_interaction_submission_if_attempt(&key, attempt_seq, reason);
+                    let _ = ui.record_approval_dispatch_receipt(
+                        key,
+                        ApprovalDispatchOutcome::Disconnected,
+                    );
+                }
             }
+            dirty.workspace = true;
+            dirty.transient = true;
         }
         UiIntent::SubmitQuestion(submission) => {
             let cmd = build_question_command(submission.clone());
@@ -3205,12 +3297,18 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let (removed, _) = if has_live_command_transport(ui) {
                 cancel_exhausted_command_with(ui, *index, |cmd| try_send_to_transport(ui, cmd))
             } else {
-                let removed = {
+                let (removed, import_ordinal) = {
                     let mut list = ui.exhausted_backpressure.borrow_mut();
                     if *index < list.len() {
-                        Some(list.remove(*index))
+                        let ord = list[..*index]
+                            .iter()
+                            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+                            .count();
+                        let entry = list.remove(*index);
+                        let is_imp = matches!(entry.command, UiCommand::ImportLocalSessions { .. });
+                        (Some(entry), is_imp.then_some(ord))
                     } else {
-                        None
+                        (None, None)
                     }
                 };
                 if let Some(ref entry) = removed {
@@ -3220,6 +3318,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     release_terminal_command_locks(
                         ui,
                         &entry.command,
+                        import_ordinal,
                         "命令背压队列已取消，未送达后台核心",
                     );
                 }
@@ -3384,20 +3483,28 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 let _ = dispatch_core_command(ui, (**cmd).clone());
             }
             UiCommand::ImportLocalSessions { .. } => {
-                match dispatch_core_command(ui, (**cmd).clone()) {
+                let batch_seq = ui.allocate_import_dispatch_seq();
+                match dispatch_core_command_with_attempt(ui, (**cmd).clone(), None, Some(batch_seq))
+                {
                     Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
-                        let _ = ui.record_import_dispatch_receipt(ImportDispatchOutcome::Accepted);
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
+                            ImportDispatchOutcome::Accepted,
+                        );
                     }
                     Err(CommandSendError::Backpressure { .. }) => {
-                        let _ = ui.record_import_dispatch_receipt(
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
                             ImportDispatchOutcome::QueuedBackpressure,
                         );
                     }
                     Err(CommandSendError::Disconnected) => {
-                        let receipt =
-                            ui.record_import_dispatch_receipt(ImportDispatchOutcome::Disconnected);
+                        let _ = ui.record_import_dispatch_receipt_with_seq(
+                            batch_seq,
+                            ImportDispatchOutcome::Disconnected,
+                        );
                         ui.record_import_terminal_failure(
-                            receipt.seq,
+                            batch_seq,
                             "后台核心通道已断开，导入请求未送达，请重连后重试".to_owned(),
                         );
                         dirty.overlay = true;

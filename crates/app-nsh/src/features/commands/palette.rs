@@ -958,13 +958,13 @@ impl CommandPaletteState {
         if result_generation != current_coord_generation {
             return false;
         }
-        if awaiting.dispatched {
-            if let Some(expected_gen) = awaiting.coordinator_generation
-                && expected_gen != result_generation
-            {
-                return false;
-            }
-        } else if result_generation <= awaiting.base_coordinator_generation {
+        // P2-3: strictly require `awaiting.dispatched == true` before consuming any result page.
+        if !awaiting.dispatched {
+            return false;
+        }
+        if let Some(expected_gen) = awaiting.coordinator_generation
+            && expected_gen != result_generation
+        {
             return false;
         }
 
@@ -1916,13 +1916,22 @@ pub fn handle_palette_key_input(
             state.bump_ui();
         }
         PaletteKeyAction::AcceptSelected => {
+            let manages_own_focus = {
+                let pal = state.palette.borrow();
+                pal.rows()
+                    .get(pal.selected_index)
+                    .copied()
+                    .is_some_and(|row| palette_row_manages_own_focus(&pal, row))
+            };
             accept_palette_row(cx, state, None);
-            // P2-04: never refocus an input belonging to an overlay that has already closed.
-            if state.palette.borrow().open
-                && cx.store.overlays.borrow().palette_open
-                && let Some(r) = input_ref
-            {
-                r.focus();
+            // P2-04 / P2-6: never refocus an input belonging to an overlay that has already closed;
+            // restore workbench focus when the action closed the palette without targeting another focus region.
+            if state.palette.borrow().open && cx.store.overlays.borrow().palette_open {
+                if let Some(r) = input_ref {
+                    r.focus();
+                }
+            } else if !manages_own_focus {
+                restore_focus_after_palette_close(cx);
             }
         }
         PaletteKeyAction::Dismiss => {
@@ -1936,13 +1945,36 @@ pub fn handle_palette_key_input(
     action
 }
 
-/// Restores keyboard focus to a live workbench landmark when the command palette dismisses (`P2-04`).
+fn palette_row_manages_own_focus(pal: &CommandPaletteState, row: PaletteRow) -> bool {
+    match row {
+        PaletteRow::Command(
+            PaletteCommandKind::FilterSidebar
+            | PaletteCommandKind::FocusComposer
+            | PaletteCommandKind::OpenSettings
+            | PaletteCommandKind::OpenWorkspaces
+            | PaletteCommandKind::OpenPeers
+            | PaletteCommandKind::OpenMonitor
+            | PaletteCommandKind::ImportLocalSessions,
+        )
+        | PaletteRow::SettingsSection(_) => true,
+        PaletteRow::RegisteredCommand(reg_idx) => pal
+            .registered_commands
+            .get(reg_idx)
+            .is_some_and(|spec| matches!(spec.id, "sidebar.focus_search" | "sidebar.open_peers")),
+        _ => false,
+    }
+}
+
+/// Restores keyboard focus to a live workbench landmark when the command palette dismisses (`P2-04` / `P2-6`).
 pub(crate) fn restore_focus_after_palette_close(cx: &FeatureCtx) {
     let overlays = cx.store.overlays.borrow();
     if overlays.palette_open || overlays.import_sessions_open {
         return;
     }
     drop(overlays);
+    if cx.store.signals.settings_open.get_untracked() {
+        return;
+    }
     let preferred = cx
         .store
         .signals
@@ -2485,6 +2517,7 @@ pub fn render_command_palette_overlay(
                     let composing = state_backdrop.palette.borrow().is_composing;
                     if !composing {
                         cx_backdrop.dispatch(UiIntent::ClosePalette);
+                        restore_focus_after_palette_close(&cx_backdrop);
                     }
                 }),
         )
@@ -2769,11 +2802,17 @@ fn render_palette_results_inner(
                                 && pal.rows().get(idx) == Some(&row)
                         };
                         if still_same {
+                            let manages_own_focus =
+                                palette_row_manages_own_focus(&state_click.palette.borrow(), row);
                             accept_palette_row(&cx_click, &state_click, Some(idx));
                             if state_click.palette.borrow().open
-                                && let Some(r) = input_ref
+                                && cx_click.store.overlays.borrow().palette_open
                             {
-                                r.focus();
+                                if let Some(r) = input_ref {
+                                    r.focus();
+                                }
+                            } else if !manages_own_focus {
+                                restore_focus_after_palette_close(&cx_click);
                             }
                         }
                     })

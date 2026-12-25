@@ -1570,3 +1570,45 @@ fn p1_12_all_five_sidebar_palette_commands_execute_real_actions_from_palette_row
         clear_sidebar_state_for(&ui);
     });
 }
+
+#[test]
+fn p2_5_sidebar_focus_search_arms_deferred_focus_when_collapsed_and_consumes_on_render() {
+    use std::cell::Cell;
+
+    with_reactive_root(|| {
+        let model = WorkbenchStore::with_demo_data();
+        let (ui, cx, _cmds) = make_test_ctx(model, 1440.0, 900.0);
+        install(&cx);
+        let state = sidebar_state_for(&ui);
+
+        let focus_hits = Rc::new(Cell::new(0usize));
+        {
+            let hits = Rc::clone(&focus_hits);
+            cx.register_focus_region_consumer(ShellFocusRegion::Sidebar, move || {
+                hits.set(hits.get() + 1);
+                true
+            });
+        }
+
+        // Collapse sidebar first, then execute `sidebar.focus_search`: must expand AND arm deferred focus.
+        cx.dispatch(UiIntent::ToggleSidebar);
+        assert!(ui.signals.sidebar_collapsed.get_untracked());
+        assert!(execute_sidebar_palette_command(&cx, "sidebar.focus_search"));
+        assert!(!ui.signals.sidebar_collapsed.get_untracked());
+        assert!(
+            has_pending_focus_search(&ui),
+            "expanding from collapsed rail must arm one-shot pending_focus_search"
+        );
+
+        // Rendering the newly expanded full sidebar consumes the deferred focus flag once.
+        let hits_before = focus_hits.get();
+        let _rendered = render_sidebar_full_content(&cx, &state, &current_theme(), None, false);
+        assert!(
+            !has_pending_focus_search(&ui),
+            "render_sidebar_full_content must consume pending_focus_search"
+        );
+        assert_eq!(focus_hits.get(), hits_before + 1);
+
+        clear_sidebar_state_for(&ui);
+    });
+}
