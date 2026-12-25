@@ -2054,16 +2054,17 @@ fn controller_registry_evicts_on_owner_dispose_and_history_pagination_is_single_
 fn worktree_git_auto_refreshes_on_active_thread_switch_and_remote_diff_reentry_refreshes() {
     let rt = Runtime::default();
     let _entered = rt.enter();
-    let (owner, ()) = create_root(|| {
-        let base = std::env::temp_dir().join(format!("sb-wo211-git-switch-{}", std::process::id()));
-        let dir_a = base.join("repo_a");
-        let dir_b = base.join("repo_b");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&dir_a).expect("create dir_a");
-        std::fs::create_dir_all(&dir_b).expect("create dir_b");
-        let dir_a_str = dir_a.to_string_lossy().to_string();
-        let dir_b_str = dir_b.to_string_lossy().to_string();
 
+    let base = std::env::temp_dir().join(format!("sb-wo211-git-switch-{}", std::process::id()));
+    let dir_a = base.join("repo_a");
+    let dir_b = base.join("repo_b");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir_a).expect("create dir_a");
+    std::fs::create_dir_all(&dir_b).expect("create dir_b");
+    let dir_a_str = dir_a.to_string_lossy().to_string();
+    let dir_b_str = dir_b.to_string_lossy().to_string();
+
+    let (owner, (cx, dispatched, ctl, _el)) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
         model.workspaces.push(WorkspaceProject {
             id: "ws-a".to_owned(),
@@ -2109,66 +2110,70 @@ fn worktree_git_auto_refreshes_on_active_thread_switch_and_remote_diff_reentry_r
             .set(ActiveThreadSignal::local("thr-a"));
         ctl.diff_section_mode.set(DiffSectionMode::WorktreeGit);
 
-        let _el = mount(cx.clone());
-        assert_eq!(
-            ctl.git_snapshot_scope.borrow().as_ref(),
-            Some(&("thr-a".to_owned(), dir_a_str))
-        );
-        assert!(ctl.git_snapshot.borrow().is_some());
-        let gen_after_a = ctl.git_request_gen.get();
-
-        // P1-5 regression: switching active thread from A to B while staying in `WorktreeGit`
-        // MUST automatically refresh and populate thread B's snapshot instead of getting stuck at None!
-        cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
-        cx.store
-            .signals
-            .active_thread
-            .set(ActiveThreadSignal::local("thr-b"));
-        assert!(ctl.git_request_gen.get() > gen_after_a);
-        assert_eq!(
-            ctl.git_snapshot_scope.borrow().as_ref(),
-            Some(&("thr-b".to_owned(), dir_b_str))
-        );
-        assert!(ctl.git_snapshot.borrow().is_some());
-        assert!(ctl.git_refreshing_scope.borrow().is_none());
-
-        // §3-3 regression: leaving `Review(Diff)` and re-entering triggers a fresh remote diff load.
-        cx.store.model.borrow_mut().active_remote_thread =
-            Some(make_remote_thread_state("peer-re", "sw-re", "rthr-re"));
-        cx.store
-            .signals
-            .active_thread
-            .set(ActiveThreadSignal::remote("peer-re", "rthr-re"));
-        let count_load_remote = || {
-            dispatched
-                .borrow()
-                .iter()
-                .filter(|intent| {
-                    matches!(
-                        intent,
-                        UiIntent::DispatchCore(cmd) if matches!(
-                            cmd.as_ref(),
-                            UiCommand::LoadRemoteThreadChanges { host_id, thread_id, .. }
-                                if host_id == "peer-re" && thread_id == "rthr-re"
-                        )
-                    )
-                })
-                .count()
-        };
-        assert_eq!(count_load_remote(), 1);
-
-        // Leave Review(Diff) -> re-enter Review(Diff) -> dispatches fresh load (count == 2).
-        cx.store
-            .signals
-            .right_panel_route
-            .set(RightPanelRoute::Files(FilesSubTab::Library));
-        cx.store
-            .signals
-            .right_panel_route
-            .set(RightPanelRoute::Review(ReviewSubTab::Diff));
-        assert_eq!(count_load_remote(), 2);
-
-        let _ = std::fs::remove_dir_all(&base);
+        let el = mount(cx.clone());
+        (cx, dispatched, ctl, el)
     });
+
+    // `create_root` has now dropped `RootGuard` (`end_updates`), so the initial `effect` in
+    // `mount_workspace_shell` has flushed and every subsequent signal write flushes immediately.
+    assert_eq!(
+        ctl.git_snapshot_scope.borrow().as_ref(),
+        Some(&("thr-a".to_owned(), dir_a_str))
+    );
+    assert!(ctl.git_snapshot.borrow().is_some());
+    let gen_after_a = ctl.git_request_gen.get();
+
+    // P1-5 regression: switching active thread from A to B while staying in `WorktreeGit`
+    // MUST automatically refresh and populate thread B's snapshot instead of getting stuck at None!
+    cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
+    cx.store
+        .signals
+        .active_thread
+        .set(ActiveThreadSignal::local("thr-b"));
+    assert!(ctl.git_request_gen.get() > gen_after_a);
+    assert_eq!(
+        ctl.git_snapshot_scope.borrow().as_ref(),
+        Some(&("thr-b".to_owned(), dir_b_str))
+    );
+    assert!(ctl.git_snapshot.borrow().is_some());
+    assert!(ctl.git_refreshing_scope.borrow().is_none());
+
+    // §3-3 regression: leaving `Review(Diff)` and re-entering triggers a fresh remote diff load.
+    cx.store.model.borrow_mut().active_remote_thread =
+        Some(make_remote_thread_state("peer-re", "sw-re", "rthr-re"));
+    cx.store
+        .signals
+        .active_thread
+        .set(ActiveThreadSignal::remote("peer-re", "rthr-re"));
+    let count_load_remote = || {
+        dispatched
+            .borrow()
+            .iter()
+            .filter(|intent| {
+                matches!(
+                    intent,
+                    UiIntent::DispatchCore(cmd) if matches!(
+                        cmd.as_ref(),
+                        UiCommand::LoadRemoteThreadChanges { host_id, thread_id, .. }
+                            if host_id == "peer-re" && thread_id == "rthr-re"
+                    )
+                )
+            })
+            .count()
+    };
+    assert_eq!(count_load_remote(), 1);
+
+    // Leave Review(Diff) -> re-enter Review(Diff) -> dispatches fresh load (count == 2).
+    cx.store
+        .signals
+        .right_panel_route
+        .set(RightPanelRoute::Files(FilesSubTab::Library));
+    cx.store
+        .signals
+        .right_panel_route
+        .set(RightPanelRoute::Review(ReviewSubTab::Diff));
+    assert_eq!(count_load_remote(), 2);
+
     owner.dispose();
+    let _ = std::fs::remove_dir_all(&base);
 }
