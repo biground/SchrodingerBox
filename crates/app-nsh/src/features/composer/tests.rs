@@ -2107,6 +2107,7 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
 #[test]
 fn ghost_tab_rejects_cross_thread_switch_draft_rev_drift_layout_bump_and_routes_present_receipt_hook()
  {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let thr_a = make_thread("thr-a", ThreadRunState::Idle);
     let thr_b = make_thread("thr-b", ThreadRunState::Idle);
     TestHarness::run(
@@ -2611,6 +2612,7 @@ fn update_thread_config_preserves_unmodified_field_for_model_thinking_and_single
 #[test]
 fn draft_saved_preserves_presented_ghost_next_prompts_refreshes_plan_and_thread_switch_clears_store_overlays()
  {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let thr_a = make_thread("thr-a", ThreadRunState::Idle);
     let thr_b = make_thread("thr-b", ThreadRunState::Idle);
     let mut model = store_with_threads(vec![thr_a.clone(), thr_b.clone()], Some("thr-a"));
@@ -4005,6 +4007,26 @@ fn p1_05_parent_rejection_preserves_slash_overrides_and_queued_items_end_to_end(
 // 12. WO-209c F-Wave2A Round 2 Closure Regressions (R2-P1-01/02, R2-P2-01/02)
 // =========================================================================
 
+struct ScopedPrefsTestLock {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: UiPreferences,
+}
+
+impl ScopedPrefsTestLock {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for ScopedPrefsTestLock {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 fn replay_core_event(ui: &UiStore, event: CoreEvent) {
     let mut dirty = DirtyFlags::default();
     let mut effects = Vec::new();
@@ -4062,6 +4084,7 @@ impl PreflightReviewPort for SequencePreflightReviewer {
 #[test]
 fn r2_p1_01_and_r2_p2_02_workspace_switch_invalidates_staged_permission_and_pending_confirm_without_new_thread()
  {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let ws_a = make_workspace_project("ws-a", "Project A", "/tmp/ws-a");
     let ws_b = make_workspace_project("ws-b", "Project B", "/tmp/ws-b");
     let ws_uncat = make_workspace_project(UNCATEGORIZED_WORKSPACE_ID, "未分类", "/tmp/uncat");
@@ -4326,6 +4349,7 @@ fn r2_p1_01_and_r2_p2_02_workspace_switch_invalidates_staged_permission_and_pend
 
 #[test]
 fn r2_p1_02_stop_click_pauses_immediately_blocks_pre_ack_completed_and_async_preflight_resume() {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let running = ThreadRunState::Running {
         action_summary: "running".to_owned(),
     };
@@ -4610,6 +4634,7 @@ fn r2_p1_02_stop_click_pauses_immediately_blocks_pre_ack_completed_and_async_pre
 #[test]
 fn r2_p2_01_auto_dequeue_on_completed_preserves_queue_head_payload_and_order_on_channel_disconnect()
 {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
     let running = ThreadRunState::Running {
         action_summary: "working".to_owned(),
     };

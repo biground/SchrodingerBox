@@ -113,6 +113,11 @@ pub struct AuthoritativeComposerTarget {
 }
 
 /// Captures the current committed authoritative composer target from [`UiStore::model`].
+///
+/// For existing local/remote threads (`!active_thread.is_empty_state()`), the active target is
+/// uniquely identified by `(active_thread, draft_key)`; `workspace_id` is scoped strictly to
+/// new-thread drafts so same-thread refreshes never falsely report a target switch when
+/// `model.active_workspace_id` synchronizes with the thread's workspace metadata.
 pub fn snapshot_authoritative_composer_target(ui: &UiStore) -> AuthoritativeComposerTarget {
     let model = ui.model.borrow();
     let active_thread = if let Some(remote) = model.active_remote_thread.as_ref() {
@@ -126,7 +131,11 @@ pub fn snapshot_authoritative_composer_target(ui: &UiStore) -> AuthoritativeComp
         crate::store::ActiveThreadSignal::default()
     };
     let draft_key = model.active_composer_draft_key().unwrap_or_default();
-    let workspace_id = model.active_workspace_id.clone();
+    let workspace_id = if active_thread.is_empty_state() {
+        model.active_workspace_id.clone()
+    } else {
+        String::new()
+    };
     let is_remote_new_draft = model.remote_new_thread_draft.is_some();
     AuthoritativeComposerTarget {
         active_thread,

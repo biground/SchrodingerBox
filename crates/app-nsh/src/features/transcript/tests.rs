@@ -847,6 +847,7 @@ fn user_message_markdown_preserves_newlines_blank_lines_and_bidirectional_offset
 
 #[test]
 fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
+    let _prefs_lock = ScopedTranscriptPrefsTestLock::acquire();
     let rt = Runtime::default();
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
@@ -3225,12 +3226,34 @@ fn r2_2_3_4_appended_detached_count_stale_approval_guard_and_turn_metrics_isolat
     assert_eq!(ctrl.thread_meta_rev.get_untracked(), tm_before);
 }
 
+struct ScopedTranscriptPrefsTestLock {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: UiPreferences,
+}
+
+impl ScopedTranscriptPrefsTestLock {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for ScopedTranscriptPrefsTestLock {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 #[test]
 fn r2_p1_03_inline_edit_and_composer_survive_background_remote_opened_and_stale_thread_selected() {
+    let _prefs_lock = ScopedTranscriptPrefsTestLock::acquire();
     let rt = Runtime::default();
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
         let mut model = WorkbenchStore::empty_state();
+        model.active_workspace_id = "ws-1".to_owned();
         let agy_items = vec![
             TranscriptItem::user("u-1", "旧提问", "10:00"),
             TranscriptItem::assistant("a-1", "旧回复", "10:01", false),
