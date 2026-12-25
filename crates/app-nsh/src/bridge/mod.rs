@@ -6432,13 +6432,12 @@ mod tests {
             *ui.pending_thread_create.borrow_mut() = None;
 
             // Cancelling a CreateRemoteThread directly in exhausted_backpressure atomically clears pending!
-            let full_sink = Rc::new(|cmd: UiCommand| {
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|cmd: UiCommand| {
                 Err(CommandSendError::Backpressure {
                     command: Box::new(cmd),
                     capacity: 1,
                 })
-            });
-            *ui.command_sink.borrow_mut() = Some(full_sink);
+            }));
             handle_intent(&ui, UiIntent::SendDraft(mk_remote_send("peer-3", "sw-3")));
             assert!(ui.pending_thread_create.borrow().is_some());
             for _ in 0..MAX_MUTATING_BACKPRESSURE_RETRIES {
@@ -7984,8 +7983,8 @@ mod tests {
                     event: CoreEvent::DraftSaved {
                         draft_key: "thr-seal".to_owned(),
                         version: 1,
+                        saved_len: 15,
                         applied: true,
-                        updated_at_ms: 100,
                     },
                 })],
                 0,

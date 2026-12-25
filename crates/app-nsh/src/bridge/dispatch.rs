@@ -245,6 +245,7 @@ fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
             generation,
         } => {
             let mut coord = ui.page_coordinator.borrow_mut();
+            let coord = &mut *coord;
             let (pending_slot, inflight_slot) = match direction {
                 PageDirection::Older => (
                     &mut coord.older_pending_dispatch,
@@ -3013,6 +3014,7 @@ fn enqueue_or_dispatch_page(
 ) {
     let (cancelled_gen, to_send) = {
         let mut coord = ui.page_coordinator.borrow_mut();
+        let coord = &mut *coord;
         // R2-04: if this same (consumer, direction) already has an unaccepted request waiting for
         // capacity, cancel it immediately so the newer page request can dispatch right away.
         let cancelled = match direction {

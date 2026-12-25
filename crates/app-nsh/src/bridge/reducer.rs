@@ -2709,10 +2709,15 @@ fn converge_active_target_after_removal(
                         .threads
                         .iter()
                         .any(|t| t.id == local_id && !model.is_thread_archived(&t.id));
-                    exists.then(|| ConvergedTarget::Local {
-                        tab_key: key,
-                        thread_id: local_id.to_owned(),
-                    })
+                    if exists {
+                        let thread_id = local_id.to_owned();
+                        Some(ConvergedTarget::Local {
+                            tab_key: key,
+                            thread_id,
+                        })
+                    } else {
+                        None
+                    }
                 } else if let Some(rest) = key.strip_prefix("remote:")
                     && let Some((host_id, thread_id)) = rest.split_once(':')
                 {
@@ -2720,11 +2725,17 @@ fn converge_active_target_after_removal(
                         .paired_peers
                         .iter()
                         .any(|p| p.host_id == host_id && !p.revoked);
-                    peer_valid.then(|| ConvergedTarget::Remote {
-                        tab_key: key,
-                        host_id: host_id.to_owned(),
-                        thread_id: thread_id.to_owned(),
-                    })
+                    if peer_valid {
+                        let host_id = host_id.to_owned();
+                        let thread_id = thread_id.to_owned();
+                        Some(ConvergedTarget::Remote {
+                            tab_key: key,
+                            host_id,
+                            thread_id,
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
