@@ -1220,6 +1220,7 @@ fn reset_in_flight_reads_on_lagged(
             }
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
+            coord.fence_notice_active = true;
         }
         if let Some(pending) = coord.pending_dispatch.take() {
             cancelled_reads.push(ReadTrackMeta::Search {
@@ -1257,6 +1258,7 @@ fn reset_in_flight_reads_on_lagged(
             }
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
+            coord.fence_notice_active = true;
         }
         if let Some(lost) = coord.newer_in_flight.take() {
             let prev_gen = coord.current_generation(lost.consumer, PageDirection::Newer);
@@ -1274,6 +1276,7 @@ fn reset_in_flight_reads_on_lagged(
             }
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
+            coord.fence_notice_active = true;
         }
         if let Some(pending) = coord.older_pending_dispatch.take() {
             cancelled_reads.push(ReadTrackMeta::Page {
@@ -1354,6 +1357,7 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
             None
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.fence_notice_active = false;
             coord.last_error = None;
             if !coord.is_busy() {
                 if let Some(next) = coord.take_next_queued() {
@@ -1391,6 +1395,7 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
             Vec::new()
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.fence_notice_active = false;
             coord.last_error = None;
             let mut promoted = Vec::new();
             if coord.older_in_flight.is_none()

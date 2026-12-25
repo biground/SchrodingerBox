@@ -283,6 +283,7 @@ fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
                     .take()
                     .expect("checked pending_dispatch");
                 coord.in_flight = Some(req.clone());
+                coord.fence_notice_active = false;
                 coord.last_error = None;
                 *ui.active_search.borrow_mut() = Some(req);
             }
@@ -310,6 +311,7 @@ fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
             {
                 let req = pending_slot.take().expect("checked pending_slot");
                 *inflight_slot = Some(req.clone());
+                coord.fence_notice_active = false;
                 coord.last_error = None;
                 *ui.active_page_request.borrow_mut() = Some(req);
             }
@@ -343,6 +345,7 @@ fn on_read_track_released(
                 coord.in_flight = None;
             }
             if let Some(msg) = reason {
+                coord.fence_notice_active = false;
                 coord.last_error = Some(msg.to_owned());
             }
             if allow_promote_queued
@@ -408,6 +411,7 @@ fn on_read_track_released(
                 }
             }
             if let Some(msg) = reason {
+                coord.fence_notice_active = false;
                 coord.last_error = Some(msg.to_owned());
             }
             let dir_busy = match direction {
@@ -2860,16 +2864,17 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 }
             }
         }
+        // R2-03 / R3 P2-3: `build_submit_command` rejects empty/None `remote_shared_workspace_id`
+        // on real remote creates; normalizing `shared_workspace_id.as_deref().unwrap_or("")`
+        // guarantees uniform conservative `(host_id, sw_key)` tainting even for synthetic states.
         let tainted_at_creation = origin == PendingCreateOrigin::Remote
-            && host_id
-                .as_ref()
-                .zip(shared_workspace_id.as_ref())
-                .is_some_and(|(h, sw)| {
-                    ui.unresolved_expired_remote_creates
-                        .borrow()
-                        .get(&(h.clone(), sw.clone()))
-                        .is_some_and(|q| !q.is_empty())
-                });
+            && host_id.as_deref().is_some_and(|h| {
+                let sw = shared_workspace_id.as_deref().unwrap_or("");
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(h.to_owned(), sw.to_owned()))
+                    .is_some_and(|q| !q.is_empty())
+            });
         let command_id = ui.next_request_generation();
         let origin_draft_key = payload
             .submit_source
@@ -3035,8 +3040,9 @@ pub fn check_pending_thread_create_timeout(ui: &UiStore, now: Instant) -> bool {
     let (tone, notice) = match outcome {
         TimeoutOutcome::None => return false,
         TimeoutOutcome::ReconciledViaObservedTainted => (
-            ToastTone::Info,
-            "新建远端会话期间已发现新增远端会话，已自动对账结案并完整保留当前草稿".to_owned(),
+            ToastTone::Warning,
+            "远端工作区仍有未确认的旧创建结果；已保留当前草稿，请核对侧栏新增会话并确认无残留后再新建"
+                .to_owned(),
         ),
         TimeoutOutcome::EnteredExpiredVerification => (ToastTone::Warning, reason),
     };
@@ -3110,19 +3116,18 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
         if !p.is_expired_awaiting_verification() {
             return false;
         }
+        // R3 P2-3: use `shared_workspace_id.as_deref().unwrap_or("")` so even synthetic remote
+        // creations without a shared workspace ID obey the same conservative queue cap & keying.
         p.origin == PendingCreateOrigin::Remote
-            && p.host_id
-                .as_ref()
-                .zip(p.shared_workspace_id.as_ref())
-                .is_some_and(|(h, sw)| {
-                    ui.unresolved_expired_remote_creates
-                        .borrow()
-                        .get(&(h.clone(), sw.clone()))
-                        .is_some_and(|q| {
-                            q.len()
-                                >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE
-                        })
-                })
+            && p.host_id.as_deref().is_some_and(|h| {
+                let sw = p.shared_workspace_id.as_deref().unwrap_or("");
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(h.to_owned(), sw.to_owned()))
+                    .is_some_and(|q| {
+                        q.len() >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE
+                    })
+            })
     };
     if at_cap {
         let notice =
@@ -3155,8 +3160,9 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
         return false;
     };
     if pending.origin == PendingCreateOrigin::Remote
-        && let (Some(host_id), Some(sw_id)) = (pending.host_id, pending.shared_workspace_id)
+        && let Some(host_id) = pending.host_id
     {
+        let sw_id = pending.shared_workspace_id.unwrap_or_default();
         let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
         let queue = unresolved.entry((host_id, sw_id)).or_default();
         queue.push_back(crate::store::UnresolvedExpiredRemoteCreate {
@@ -3169,6 +3175,30 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     dirty.transient = true;
     ui.commit_dirty(&dirty);
     true
+}
+
+/// Explicitly acknowledges and clears all queued [`crate::store::UnresolvedExpiredRemoteCreate`]
+/// entries for `(host_id, shared_workspace_id)` once the user has confirmed the sidebar has no
+/// remaining orphaned creations, restoring clean automatic creation claiming (`R2-03`, `R3-1`).
+pub fn acknowledge_unresolved_remote_creates(
+    ui: &UiStore,
+    host_id: &str,
+    shared_workspace_id: &str,
+) -> usize {
+    let key = (host_id.to_owned(), shared_workspace_id.to_owned());
+    let cleared = ui
+        .unresolved_expired_remote_creates
+        .borrow_mut()
+        .remove(&key)
+        .map_or(0, |q| q.len());
+    if cleared > 0 {
+        ui.transient.borrow_mut().last_submit_rejection = None;
+        let mut dirty = DirtyFlags::default();
+        dirty.composer = true;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
+    }
+    cleared
 }
 
 fn enqueue_or_dispatch_search(

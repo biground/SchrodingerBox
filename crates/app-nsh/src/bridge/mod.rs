@@ -17,11 +17,12 @@ pub mod stream;
 
 pub use dispatch::{
     GRACEFUL_EXIT_CORE_JOIN_WAIT_MS, GRACEFUL_EXIT_DRAFT_WAIT_MS,
-    MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, MAX_MUTATING_BACKPRESSURE_RETRIES, apply_draft_mutation,
-    apply_draft_mutation_target, begin_forced_app_quit_fallback, begin_graceful_quit,
-    begin_graceful_quit_rc, check_pending_thread_create_timeout, dispatch_core_command,
-    dispatch_recovery_command, flush_all_dirty_drafts, flush_all_dirty_drafts_detailed,
-    handle_intent, is_idempotent_command, retry_backpressured_commands, retry_exhausted_commands,
+    MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, MAX_MUTATING_BACKPRESSURE_RETRIES,
+    acknowledge_unresolved_remote_creates, apply_draft_mutation, apply_draft_mutation_target,
+    begin_forced_app_quit_fallback, begin_graceful_quit, begin_graceful_quit_rc,
+    check_pending_thread_create_timeout, dispatch_core_command, dispatch_recovery_command,
+    flush_all_dirty_drafts, flush_all_dirty_drafts_detailed, handle_intent, is_idempotent_command,
+    retry_backpressured_commands, retry_exhausted_commands,
 };
 pub use ingress::{
     CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands,
@@ -9164,7 +9165,9 @@ mod tests {
                     .is_some_and(|p| p.is_accepted() && p.draft_version == 2)
             );
 
-            // Late X arrives FIRST -> MUST decrement taint counter and ONLY update sidebar summary!
+            // Late X arrives FIRST while Y is active (`m == 1`): under R3-1 conservation law,
+            // absorb `rem-x-late` into unresolved preexisting & Y.observed WITHOUT popping the
+            // unresolved queue yet, and ONLY update sidebar summary!
             let _ = driver.process_frames(
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
@@ -9179,15 +9182,27 @@ mod tests {
                 })],
                 10,
             );
-            assert!(
-                ui.unresolved_expired_remote_creates.borrow().is_empty(),
-                "late X must consume the unresolved disambiguation count"
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&("peer-b".to_owned(), "sw-b".to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "first arrival (m == 1) while Y is active must absorb without popping unresolved queue"
             );
             assert!(
-                ui.pending_thread_create
+                ui.unresolved_expired_remote_creates
                     .borrow()
-                    .as_ref()
-                    .is_some_and(|p| p.is_accepted() && p.draft_version == 2),
+                    .get(&("peer-b".to_owned(), "sw-b".to_owned()))
+                    .and_then(|q| q.front())
+                    .is_some_and(|e| e.preexisting_remote_thread_ids.contains("rem-x-late"))
+            );
+            assert!(
+                ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                    p.is_accepted()
+                        && p.draft_version == 2
+                        && p.observed_tainted_remote_ids.contains("rem-x-late")
+                }),
                 "late X must NEVER steal Y's AcceptedAwaitingReply slot"
             );
             assert!(ui.model.borrow().active_remote_thread.is_none());
@@ -9569,8 +9584,10 @@ mod tests {
                 Some("rem-e4a-z")
             );
 
-            // (4b) After manual `finish`, user explicitly opens X -> pops unresolved AND opens X ->
-            //      subsequent Y is claimed normally!
+            // (4b) R3-1: after manual `finish`, user explicitly opens an existing/selected thread
+            //      (`explicitly_selected_remote == true`) -> MUST open normally WITHOUT popping
+            //      the unresolved queue; explicit `acknowledge_unresolved_remote_creates` then
+            //      clears the queue so subsequent Y is claimed normally!
             submit_and_expire(&ui, "e4b-v1");
             assert!(ui.finish_expired_pending_create_verification());
             handle_intent(
@@ -9596,7 +9613,14 @@ mod tests {
                 })],
                 8,
             );
-            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "explicitly_selected_remote must NEVER pop unresolved_expired_remote_creates"
+            );
             assert_eq!(
                 ui.model
                     .borrow()
@@ -9604,8 +9628,10 @@ mod tests {
                     .as_ref()
                     .map(|v| v.summary.thread_id.as_str()),
                 Some("rem-e4b-x"),
-                "explicitly selected X must open normally while draining unresolved queue"
+                "explicitly selected thread must still open normally"
             );
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
             handle_intent(
                 &ui,
                 UiIntent::NewThread {
@@ -9653,10 +9679,12 @@ mod tests {
                 Some("rem-e4b-y")
             );
 
-            // (5) Zero self-sustaining loop: after manual `finish`, X silently vanishes, Y's reply
-            //     arrives first -> consumes unresolved & records Y.observed_tainted_remote_ids
-            //     (v2 intact) -> 15s timeout directly reconciles & clears Y (unresolved == 0,
-            //     v2 intact, NOT re-entering ExpiredAwaitingVerification) -> next create Z claims
+            // (5) Zero self-sustaining growth + explicit acknowledgement exit (R3-1): after manual
+            //     `finish`, X permanently vanishes, Y's reply arrives first (`m == 1`) -> suppressed
+            //     and absorbed (unresolved stays 1, v2 intact) -> 15s timeout clears Y via
+            //     `ReconciledViaObservedTainted` WITHOUT appending to unresolved (queue stays 1,
+            //     zero self-sustaining growth, honest warning notice, v2 intact) -> explicit
+            //     `acknowledge_unresolved_remote_creates` clears queue to 0 -> next create Z claims
             //     cleanly on its very first RemoteThreadOpened!
             submit_and_expire(&ui, "e5-x-vanish");
             assert!(ui.finish_expired_pending_create_verification());
@@ -9680,7 +9708,7 @@ mod tests {
                     v5_send,
                 )),
             );
-            // X silently vanished; Y's reply arrives first and consumes the unresolved entry.
+            // X silently vanished; Y's reply arrives first (`m == 1`) -> absorbed, queue stays 1!
             let _ = driver.process_frames(
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
@@ -9695,7 +9723,14 @@ mod tests {
                 })],
                 10,
             );
-            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "m == 1 arrival must keep unresolved queue at 1 (conservation law)"
+            );
             assert!(ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
                 p.is_accepted() && p.observed_tainted_remote_ids.contains("rem-e5-y")
             }));
@@ -9703,20 +9738,39 @@ mod tests {
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
                 "e5-y-v2-intact"
             );
-            // 15s timeout sees observed_tainted_remote_ids non-empty -> reconciles & clears Y!
+            // 15s timeout sees observed_tainted_remote_ids non-empty -> clears Y without growing
+            // unresolved queue (stays 1, honest warning notice, v2 intact)!
             let future_y = Instant::now()
                 + crate::store::PENDING_THREAD_CREATE_TIMEOUT
                 + Duration::from_secs(1);
             assert!(check_pending_thread_create_timeout(&ui, future_y));
             assert!(
                 ui.pending_thread_create.borrow().is_none(),
-                "Y with observed_tainted_remote_ids must reconcile cleanly on timeout (no loop!)"
+                "Y with observed_tainted_remote_ids must clear slot cleanly on timeout (no loop!)"
             );
-            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "ReconciledViaObservedTainted must NOT append to unresolved queue (zero growth)"
+            );
+            assert!(
+                ui.transient
+                    .borrow()
+                    .last_submit_rejection
+                    .as_deref()
+                    .is_some_and(|m| m.contains("未确认的旧创建结果")),
+                "R3 P2-6: timeout notice must honestly warn about unconfirmed old creation"
+            );
             assert_eq!(
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
                 "e5-y-v2-intact"
             );
+            // User verifies sidebar has no orphaned X and acknowledges -> queue clears to 0!
+            assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
 
             // Next create Z is claimed immediately on its very first RemoteThreadOpened!
             let v5z_cur = ui.model.borrow().draft_version_for(Some(&rkey));
@@ -9797,7 +9851,8 @@ mod tests {
                     .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
                 "Y submitted while unresolved queue is non-empty MUST set tainted_at_creation = true"
             );
-            // Y arrives FIRST -> pops X from unresolved queue, writes summary only, v2 intact.
+            // Y arrives FIRST (`m == 1`) -> absorbed without popping X (queue stays 1), writes
+            // summary only, v2 intact.
             let _ = driver.process_frames(
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
@@ -9812,15 +9867,23 @@ mod tests {
                 })],
                 12,
             );
-            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "Y arriving first (m == 1) must NOT prematurely pop X from unresolved queue"
+            );
             assert!(ui.is_reconciled_expired_remote_id(host, sw, "rem-f1-y"));
             assert_eq!(
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
                 "f1-y-v2-protected"
             );
             assert!(ui.confirmed_draft_versions.borrow().get(&rkey).is_none());
-            // Late X arrives SECOND (queue already empty!) -> MUST NOT claim Y, wipe v2, write
-            // DraftSaved, or switch active view/selection to X!
+            // Late X arrives SECOND (`m == 2`) -> exact conservation automatically pops 1 entry
+            // (queue becomes 0!) while STILL forbidding claim, draft clear, DraftSaved, or view
+            // switch!
             let _ = driver.process_frames(
                 &ui,
                 vec![SubscriberFrame::Event(SequencedEvent {
@@ -9834,6 +9897,10 @@ mod tests {
                     },
                 })],
                 13,
+            );
+            assert!(
+                ui.unresolved_expired_remote_creates.borrow().is_empty(),
+                "second distinct arrival (m == 2) must pop 1 unresolved entry so queue reaches 0"
             );
             assert!(ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
                 p.is_accepted()
@@ -9983,6 +10050,29 @@ mod tests {
                 + Duration::from_secs(1);
             assert!(check_pending_thread_create_timeout(&ui, future_f2));
             assert!(ui.pending_thread_create.borrow().is_none());
+            // Only 1 `RemoteThreadOpened` arrived (`m == 1`), so unresolved stays 1 until Y's own
+            // open (or snapshot when idle) reconciles the remaining entry cleanly!
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-f2-y-in-snap"),
+                        snapshot: make_remote_snapshot("rem-f2-y-in-snap", "m-f2-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 3120,
+                    },
+                })],
+                16,
+            );
             assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
 
             // (8) R-205e R2 P2-1 / P2-2 / P2-3:
@@ -10151,6 +10241,378 @@ mod tests {
                     .as_ref()
                     .is_some_and(|p| p.is_expired_awaiting_verification())
             );
+        }
+
+        // Scene 9 (R-205e R3-1 iron-law counterexamples 9a & 9b + R3 P2-2 FIFO eviction):
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-r3-base"));
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let mut driver = PumpDriver::new();
+            let mut seq = 0u64;
+            let mut next_seq = || {
+                seq += 1;
+                seq
+            };
+            let host = "peer-r3";
+            let sw = "sw-r3";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+
+            let submit_and_expire = |ui: &UiStore, text: &str| {
+                handle_intent(
+                    ui,
+                    UiIntent::NewThread {
+                        workspace_id: None,
+                        harness: Some(HarnessKind::Codex),
+                        host_id: Some(host.to_owned()),
+                        shared_workspace_id: Some(sw.to_owned()),
+                    },
+                );
+                let cur_v = ui.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    ui,
+                    UiIntent::MutateDraft {
+                        target_owner: Some(rkey.clone()),
+                        expected_version: Some(cur_v),
+                        mutation: DraftMutation::SetText(text.to_owned()),
+                    },
+                );
+                let v_send = ui.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    ui,
+                    UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, text, v_send)),
+                );
+                let future = Instant::now()
+                    + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                    + Duration::from_secs(1);
+                assert!(check_pending_thread_create_timeout(ui, future));
+                assert!(
+                    ui.pending_thread_create
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| p.is_expired_awaiting_verification())
+                );
+            };
+
+            // Scene 9a: finish X -> submit Y (tainted) -> Y arrives (m=1, suppressed, queue stays 1)
+            // -> 15s timeout clears Y -> submit Z (v3) -> Z.tainted_at_creation == true -> late X
+            // arrives -> Z NOT claimed, v3 & confirmed_draft_versions & latest_selection &
+            // active_remote_thread intact, X summary only -> Z's own reply arrives (m=2) -> pops X
+            // and empties unresolved queue!
+            submit_and_expire(&ui, "r3-9a-x-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            let v9a_y_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v9a_y_cur),
+                    mutation: DraftMutation::SetText("r3-9a-y-v2".to_owned()),
+                },
+            );
+            let v9a_y_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "r3-9a-y-v2", v9a_y_send)),
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation)
+            );
+            // Y arrives first (`m == 1`): suppressed, absorbed, queue stays 1!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-9a-y"),
+                        snapshot: make_remote_snapshot("rem-9a-y", "m-9a-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 401,
+                    },
+                })],
+                1,
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            // 15s timeout clears Y via ReconciledViaObservedTainted without growing queue (stays 1).
+            let future_9a = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future_9a));
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            // Submit Z (v3) -> MUST inherit `tainted_at_creation == true`!
+            let v9a_z_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v9a_z_cur),
+                    mutation: DraftMutation::SetText("r3-9a-z-v3-protected".to_owned()),
+                },
+            );
+            let v9a_z_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            ui.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            let sel_9a_z = ui.latest_selection.borrow().clone();
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    host,
+                    sw,
+                    &rkey,
+                    "r3-9a-z-v3-protected",
+                    v9a_z_send,
+                )),
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
+                "Scene 9a: Z submitted after Y's m=1 timeout MUST have tainted_at_creation == true"
+            );
+            // Late X arrives (`m == 1` for Z) -> MUST NOT claim Z, wipe v3, write DraftSaved, or
+            // switch selection/active view; X inserted into sidebar summary only!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-9a-x-late"),
+                        snapshot: make_remote_snapshot("rem-9a-x-late", "m-9a-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 402,
+                    },
+                })],
+                2,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                    p.is_accepted()
+                        && p.tainted_at_creation
+                        && p.observed_tainted_remote_ids.contains("rem-9a-x-late")
+                }),
+                "Scene 9a: late X must NEVER claim Z"
+            );
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "r3-9a-z-v3-protected",
+                "Scene 9a: late X must NEVER wipe Z's v3 draft"
+            );
+            assert!(
+                ui.confirmed_draft_versions.borrow().get(&rkey).is_none(),
+                "Scene 9a: late X must NEVER record DraftSaved for Z"
+            );
+            assert_eq!(*ui.latest_selection.borrow(), sel_9a_z);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+            assert!(
+                ui.model
+                    .borrow()
+                    .remote_host_states
+                    .get(host)
+                    .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == "rem-9a-x-late")),
+                "Scene 9a: late X must be inserted into sidebar summary only"
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            // Z's own reply arrives (`m == 2` for Z) -> pops X and empties unresolved queue!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-9a-z"),
+                        snapshot: make_remote_snapshot("rem-9a-z", "m-9a-z"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 403,
+                    },
+                })],
+                3,
+            );
+            assert!(
+                ui.unresolved_expired_remote_creates.borrow().is_empty(),
+                "Scene 9a: Z's reply (m == 2) must pop X so unresolved queue returns to 0"
+            );
+            // Clean up Z slot via timeout before Scene 9b.
+            let future_9a_z = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future_9a_z));
+            assert!(ui.pending_thread_create.borrow().is_none());
+
+            // Scene 9b: finish X -> user explicitly clicks another thread on (H, W)
+            // (`explicitly_selected_remote`) -> MUST NOT pop X -> submit Z (v3) -> late X arrives
+            // -> Z still protected, v3 & selection intact, X summary only!
+            submit_and_expire(&ui, "r3-9b-x-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: "rem-9b-clicked".to_owned(),
+                    target_seq: None,
+                },
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-9b-clicked"),
+                        snapshot: make_remote_snapshot("rem-9b-clicked", "m-9b-clicked"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 404,
+                    },
+                })],
+                4,
+            );
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1),
+                "Scene 9b: explicitly_selected_remote click must NOT pop unresolved X"
+            );
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-9b-clicked")
+            );
+            // User switches to NewThread on (H, W) and submits Z (v3).
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let v9b_z_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v9b_z_cur),
+                    mutation: DraftMutation::SetText("r3-9b-z-v3-protected".to_owned()),
+                },
+            );
+            let v9b_z_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            ui.confirmed_draft_versions.borrow_mut().remove(&rkey);
+            let sel_9b_z = ui.latest_selection.borrow().clone();
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    host,
+                    sw,
+                    &rkey,
+                    "r3-9b-z-v3-protected",
+                    v9b_z_send,
+                )),
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
+                "Scene 9b: Z submitted after explicit click MUST still have tainted_at_creation == true"
+            );
+            // Late X arrives -> Z stays protected, v3 draft & selection intact, X summary only!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-9b-x-late"),
+                        snapshot: make_remote_snapshot("rem-9b-x-late", "m-9b-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 405,
+                    },
+                })],
+                5,
+            );
+            assert!(ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                p.is_accepted()
+                    && p.tainted_at_creation
+                    && p.observed_tainted_remote_ids.contains("rem-9b-x-late")
+            }));
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "r3-9b-z-v3-protected"
+            );
+            assert!(ui.confirmed_draft_versions.borrow().get(&rkey).is_none());
+            assert_eq!(*ui.latest_selection.borrow(), sel_9b_z);
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+            assert!(
+                ui.model
+                    .borrow()
+                    .remote_host_states
+                    .get(host)
+                    .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == "rem-9b-x-late"))
+            );
+
+            // R3 P2-2: deterministic FIFO eviction when `reconciled_expired_remote_ids` exceeds 256.
+            let ui_fifo = make_test_ui_store(make_active_thread_store("thr-fifo"));
+            let cap = crate::store::MAX_RECONCILED_EXPIRED_REMOTE_IDS;
+            for i in 0..(cap + 5) {
+                ui_fifo.record_reconciled_expired_remote_id(
+                    "h-fifo",
+                    "sw-fifo",
+                    &format!("id-{i}"),
+                );
+            }
+            assert_eq!(ui_fifo.reconciled_expired_remote_ids.borrow().len(), cap);
+            for i in 0..5 {
+                assert!(
+                    !ui_fifo.is_reconciled_expired_remote_id(
+                        "h-fifo",
+                        "sw-fifo",
+                        &format!("id-{i}")
+                    ),
+                    "FIFO ring must evict earliest id-{i} once capacity {cap} is exceeded"
+                );
+            }
+            for i in 5..(cap + 5) {
+                assert!(
+                    ui_fifo.is_reconciled_expired_remote_id(
+                        "h-fifo",
+                        "sw-fifo",
+                        &format!("id-{i}")
+                    ),
+                    "FIFO ring must retain newer id-{i}"
+                );
+            }
+            // Re-inserting an already-present ID must NOT cause spurious eviction.
+            ui_fifo.record_reconciled_expired_remote_id("h-fifo", "sw-fifo", "id-10");
+            assert!(ui_fifo.is_reconciled_expired_remote_id("h-fifo", "sw-fifo", "id-5"));
         }
 
         // Scene C: No live transport AND immediate Disconnected MUST NOT falsely accept and MUST
@@ -11177,16 +11639,11 @@ mod tests {
                     "AcceptedWithGap must arm FIFO read fence"
                 );
                 assert!(ui_gap.search_coordinator.borrow().in_flight.is_none());
-                assert!(
-                    ui_gap
-                        .search_coordinator
-                        .borrow()
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("已暂停读后继"))
-                );
+                assert!(ui_gap.search_coordinator.borrow().fence_notice_active);
+                assert!(ui_gap.search_coordinator.borrow().last_error.is_some());
                 // Abort recovery via timeout while search has NO queued successor -> P2-5 must
-                // clear the stale Lagged fence notice rather than leaving it behind!
+                // clear the stale Lagged fence notice via `fence_notice_active` rather than leaving
+                // it behind!
                 let expired_gap = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
                 assert!(
                     drv_gap
@@ -11199,6 +11656,7 @@ mod tests {
                         .borrow()
                         .lagged_fence_until_initial_snapshot
                 );
+                assert!(!ui_gap.search_coordinator.borrow().fence_notice_active);
                 assert!(
                     ui_gap.search_coordinator.borrow().last_error.is_none(),
                     "P2-5: aborting recovery with no remaining work must clear stale Lagged fence notice"
