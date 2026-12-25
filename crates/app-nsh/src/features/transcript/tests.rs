@@ -1099,7 +1099,7 @@ fn detached_updates_deduplicate_items_and_ignore_streaming_tokens() {
     detached.record_tail_changed(false);
     detached.record_tail_changed(false);
     assert_eq!(detached.new_message_count, 1);
-    assert!(detached.tail_updated);
+    assert!(detached.tail_changed);
     assert!(detached.format_jump_label(true).contains('1'));
 
     detached.record_message_appended("m-2");
@@ -1126,7 +1126,10 @@ fn detached_updates_deduplicate_items_and_ignore_streaming_tokens() {
         install_transcript_hooks(&cx);
         let ctrl = ensure_controller(&cx);
 
-        ctrl.pagination.borrow_mut().scroll_anchor = ScrollAnchorState::Detached;
+        ctrl.pagination.borrow_mut().scroll_anchor = ScrollAnchorState::Detached {
+            anchor_item_id: "m-1".to_owned(),
+            offset_px: 0.0,
+        };
         ctrl.pagination.borrow_mut().viewport.is_at_bottom = false;
 
         let delta = CoreEvent::StreamTextDelta {
@@ -1143,10 +1146,10 @@ fn detached_updates_deduplicate_items_and_ignore_streaming_tokens() {
 
         let upsert = CoreEvent::TranscriptItemUpserted {
             thread_id: "t-det".to_owned(),
-            item: Box::new(SequencedTranscriptItem {
+            item: SequencedTranscriptItem {
                 item_seq: 11,
                 item: TranscriptItem::assistant("m-2", "second", "10:01", false),
-            }),
+            },
         };
         ui.event_observers.notify(&ui, &upsert);
         assert_eq!(
@@ -1542,7 +1545,7 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
             m.active_thread_id = Some("t-sel".to_owned());
         }
         let mut dirty = DirtyFlags::default();
-        dirty.active_thread = true;
+        dirty.active_thread_changed = true;
         ui.commit_dirty(&dirty);
         ctrl.mounted_active.set(true);
         assert!(
@@ -1560,7 +1563,14 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
                 row_key: Some(rk),
                 display_row_index: Some(0),
                 start_utf16: Some(0),
-                end_utf16: Some(10),
+                anchor: Some(TextSelectionEndpoint {
+                    key: "0".to_owned(),
+                    offset: 0,
+                }),
+                focus: Some(TextSelectionEndpoint {
+                    key: "0".to_owned(),
+                    offset: 10,
+                }),
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
