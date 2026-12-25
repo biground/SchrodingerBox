@@ -53,9 +53,8 @@ use crate::window::Backdrop;
 use super::annotations::{
     DisplayProjection, MAX_SOURCEMAP_RESYNC_ATTEMPTS, PRIORITY_DRAFT, PRIORITY_FOCUSED,
     PRIORITY_SEARCH, PRIORITY_SUBMITTED, build_item_range_highlights,
-    build_item_range_highlights_detailed, is_plain_unformatted_text, plain_range_to_raw_ranges,
-    raw_range_to_plain_ranges, render_message_annotation_extras, resolve_reveal_plain_range,
-    sync_message_annotations_host,
+    build_item_range_highlights_detailed, plain_range_to_raw_ranges, raw_range_to_plain_ranges,
+    render_message_annotation_extras, resolve_reveal_plain_range, sync_message_annotations_host,
 };
 use super::lightbox::{
     LightboxContent, clamp_image_pan, close_lightbox, image_wheel, is_allowed_inline_image_uri,
@@ -71,8 +70,9 @@ use super::prompt_rail::{
     resolve_prompt_rail_data, should_show_prompt_anchor_rail,
 };
 use super::table_scroll::{
-    HorizontalWheelDecision, decide_table_horizontal_wheel, estimate_table_preferred_width_px,
-    extract_markdown_tables, resolve_table_for_block_key, text_may_contain_table,
+    HorizontalWheelDecision, TableBlockKeyCache, decide_table_horizontal_wheel,
+    estimate_table_preferred_width_px, extract_markdown_tables, markdown_content_hash,
+    resolve_table_for_block_key, text_may_contain_table,
 };
 use super::{
     ensure_controller, extras_code_font_px, extras_prose_font_px, extras_ui_font_px, install,
@@ -231,16 +231,68 @@ fn wo210_sourcemap_bidirectional_mapping_and_multicolor_highlights() {
     );
     assert_eq!(back, vec![2..6]);
 
-    // 2. UserMessageMarkdown line-break preservation R <-> D <-> P round-trip.
+    // 2. UserMessageMarkdown line-break preservation R <-> D <-> P round-trip (`P1-A`).
+    //    `format_user_message_markdown` turns `\n` into `  \n`; without `SourceMap`, NEVER
+    //    fabricate +2 shifted offsets! With NSH's `SourceMap` hiding the 2 spaces, round-trips exact.
     let raw_user = "第一行\n第二行关键内容";
     let umd = format_user_message_markdown(raw_user);
     let target_word = "关键内容";
     let raw_start = raw_user.find(target_word).unwrap();
     let raw_end = raw_start + target_word.len();
     let proj = DisplayProjection::UserMessage(umd.clone());
-    let plain_u = raw_range_to_plain_ranges(raw_start..raw_end, &proj, None, &umd.display);
-    assert_eq!(plain_u.len(), 1);
-    let back_u = plain_range_to_raw_ranges(plain_u[0], &proj, None, &umd.display, raw_user.len());
+    assert!(
+        raw_range_to_plain_ranges(raw_start..raw_end, &proj, None, &umd.display).is_empty(),
+        "must not project UserMessage hard-break display text without SourceMap"
+    );
+    let l1_bytes = "第一行".len();
+    let l2_prefix_bytes = "第二行".len();
+    let word_bytes = target_word.len();
+    let umd_sm = SourceMap::from_blocks(
+        1,
+        umd.display.len(),
+        11,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..l1_bytes,
+                    plain: 0..3,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: l1_bytes..(l1_bytes + 2),
+                    plain: 3..3,
+                    kind: MapKind::Hidden,
+                },
+                Piece {
+                    src: (l1_bytes + 2)..(l1_bytes + 3),
+                    plain: 3..4,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: (l1_bytes + 3)..(l1_bytes + 3 + l2_prefix_bytes),
+                    plain: 4..7,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: (l1_bytes + 3 + l2_prefix_bytes)
+                        ..(l1_bytes + 3 + l2_prefix_bytes + word_bytes),
+                    plain: 7..11,
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let plain_u = raw_range_to_plain_ranges(raw_start..raw_end, &proj, Some(&umd_sm), &umd.display);
+    assert_eq!(plain_u, vec![TextViewRange::new(7, 11)]);
+    let back_u = plain_range_to_raw_ranges(
+        plain_u[0],
+        &proj,
+        Some(&umd_sm),
+        &umd.display,
+        raw_user.len(),
+    );
     assert_eq!(back_u, vec![raw_start..raw_end]);
 
     // 3. AnchorLinkifiedMarkdown `[#1]` display projection R <-> D <-> P round-trip.
@@ -332,8 +384,39 @@ fn wo210_sourcemap_bidirectional_mapping_and_multicolor_highlights() {
 
     let theme = make_theme(ThemeMode::Dark);
     let rk = RowKey::local("thr-ann", "a-1");
-    let highlights =
-        build_item_range_highlights(&model, &rk, &assistant_msg, None, Some("ann-focus"), &theme);
+    let ascii_sm = SourceMap::from_blocks(
+        1,
+        assistant_body.len(),
+        assistant_body.len() as u32,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([Piece {
+                src: 0..assistant_body.len(),
+                plain: 0..(assistant_body.len() as u32),
+                kind: MapKind::Literal,
+            }]),
+        )],
+    );
+    let deferred = build_item_range_highlights_detailed(
+        &model,
+        &rk,
+        &assistant_msg,
+        None,
+        Some("ann-focus"),
+        &theme,
+    );
+    assert!(deferred.deferred_for_sourcemap);
+    assert!(deferred.highlights.is_empty());
+
+    let highlights = build_item_range_highlights(
+        &model,
+        &rk,
+        &assistant_msg,
+        Some(&ascii_sm),
+        Some("ann-focus"),
+        &theme,
+    );
     assert_eq!(highlights.len(), 4);
     assert_eq!(
         highlights
@@ -1178,6 +1261,12 @@ fn wo210_r1_p0_reactive_annotations_rev_and_composer_rev_toggle_popover_and_chip
     assert!(ctrl.annotation_popover.borrow().is_none());
     assert!(!cx.store.overlays.borrow().annotation_popover_open);
     assert!(ctrl.focused_annotation_id.borrow().is_none());
+    assert!(ctrl.last_restore_focus.borrow().is_none());
+    assert_eq!(
+        focus_restored.get(),
+        1,
+        "thread switch cleanup must NOT invoke stale row restore_focus and steal focus"
+    );
 }
 
 #[test]
@@ -1186,16 +1275,24 @@ fn wo210_r1_p1_1_markdown_sourcemap_deferred_resync_and_p2_7_p2_9_exact_reveal()
     let _entered = rt.enter();
 
     let md_body = "**bold** text";
-    assert!(!is_plain_unformatted_text(md_body));
-    assert!(is_plain_unformatted_text("纯文本没有 Markdown 标记"));
-
     let assistant_msg = TranscriptItem::assistant("a-md", md_body, "10:05", false);
     let user_msg = TranscriptItem::user("u-files", "请核对主体段落\n\n/tmp/demo.rs", "10:06");
+    let user_hb_msg = TranscriptItem::user("u-hb", "第一行\n第二行", "10:07");
+    let assistant_hr_msg =
+        TranscriptItem::assistant("a-hr", "第一段\n---\n\n第二段", "10:08", false);
+    let assistant_code_msg =
+        TranscriptItem::assistant("a-indent", "    code\n\n第二段", "10:09", false);
 
     let mut model = WorkbenchStore::empty_state();
     model.threads.push(make_thread(
         "thr-sm",
-        vec![assistant_msg.clone(), user_msg.clone()],
+        vec![
+            assistant_msg.clone(),
+            user_msg.clone(),
+            user_hb_msg.clone(),
+            assistant_hr_msg.clone(),
+            assistant_code_msg.clone(),
+        ],
         Some(1),
         false,
     ));
@@ -1214,6 +1311,30 @@ fn wo210_r1_p1_1_markdown_sourcemap_deferred_resync_and_p2_7_p2_9_exact_reveal()
             u_start..u_end,
             "主体段落",
             "核对正文",
+        ),
+    );
+    let hb_start = "第一行\n".len();
+    let hb_end = hb_start + "第二行".len();
+    let _ = model.upsert_draft_annotation(
+        Some("thr-sm"),
+        DraftAnnotation::new("ann-hb", "u-hb", hb_start..hb_end, "第二行", "硬换行测试"),
+    );
+    let hr_start = "第一段\n---\n\n".len();
+    let hr_end = hr_start + "第二段".len();
+    let _ = model.upsert_draft_annotation(
+        Some("thr-sm"),
+        DraftAnnotation::new("ann-hr", "a-hr", hr_start..hr_end, "第二段", "分隔线测试"),
+    );
+    let indent_start = "    code\n\n".len();
+    let indent_end = indent_start + "第二段".len();
+    let _ = model.upsert_draft_annotation(
+        Some("thr-sm"),
+        DraftAnnotation::new(
+            "ann-indent",
+            "a-indent",
+            indent_start..indent_end,
+            "第二段",
+            "缩进代码测试",
         ),
     );
 
@@ -1331,13 +1452,152 @@ fn wo210_r1_p1_1_markdown_sourcemap_deferred_resync_and_p2_7_p2_9_exact_reveal()
         Some(TextViewRange::new(0, 4))
     );
 
-    // 5. `P2-9`: `UserMessage` body projection aligns with `split_trailing_file_paths`.
+    // 5. `P2-9`: `UserMessage` body projection aligns with `split_trailing_file_paths`,
+    //    and defers cleanly when `SourceMap` is `None`.
     let u_rk = RowKey::local("thr-sm", "u-files");
-    let u_built =
+    let u_deferred =
         build_item_range_highlights_detailed(&model, &u_rk, &user_msg, None, None, &theme);
+    assert!(u_deferred.deferred_for_sourcemap);
+    assert!(u_deferred.highlights.is_empty());
+
+    let u_sm = SourceMap::from_blocks(
+        1,
+        "请核对主体段落".len(),
+        7,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..u_start,
+                    plain: 0..3,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: u_start..u_end,
+                    plain: 3..7,
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let u_built =
+        build_item_range_highlights_detailed(&model, &u_rk, &user_msg, Some(&u_sm), None, &theme);
     assert!(!u_built.deferred_for_sourcemap);
     assert_eq!(u_built.highlights.len(), 1);
     assert_eq!(u_built.highlights[0].range, TextViewRange::new(3, 7));
+
+    // 6. `P1-A` R2 counterexamples: `"第一行\n第二行"` (UserMessage `"  \n"` hard-break),
+    //    `"第一段\n---\n\n第二段"` (Setext / thematic break), and `"    code\n\n第二段"` (indented
+    //    code) MUST all defer on frame 0 (`SourceMap == None`) and project accurately on frame 1.
+    let hb_rk = RowKey::local("thr-sm", "u-hb");
+    let hb_frame0 =
+        build_item_range_highlights_detailed(&model, &hb_rk, &user_hb_msg, None, None, &theme);
+    assert!(hb_frame0.deferred_for_sourcemap);
+    assert!(hb_frame0.highlights.is_empty());
+
+    let hb_disp = format_user_message_markdown("第一行\n第二行").display;
+    let l1_len = "第一行".len();
+    let l2_len = "第二行".len();
+    let hb_sm = SourceMap::from_blocks(
+        1,
+        hb_disp.len(),
+        7,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..l1_len,
+                    plain: 0..3,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: l1_len..(l1_len + 2),
+                    plain: 3..3,
+                    kind: MapKind::Hidden,
+                },
+                Piece {
+                    src: (l1_len + 2)..(l1_len + 3),
+                    plain: 3..4,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: (l1_len + 3)..(l1_len + 3 + l2_len),
+                    plain: 4..7,
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let hb_frame1 = build_item_range_highlights_detailed(
+        &model,
+        &hb_rk,
+        &user_hb_msg,
+        Some(&hb_sm),
+        None,
+        &theme,
+    );
+    assert!(!hb_frame1.deferred_for_sourcemap);
+    assert_eq!(hb_frame1.highlights.len(), 1);
+    assert_eq!(hb_frame1.highlights[0].range, TextViewRange::new(4, 7));
+
+    let hr_rk = RowKey::local("thr-sm", "a-hr");
+    let hr_frame0 =
+        build_item_range_highlights_detailed(&model, &hr_rk, &assistant_hr_msg, None, None, &theme);
+    assert!(hr_frame0.deferred_for_sourcemap);
+    assert!(hr_frame0.highlights.is_empty());
+
+    let hr_p1 = "第一段".len();
+    let hr_sm = SourceMap::from_blocks(
+        1,
+        "第一段\n---\n\n第二段".len(),
+        7,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..hr_p1,
+                    plain: 0..3,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: hr_p1..hr_start,
+                    plain: 3..4,
+                    kind: MapKind::Decoded,
+                },
+                Piece {
+                    src: hr_start..hr_end,
+                    plain: 4..7,
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let hr_frame1 = build_item_range_highlights_detailed(
+        &model,
+        &hr_rk,
+        &assistant_hr_msg,
+        Some(&hr_sm),
+        None,
+        &theme,
+    );
+    assert!(!hr_frame1.deferred_for_sourcemap);
+    assert_eq!(hr_frame1.highlights.len(), 1);
+    assert_eq!(hr_frame1.highlights[0].range, TextViewRange::new(4, 7));
+
+    let indent_rk = RowKey::local("thr-sm", "a-indent");
+    let indent_frame0 = build_item_range_highlights_detailed(
+        &model,
+        &indent_rk,
+        &assistant_code_msg,
+        None,
+        None,
+        &theme,
+    );
+    assert!(indent_frame0.deferred_for_sourcemap);
+    assert!(indent_frame0.highlights.is_empty());
 }
 
 #[test]
@@ -1565,9 +1825,7 @@ fn wo210_r1_p1_4_paragraph_plus_two_tables_binds_exact_block_keys_without_drift(
     let md = "第一段说明\n\n| A1 | A2 |\n| --- | --- |\n| 1 | 2 |\n\n中间段落\n\n| B1 | B2 | B3 |\n| --- | --- | --- |\n| 3 | 4 | 5 |\n| 6 | 7 | 8 |";
     let tables = extract_markdown_tables(md);
     assert_eq!(tables.len(), 2);
-    assert_eq!(tables[0].block_index, Some(1));
     assert_eq!(tables[0].headers, vec!["A1", "A2"]);
-    assert_eq!(tables[1].block_index, Some(3));
     assert_eq!(tables[1].headers, vec!["B1", "B2", "B3"]);
 
     let mut cache: HashMap<String, usize> = HashMap::new();
@@ -1592,6 +1850,63 @@ fn wo210_r1_p1_4_paragraph_plus_two_tables_binds_exact_block_keys_without_drift(
             vec!["B1", "B2", "B3"]
         );
     }
+}
+
+#[test]
+fn wo210_r2_p1_b_loose_list_and_multitable_exclusive_binding_never_swaps() {
+    // 1. Exact R2 counterexample: loose list `- a\n\n- b` (TextView single block 0) followed by
+    //    Table A (`block_key="1"`) and Table B (`block_key="2"`).
+    let loose_md = "- a\n\n- b\n\n| A |\n|---|\n| 1 |\n\n| B |\n|---|\n| 2 |";
+    let tables = extract_markdown_tables(loose_md);
+    assert_eq!(tables.len(), 2);
+
+    let mut cache = TableBlockKeyCache::new(markdown_content_hash(loose_md));
+    let ta = cache.resolve(&tables, "1").expect("table A");
+    assert_eq!(ta.headers, vec!["A"]);
+    assert_eq!(ta.rows, vec![vec!["1"]]);
+    let tb = cache.resolve(&tables, "2").expect("table B");
+    assert_eq!(tb.headers, vec!["B"]);
+    assert_eq!(tb.rows, vec![vec!["2"]]);
+
+    // Strictly exclusive 1-to-1 bindings: no two distinct keys ever share one table_idx.
+    assert_eq!(cache.bindings().get("1"), Some(&0));
+    assert_eq!(cache.bindings().get("2"), Some(&1));
+    assert!(
+        cache.resolve(&tables, "9").is_none(),
+        "must not alias an already-bound table_idx to an extra key"
+    );
+
+    // Re-renders with unchanged markdown hash hit exact cached bindings.
+    cache.reset_if_hash_changed(markdown_content_hash(loose_md));
+    assert_eq!(cache.resolve(&tables, "1").unwrap().headers, vec!["A"]);
+    assert_eq!(cache.resolve(&tables, "2").unwrap().headers, vec!["B"]);
+
+    // 2. List type switch (`- a\n1. b`) + two tables (`block_key="2"` & `"3"`).
+    let switch_md = "- a\n1. b\n\n| A |\n|---|\n| 1 |\n\n| B |\n|---|\n| 2 |";
+    let switch_tables = extract_markdown_tables(switch_md);
+    cache.reset_if_hash_changed(markdown_content_hash(switch_md));
+    assert_eq!(
+        cache.resolve(&switch_tables, "2").unwrap().headers,
+        vec!["A"]
+    );
+    assert_eq!(
+        cache.resolve(&switch_tables, "3").unwrap().headers,
+        vec!["B"]
+    );
+    assert_eq!(cache.bindings().len(), 2);
+
+    // 3. Setext heading (`Title\n---`) + two tables (`block_key="1"` & `"2"`).
+    let setext_md = "Title\n---\n\n| A |\n|---|\n| 1 |\n\n| B |\n|---|\n| 2 |";
+    let setext_tables = extract_markdown_tables(setext_md);
+    cache.reset_if_hash_changed(markdown_content_hash(setext_md));
+    assert_eq!(
+        cache.resolve(&setext_tables, "1").unwrap().headers,
+        vec!["A"]
+    );
+    assert_eq!(
+        cache.resolve(&setext_tables, "2").unwrap().headers,
+        vec!["B"]
+    );
 }
 
 #[test]

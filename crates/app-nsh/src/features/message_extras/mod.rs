@@ -34,7 +34,8 @@ use crate::store::{Origin, RowKey, UiStore};
 use crate::theme::NshTheme;
 
 use self::annotations::{
-    AnnotationPopoverState, close_annotation_popover, open_popover_from_selection_payload,
+    AnnotationPopoverState, close_annotation_popover,
+    close_annotation_popover_without_focus_restore, open_popover_from_selection_payload,
     render_message_annotation_extras, sync_message_annotations_host,
 };
 use self::lightbox::{LightboxContent, close_lightbox, open_lightbox, render_lightbox_overlay};
@@ -42,7 +43,10 @@ use self::preflight::{
     MessageAnnotationPreflightReviewer, PendingMessagePreflight, notify_preflight_page_loaded,
 };
 use self::prompt_rail::{PromptRailState, reconcile_pending_rail_jump, render_prompt_rail};
-use self::table_scroll::{ParsedTableBlock, extract_markdown_tables, install_table_viewport_hook};
+use self::table_scroll::{
+    ParsedTableBlock, TableBlockKeyCache, extract_markdown_tables, install_table_viewport_hook,
+    markdown_content_hash,
+};
 
 /// Canonical UI prose/label/button font floor for `features/message_extras/**` (`>= 15.0px`).
 pub fn extras_ui_font_px(theme: &NshTheme) -> f32 {
@@ -108,6 +112,7 @@ pub struct MessageExtrasController {
     pub focused_annotation_id: RefCell<Option<String>>,
     pub hovered_annotation_id: RefCell<Option<String>>,
     pub sourcemap_resync_attempts: RefCell<HashMap<RowKey, u8>>,
+    pub table_key_caches: RefCell<HashMap<RowKey, Rc<RefCell<TableBlockKeyCache>>>>,
     pub pending_preflights: RefCell<Vec<PendingMessagePreflight>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
@@ -129,6 +134,7 @@ impl MessageExtrasController {
             focused_annotation_id: RefCell::new(None),
             hovered_annotation_id: RefCell::new(None),
             sourcemap_resync_attempts: RefCell::new(HashMap::new()),
+            table_key_caches: RefCell::new(HashMap::new()),
             pending_preflights: RefCell::new(Vec::new()),
             prompt_rail: RefCell::new(PromptRailState::default()),
             lightbox_rev: signal(0),
@@ -179,6 +185,19 @@ impl MessageExtrasController {
             .or_else(|| self.last_restore_focus.borrow().clone())
     }
 
+    pub fn table_key_cache_for(
+        &self,
+        row_key: &RowKey,
+        markdown_hash: u64,
+    ) -> Rc<RefCell<TableBlockKeyCache>> {
+        let mut map = self.table_key_caches.borrow_mut();
+        let entry = map
+            .entry(row_key.clone())
+            .or_insert_with(|| Rc::new(RefCell::new(TableBlockKeyCache::new(markdown_hash))));
+        entry.borrow_mut().reset_if_hash_changed(markdown_hash);
+        Rc::clone(entry)
+    }
+
     pub fn clear_annotation_transient_for_thread_switch(
         &self,
         ui: &UiStore,
@@ -189,14 +208,20 @@ impl MessageExtrasController {
             &p.row_key.origin != next_origin || p.row_key.thread != next_thread_id
         });
         if should_close {
-            let _ = close_annotation_popover(ui, self);
+            // P2-8: never invoke stale row's `restore_focus` during a thread switch so focus on
+            // the newly selected thread / sidebar is not stolen back.
+            let _ = close_annotation_popover_without_focus_restore(ui, self);
         }
         let had_focus = self.focused_annotation_id.borrow_mut().take().is_some();
         let _ = self.hovered_annotation_id.borrow_mut().take();
+        *self.last_restore_focus.borrow_mut() = None;
         self.row_restore_focus
             .borrow_mut()
             .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
         self.sourcemap_resync_attempts
+            .borrow_mut()
+            .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
+        self.table_key_caches
             .borrow_mut()
             .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
         if had_focus {
@@ -436,11 +461,14 @@ impl MessageExtrasPort for NshMessageExtrasPort {
             _ => "",
         };
         let tables = Rc::new(extract_markdown_tables(markdown_body));
+        let key_cache =
+            ctrl.table_key_cache_for(&host.row_key, markdown_content_hash(markdown_body));
         let ctrl_tbl = Rc::clone(&ctrl);
         let rf_tbl = Rc::clone(&host.restore_focus);
         install_table_viewport_hook(
             host,
             tables,
+            key_cache,
             Rc::new(move |parsed_table: ParsedTableBlock| {
                 *ctrl_tbl.pending_table_lightbox.borrow_mut() = Some(parsed_table);
                 *ctrl_tbl.lightbox_restore_focus.borrow_mut() = Some(Rc::clone(&rf_tbl));

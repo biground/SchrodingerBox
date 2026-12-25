@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use nsh_base::{Affinity, HighlightHit, RangeHighlight, SourceMap, TextViewRange};
+use nsh_base::{HighlightHit, RangeHighlight, SourceMap, TextViewRange};
 use nsh_core::element::{input, try_os};
 use nsh_core::prelude::*;
 use workbench_core::model::{
@@ -23,7 +23,6 @@ use crate::contracts::{
 };
 use crate::features::transcript::coords::{
     UserMessageMarkdown, format_user_message_markdown, resolve_display_user_message_annotations,
-    utf8_byte_to_utf16_unit, utf16_unit_to_utf8_byte,
 };
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
 use crate::theme::{NshTheme, current_theme};
@@ -85,41 +84,17 @@ pub struct AnnotationPopoverState {
     pub is_submitted_readonly: bool,
 }
 
-/// Returns `true` strictly when `display_text` contains no Markdown syntax characters, HTML
-/// entities/tags, or CRLF sequences whose hidden bytes would shift UTF-8 -> UTF-16 offsets when
-/// `SourceMap` is not yet populated (`P1-1`).
-pub fn is_plain_unformatted_text(display_text: &str) -> bool {
-    !display_text.bytes().any(|b| {
-        matches!(
-            b,
-            b'*' | b'_'
-                | b'`'
-                | b'['
-                | b']'
-                | b'#'
-                | b'>'
-                | b'~'
-                | b'\\'
-                | b'&'
-                | b'<'
-                | b'|'
-                | b'\r'
-        )
-    })
-}
-
 /// Projects a raw Markdown UTF-8 byte range (`R`) into `TextView` plain-text UTF-16 ranges (`P`)
 /// through `projection` (`R -> D`) and `nsh_base::SourceMap` (`D -> P`).
 ///
-/// `P1-1` invariant: when `source_map` is `None`, NEVER fabricate fake UTF-8 -> UTF-16 offsets on
-/// Markdown containing formatting syntax (`**`, `` ` ``, links, headings, etc.)! Only plain
-/// unformatted text falls back directly; formatted Markdown returns an empty `Vec` until
-/// `TextView` populates its `SourceMap` and triggers our deferred resync.
+/// `P1-A` invariant: NEVER guess Markdown formatting via a character allowlist! Whenever
+/// `source_map` is `None`, strictly return an empty `Vec` and wait for `TextView` to mount and
+/// publish its authoritative `SourceMap` via deferred RAF resync.
 pub fn raw_range_to_plain_ranges(
     raw_range: Range<usize>,
     projection: &DisplayProjection,
     source_map: Option<&SourceMap>,
-    display_text: &str,
+    _display_text: &str,
 ) -> Vec<TextViewRange> {
     if raw_range.start >= raw_range.end {
         return Vec::new();
@@ -128,43 +103,30 @@ pub fn raw_range_to_plain_ranges(
     if display_range.start >= display_range.end {
         return Vec::new();
     }
-    if let Some(sm) = source_map {
-        return sm.plain_ranges(display_range);
-    }
-    if !is_plain_unformatted_text(display_text) {
+    let Some(sm) = source_map else {
         return Vec::new();
-    }
-    let start = utf8_byte_to_utf16_unit(display_text, display_range.start);
-    let end = utf8_byte_to_utf16_unit(display_text, display_range.end);
-    if end > start {
-        vec![TextViewRange::new(start, end)]
-    } else {
-        Vec::new()
-    }
+    };
+    sm.plain_ranges(display_range)
 }
 
 /// Projects a `TextView` plain-text UTF-16 range (`P`) back to original raw Markdown UTF-8 byte
 /// ranges (`R`) through `nsh_base::SourceMap` (`P -> D`) and `projection` (`D -> R`).
+///
+/// Strictly requires an authoritative `SourceMap`; returns empty when `source_map` is `None`.
 pub fn plain_range_to_raw_ranges(
     plain_range: TextViewRange,
     projection: &DisplayProjection,
     source_map: Option<&SourceMap>,
-    display_text: &str,
+    _display_text: &str,
     raw_len: usize,
 ) -> Vec<Range<usize>> {
     if plain_range.start >= plain_range.end {
         return Vec::new();
     }
-    let display_ranges = if let Some(sm) = source_map {
-        sm.source_ranges(plain_range)
-    } else if is_plain_unformatted_text(display_text) {
-        let s = utf16_unit_to_utf8_byte(display_text, plain_range.start, Affinity::Downstream);
-        let e = utf16_unit_to_utf8_byte(display_text, plain_range.end, Affinity::Upstream);
-        if e > s { vec![s..e] } else { Vec::new() }
-    } else {
-        Vec::new()
+    let Some(sm) = source_map else {
+        return Vec::new();
     };
-    display_ranges
+    sm.source_ranges(plain_range)
         .into_iter()
         .map(|dr| projection.display_to_raw_range(dr, raw_len))
         .filter(|rr| rr.start < rr.end)
@@ -192,7 +154,7 @@ pub fn build_item_range_highlights_detailed(
     focused_annotation_id: Option<&str>,
     theme: &NshTheme,
 ) -> HighlightBuildResult {
-    let (projection, display_text) = match item {
+    let projection = match item {
         TranscriptItem::AssistantMessage {
             is_streaming: true, ..
         } => {
@@ -201,9 +163,7 @@ pub fn build_item_range_highlights_detailed(
                 deferred_for_sourcemap: false,
             };
         }
-        TranscriptItem::AssistantMessage { content, .. } => {
-            (DisplayProjection::Raw, content.clone())
-        }
+        TranscriptItem::AssistantMessage { .. } => DisplayProjection::Raw,
         TranscriptItem::UserMessage {
             content,
             annotations,
@@ -215,8 +175,7 @@ pub fn build_item_range_highlights_detailed(
                 resolve_display_user_message_annotations(content, annotations);
             let (body, _) = split_trailing_file_paths(&display_content);
             let umd = format_user_message_markdown(body);
-            let disp = umd.display.clone();
-            (DisplayProjection::UserMessage(umd), disp)
+            DisplayProjection::UserMessage(umd)
         }
         _ => {
             return HighlightBuildResult {
@@ -253,12 +212,9 @@ pub fn build_item_range_highlights_detailed(
                             continue;
                         }
                         saw_any_target_span = true;
-                        for plain_range in raw_range_to_plain_ranges(
-                            raw_range,
-                            &projection,
-                            source_map,
-                            &display_text,
-                        ) {
+                        for plain_range in
+                            raw_range_to_plain_ranges(raw_range, &projection, source_map, "")
+                        {
                             out.push(RangeHighlight {
                                 id: SharedString::from(ann.id.clone()),
                                 range: plain_range,
@@ -294,9 +250,7 @@ pub fn build_item_range_highlights_detailed(
                 continue;
             }
             saw_any_target_span = true;
-            for plain_range in
-                raw_range_to_plain_ranges(raw_range, &projection, source_map, &display_text)
-            {
+            for plain_range in raw_range_to_plain_ranges(raw_range, &projection, source_map, "") {
                 out.push(RangeHighlight {
                     id: SharedString::from(ann.id.clone()),
                     range: plain_range,
@@ -317,9 +271,7 @@ pub fn build_item_range_highlights_detailed(
         && let Some(ref span) = jump.source_highlight
     {
         saw_any_target_span = true;
-        for plain_range in
-            raw_range_to_plain_ranges(span.as_range(), &projection, source_map, &display_text)
-        {
+        for plain_range in raw_range_to_plain_ranges(span.as_range(), &projection, source_map, "") {
             out.push(RangeHighlight {
                 id: SharedString::from(format!("search:{}", jump.item_id)),
                 range: plain_range,
@@ -331,8 +283,7 @@ pub fn build_item_range_highlights_detailed(
         }
     }
 
-    let deferred_for_sourcemap =
-        source_map.is_none() && saw_any_target_span && !is_plain_unformatted_text(&display_text);
+    let deferred_for_sourcemap = source_map.is_none() && saw_any_target_span;
 
     HighlightBuildResult {
         highlights: out,
@@ -403,10 +354,20 @@ pub fn sync_message_annotations_host(
         .wrapping_mul(17)
         .wrapping_add(composer_rev);
 
-    // P1-1: when `SourceMap` is still `None` on formatted Markdown, do NOT push wrong raw-offset
-    // highlights; instead schedule a bounded one-shot RAF resync so as soon as `TextView` finishes
-    // parsing and calls `set_source_map(Some(map))`, `dynamic` re-runs with exact coordinates.
-    if built.deferred_for_sourcemap {
+    let has_pending_reveal = host.reveal_request_id.is_some()
+        || cx
+            .store
+            .signals
+            .pending_reveal_annotation
+            .get_untracked()
+            .as_ref()
+            .is_some_and(|r| r.item_id == host.row_key.item);
+    let deferred = built.deferred_for_sourcemap || (source_map.is_none() && has_pending_reveal);
+
+    // P1-A: whenever `SourceMap` is still `None` and this row has any highlight or pending reveal,
+    // NEVER fabricate raw-byte offsets; unconditionally schedule a bounded one-shot RAF resync
+    // until `TextView` mounts and publishes its authoritative `SourceMap`.
+    if deferred {
         let should_schedule = {
             let mut attempts = ctrl.sourcemap_resync_attempts.borrow_mut();
             let count = attempts.entry(host.row_key.clone()).or_insert(0);
@@ -475,7 +436,7 @@ pub fn sync_message_annotations_host(
         let cancelled = untracked(|| host.reveal_cancelled.try_get()).unwrap_or(true);
         if cancelled {
             host.annotations.cancel_reveal();
-        } else if !built.deferred_for_sourcemap
+        } else if !deferred
             && let Some(target_range) = resolve_reveal_plain_range(
                 &cx.store,
                 &host.row_key,
@@ -489,7 +450,7 @@ pub fn sync_message_annotations_host(
         }
     }
 
-    built.deferred_for_sourcemap
+    deferred
 }
 
 /// Resolves the exact plain-text UTF-16 [`TextViewRange`] for an active reveal target (`P2-7`).
@@ -538,6 +499,23 @@ pub fn open_annotation_popover(
 
 /// Closes the in-place annotation popover, clears `annotation_popover_open`, and restores focus.
 pub fn close_annotation_popover(ui: &UiStore, ctrl: &MessageExtrasController) -> bool {
+    close_annotation_popover_inner(ui, ctrl, true)
+}
+
+/// Closes the in-place annotation popover during a thread switch without invoking the stale row's
+/// `restore_focus` callback so focus on the newly selected thread/sidebar is never stolen (`P2-8`).
+pub fn close_annotation_popover_without_focus_restore(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+) -> bool {
+    close_annotation_popover_inner(ui, ctrl, false)
+}
+
+fn close_annotation_popover_inner(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    invoke_restore_focus: bool,
+) -> bool {
     let had = ctrl.annotation_popover.borrow_mut().take().is_some();
     let restore = ctrl.popover_restore_focus.borrow_mut().take();
     let was_flag = {
@@ -551,7 +529,7 @@ pub fn close_annotation_popover(ui: &UiStore, ctrl: &MessageExtrasController) ->
         let mut dirty = DirtyFlags::default();
         dirty.overlay = true;
         ui.commit_dirty(&dirty);
-        if let Some(cb) = restore {
+        if invoke_restore_focus && let Some(cb) = restore {
             cb();
         }
         true
@@ -1083,30 +1061,32 @@ pub fn open_popover_from_selection_payload(
             return false;
         };
 
-        let item = transcript.iter().find(|it| it.id() == item_id);
-        let range = item
-            .and_then(|it| match it {
-                TranscriptItem::UserMessage { content, .. }
-                | TranscriptItem::AssistantMessage {
-                    content,
-                    is_streaming: false,
-                    ..
-                } => content
-                    .find(&quote)
-                    .map(|s| s..(s + quote.len()))
-                    .or_else(|| {
-                        if content.is_empty() {
-                            return None;
-                        }
-                        let mut end = content.len().min(quote.len());
-                        while end > 0 && !content.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        (end > 0).then_some(0..end)
-                    }),
-                _ => None,
-            })
-            .unwrap_or(0..quote.len());
+        let Some(item) = transcript.iter().find(|it| it.id() == item_id) else {
+            return false;
+        };
+        let Some(range) = (match item {
+            TranscriptItem::UserMessage { content, .. }
+            | TranscriptItem::AssistantMessage {
+                content,
+                is_streaming: false,
+                ..
+            } => content
+                .find(&quote)
+                .map(|s| s..(s + quote.len()))
+                .or_else(|| {
+                    if content.is_empty() {
+                        return None;
+                    }
+                    let mut end = content.len().min(quote.len());
+                    while end > 0 && !content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    (end > 0).then_some(0..end)
+                }),
+            _ => None,
+        }) else {
+            return false;
+        };
 
         let rk = match origin {
             Origin::Local => RowKey::local(thread_id, item_id),

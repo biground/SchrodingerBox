@@ -389,7 +389,6 @@ pub fn open_lightbox(
                     inline_preferred_width_px: 480.0,
                     fullscreen_preferred_width_px: 640.0,
                     span: None,
-                    block_index: None,
                 };
                 LightboxContent::Table(TableLightboxState {
                     row_key: req.row_key,

@@ -39,9 +39,6 @@ pub struct ParsedTableBlock {
     pub fullscreen_preferred_width_px: f32,
     /// Optional UTF-8 byte span inside the parent Markdown document.
     pub span: Option<Range<usize>>,
-    /// Deterministic 0-based top-level Markdown block index matching `TextView`'s `row.index`
-    /// (`P1-4`: distinguishes `段落(0) + 表A(1) + 段落(2) + 表B(3)` accurately).
-    pub block_index: Option<usize>,
 }
 
 impl ParsedTableBlock {
@@ -217,55 +214,18 @@ fn strip_inline_md_for_width(cell: &str) -> String {
         .to_owned()
 }
 
-fn is_atx_heading_line(trimmed: &str) -> bool {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    (1..=6).contains(&hashes)
-        && (hashes == trimmed.len() || matches!(trimmed.as_bytes()[hashes], b' ' | b'\t'))
-}
-
-fn is_thematic_break_line(trimmed: &str) -> bool {
-    let Some(&ch) = trimmed.as_bytes().first() else {
-        return false;
-    };
-    if !matches!(ch, b'-' | b'_' | b'*') {
-        return false;
+/// Deterministic 64-bit FNV-1a content hash used to invalidate a row's `block_key -> table_idx`
+/// cache strictly when its Markdown source actually changes (`P1-B`).
+pub fn markdown_content_hash(markdown: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in markdown.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    let mut count = 0usize;
-    for b in trimmed.bytes() {
-        if b == ch {
-            count += 1;
-        } else if !matches!(b, b' ' | b'\t') {
-            return false;
-        }
-    }
-    count >= 3
+    hash
 }
 
-fn is_list_marker_line(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if matches!(first, b'-' | b'+' | b'*') {
-        return bytes.len() == 1 || matches!(bytes[1], b' ' | b'\t');
-    }
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
-        && digits < bytes.len()
-        && matches!(bytes[digits], b'.' | b')')
-        && (digits + 1 == bytes.len() || matches!(bytes[digits + 1], b' ' | b'\t'))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopLevelBlockKind {
-    None,
-    Paragraph,
-    Blockquote,
-    List,
-}
-
-/// Extracts GFM tables in document order from Markdown prose while skipping fenced code blocks
-/// and recording each table's deterministic 0-based top-level Markdown `block_index` (`P1-4`).
+/// Extracts GFM tables in document order from Markdown prose while skipping fenced code blocks.
 pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
     if !text_may_contain_table(markdown) {
         return Vec::new();
@@ -290,8 +250,6 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
 
     let mut tables = Vec::new();
     let mut active_fence: Option<(u8, usize)> = None;
-    let mut block_count = 0usize;
-    let mut cur_kind = TopLevelBlockKind::None;
     let mut i = 0usize;
 
     while i < line_spans.len() {
@@ -308,35 +266,21 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
             continue;
         }
 
-        if trimmed.is_empty() {
-            cur_kind = TopLevelBlockKind::None;
-            i += 1;
-            continue;
-        }
-
-        // Fenced code block starts a distinct top-level block.
         if let Some(&first) = trimmed.as_bytes().first()
             && (first == b'`' || first == b'~')
         {
             let count = trimmed.bytes().take_while(|&b| b == first).count();
             if count >= 3 && (first == b'~' || !trimmed[count..].contains('`')) {
-                block_count += 1;
-                cur_kind = TopLevelBlockKind::None;
                 active_fence = Some((first, count));
                 i += 1;
                 continue;
             }
         }
 
-        // GFM table starts its own top-level block (even immediately following a paragraph).
         if i + 1 < line_spans.len() && line.contains('|') {
             let (ns, ne) = line_spans[i + 1];
             let next_line = &markdown[ns..ne];
             if is_gfm_table_delimiter_row(next_line) {
-                let table_block_index = block_count;
-                block_count += 1;
-                cur_kind = TopLevelBlockKind::None;
-
                 let headers: Vec<String> = split_gfm_table_cells(line)
                     .into_iter()
                     .map(|c| strip_inline_md_for_width(&c))
@@ -383,7 +327,6 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
                         inline_preferred_width_px: inline_w,
                         fullscreen_preferred_width_px: full_w,
                         span: Some(span_start..span_end),
-                        block_index: Some(table_block_index),
                     });
                 }
                 i = end_idx + 1;
@@ -391,24 +334,6 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
             }
         }
 
-        // Track non-table top-level blocks so `block_count` matches `TextView`'s `row.index`.
-        if is_atx_heading_line(trimmed) || is_thematic_break_line(trimmed) {
-            block_count += 1;
-            cur_kind = TopLevelBlockKind::None;
-        } else if trimmed.starts_with('>') {
-            if cur_kind != TopLevelBlockKind::Blockquote {
-                block_count += 1;
-                cur_kind = TopLevelBlockKind::Blockquote;
-            }
-        } else if is_list_marker_line(trimmed) {
-            if cur_kind != TopLevelBlockKind::List {
-                block_count += 1;
-                cur_kind = TopLevelBlockKind::List;
-            }
-        } else if cur_kind == TopLevelBlockKind::None {
-            block_count += 1;
-            cur_kind = TopLevelBlockKind::Paragraph;
-        }
         i += 1;
     }
 
@@ -478,12 +403,48 @@ pub fn is_table_overflowing(content_width: Option<Points>, viewport_width: Optio
     }
 }
 
-/// Resolves the exact [`ParsedTableBlock`] for `TextView`'s `block_key` (`P1-4`):
+/// Per-row `markdown_hash`-keyed 1-to-1 exclusive binding cache mapping `TextView`'s `block_key`
+/// strings onto unique indices in [`ParsedTableBlock`] (`P1-B`).
+#[derive(Debug, Clone, Default)]
+pub struct TableBlockKeyCache {
+    markdown_hash: u64,
+    bindings: HashMap<String, usize>,
+}
+
+impl TableBlockKeyCache {
+    pub fn new(markdown_hash: u64) -> Self {
+        Self {
+            markdown_hash,
+            bindings: HashMap::new(),
+        }
+    }
+
+    /// Clears and rebuilds the cache strictly when the row's Markdown content hash changes.
+    pub fn reset_if_hash_changed(&mut self, markdown_hash: u64) {
+        if self.markdown_hash != markdown_hash {
+            self.markdown_hash = markdown_hash;
+            self.bindings.clear();
+        }
+    }
+
+    pub fn bindings(&self) -> &HashMap<String, usize> {
+        &self.bindings
+    }
+
+    pub fn resolve<'a>(
+        &mut self,
+        tables: &'a [ParsedTableBlock],
+        block_key: &str,
+    ) -> Option<&'a ParsedTableBlock> {
+        resolve_table_for_block_key(tables, block_key, &mut self.bindings)
+    }
+}
+
+/// Resolves the exact [`ParsedTableBlock`] for `TextView`'s `block_key` (`P1-B`):
 /// 1. Reuses any previously cached `block_key -> table_idx` binding (zero drift across re-renders).
-/// 2. For top-level numeric `block_key` (e.g. `"1"` or `"3"` from `row.index.to_string()`), matches
-///    strictly by `ParsedTableBlock::block_index == Some(parsed_idx)` — NEVER by `tables.get(parsed_idx)`!
-/// 3. For nested tables (composite keys like `"2-0"`), allocates the next unallocated table in
-///    document order and caches the binding stably for all future re-renders.
+/// 2. For an unseen `block_key`, exclusively allocates the next unassigned document-order index
+///    `0..tables.len()` not already held by any other `block_key` — NEVER relying on heuristic
+///    Markdown block counting and NEVER allowing two distinct `block_key`s to share one `table_idx`.
 pub fn resolve_table_for_block_key<'a>(
     tables: &'a [ParsedTableBlock],
     block_key: &str,
@@ -495,19 +456,8 @@ pub fn resolve_table_for_block_key<'a>(
     if let Some(&cached_idx) = cache.get(block_key) {
         return tables.get(cached_idx);
     }
-
-    if let Ok(top_level_idx) = block_key.parse::<usize>()
-        && let Some(pos) = tables
-            .iter()
-            .position(|t| t.block_index == Some(top_level_idx))
-    {
-        cache.insert(block_key.to_owned(), pos);
-        return tables.get(pos);
-    }
-
-    let next_unassigned = (0..tables.len())
-        .find(|idx| !cache.values().any(|&used| used == *idx))
-        .unwrap_or(0);
+    let next_unassigned =
+        (0..tables.len()).find(|idx| !cache.values().any(|&used| used == *idx))?;
     cache.insert(block_key.to_owned(), next_unassigned);
     tables.get(next_unassigned)
 }
@@ -519,12 +469,12 @@ pub fn resolve_table_for_block_key<'a>(
 pub fn install_table_viewport_hook(
     host: &MessageHostContext,
     parsed_tables: Rc<Vec<ParsedTableBlock>>,
+    key_cache: Rc<RefCell<TableBlockKeyCache>>,
     on_open_table_lightbox: Rc<dyn Fn(ParsedTableBlock)>,
 ) {
     let wrap_fn = host.table_viewport_wrap;
     let open_lb = Rc::clone(&host.open_lightbox);
     let row_key = host.row_key.clone();
-    let key_cache: Rc<RefCell<HashMap<String, usize>>> = Rc::new(RefCell::new(HashMap::new()));
 
     host.annotations
         .on_table_scroll(move |scroll: Scroll, ctx: TableScrollContext| {
@@ -537,12 +487,10 @@ pub fn install_table_viewport_hook(
             let configured_scroll = scroll.horizontal().scrollbar(table_scrollbar_theme());
             let wrapped_viewport = (wrap_fn)(configured_scroll, ctx);
 
-            let matched = resolve_table_for_block_key(
-                &parsed_tables,
-                block_key.as_ref(),
-                &mut key_cache.borrow_mut(),
-            )
-            .cloned();
+            let matched = key_cache
+                .borrow_mut()
+                .resolve(&parsed_tables, block_key.as_ref())
+                .cloned();
             let Some(table_block) = matched else {
                 return wrapped_viewport;
             };
