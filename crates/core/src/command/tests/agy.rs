@@ -7060,6 +7060,9 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         )),
         mcp_bridge_handle: None,
         mcp_bridge_last_error: None,
+        db_file_path: None,
+        enable_os_scheduler_sync: false,
+        schedule_endpoint_path: None,
     };
 
     // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
@@ -7372,6 +7375,9 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         )),
         mcp_bridge_handle: None,
         mcp_bridge_last_error: None,
+        db_file_path: None,
+        enable_os_scheduler_sync: false,
+        schedule_endpoint_path: None,
     };
 
     // Simulate an older background native job already in flight (gen=1).

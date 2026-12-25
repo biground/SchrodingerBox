@@ -343,7 +343,9 @@ impl CoreWorker {
         };
         let status = match outcome {
             WatchTerminalOutcome::Succeeded => ScheduledRunStatus::Succeeded,
-            WatchTerminalOutcome::Failed => ScheduledRunStatus::Failed,
+            WatchTerminalOutcome::Failed
+            | WatchTerminalOutcome::Interrupted
+            | WatchTerminalOutcome::TimedOut => ScheduledRunStatus::Failed,
             WatchTerminalOutcome::Cancelled => ScheduledRunStatus::Cancelled,
         };
         let result_summary = if status == ScheduledRunStatus::Succeeded {
@@ -357,13 +359,20 @@ impl CoreWorker {
             None
         };
         let error_summary = match status {
-            ScheduledRunStatus::Failed => Some(
-                reason
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("定时任务执行失败，请查看会话日志")
-                    .to_string(),
-            ),
+            ScheduledRunStatus::Failed => {
+                let default_msg = match outcome {
+                    WatchTerminalOutcome::TimedOut => "定时任务执行超时，请查看会话日志",
+                    WatchTerminalOutcome::Interrupted => "定时任务执行意外中断，请查看会话日志",
+                    _ => "定时任务执行失败，请查看会话日志",
+                };
+                Some(
+                    reason
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_msg)
+                        .to_string(),
+                )
+            }
             ScheduledRunStatus::Cancelled => Some(
                 reason
                     .map(str::trim)

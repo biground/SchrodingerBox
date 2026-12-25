@@ -2950,20 +2950,19 @@ impl CoreWorker {
                 Ok(None)
             }
             UiCommand::UpsertScheduledTask { draft } => {
-                self.handle_upsert_scheduled_task(draft, now)?;
-                Ok(None)
+                self.handle_upsert_scheduled_task(draft, now).map(|()| None)
             }
             UiCommand::SetScheduledTaskEnabled { task_id, enabled } => {
-                self.handle_set_scheduled_task_enabled(&task_id, enabled, now)?;
-                Ok(None)
+                self.handle_set_scheduled_task_enabled(&task_id, enabled, now)
+                    .map(|()| None)
             }
             UiCommand::DeleteScheduledTask { task_id } => {
-                self.handle_delete_scheduled_task(&task_id, now)?;
-                Ok(None)
+                self.handle_delete_scheduled_task(&task_id, now)
+                    .map(|()| None)
             }
             UiCommand::RunScheduledTaskNow { task_id } => {
-                self.trigger_scheduled_task(&task_id, "manual", None, true, now)?;
-                Ok(None)
+                self.trigger_scheduled_task(&task_id, "manual", None, true, now)
+                    .map(|_| None)
             }
             UiCommand::LoadScheduledTaskRuns { task_id, limit } => {
                 self.handle_load_scheduled_task_runs(&task_id, limit);
