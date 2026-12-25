@@ -3,12 +3,16 @@
 //!
 //! Strictly coexists with `211`'s sibling Diff annotation preflight slot inside
 //! [`crate::contracts::CompositePreflightReviewPort`] without overwriting any sibling slot:
-//! - Missing message page (`thread.has_more_history()`) -> triggers bounded older page load and
-//!   returns `PreflightReviewOutcome::NeedPage`, recording a pending continuation entry; once the
-//!   loaded page arrives, emits [`PreflightRevalidateNotice`] (`source_slot = PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`)
-//!   so `208` revalidates its immutable send snapshot once.
-//! - Source text mismatch / shifted UTF-8 boundaries -> returns `PreflightReviewOutcome::StaleLocked`
-//!   carrying every mismatched `stale_annotation_ids`.
+//! - Missing message page (`thread.has_more_history()`) -> triggers bounded older page load via
+//!   `UiIntent::DispatchCore` (routed through `PageCoordinatorState` single-flight coordination)
+//!   and returns `PreflightReviewOutcome::NeedPage`, recording a pending continuation entry.
+//!   When older pages arrive, automatically continues loading across 2+ pages up to
+//!   [`MAX_PREFLIGHT_PAGE_STEPS`] until the target item becomes resident or history is exhausted,
+//!   then emits [`PreflightRevalidateNotice`] (`source_slot = PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`)
+//!   so `208` revalidates its immutable send snapshot once (`P1-2`, `P2-1`).
+//! - Source text mismatch across BOTH single-span AND cross-message `extra_ranges` annotations ->
+//!   returns `PreflightReviewOutcome::StaleLocked` carrying every mismatched `stale_annotation_ids`
+//!   (`P1-3`).
 //! - Corrupted anchor (`source_start >= source_end`, empty target, streaming target, missing/wrong
 //!   thread owner, or permanently missing item when no older history exists) -> fail-closed
 //!   `PreflightReviewOutcome::Blocked`.
@@ -17,14 +21,13 @@ use std::rc::Rc;
 
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, ThreadSummary, TranscriptItem,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, TranscriptItem,
     parse_file_preview_annotation_target,
 };
 
-use crate::bridge::dispatch::dispatch_core_command;
 use crate::contracts::{
     PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PreflightRevalidateNotice, PreflightReviewOutcome,
-    PreflightReviewPort, PreflightReviewRequest, is_diff_annotation,
+    PreflightReviewPort, PreflightReviewRequest, UiIntent, is_diff_annotation,
 };
 use crate::store::UiStore;
 
@@ -33,16 +36,24 @@ use super::MessageExtrasController;
 /// Target item ID used by `/btw` side-explanation conclusion citations (`212`).
 pub const BTW_CONCLUSION_TARGET_ID: &str = "workbench-btw-conclusion";
 
+/// Hard upper bound on automatic older-page continuation steps per preflight `NeedPage` request
+/// to guarantee bounded termination and zero infinite loops (`P1-2`).
+pub const MAX_PREFLIGHT_PAGE_STEPS: u16 = 32;
+
 /// Pending `NeedPage` continuation tracked by `210` so `OlderTranscriptPageLoaded` /
-/// `RemoteThreadResynced` emits [`PreflightRevalidateNotice`] back to `208`.
+/// `RemoteThreadResynced` automatically steps across multiple pages and emits
+/// [`PreflightRevalidateNotice`] back to `208` once resolved or exhausted (`P1-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMessagePreflight {
     pub request_id: u64,
     pub draft_key: String,
     pub draft_version: u64,
     pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
     pub thread_id: String,
     pub missing_item_id: String,
+    pub pages_loaded: u16,
+    pub last_requested_cursor: Option<i64>,
 }
 
 /// Reachability classification for a single message annotation (`GPUI annotations.rs` 1:1).
@@ -172,12 +183,17 @@ pub fn review_message_annotations(
     let mut missing_item_for_page: Option<String> = None;
 
     for ann in &transcript_anns {
-        for (span_idx, (span_tid, span_range)) in ann.all_spans().enumerate() {
+        let mut span_slices: Vec<&str> = Vec::new();
+        let mut span_missing = false;
+        let mut span_stale = false;
+
+        for (span_tid, span_range) in ann.all_spans() {
             let Some(target_item) = thread.transcript.iter().find(|it| it.id() == span_tid) else {
                 if thread.has_more_history() {
                     if missing_item_for_page.is_none() {
                         missing_item_for_page = Some(span_tid.to_owned());
                     }
+                    span_missing = true;
                     continue;
                 }
                 return PreflightReviewOutcome::Blocked {
@@ -219,22 +235,29 @@ pub fn review_message_annotations(
                 || !raw_content.is_char_boundary(span_range.start)
                 || !raw_content.is_char_boundary(span_range.end)
             {
-                if !stale_ids.contains(&ann.id) {
-                    stale_ids.push(ann.id.clone());
-                }
+                span_stale = true;
                 continue;
             }
 
-            // Primary span validates against `ann.quote`; continuation spans validate bounds +
-            // non-empty UTF-8 slice (since `ann.quote` spans primary + extra joined).
             let raw_slice = &raw_content[span_range];
-            if span_idx == 0 && ann.extra_ranges.is_empty() {
-                if !source_slice_matches_quote(raw_slice, &ann.quote)
-                    && !stale_ids.contains(&ann.id)
-                {
-                    stale_ids.push(ann.id.clone());
-                }
-            } else if raw_slice.trim().is_empty() && !stale_ids.contains(&ann.id) {
+            if raw_slice.trim().is_empty() {
+                span_stale = true;
+                continue;
+            }
+            span_slices.push(raw_slice);
+        }
+
+        if span_stale {
+            if !stale_ids.contains(&ann.id) {
+                stale_ids.push(ann.id.clone());
+            }
+            continue;
+        }
+
+        // P1-3: validate source text against `ann.quote` for BOTH single-span AND multi-span
+        // (`extra_ranges` non-empty) annotations once all spans are resident.
+        if !span_missing && !source_spans_match_quote(&span_slices, &ann.quote) {
+            if !stale_ids.contains(&ann.id) {
                 stale_ids.push(ann.id.clone());
             }
         }
@@ -254,21 +277,34 @@ pub fn review_message_annotations(
     }
 
     if let Some(missing_item_id) = missing_item_for_page {
+        let cursor = thread.earliest_loaded_seq;
         let pending = PendingMessagePreflight {
             request_id: request.request_id,
             draft_key: request.draft_key.clone(),
             draft_version: request.draft_version,
             host_id: request.host_id.clone(),
+            shared_workspace_id: remote_shared_ws.clone(),
             thread_id: target_thread_id.to_owned(),
             missing_item_id: missing_item_id.clone(),
+            pages_loaded: u16::from(cursor.is_some()),
+            last_requested_cursor: cursor,
         };
         ctrl.record_pending_preflight(pending);
-        trigger_older_page_load_for_preflight(
-            ui,
-            &thread,
-            request.host_id.as_deref(),
-            remote_shared_ws.as_deref(),
-        );
+
+        // P2-1: dispatch bounded older page load through `UiIntent::DispatchCore` so local
+        // requests strictly pass through `PageCoordinatorState` (deduplicated against in-flight
+        // or queued requests at the same cursor).
+        if let Some(before_seq) = cursor {
+            dispatch_preflight_older_page(
+                ui,
+                ctrl,
+                request.host_id.as_deref(),
+                remote_shared_ws.as_deref(),
+                target_thread_id,
+                before_seq,
+            );
+        }
+
         return PreflightReviewOutcome::NeedPage {
             request_id: request.request_id,
             thread_id: target_thread_id.to_owned(),
@@ -277,6 +313,23 @@ pub fn review_message_annotations(
     }
 
     PreflightReviewOutcome::Ready
+}
+
+/// Checks whether one or more resolved raw Markdown slices (single-span or cross-message
+/// `extra_ranges`) still match the saved visible `quote` (`P1-3`).
+pub fn source_spans_match_quote(span_slices: &[&str], quote: &str) -> bool {
+    if span_slices.is_empty() || quote.trim().is_empty() {
+        return false;
+    }
+    if span_slices.len() == 1 {
+        return source_slice_matches_quote(span_slices[0], quote);
+    }
+    let joined_newline = span_slices.join("\n");
+    if source_slice_matches_quote(&joined_newline, quote) {
+        return true;
+    }
+    let joined_space = span_slices.join(" ");
+    source_slice_matches_quote(&joined_space, quote)
 }
 
 /// Checks whether the raw Markdown slice at an annotation's persisted UTF-8 byte range still
@@ -319,87 +372,165 @@ fn strip_common_inline_markdown(s: &str) -> String {
         .to_owned()
 }
 
-fn trigger_older_page_load_for_preflight(
+fn is_older_page_already_active_for(
     ui: &UiStore,
-    thread: &ThreadSummary,
+    host_id: Option<&str>,
+    thread_id: &str,
+    before_seq: i64,
+) -> bool {
+    let coord = ui.page_coordinator.borrow();
+    let matches = |req: &crate::store::ActivePageRequest| {
+        req.host_id.as_deref() == host_id
+            && req.thread_id == thread_id
+            && req.cursor_seq == before_seq
+    };
+    coord.older_in_flight.as_ref().is_some_and(matches)
+        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+        || coord.queued_older_transcript.as_ref().is_some_and(matches)
+}
+
+fn dispatch_preflight_older_page(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
     host_id: Option<&str>,
     remote_shared_workspace_id: Option<&str>,
+    thread_id: &str,
+    before_seq: i64,
 ) {
-    let Some(before_seq) = thread.earliest_loaded_seq else {
+    if is_older_page_already_active_for(ui, host_id, thread_id, before_seq) {
         return;
-    };
-    if let Some(hid) = host_id {
-        let _ = dispatch_core_command(
-            ui,
-            UiCommand::LoadRemoteTranscriptPage {
-                host_id: hid.to_owned(),
-                thread_id: thread.id.clone(),
-                shared_workspace_id: remote_shared_workspace_id.map(str::to_owned),
-                before_seq: Some(before_seq),
-                after_seq: None,
-                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            },
-        );
-    } else {
-        let _ = dispatch_core_command(
-            ui,
-            UiCommand::LoadOlderTranscriptPage {
-                thread_id: thread.id.clone(),
-                before_seq,
-                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            },
-        );
     }
+    let cmd = if let Some(hid) = host_id {
+        UiCommand::LoadRemoteTranscriptPage {
+            host_id: hid.to_owned(),
+            thread_id: thread_id.to_owned(),
+            shared_workspace_id: remote_shared_workspace_id.map(str::to_owned),
+            before_seq: Some(before_seq),
+            after_seq: None,
+            limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+        }
+    } else {
+        UiCommand::LoadOlderTranscriptPage {
+            thread_id: thread_id.to_owned(),
+            before_seq,
+            limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+        }
+    };
+    ctrl.dispatch_intent(ui, UiIntent::DispatchCore(Box::new(cmd)));
 }
 
 /// Called from `210`'s `CoreEvent` observer whenever a transcript page loads for
-/// `(host_id, thread_id)`. Emits [`PreflightRevalidateNotice`] to `208` for every matching
-/// pending `NeedPage` request whose missing item is now resident (or whose history is exhausted,
-/// allowing `208` to finalize a fail-closed decision).
+/// `(host_id, thread_id)`.
+///
+/// - If a pending `NeedPage` target item is now resident (or history is exhausted, or the bounded
+///   [`MAX_PREFLIGHT_PAGE_STEPS`] cap is reached, or no advancing cursor exists): emits
+///   [`PreflightRevalidateNotice`] to `208`.
+/// - If the target item is still missing and earlier history remains with a strictly advancing
+///   `earliest_loaded_seq`: automatically dispatches the next older page load through
+///   `UiIntent::DispatchCore` (`PageCoordinatorState`) and keeps the entry pending (`P1-2`).
 pub fn notify_preflight_page_loaded(
     ui: &UiStore,
     ctrl: &MessageExtrasController,
     host_id: Option<&str>,
     thread_id: &str,
 ) -> usize {
-    let ready_to_notify: Vec<PendingMessagePreflight> = {
+    struct NextPageContinuation {
+        host_id: Option<String>,
+        shared_workspace_id: Option<String>,
+        thread_id: String,
+        before_seq: i64,
+    }
+
+    let (ready_to_notify, continuations) = {
         let mut pending = ctrl.pending_preflights.borrow_mut();
         let mut drained = Vec::new();
         let mut remaining = Vec::with_capacity(pending.len());
+        let mut to_continue: Vec<NextPageContinuation> = Vec::new();
+
         let model = ui.model.borrow();
-        let thread = match host_id {
+        let (thread, remote_sws) = match host_id {
             Some(hid) => model
                 .active_remote_thread
                 .as_ref()
                 .filter(|r| r.host_id == hid && r.summary.thread_id == thread_id)
-                .map(|r| &r.thread),
-            None => model.threads.iter().find(|t| t.id == thread_id),
+                .map(|r| (Some(&r.thread), Some(r.shared_workspace_id.clone())))
+                .unwrap_or((None, None)),
+            None => (
+                model
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .or_else(|| {
+                        model
+                            .viewing_archived_thread
+                            .as_ref()
+                            .filter(|t| t.id == thread_id)
+                    }),
+                None,
+            ),
         };
-        for item in pending.drain(..) {
+
+        for mut item in pending.drain(..) {
             let matches_thread = item.host_id.as_deref() == host_id && item.thread_id == thread_id;
             if !matches_thread {
                 remaining.push(item);
                 continue;
             }
-            let resolved_or_exhausted = match thread {
-                Some(t) => {
-                    t.transcript
-                        .iter()
-                        .any(|it| it.id() == item.missing_item_id)
-                        || !t.has_more_history()
+            match thread {
+                None => {
+                    drained.push(item);
                 }
-                None => true,
-            };
-            if resolved_or_exhausted {
-                drained.push(item);
-            } else {
-                // Still missing and more history remains: trigger next page step and keep pending.
-                remaining.push(item);
+                Some(t) => {
+                    let found = t
+                        .transcript
+                        .iter()
+                        .any(|it| it.id() == item.missing_item_id);
+                    if found
+                        || !t.has_more_history()
+                        || item.pages_loaded >= MAX_PREFLIGHT_PAGE_STEPS
+                    {
+                        drained.push(item);
+                        continue;
+                    }
+                    // P1-2: continue automatically to the next older page if cursor advanced.
+                    if let Some(next_cursor) = t.earliest_loaded_seq
+                        && item.last_requested_cursor != Some(next_cursor)
+                    {
+                        item.pages_loaded = item.pages_loaded.saturating_add(1);
+                        item.last_requested_cursor = Some(next_cursor);
+                        let sws = item
+                            .shared_workspace_id
+                            .clone()
+                            .or_else(|| remote_sws.clone());
+                        to_continue.push(NextPageContinuation {
+                            host_id: item.host_id.clone(),
+                            shared_workspace_id: sws,
+                            thread_id: item.thread_id.clone(),
+                            before_seq: next_cursor,
+                        });
+                        remaining.push(item);
+                    } else {
+                        // No advancing cursor (e.g. memory-only archived pages or stalled cursor):
+                        // notify `208` immediately so it never hangs forever in `AwaitingPage`.
+                        drained.push(item);
+                    }
+                }
             }
         }
         *pending = remaining;
-        drained
+        (drained, to_continue)
     };
+
+    for cont in continuations {
+        dispatch_preflight_older_page(
+            ui,
+            ctrl,
+            cont.host_id.as_deref(),
+            cont.shared_workspace_id.as_deref(),
+            &cont.thread_id,
+            cont.before_seq,
+        );
+    }
 
     let count = ready_to_notify.len();
     for entry in ready_to_notify {

@@ -14,6 +14,7 @@ use nsh_core::element::{input, try_os};
 use nsh_core::prelude::*;
 use workbench_core::model::{
     AnchorLinkifiedMarkdown, DraftAnnotation, TranscriptItem, WorkbenchStore,
+    split_trailing_file_paths,
 };
 
 use crate::contracts::{
@@ -34,6 +35,10 @@ pub const PRIORITY_SUBMITTED: u8 = 10;
 pub const PRIORITY_DRAFT: u8 = 20;
 pub const PRIORITY_SEARCH: u8 = 30;
 pub const PRIORITY_FOCUSED: u8 = 40;
+
+/// Bounded upper cap on deferred `request_animation_frame` resync attempts while waiting for
+/// `TextView` to publish its initial `SourceMap` (`P1-1`).
+pub const MAX_SOURCEMAP_RESYNC_ATTEMPTS: u8 = 4;
 
 /// Display Markdown coordinate bridge between raw Markdown (`R`) and `TextView` input (`D`).
 #[derive(Debug, Clone)]
@@ -80,11 +85,36 @@ pub struct AnnotationPopoverState {
     pub is_submitted_readonly: bool,
 }
 
+/// Returns `true` strictly when `display_text` contains no Markdown syntax characters, HTML
+/// entities/tags, or CRLF sequences whose hidden bytes would shift UTF-8 -> UTF-16 offsets when
+/// `SourceMap` is not yet populated (`P1-1`).
+pub fn is_plain_unformatted_text(display_text: &str) -> bool {
+    !display_text.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'_'
+                | b'`'
+                | b'['
+                | b']'
+                | b'#'
+                | b'>'
+                | b'~'
+                | b'\\'
+                | b'&'
+                | b'<'
+                | b'|'
+                | b'\r'
+        )
+    })
+}
+
 /// Projects a raw Markdown UTF-8 byte range (`R`) into `TextView` plain-text UTF-16 ranges (`P`)
 /// through `projection` (`R -> D`) and `nsh_base::SourceMap` (`D -> P`).
 ///
-/// Falls back cleanly to UTF-8 -> UTF-16 code-unit projection on `display_text` only when
-/// `source_map` is `None` (e.g. before first `TextView` mount).
+/// `P1-1` invariant: when `source_map` is `None`, NEVER fabricate fake UTF-8 -> UTF-16 offsets on
+/// Markdown containing formatting syntax (`**`, `` ` ``, links, headings, etc.)! Only plain
+/// unformatted text falls back directly; formatted Markdown returns an empty `Vec` until
+/// `TextView` populates its `SourceMap` and triggers our deferred resync.
 pub fn raw_range_to_plain_ranges(
     raw_range: Range<usize>,
     projection: &DisplayProjection,
@@ -100,6 +130,9 @@ pub fn raw_range_to_plain_ranges(
     }
     if let Some(sm) = source_map {
         return sm.plain_ranges(display_range);
+    }
+    if !is_plain_unformatted_text(display_text) {
+        return Vec::new();
     }
     let start = utf8_byte_to_utf16_unit(display_text, display_range.start);
     let end = utf8_byte_to_utf16_unit(display_text, display_range.end);
@@ -124,10 +157,12 @@ pub fn plain_range_to_raw_ranges(
     }
     let display_ranges = if let Some(sm) = source_map {
         sm.source_ranges(plain_range)
-    } else {
+    } else if is_plain_unformatted_text(display_text) {
         let s = utf16_unit_to_utf8_byte(display_text, plain_range.start, Affinity::Downstream);
         let e = utf16_unit_to_utf8_byte(display_text, plain_range.end, Affinity::Upstream);
         if e > s { vec![s..e] } else { Vec::new() }
+    } else {
+        Vec::new()
     };
     display_ranges
         .into_iter()
@@ -136,23 +171,36 @@ pub fn plain_range_to_raw_ranges(
         .collect()
 }
 
+/// Outcome of projecting highlights for a message row, indicating whether `SourceMap` is still
+/// pending on formatted Markdown so `sync_message_annotations_host` can schedule a bounded resync.
+#[derive(Debug, Clone)]
+pub struct HighlightBuildResult {
+    pub highlights: Vec<RangeHighlight>,
+    pub deferred_for_sourcemap: bool,
+}
+
 /// Collects all [`RangeHighlight`] entries (submitted, draft, search jump, focused) targeting
-/// `host.row_key.item`, mapped via `SourceMap` onto `TextView`'s UTF-16 plain-text offsets.
+/// `row_key.item`, mapped via `SourceMap` onto `TextView`'s UTF-16 plain-text offsets.
 ///
-/// Strictly skips streaming `AssistantMessage`s (returns an empty list so `TextViewAnnotations`
-/// clears stale highlights while streaming).
-pub fn build_item_range_highlights(
+/// Strictly skips streaming `AssistantMessage`s and aligns `UserMessage` body extraction with
+/// `207`'s `split_trailing_file_paths` (`P2-9`).
+pub fn build_item_range_highlights_detailed(
     model: &WorkbenchStore,
     row_key: &RowKey,
     item: &TranscriptItem,
     source_map: Option<&SourceMap>,
     focused_annotation_id: Option<&str>,
     theme: &NshTheme,
-) -> Vec<RangeHighlight> {
+) -> HighlightBuildResult {
     let (projection, display_text) = match item {
         TranscriptItem::AssistantMessage {
             is_streaming: true, ..
-        } => return Vec::new(),
+        } => {
+            return HighlightBuildResult {
+                highlights: Vec::new(),
+                deferred_for_sourcemap: false,
+            };
+        }
         TranscriptItem::AssistantMessage { content, .. } => {
             (DisplayProjection::Raw, content.clone())
         }
@@ -161,15 +209,25 @@ pub fn build_item_range_highlights(
             annotations,
             ..
         } => {
-            let (body, _) = resolve_display_user_message_annotations(content, annotations);
-            let umd = format_user_message_markdown(&body);
+            // P2-9: align 1:1 with `features/transcript/row.rs` (`resolve_display_user_message_annotations`
+            // -> `split_trailing_file_paths` -> `format_user_message_markdown(body)`).
+            let (display_content, _) =
+                resolve_display_user_message_annotations(content, annotations);
+            let (body, _) = split_trailing_file_paths(&display_content);
+            let umd = format_user_message_markdown(body);
             let disp = umd.display.clone();
             (DisplayProjection::UserMessage(umd), disp)
         }
-        _ => return Vec::new(),
+        _ => {
+            return HighlightBuildResult {
+                highlights: Vec::new(),
+                deferred_for_sourcemap: false,
+            };
+        }
     };
 
     let mut out = Vec::new();
+    let mut saw_any_target_span = false;
     let submitted_color = theme.annotation_submitted_highlight();
     let draft_color = theme.annotation_draft_highlight();
     let focused_color = theme.annotation_focused_highlight();
@@ -194,6 +252,7 @@ pub fn build_item_range_highlights(
                         if tid != row_key.item {
                             continue;
                         }
+                        saw_any_target_span = true;
                         for plain_range in raw_range_to_plain_ranges(
                             raw_range,
                             &projection,
@@ -234,6 +293,7 @@ pub fn build_item_range_highlights(
             if tid != row_key.item {
                 continue;
             }
+            saw_any_target_span = true;
             for plain_range in
                 raw_range_to_plain_ranges(raw_range, &projection, source_map, &display_text)
             {
@@ -256,6 +316,7 @@ pub fn build_item_range_highlights(
         && jump.item_id == row_key.item
         && let Some(ref span) = jump.source_highlight
     {
+        saw_any_target_span = true;
         for plain_range in
             raw_range_to_plain_ranges(span.as_range(), &projection, source_map, &display_text)
         {
@@ -270,24 +331,56 @@ pub fn build_item_range_highlights(
         }
     }
 
-    out
+    let deferred_for_sourcemap =
+        source_map.is_none() && saw_any_target_span && !is_plain_unformatted_text(&display_text);
+
+    HighlightBuildResult {
+        highlights: out,
+        deferred_for_sourcemap,
+    }
 }
 
-/// Synchronizes persistent highlights, active focus, hover/press callbacks, and cancellable
-/// `reveal_precise` directly onto `207`'s shared `host.annotations` (`TextViewAnnotations`).
+/// Convenience wrapper returning only the resolved [`RangeHighlight`] list.
+pub fn build_item_range_highlights(
+    model: &WorkbenchStore,
+    row_key: &RowKey,
+    item: &TranscriptItem,
+    source_map: Option<&SourceMap>,
+    focused_annotation_id: Option<&str>,
+    theme: &NshTheme,
+) -> Vec<RangeHighlight> {
+    build_item_range_highlights_detailed(
+        model,
+        row_key,
+        item,
+        source_map,
+        focused_annotation_id,
+        theme,
+    )
+    .highlights
+}
+
+/// Synchronizes persistent highlights, active focus, hover/press callbacks, deferred first-mount
+/// `SourceMap` resync (`P1-1`), and cancellable `reveal_precise` directly onto `207`'s shared
+/// `host.annotations` (`TextViewAnnotations`).
+///
+/// Returns `true` when `SourceMap` was not yet available for formatted Markdown and a bounded
+/// resync was armed.
 pub fn sync_message_annotations_host(
     cx: &FeatureCtx,
     ctrl: &Rc<MessageExtrasController>,
     host: &MessageHostContext,
     item: &TranscriptItem,
-) {
+    annotations_rev: u64,
+    composer_rev: u64,
+) -> bool {
     let theme = current_theme();
     let focused_id = ctrl.focused_annotation_id.borrow().clone();
     let source_map = host.annotations.source_map();
 
-    let highlights = {
+    let built = {
         let model = cx.store.model.borrow();
-        build_item_range_highlights(
+        build_item_range_highlights_detailed(
             &model,
             &host.row_key,
             item,
@@ -297,17 +390,48 @@ pub fn sync_message_annotations_host(
         )
     };
 
+    if source_map.is_some() {
+        ctrl.sourcemap_resync_attempts
+            .borrow_mut()
+            .remove(&host.row_key);
+    }
+
     let revision = host
         .content_rev
         .wrapping_mul(31)
-        .wrapping_add(ctrl.annotations_rev.get_untracked());
-    host.annotations
-        .set_highlights(revision, highlights.clone());
-    host.annotations.set_active(
-        focused_id
-            .as_deref()
-            .map(|s| SharedString::from(s.to_owned())),
-    );
+        .wrapping_add(annotations_rev)
+        .wrapping_mul(17)
+        .wrapping_add(composer_rev);
+
+    // P1-1: when `SourceMap` is still `None` on formatted Markdown, do NOT push wrong raw-offset
+    // highlights; instead schedule a bounded one-shot RAF resync so as soon as `TextView` finishes
+    // parsing and calls `set_source_map(Some(map))`, `dynamic` re-runs with exact coordinates.
+    if built.deferred_for_sourcemap {
+        let should_schedule = {
+            let mut attempts = ctrl.sourcemap_resync_attempts.borrow_mut();
+            let count = attempts.entry(host.row_key.clone()).or_insert(0);
+            if *count < MAX_SOURCEMAP_RESYNC_ATTEMPTS {
+                *count = count.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_schedule && try_os().is_some() {
+            let ctrl_raf = Rc::clone(ctrl);
+            request_animation_frame(move |_| {
+                ctrl_raf.bump_annotations();
+            });
+        }
+    } else {
+        host.annotations
+            .set_highlights(revision, built.highlights.clone());
+        host.annotations.set_active(
+            focused_id
+                .as_deref()
+                .map(|s| SharedString::from(s.to_owned())),
+        );
+    }
 
     // Register highlight hover & press listeners directly on `207`'s `TextViewAnnotations`.
     let ctrl_hover = Rc::clone(ctrl);
@@ -346,22 +470,34 @@ pub fn sync_message_annotations_host(
         ctrl_press.bump_annotations();
     });
 
-    // Respect `host.reveal_request_id` and `host.reveal_cancelled` (`R2 §四`).
+    // Respect `host.reveal_request_id`, `host.reveal_cancelled`, and exact target match (`P2-7`).
     if let Some(req_id) = host.reveal_request_id {
         let cancelled = untracked(|| host.reveal_cancelled.try_get()).unwrap_or(true);
         if cancelled {
             host.annotations.cancel_reveal();
-        } else if let Some(target_range) =
-            resolve_reveal_plain_range(&cx.store, &host.row_key, &highlights, focused_id.as_deref())
+        } else if !built.deferred_for_sourcemap
+            && let Some(target_range) = resolve_reveal_plain_range(
+                &cx.store,
+                &host.row_key,
+                &built.highlights,
+                focused_id.as_deref(),
+            )
         {
             if try_os().is_some() {
                 host.annotations.reveal_precise(target_range, req_id);
             }
         }
     }
+
+    built.deferred_for_sourcemap
 }
 
-fn resolve_reveal_plain_range(
+/// Resolves the exact plain-text UTF-16 [`TextViewRange`] for an active reveal target (`P2-7`).
+///
+/// Strictly requires an exact highlight ID match; returns `None` for unmatched IDs (such as
+/// `prompt-anchor:<item>`) so `207` falls back cleanly to row/block-level positioning instead
+/// of mis-jumping to an unrelated highlight.
+pub fn resolve_reveal_plain_range(
     ui: &UiStore,
     row_key: &RowKey,
     highlights: &[RangeHighlight],
@@ -373,17 +509,15 @@ fn resolve_reveal_plain_range(
         .get_untracked()
         .filter(|r| r.item_id == row_key.item)
         .map(|r| r.annotation_id);
-    let target_id = pending_ann_id.as_deref().or(focused_id);
-    if let Some(id) = target_id
-        && let Some(found) = highlights.iter().find(|h| h.id.as_ref() == id)
-    {
-        return Some(found.range);
-    }
-    highlights.first().map(|h| h.range)
+    let target_id = pending_ann_id.as_deref().or(focused_id)?;
+    highlights
+        .iter()
+        .find(|h| h.id.as_ref() == target_id)
+        .map(|h| h.range)
 }
 
 /// Opens the in-place annotation popover, syncing `store.overlays.annotation_popover_open`
-/// and bumping `signals.overlay_rev`.
+/// and bumping `signals.overlay_rev` and `ctrl.annotations_rev`.
 pub fn open_annotation_popover(
     ui: &UiStore,
     ctrl: &MessageExtrasController,
@@ -560,6 +694,7 @@ pub fn render_message_annotation_extras(
         let ui_cancel = Rc::clone(&cx.store);
         let ctrl_esc = Rc::clone(ctrl);
         let ui_esc = Rc::clone(&cx.store);
+        let ctrl_note = Rc::clone(ctrl);
 
         let quote_preview = format!("“{}”", compact_quote_preview(&pop.quote, 80));
         let is_readonly = pop.is_submitted_readonly;
@@ -639,6 +774,10 @@ pub fn render_message_annotation_extras(
                     .value(move || note_sig.get())
                     .on_change(move |next: &str| {
                         note_sig.set(next.to_owned());
+                        if let Some(ref mut active_pop) = *ctrl_note.annotation_popover.borrow_mut()
+                        {
+                            active_pop.draft_note = next.to_owned();
+                        }
                     })
                     .on_key_down(move |ev: &KeyEvent| {
                         if ev.key.eq_ignore_ascii_case("escape") {
@@ -955,7 +1094,16 @@ pub fn open_popover_from_selection_payload(
                 } => content
                     .find(&quote)
                     .map(|s| s..(s + quote.len()))
-                    .or_else(|| (!content.is_empty()).then_some(0..content.len().min(quote.len()))),
+                    .or_else(|| {
+                        if content.is_empty() {
+                            return None;
+                        }
+                        let mut end = content.len().min(quote.len());
+                        while end > 0 && !content.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        (end > 0).then_some(0..end)
+                    }),
                 _ => None,
             })
             .unwrap_or(0..quote.len());
@@ -967,6 +1115,7 @@ pub fn open_popover_from_selection_payload(
         (rk, range)
     };
 
+    let restore_focus = ctrl.lookup_row_restore_focus(&row_key);
     open_annotation_popover(
         ui,
         ctrl,
@@ -978,7 +1127,7 @@ pub fn open_popover_from_selection_payload(
             draft_note: String::new(),
             is_submitted_readonly: false,
         },
-        None,
+        restore_focus,
     );
     true
 }

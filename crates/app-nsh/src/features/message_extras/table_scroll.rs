@@ -1,7 +1,10 @@
 //! Markdown table detection, CJK-aware preferred track width estimation,
-//! non-hijacking horizontal wheel decision, and `TableScrollContext`-preserving
-//! inline table viewport customization (`WO-210`, `WO-200 §5.1`, GPUI `table.rs` 1:1).
+//! non-hijacking horizontal wheel decision, deterministic top-level block mapping, and
+//! `TableScrollContext`-preserving inline table viewport customization
+//! (`WO-210`, `WO-200 §5.1`, GPUI `table.rs` 1:1).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -36,6 +39,9 @@ pub struct ParsedTableBlock {
     pub fullscreen_preferred_width_px: f32,
     /// Optional UTF-8 byte span inside the parent Markdown document.
     pub span: Option<Range<usize>>,
+    /// Deterministic 0-based top-level Markdown block index matching `TextView`'s `row.index`
+    /// (`P1-4`: distinguishes `段落(0) + 表A(1) + 段落(2) + 表B(3)` accurately).
+    pub block_index: Option<usize>,
 }
 
 impl ParsedTableBlock {
@@ -211,7 +217,55 @@ fn strip_inline_md_for_width(cell: &str) -> String {
         .to_owned()
 }
 
-/// Extracts GFM tables in document order from Markdown prose while skipping fenced code blocks.
+fn is_atx_heading_line(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && (hashes == trimmed.len() || matches!(trimmed.as_bytes()[hashes], b' ' | b'\t'))
+}
+
+fn is_thematic_break_line(trimmed: &str) -> bool {
+    let Some(&ch) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(ch, b'-' | b'_' | b'*') {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        if b == ch {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_list_marker_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(first, b'-' | b'+' | b'*') {
+        return bytes.len() == 1 || matches!(bytes[1], b' ' | b'\t');
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    (1..=9).contains(&digits)
+        && digits < bytes.len()
+        && matches!(bytes[digits], b'.' | b')')
+        && (digits + 1 == bytes.len() || matches!(bytes[digits + 1], b' ' | b'\t'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopLevelBlockKind {
+    None,
+    Paragraph,
+    Blockquote,
+    List,
+}
+
+/// Extracts GFM tables in document order from Markdown prose while skipping fenced code blocks
+/// and recording each table's deterministic 0-based top-level Markdown `block_index` (`P1-4`).
 pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
     if !text_may_contain_table(markdown) {
         return Vec::new();
@@ -236,6 +290,8 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
 
     let mut tables = Vec::new();
     let mut active_fence: Option<(u8, usize)> = None;
+    let mut block_count = 0usize;
+    let mut cur_kind = TopLevelBlockKind::None;
     let mut i = 0usize;
 
     while i < line_spans.len() {
@@ -252,21 +308,35 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
             continue;
         }
 
+        if trimmed.is_empty() {
+            cur_kind = TopLevelBlockKind::None;
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block starts a distinct top-level block.
         if let Some(&first) = trimmed.as_bytes().first()
             && (first == b'`' || first == b'~')
         {
             let count = trimmed.bytes().take_while(|&b| b == first).count();
             if count >= 3 && (first == b'~' || !trimmed[count..].contains('`')) {
+                block_count += 1;
+                cur_kind = TopLevelBlockKind::None;
                 active_fence = Some((first, count));
                 i += 1;
                 continue;
             }
         }
 
+        // GFM table starts its own top-level block (even immediately following a paragraph).
         if i + 1 < line_spans.len() && line.contains('|') {
             let (ns, ne) = line_spans[i + 1];
             let next_line = &markdown[ns..ne];
             if is_gfm_table_delimiter_row(next_line) {
+                let table_block_index = block_count;
+                block_count += 1;
+                cur_kind = TopLevelBlockKind::None;
+
                 let headers: Vec<String> = split_gfm_table_cells(line)
                     .into_iter()
                     .map(|c| strip_inline_md_for_width(&c))
@@ -313,11 +383,31 @@ pub fn extract_markdown_tables(markdown: &str) -> Vec<ParsedTableBlock> {
                         inline_preferred_width_px: inline_w,
                         fullscreen_preferred_width_px: full_w,
                         span: Some(span_start..span_end),
+                        block_index: Some(table_block_index),
                     });
                 }
                 i = end_idx + 1;
                 continue;
             }
+        }
+
+        // Track non-table top-level blocks so `block_count` matches `TextView`'s `row.index`.
+        if is_atx_heading_line(trimmed) || is_thematic_break_line(trimmed) {
+            block_count += 1;
+            cur_kind = TopLevelBlockKind::None;
+        } else if trimmed.starts_with('>') {
+            if cur_kind != TopLevelBlockKind::Blockquote {
+                block_count += 1;
+                cur_kind = TopLevelBlockKind::Blockquote;
+            }
+        } else if is_list_marker_line(trimmed) {
+            if cur_kind != TopLevelBlockKind::List {
+                block_count += 1;
+                cur_kind = TopLevelBlockKind::List;
+            }
+        } else if cur_kind == TopLevelBlockKind::None {
+            block_count += 1;
+            cur_kind = TopLevelBlockKind::Paragraph;
         }
         i += 1;
     }
@@ -388,18 +478,38 @@ pub fn is_table_overflowing(content_width: Option<Points>, viewport_width: Optio
     }
 }
 
-fn match_table_for_block_key<'a>(
+/// Resolves the exact [`ParsedTableBlock`] for `TextView`'s `block_key` (`P1-4`):
+/// 1. Reuses any previously cached `block_key -> table_idx` binding (zero drift across re-renders).
+/// 2. For top-level numeric `block_key` (e.g. `"1"` or `"3"` from `row.index.to_string()`), matches
+///    strictly by `ParsedTableBlock::block_index == Some(parsed_idx)` — NEVER by `tables.get(parsed_idx)`!
+/// 3. For nested tables (composite keys like `"2-0"`), allocates the next unallocated table in
+///    document order and caches the binding stably for all future re-renders.
+pub fn resolve_table_for_block_key<'a>(
     tables: &'a [ParsedTableBlock],
     block_key: &str,
-    fallback_idx: usize,
+    cache: &mut HashMap<String, usize>,
 ) -> Option<&'a ParsedTableBlock> {
-    if let Some(pos_str) = block_key.rsplit('-').next()
-        && let Ok(parsed_idx) = pos_str.parse::<usize>()
-        && let Some(t) = tables.get(parsed_idx)
-    {
-        return Some(t);
+    if tables.is_empty() {
+        return None;
     }
-    tables.get(fallback_idx).or_else(|| tables.first())
+    if let Some(&cached_idx) = cache.get(block_key) {
+        return tables.get(cached_idx);
+    }
+
+    if let Ok(top_level_idx) = block_key.parse::<usize>()
+        && let Some(pos) = tables
+            .iter()
+            .position(|t| t.block_index == Some(top_level_idx))
+    {
+        cache.insert(block_key.to_owned(), pos);
+        return tables.get(pos);
+    }
+
+    let next_unassigned = (0..tables.len())
+        .find(|idx| !cache.values().any(|&used| used == *idx))
+        .unwrap_or(0);
+    cache.insert(block_key.to_owned(), next_unassigned);
+    tables.get(next_unassigned)
 }
 
 /// Installs WO-210's table scroll viewport customizer on `host.annotations` (the exact same
@@ -414,13 +524,10 @@ pub fn install_table_viewport_hook(
     let wrap_fn = host.table_viewport_wrap;
     let open_lb = Rc::clone(&host.open_lightbox);
     let row_key = host.row_key.clone();
-    let table_counter = Rc::new(std::cell::Cell::new(0usize));
+    let key_cache: Rc<RefCell<HashMap<String, usize>>> = Rc::new(RefCell::new(HashMap::new()));
 
     host.annotations
         .on_table_scroll(move |scroll: Scroll, ctx: TableScrollContext| {
-            let idx = table_counter.get();
-            table_counter.set(idx.saturating_add(1));
-
             let content_w = ctx.content_width;
             let viewport_sig = ctx.viewport_width;
             let block_key = ctx.block_key.clone();
@@ -430,8 +537,12 @@ pub fn install_table_viewport_hook(
             let configured_scroll = scroll.horizontal().scrollbar(table_scrollbar_theme());
             let wrapped_viewport = (wrap_fn)(configured_scroll, ctx);
 
-            let matched =
-                match_table_for_block_key(&parsed_tables, block_key.as_ref(), idx).cloned();
+            let matched = resolve_table_for_block_key(
+                &parsed_tables,
+                block_key.as_ref(),
+                &mut key_cache.borrow_mut(),
+            )
+            .cloned();
             let Some(table_block) = matched else {
                 return wrapped_viewport;
             };
@@ -443,6 +554,7 @@ pub fn install_table_viewport_hook(
             let rk = row_key.clone();
             let src_id = block_key.to_string();
             let title_label = format!("表格全屏视图 · {dims_label}");
+            let card_key = block_key.clone();
 
             let header = dynamic(move || {
                 let theme = current_theme();
@@ -522,7 +634,7 @@ pub fn install_table_viewport_hook(
             });
 
             view()
-                .test_id(&format!("msg-table-card-{}", idx))
+                .test_id(&format!("msg-table-card-{}", card_key))
                 .w_full()
                 .min_w(px(0.))
                 .flex()

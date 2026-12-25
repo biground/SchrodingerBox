@@ -97,13 +97,17 @@ fn unregister_controller(key: usize) {
 
 /// Per-`UiStore` controller owned by WO-210 (`features/message_extras`).
 pub struct MessageExtrasController {
+    pub emit_intent: RefCell<Option<Rc<dyn Fn(UiIntent)>>>,
     pub lightbox: RefCell<Option<LightboxContent>>,
     pub lightbox_restore_focus: RefCell<Option<Rc<dyn Fn()>>>,
+    pub row_restore_focus: RefCell<HashMap<RowKey, Rc<dyn Fn()>>>,
+    pub last_restore_focus: RefCell<Option<Rc<dyn Fn()>>>,
     pub pending_table_lightbox: RefCell<Option<ParsedTableBlock>>,
     pub annotation_popover: RefCell<Option<AnnotationPopoverState>>,
     pub popover_restore_focus: RefCell<Option<Rc<dyn Fn()>>>,
     pub focused_annotation_id: RefCell<Option<String>>,
     pub hovered_annotation_id: RefCell<Option<String>>,
+    pub sourcemap_resync_attempts: RefCell<HashMap<RowKey, u8>>,
     pub pending_preflights: RefCell<Vec<PendingMessagePreflight>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
@@ -114,13 +118,17 @@ pub struct MessageExtrasController {
 impl MessageExtrasController {
     pub fn new_in_owner(app_owner: Owner) -> Self {
         app_owner.run(|| Self {
+            emit_intent: RefCell::new(None),
             lightbox: RefCell::new(None),
             lightbox_restore_focus: RefCell::new(None),
+            row_restore_focus: RefCell::new(HashMap::new()),
+            last_restore_focus: RefCell::new(None),
             pending_table_lightbox: RefCell::new(None),
             annotation_popover: RefCell::new(None),
             popover_restore_focus: RefCell::new(None),
             focused_annotation_id: RefCell::new(None),
             hovered_annotation_id: RefCell::new(None),
+            sourcemap_resync_attempts: RefCell::new(HashMap::new()),
             pending_preflights: RefCell::new(Vec::new()),
             prompt_rail: RefCell::new(PromptRailState::default()),
             lightbox_rev: signal(0),
@@ -145,6 +153,55 @@ impl MessageExtrasController {
 
     pub fn bump_rail(&self) {
         Self::bump(self.rail_rev);
+    }
+
+    pub fn dispatch_intent(&self, ui: &UiStore, intent: UiIntent) {
+        let emitter = self.emit_intent.borrow().clone();
+        if let Some(emit) = emitter {
+            emit(intent);
+        } else {
+            crate::bridge::dispatch::handle_intent(ui, intent);
+        }
+    }
+
+    pub fn register_row_restore_focus(&self, row_key: RowKey, restore_focus: Rc<dyn Fn()>) {
+        *self.last_restore_focus.borrow_mut() = Some(Rc::clone(&restore_focus));
+        self.row_restore_focus
+            .borrow_mut()
+            .insert(row_key, restore_focus);
+    }
+
+    pub fn lookup_row_restore_focus(&self, row_key: &RowKey) -> Option<Rc<dyn Fn()>> {
+        self.row_restore_focus
+            .borrow()
+            .get(row_key)
+            .cloned()
+            .or_else(|| self.last_restore_focus.borrow().clone())
+    }
+
+    pub fn clear_annotation_transient_for_thread_switch(
+        &self,
+        ui: &UiStore,
+        next_origin: &Origin,
+        next_thread_id: &str,
+    ) {
+        let should_close = self.annotation_popover.borrow().as_ref().is_some_and(|p| {
+            &p.row_key.origin != next_origin || p.row_key.thread != next_thread_id
+        });
+        if should_close {
+            let _ = close_annotation_popover(ui, self);
+        }
+        let had_focus = self.focused_annotation_id.borrow_mut().take().is_some();
+        let _ = self.hovered_annotation_id.borrow_mut().take();
+        self.row_restore_focus
+            .borrow_mut()
+            .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
+        self.sourcemap_resync_attempts
+            .borrow_mut()
+            .retain(|k, _| &k.origin == next_origin && k.thread == next_thread_id);
+        if had_focus {
+            self.bump_annotations();
+        }
     }
 
     pub fn record_pending_preflight(&self, entry: PendingMessagePreflight) {
@@ -182,12 +239,13 @@ pub fn ensure_controller(ui: &UiStore) -> Rc<MessageExtrasController> {
 ///
 /// - Registers [`PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`] on `CompositePreflightReviewPort`
 ///   without touching `211`'s sibling Diff annotation preflight slot.
-/// - Registers `CoreEvent` observer for preflight `NeedPage` continuation notices and
-///   Prompt Anchor Rail loading-state reconciliation.
+/// - Registers `CoreEvent` observer for preflight `NeedPage` multi-page continuation notices,
+///   Prompt Anchor Rail loading-state reconciliation, and thread-switch popover cleanup.
 /// - Registers `UiIntent` handler for lightbox open/close, annotation popover open/close,
 ///   and `RevealAnnotation` focus tracking.
 pub fn install(cx: &FeatureCtx) {
     let ctrl = ensure_controller(&cx.store);
+    *ctrl.emit_intent.borrow_mut() = Some(Rc::clone(&cx.emit));
 
     // 1. Register independent message-annotation preflight review slot (`DISPATCH.md §4`).
     cx.register_preflight_reviewer(
@@ -195,7 +253,8 @@ pub fn install(cx: &FeatureCtx) {
         Rc::new(MessageAnnotationPreflightReviewer::new(Rc::clone(&ctrl))),
     );
 
-    // 2. Register read-only CoreEvent observer for NeedPage continuation & rail reconciliation.
+    // 2. Register read-only CoreEvent observer for NeedPage continuation, rail reconciliation,
+    //    and thread-switch annotation popover cleanup (`P1-2`, `P2-8`).
     let ctrl_ev = Rc::clone(&ctrl);
     cx.register_event_observer(
         "message_extras",
@@ -206,6 +265,11 @@ pub fn install(cx: &FeatureCtx) {
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
             }
             CoreEvent::ThreadSelected { thread, .. } => {
+                ctrl_ev.clear_annotation_transient_for_thread_switch(
+                    ui,
+                    &Origin::Local,
+                    &thread.id,
+                );
                 let _ = notify_preflight_page_loaded(ui, &ctrl_ev, None, &thread.id);
                 let _ = reconcile_pending_rail_jump(ui, &ctrl_ev);
             }
@@ -216,6 +280,13 @@ pub fn install(cx: &FeatureCtx) {
             CoreEvent::RemoteThreadOpened {
                 host_id, thread, ..
             } => {
+                ctrl_ev.clear_annotation_transient_for_thread_switch(
+                    ui,
+                    &Origin::Remote {
+                        host: host_id.clone(),
+                    },
+                    &thread.thread_id,
+                );
                 let _ = notify_preflight_page_loaded(
                     ui,
                     &ctrl_ev,
@@ -240,9 +311,8 @@ pub fn install(cx: &FeatureCtx) {
 
     // 3. Register custom & overlay intent handler.
     let ctrl_intent = Rc::clone(&ctrl);
-    cx.register_intent_handler(
-        "message_extras",
-        move |ui: &UiStore, intent: &UiIntent| match intent {
+    cx.register_intent_handler("message_extras", move |ui: &UiStore, intent: &UiIntent| {
+        match intent {
             UiIntent::DismissOverlay(OverlayDismissTarget::Lightbox) => {
                 close_lightbox(ui, &ctrl_intent)
             }
@@ -271,6 +341,8 @@ pub fn install(cx: &FeatureCtx) {
                     };
                     let is_table = ctrl_intent.pending_table_lightbox.borrow().is_some();
                     let row_key = resolve_active_row_key(ui, item_id);
+                    // P1-5: restore focus for BOTH image and table lightboxes via registered row handle.
+                    let restore_focus = ctrl_intent.lookup_row_restore_focus(&row_key);
                     open_lightbox(
                         ui,
                         &ctrl_intent,
@@ -284,7 +356,7 @@ pub fn install(cx: &FeatureCtx) {
                             source_id,
                             title: None,
                         },
-                        None,
+                        restore_focus,
                     );
                     true
                 }
@@ -304,8 +376,8 @@ pub fn install(cx: &FeatureCtx) {
                 _ => false,
             },
             _ => false,
-        },
-    );
+        }
+    });
 }
 
 fn resolve_active_row_key(ui: &UiStore, item_id: String) -> RowKey {
@@ -338,6 +410,24 @@ impl MessageExtrasPort for NshMessageExtrasPort {
     ) -> Option<AnyElement> {
         let ctrl = ensure_controller(&cx.store);
 
+        // P1-5: always register this row's `restore_focus` handle so image & table lightboxes
+        // and annotation popovers restore focus cleanly on close.
+        ctrl.register_row_restore_focus(host.row_key.clone(), Rc::clone(&host.restore_focus));
+
+        // P2-8: streaming messages skip full table scanning and highlight overlays to keep
+        // 60 tok/s streaming hot paths O(1).
+        if matches!(
+            item,
+            TranscriptItem::AssistantMessage {
+                is_streaming: true,
+                ..
+            }
+        ) {
+            host.annotations
+                .set_highlights(host.content_rev, Vec::new());
+            return None;
+        }
+
         // 1. Configure inline table horizontal scroll hook on `207`'s exact `TextViewAnnotations`
         //    preserving `TableScrollContext` (`host.table_viewport_wrap`) & fullscreen trigger.
         let markdown_body = match item {
@@ -357,12 +447,32 @@ impl MessageExtrasPort for NshMessageExtrasPort {
             }),
         );
 
-        // 2. Sync persistent multi-color `RangeHighlight`s, active focus, hover/press callbacks,
-        //    and cancellable `reveal_precise` onto the exact same `host.annotations`.
-        sync_message_annotations_host(cx, &ctrl, host, item);
+        // 2. P0-1: Wrap highlight synchronization + in-place annotation chips/popover in a
+        //    fine-grained reactive `dynamic` subscribing to `annotations_rev`, `composer_rev`,
+        //    `theme_mode`, and `pending_reveal_annotation` so highlight clicks, chip clicks,
+        //    unfocused Annotate actions, RevealAnnotation focus, and composer draft mutations
+        //    all update live without modifying `207`.
+        let cx_dyn = cx.clone();
+        let ctrl_dyn = Rc::clone(&ctrl);
+        let host_dyn = host.clone();
+        let item_dyn = item.clone();
 
-        // 3. Render inline annotation chips + in-place popover when active for this row.
-        render_message_annotation_extras(cx, &ctrl, host, item)
+        Some(
+            dynamic(move || {
+                let ann_rev = ctrl_dyn.annotations_rev.get();
+                let comp_rev = cx_dyn.store.signals.composer_rev.get();
+                let _theme = cx_dyn.store.signals.theme_mode.get();
+                let _reveal = cx_dyn.store.signals.pending_reveal_annotation.get();
+
+                sync_message_annotations_host(
+                    &cx_dyn, &ctrl_dyn, &host_dyn, &item_dyn, ann_rev, comp_rev,
+                );
+
+                render_message_annotation_extras(&cx_dyn, &ctrl_dyn, &host_dyn, &item_dyn)
+                    .unwrap_or_else(|| view().w(px(0.)).h(px(0.)).into_element())
+            })
+            .into_element(),
+        )
     }
 
     fn render_lightbox_overlay(&self, cx: &FeatureCtx) -> Option<AnyElement> {

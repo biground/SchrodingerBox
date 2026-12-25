@@ -29,7 +29,7 @@ pub const WAVE_HIT_WIDTH: f32 = 34.0;
 pub const PREVIEW_BRIDGE_GAP: f32 = 8.0;
 pub const PROMPT_RAIL_PREVIEW_MARGIN: f32 = 12.0;
 pub const PROMPT_RAIL_PREVIEW_WIDTH: f32 = 288.0;
-pub const PROMPT_RAIL_PREVIEW_ESTIMATED_HEIGHT: f32 = 96.0;
+pub const PROMPT_RAIL_PREVIEW_ESTIMATED_HEIGHT: f32 = 88.0;
 
 /// Fixed center-to-center vertical pitch (DIP) between adjacent ticks in the compact cluster.
 pub const TICK_PITCH_DEFAULT: f32 = 11.0;
@@ -618,15 +618,16 @@ impl PromptRailState {
 
         let entry = &mut self.slot_anims[slot_ix];
         let diff_dip = (entry.last_target_scale - target_scale).abs() * TICK_WIDTH_WAVE_0;
-        if diff_dip >= WAVE_WIDTH_EPSILON_DIP * 0.25 {
+        if reduce_motion {
             entry.last_target_scale = target_scale;
             if let Some(anim) = entry.animated {
-                if reduce_motion {
-                    anim.stop();
-                    anim.set(target_scale);
-                } else {
-                    let _ = anim.spring(target_scale, wave_spring());
-                }
+                anim.stop();
+                anim.set(target_scale);
+            }
+        } else if diff_dip >= WAVE_WIDTH_EPSILON_DIP * 0.25 {
+            entry.last_target_scale = target_scale;
+            if let Some(anim) = entry.animated {
+                let _ = anim.spring(target_scale, wave_spring());
             }
         }
         entry.animated
@@ -698,6 +699,12 @@ pub fn reconcile_pending_rail_jump(ui: &UiStore, ctrl: &MessageExtrasController)
                 .threads
                 .iter()
                 .find(|t| t.id == target.thread_id)
+                .or_else(|| {
+                    model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == target.thread_id)
+                })
                 .is_none_or(|t| {
                     t.transcript
                         .iter()

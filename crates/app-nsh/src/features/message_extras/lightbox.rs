@@ -188,8 +188,24 @@ pub fn table_lightbox_shift_wheel_target(
     Some((current_x + dy).clamp(0.0, max_x))
 }
 
+/// Returns `true` strictly for allowed inline image URI schemes (`P2-5`).
+///
+/// Permits `http://`, `https://`, `data:image/`, and `workbench-attachment://`; explicitly
+/// rejects `file://`, arbitrary local/UNC filesystem paths, `javascript:`, and control chars.
+pub fn is_allowed_inline_image_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("workbench-attachment://")
+}
+
 /// Resolves an image source (either a persisted `ImageAttachment` validated for size, dimensions,
-/// MIME, and relative path safety, or an inline image URI/path).
+/// MIME, and relative path safety, or an allowlisted inline image URI).
 pub fn resolve_image_lightbox_state(ui: &UiStore, req: &LightboxOpenRequest) -> ImageLightboxState {
     let attachment = find_image_attachment(ui, &req.row_key, &req.source_id);
     if let Some(att) = attachment {
@@ -240,11 +256,18 @@ pub fn resolve_image_lightbox_state(ui: &UiStore, req: &LightboxOpenRequest) -> 
                 trimmed.to_owned()
             }
         });
-    let resolved_uri = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    let error = if resolved_uri.is_none() {
-        Some("图片来源为空，无法打开灯箱".to_owned())
+    let (resolved_uri, error) = if trimmed.is_empty() {
+        (None, Some("图片来源为空，无法打开灯箱".to_owned()))
+    } else if !is_allowed_inline_image_uri(trimmed) {
+        (
+            None,
+            Some(
+                "不支持或受限的图片 URI 协议（仅允许 http/https/data:image/workbench-attachment）"
+                    .to_owned(),
+            ),
+        )
     } else {
-        None
+        (Some(trimmed.to_owned()), None)
     };
     ImageLightboxState {
         row_key: req.row_key.clone(),
@@ -366,6 +389,7 @@ pub fn open_lightbox(
                     inline_preferred_width_px: 480.0,
                     fullscreen_preferred_width_px: 640.0,
                     span: None,
+                    block_index: None,
                 };
                 LightboxContent::Table(TableLightboxState {
                     row_key: req.row_key,
@@ -436,8 +460,8 @@ fn render_image_lightbox(
 ) -> AnyElement {
     let theme = current_theme();
     let ui_font = px(extras_ui_font_px(&theme));
-    let vw = cx.store.signals.viewport_width.get_untracked().max(360.0);
-    let vh = cx.store.signals.viewport_height.get_untracked().max(260.0);
+    let vw = cx.store.signals.viewport_width.get().max(360.0);
+    let vh = cx.store.signals.viewport_height.get().max(260.0);
     let canvas_w = (vw - 64.0).max(280.0);
     let canvas_h = (vh - 120.0).max(200.0);
     let hover_bg = theme.hover;
@@ -456,7 +480,12 @@ fn render_image_lightbox(
     let zoom_label = state.zoom_label();
     let can_zoom_out = state.zoom_level > 0;
     let can_zoom_in = state.zoom_level < 3;
-    let scale_val = state.effective_scale(1.0);
+    let scale_factor = if try_os().is_some() {
+        pixel_ratio().max(0.5)
+    } else {
+        1.0
+    };
+    let scale_val = state.effective_scale(scale_factor);
     let (display_w, display_h) = match (state.natural_size, scale_val) {
         (Some((nw, nh)), Some(s)) => ((nw as f32 * s).max(64.0), (nh as f32 * s).max(64.0)),
         (Some((nw, nh)), None) => {
@@ -850,8 +879,8 @@ fn render_table_lightbox(
     let theme = current_theme();
     let ui_font = px(extras_ui_font_px(&theme));
     let prose_font = px(extras_prose_font_px(&theme));
-    let vw = cx.store.signals.viewport_width.get_untracked().max(360.0);
-    let vh = cx.store.signals.viewport_height.get_untracked().max(260.0);
+    let vw = cx.store.signals.viewport_width.get().max(360.0);
+    let vh = cx.store.signals.viewport_height.get().max(260.0);
     let panel_w = (vw - 64.0).clamp(320.0, 1720.0);
     let panel_h = (vh - 64.0).clamp(220.0, 1080.0);
     let hover_bg = theme.hover;

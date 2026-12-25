@@ -17,6 +17,7 @@
 //!   production files, and zero `PREFLIGHT_SLOT_DIFF_ANNOTATIONS` overwrites.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -24,12 +25,13 @@ use nsh_base::{BlockMap, MapKind, Piece, SourceMap, TextViewAnnotations, TextVie
 use nsh_core::element::reactive::Runtime;
 use nsh_core::keymap::Modifiers;
 use nsh_core::prelude::*;
-use workbench_core::command::CoreEvent;
+use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
-    ActiveRemoteThreadState, DraftAnnotation, HarnessKind, SearchHighlightSpan, SearchJumpTarget,
-    SequencedTranscriptItem, ThreadPromptAnchor, ThreadRunState, ThreadSummary, TranscriptItem,
-    TranscriptPage, TurnMetrics, WorkbenchStore, linkify_annotation_anchors_markdown,
+    ActiveRemoteThreadState, AnnotationSourceSpan, DraftAnnotation, HarnessKind,
+    SearchHighlightSpan, SearchJumpTarget, SequencedTranscriptItem, ThreadPromptAnchor,
+    ThreadRunState, ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, WorkbenchStore,
+    linkify_annotation_anchors_markdown,
 };
 use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::peer::rpc::RemoteThreadSummary;
@@ -39,7 +41,8 @@ use crate::contracts::{
     CardTargetContext, FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageHostContext,
     OverlayDismissTarget, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
     PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
-    PromptRailHostContext, UiIntent, WindowScope, wrap_table_scroll_with_viewport_hook,
+    PromptRailHostContext, RevealAnnotationRequest, UiIntent, WindowScope,
+    wrap_table_scroll_with_viewport_hook,
 };
 use crate::features::build_feature_ports;
 use crate::features::transcript::coords::format_user_message_markdown;
@@ -48,12 +51,15 @@ use crate::theme::{FontConfig, NshTheme, UiPreferences};
 use crate::window::Backdrop;
 
 use super::annotations::{
-    DisplayProjection, PRIORITY_DRAFT, PRIORITY_FOCUSED, PRIORITY_SEARCH, PRIORITY_SUBMITTED,
-    build_item_range_highlights, plain_range_to_raw_ranges, raw_range_to_plain_ranges,
+    DisplayProjection, MAX_SOURCEMAP_RESYNC_ATTEMPTS, PRIORITY_DRAFT, PRIORITY_FOCUSED,
+    PRIORITY_SEARCH, PRIORITY_SUBMITTED, build_item_range_highlights,
+    build_item_range_highlights_detailed, is_plain_unformatted_text, plain_range_to_raw_ranges,
+    raw_range_to_plain_ranges, render_message_annotation_extras, resolve_reveal_plain_range,
+    sync_message_annotations_host,
 };
 use super::lightbox::{
-    LightboxContent, clamp_image_pan, close_lightbox, image_wheel, open_lightbox,
-    table_lightbox_shift_wheel_target,
+    LightboxContent, clamp_image_pan, close_lightbox, image_wheel, is_allowed_inline_image_uri,
+    open_lightbox, resolve_image_lightbox_state, table_lightbox_shift_wheel_target,
 };
 use super::preflight::{notify_preflight_page_loaded, source_slice_matches_quote};
 use super::prompt_rail::{
@@ -66,7 +72,7 @@ use super::prompt_rail::{
 };
 use super::table_scroll::{
     HorizontalWheelDecision, decide_table_horizontal_wheel, estimate_table_preferred_width_px,
-    extract_markdown_tables, text_may_contain_table,
+    extract_markdown_tables, resolve_table_for_block_key, text_may_contain_table,
 };
 use super::{
     ensure_controller, extras_code_font_px, extras_prose_font_px, extras_ui_font_px, install,
@@ -238,18 +244,52 @@ fn wo210_sourcemap_bidirectional_mapping_and_multicolor_highlights() {
     assert_eq!(back_u, vec![raw_start..raw_end]);
 
     // 3. AnchorLinkifiedMarkdown `[#1]` display projection R <-> D <-> P round-trip.
+    //    `P1-1`: linkified Markdown refuses fake raw-byte projection when `source_map` is `None`,
+    //    and round-trips accurately once `SourceMap` is provided.
     let raw_assistant = "根据 [#1] 的反馈，我们更新核心逻辑。";
     let linked = linkify_annotation_anchors_markdown(raw_assistant, "a-1", 1);
     let phrase = "核心逻辑";
     let p_start = raw_assistant.find(phrase).unwrap();
     let p_end = p_start + phrase.len();
     let link_proj = DisplayProjection::Linkified(linked.clone());
-    let plain_l = raw_range_to_plain_ranges(p_start..p_end, &link_proj, None, &linked.display);
-    assert_eq!(plain_l.len(), 1);
+    assert!(
+        raw_range_to_plain_ranges(p_start..p_end, &link_proj, None, &linked.display).is_empty(),
+        "linkified Markdown must wait for SourceMap rather than projecting raw bytes"
+    );
+    let disp_range = link_proj.raw_to_display_range(p_start..p_end);
+    let prefix_u16 = linked.display[..disp_range.start].encode_utf16().count() as u32;
+    let phrase_u16 = phrase.encode_utf16().count() as u32;
+    let link_sm = SourceMap::from_blocks(
+        1,
+        linked.display.len(),
+        prefix_u16 + phrase_u16,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..disp_range.start,
+                    plain: 0..prefix_u16,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: disp_range,
+                    plain: prefix_u16..(prefix_u16 + phrase_u16),
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let plain_l =
+        raw_range_to_plain_ranges(p_start..p_end, &link_proj, Some(&link_sm), &linked.display);
+    assert_eq!(
+        plain_l,
+        vec![TextViewRange::new(prefix_u16, prefix_u16 + phrase_u16)]
+    );
     let back_l = plain_range_to_raw_ranges(
         plain_l[0],
         &link_proj,
-        None,
+        Some(&link_sm),
         &linked.display,
         raw_assistant.len(),
     );
@@ -987,4 +1027,656 @@ fn wo210_static_source_audit_enforces_15px_font_floor_and_zero_panics() {
             cursor = &cursor[pos + ".text_size(px(".len()..];
         }
     }
+}
+
+#[test]
+fn wo210_r1_p0_reactive_annotations_rev_and_composer_rev_toggle_popover_and_chips() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let assistant_msg = TranscriptItem::assistant("a-react", "关键结论与实现细节", "10:00", false);
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-react",
+        vec![assistant_msg.clone()],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-react".to_owned());
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let focus_restored = Rc::new(Cell::new(0usize));
+    let focus_cb = Rc::clone(&focus_restored);
+    let rk = RowKey::local("thr-react", "a-react");
+    let host = MessageHostContext {
+        row_key: rk.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(move || {
+            focus_cb.set(focus_cb.get() + 1);
+        }),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+
+    // Mounting `render_message_extras` registers `host.restore_focus` and returns reactive `dynamic`.
+    assert!(
+        cx.ports
+            .message_extras
+            .render_message_extras(&cx, &host, &assistant_msg)
+            .is_some()
+    );
+
+    // Observe the exact reactive dependencies (`annotations_rev` + `composer_rev`) via NSH `computed`.
+    let render_runs = Rc::new(Cell::new(0usize));
+    let runs_eff = Rc::clone(&render_runs);
+    let cx_eff = cx.clone();
+    let ctrl_eff = Rc::clone(&ctrl);
+    let host_eff = host.clone();
+    let item_eff = assistant_msg.clone();
+
+    let reactive_has_extras = computed(move || {
+        let ann_rev = ctrl_eff.annotations_rev.get();
+        let comp_rev = cx_eff.store.signals.composer_rev.get();
+        runs_eff.set(runs_eff.get() + 1);
+        let _ = sync_message_annotations_host(
+            &cx_eff, &ctrl_eff, &host_eff, &item_eff, ann_rev, comp_rev,
+        );
+        render_message_annotation_extras(&cx_eff, &ctrl_eff, &host_eff, &item_eff).is_some()
+    });
+
+    assert!(
+        !reactive_has_extras.get(),
+        "no chips or popover before interaction"
+    );
+    let runs_0 = render_runs.get();
+    assert_eq!(runs_0, 1);
+
+    // 1. Selection `Annotate` action opens popover -> `annotations_rev` invalidates reactive memo.
+    let opened = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some("a-react|关键结论".to_owned()),
+        },
+    );
+    assert!(opened);
+    assert!(cx.store.overlays.borrow().annotation_popover_open);
+    assert!(
+        reactive_has_extras.get(),
+        "opening popover must reactively render annotation popover UI"
+    );
+    let runs_1 = render_runs.get();
+    assert!(runs_1 > runs_0);
+
+    // 2. Dismissing popover closes overlay, invokes `restore_focus` once, and clears rendered UI.
+    let dismissed = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::DismissOverlay(OverlayDismissTarget::AnnotationPopover),
+    );
+    assert!(dismissed);
+    assert!(!cx.store.overlays.borrow().annotation_popover_open);
+    assert_eq!(focus_restored.get(), 1);
+    assert!(!reactive_has_extras.get());
+    let runs_2 = render_runs.get();
+    assert!(runs_2 > runs_1);
+
+    // 3. Adding a draft annotation and bumping `composer_rev` reactively mounts annotation chips.
+    let _ = cx.store.model.borrow_mut().upsert_draft_annotation(
+        Some("thr-react"),
+        DraftAnnotation::new(
+            "ann-draft-r1",
+            "a-react",
+            0.."关键结论".len(),
+            "关键结论",
+            "请补充边界条件",
+        ),
+    );
+    let next_comp_rev = cx.store.signals.composer_rev.get_untracked() + 1;
+    cx.store.signals.composer_rev.set(next_comp_rev);
+    assert!(
+        reactive_has_extras.get(),
+        "composer_rev bump must reactively display newly added draft annotation chip"
+    );
+    assert!(render_runs.get() > runs_2);
+
+    // 4. `P2-8`: switching to another thread cleans up open annotation popover & focus state.
+    let _ = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_annotation_popover".to_owned(),
+            payload: Some("a-react|关键结论".to_owned()),
+        },
+    );
+    *ctrl.focused_annotation_id.borrow_mut() = Some("ann-draft-r1".to_owned());
+    assert!(cx.store.overlays.borrow().annotation_popover_open);
+
+    let other_thr = make_thread("thr-other", Vec::new(), Some(1), false);
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::ThreadSelected {
+            thread: other_thr,
+            tail_page: TranscriptPage {
+                thread_id: "thr-other".to_owned(),
+                items: Vec::new(),
+                earliest_seq: Some(1),
+                latest_seq: Some(1),
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        },
+    );
+    assert!(ctrl.annotation_popover.borrow().is_none());
+    assert!(!cx.store.overlays.borrow().annotation_popover_open);
+    assert!(ctrl.focused_annotation_id.borrow().is_none());
+}
+
+#[test]
+fn wo210_r1_p1_1_markdown_sourcemap_deferred_resync_and_p2_7_p2_9_exact_reveal() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let md_body = "**bold** text";
+    assert!(!is_plain_unformatted_text(md_body));
+    assert!(is_plain_unformatted_text("纯文本没有 Markdown 标记"));
+
+    let assistant_msg = TranscriptItem::assistant("a-md", md_body, "10:05", false);
+    let user_msg = TranscriptItem::user("u-files", "请核对主体段落\n\n/tmp/demo.rs", "10:06");
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-sm",
+        vec![assistant_msg.clone(), user_msg.clone()],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-sm".to_owned());
+    let _ = model.upsert_draft_annotation(
+        Some("thr-sm"),
+        DraftAnnotation::new("ann-bold", "a-md", 2..6, "bold", "加粗重点"),
+    );
+    let u_start = "请核对".len();
+    let u_end = u_start + "主体段落".len();
+    let _ = model.upsert_draft_annotation(
+        Some("thr-sm"),
+        DraftAnnotation::new(
+            "ann-user",
+            "u-files",
+            u_start..u_end,
+            "主体段落",
+            "核对正文",
+        ),
+    );
+
+    let theme = make_theme(ThemeMode::Dark);
+    let rk = RowKey::local("thr-sm", "a-md");
+
+    // 1. Frame 0 (`source_map == None`): MUST defer instead of emitting wrong raw byte offsets (2..6).
+    let frame0 =
+        build_item_range_highlights_detailed(&model, &rk, &assistant_msg, None, None, &theme);
+    assert!(
+        frame0.deferred_for_sourcemap,
+        "formatted Markdown with SourceMap=None must defer"
+    );
+    assert!(
+        frame0.highlights.is_empty(),
+        "must not emit fabricated raw offsets on **bold** before SourceMap arrives"
+    );
+
+    // 2. Bounded resync attempts in `sync_message_annotations_host` never exceed cap.
+    let (cx, _) = make_ctx(model.clone());
+    let ctrl = ensure_controller(&cx.store);
+    let host = MessageHostContext {
+        row_key: rk.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+    for _ in 0..(MAX_SOURCEMAP_RESYNC_ATTEMPTS + 3) {
+        assert!(sync_message_annotations_host(
+            &cx,
+            &ctrl,
+            &host,
+            &assistant_msg,
+            1,
+            0
+        ));
+    }
+    assert_eq!(
+        ctrl.sourcemap_resync_attempts.borrow().get(&rk).copied(),
+        Some(MAX_SOURCEMAP_RESYNC_ATTEMPTS)
+    );
+
+    // 3. Once `SourceMap` arrives, projection resolves exact UTF-16 range `0..4` for `bold`.
+    let sm = SourceMap::from_blocks(
+        1,
+        md_body.len(),
+        9,
+        vec![BlockMap::new(
+            0,
+            0,
+            Rc::from([
+                Piece {
+                    src: 0..2,
+                    plain: 0..0,
+                    kind: MapKind::Hidden,
+                },
+                Piece {
+                    src: 2..6,
+                    plain: 0..4,
+                    kind: MapKind::Literal,
+                },
+                Piece {
+                    src: 6..8,
+                    plain: 4..4,
+                    kind: MapKind::Hidden,
+                },
+                Piece {
+                    src: 8..13,
+                    plain: 4..9,
+                    kind: MapKind::Literal,
+                },
+            ]),
+        )],
+    );
+    let frame1 =
+        build_item_range_highlights_detailed(&model, &rk, &assistant_msg, Some(&sm), None, &theme);
+    assert!(!frame1.deferred_for_sourcemap);
+    assert_eq!(frame1.highlights.len(), 1);
+    assert_eq!(frame1.highlights[0].id.as_ref(), "ann-bold");
+    assert_eq!(frame1.highlights[0].range, TextViewRange::new(0, 4));
+
+    // 4. `P2-7`: `resolve_reveal_plain_range` matches exact annotation ID and NEVER falls back
+    //    to `highlights.first()` on `prompt-anchor:<item>` or unmatched IDs.
+    cx.store
+        .signals
+        .pending_reveal_annotation
+        .set(Some(RevealAnnotationRequest {
+            request_id: 7,
+            host_id: None,
+            thread_id: "thr-sm".to_owned(),
+            item_id: "a-md".to_owned(),
+            annotation_id: "prompt-anchor:a-md".to_owned(),
+        }));
+    assert_eq!(
+        resolve_reveal_plain_range(&cx.store, &rk, &frame1.highlights, None),
+        None
+    );
+
+    cx.store
+        .signals
+        .pending_reveal_annotation
+        .set(Some(RevealAnnotationRequest {
+            request_id: 8,
+            host_id: None,
+            thread_id: "thr-sm".to_owned(),
+            item_id: "a-md".to_owned(),
+            annotation_id: "ann-bold".to_owned(),
+        }));
+    assert_eq!(
+        resolve_reveal_plain_range(&cx.store, &rk, &frame1.highlights, None),
+        Some(TextViewRange::new(0, 4))
+    );
+
+    // 5. `P2-9`: `UserMessage` body projection aligns with `split_trailing_file_paths`.
+    let u_rk = RowKey::local("thr-sm", "u-files");
+    let u_built =
+        build_item_range_highlights_detailed(&model, &u_rk, &user_msg, None, None, &theme);
+    assert!(!u_built.deferred_for_sourcemap);
+    assert_eq!(u_built.highlights.len(), 1);
+    assert_eq!(u_built.highlights[0].range, TextViewRange::new(3, 7));
+}
+
+#[test]
+fn wo210_r1_p1_2_multipage_needpage_auto_continuation_via_dispatch_core() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-multi",
+        vec![TranscriptItem::assistant(
+            "a-20",
+            "最新一页消息",
+            "10:20",
+            false,
+        )],
+        Some(20),
+        true,
+    ));
+    model.active_thread_id = Some("thr-multi".to_owned());
+
+    let (cx, intents) = make_ctx(model);
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_multi", move |_, notice| {
+        notices_cb.borrow_mut().push(notice.clone());
+    });
+
+    let reviewer = cx.store.preflight_review.borrow().clone();
+    let req = PreflightReviewRequest {
+        request_id: 42,
+        draft_key: "thr-multi".to_owned(),
+        draft_version: 3,
+        host_id: None,
+        thread_id: Some("thr-multi".to_owned()),
+        annotations: vec![DraftAnnotation::new(
+            "ann-deep",
+            "a-2",
+            0.."深层历史原文".len(),
+            "深层历史原文",
+            "跨两页回溯",
+        )],
+    };
+
+    // Initial preflight: returns NeedPage and dispatches Page 1 via `UiIntent::DispatchCore`.
+    assert_eq!(
+        reviewer.review_before_submit(&cx.store, &req),
+        PreflightReviewOutcome::NeedPage {
+            request_id: 42,
+            thread_id: "thr-multi".to_owned(),
+            item_id: Some("a-2".to_owned()),
+        }
+    );
+    assert!(notices.borrow().is_empty());
+    assert!(intents.borrow().iter().any(|i| matches!(
+        i,
+        UiIntent::DispatchCore(cmd) if matches!(
+            cmd.as_ref(),
+            UiCommand::LoadOlderTranscriptPage { thread_id, before_seq: 20, .. }
+            if thread_id == "thr-multi"
+        )
+    )));
+
+    // Page 1 arrives (`a-10`, earliest_seq=10, has_older_history=true) — target `a-2` still missing!
+    {
+        let mut m = cx.store.model.borrow_mut();
+        let thr = m.threads.iter_mut().find(|t| t.id == "thr-multi").unwrap();
+        thr.transcript.insert(
+            0,
+            TranscriptItem::assistant("a-10", "中间历史页", "10:10", false),
+        );
+        thr.earliest_loaded_seq = Some(10);
+        thr.has_older_history = true;
+    }
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "thr-multi".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::assistant("a-10", "中间历史页", "10:10", false),
+            }],
+            earliest_seq: Some(10),
+            latest_seq: Some(10),
+            total_items: 3,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+
+    // Must NOT emit premature revalidate notice yet, and MUST automatically request Page 2 (`before_seq: 10`).
+    assert!(
+        notices.borrow().is_empty(),
+        "must keep loading until target item is resident or history exhausted"
+    );
+    assert!(intents.borrow().iter().any(|i| matches!(
+        i,
+        UiIntent::DispatchCore(cmd) if matches!(
+            cmd.as_ref(),
+            UiCommand::LoadOlderTranscriptPage { thread_id, before_seq: 10, .. }
+            if thread_id == "thr-multi"
+        )
+    )));
+
+    // Page 2 arrives containing `a-2` -> emits `PreflightRevalidateNotice` and re-review returns `Ready`.
+    {
+        let mut m = cx.store.model.borrow_mut();
+        let thr = m.threads.iter_mut().find(|t| t.id == "thr-multi").unwrap();
+        thr.transcript.insert(
+            0,
+            TranscriptItem::assistant("a-2", "深层历史原文详情", "10:02", false),
+        );
+        thr.earliest_loaded_seq = Some(2);
+        thr.has_older_history = false;
+    }
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "thr-multi".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::assistant("a-2", "深层历史原文详情", "10:02", false),
+            }],
+            earliest_seq: Some(2),
+            latest_seq: Some(2),
+            total_items: 3,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(
+        notices.borrow()[0],
+        PreflightRevalidateNotice {
+            request_id: 42,
+            draft_key: "thr-multi".to_owned(),
+            draft_version: 3,
+            source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+        }
+    );
+    assert_eq!(
+        reviewer.review_before_submit(&cx.store, &req),
+        PreflightReviewOutcome::Ready
+    );
+}
+
+#[test]
+fn wo210_r1_p1_3_cross_message_extra_ranges_detects_stale_source_text() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let s1 = "第一段原文Alpha";
+    let s2 = "第二段原文Beta";
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-cross",
+        vec![
+            TranscriptItem::assistant("a-1", s1, "10:01", false),
+            TranscriptItem::assistant("a-2", s2, "10:02", false),
+        ],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-cross".to_owned());
+
+    let (cx, _) = make_ctx(model);
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    let cross_ann = DraftAnnotation::new(
+        "ann-cross",
+        "a-1",
+        0..s1.len(),
+        format!("{s1}\n{s2}"),
+        "跨消息联合批注",
+    )
+    .with_extra_ranges(vec![AnnotationSourceSpan {
+        target_item_id: "a-2".to_owned(),
+        source_start: 0,
+        source_end: s2.len(),
+    }]);
+
+    let req_ok = PreflightReviewRequest {
+        request_id: 101,
+        draft_key: "thr-cross".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-cross".to_owned()),
+        annotations: vec![cross_ann.clone()],
+    };
+    assert_eq!(
+        reviewer.review_before_submit(&cx.store, &req_ok),
+        PreflightReviewOutcome::Ready
+    );
+
+    // Mutate `a-2`'s text while keeping byte range in bounds -> MUST return `StaleLocked`!
+    {
+        let mut m = cx.store.model.borrow_mut();
+        let thr = m.threads.iter_mut().find(|t| t.id == "thr-cross").unwrap();
+        thr.transcript[1] = TranscriptItem::assistant("a-2", "第二段被改写Gamma!!", "10:02", false);
+    }
+
+    let req_stale = PreflightReviewRequest {
+        request_id: 102,
+        draft_key: "thr-cross".to_owned(),
+        draft_version: 2,
+        host_id: None,
+        thread_id: Some("thr-cross".to_owned()),
+        annotations: vec![cross_ann],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req_stale),
+        PreflightReviewOutcome::StaleLocked {
+            request_id: 102,
+            ref stale_annotation_ids,
+            ..
+        } if stale_annotation_ids == &vec!["ann-cross".to_owned()]
+    ));
+}
+
+#[test]
+fn wo210_r1_p1_4_paragraph_plus_two_tables_binds_exact_block_keys_without_drift() {
+    let md = "第一段说明\n\n| A1 | A2 |\n| --- | --- |\n| 1 | 2 |\n\n中间段落\n\n| B1 | B2 | B3 |\n| --- | --- | --- |\n| 3 | 4 | 5 |\n| 6 | 7 | 8 |";
+    let tables = extract_markdown_tables(md);
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0].block_index, Some(1));
+    assert_eq!(tables[0].headers, vec!["A1", "A2"]);
+    assert_eq!(tables[1].block_index, Some(3));
+    assert_eq!(tables[1].headers, vec!["B1", "B2", "B3"]);
+
+    let mut cache: HashMap<String, usize> = HashMap::new();
+    // Top-level `block_key = "1"` MUST map to Table A (not `tables[1]` = Table B!).
+    let t_a = resolve_table_for_block_key(&tables, "1", &mut cache).expect("table A");
+    assert_eq!(t_a.headers, vec!["A1", "A2"]);
+    let t_b = resolve_table_for_block_key(&tables, "3", &mut cache).expect("table B");
+    assert_eq!(t_b.headers, vec!["B1", "B2", "B3"]);
+
+    // Repeated re-renders preserve exact binding with zero drift.
+    for _ in 0..5 {
+        assert_eq!(
+            resolve_table_for_block_key(&tables, "1", &mut cache)
+                .unwrap()
+                .headers,
+            vec!["A1", "A2"]
+        );
+        assert_eq!(
+            resolve_table_for_block_key(&tables, "3", &mut cache)
+                .unwrap()
+                .headers,
+            vec!["B1", "B2", "B3"]
+        );
+    }
+}
+
+#[test]
+fn wo210_r1_p1_5_image_lightbox_intent_restores_focus_and_p2_5_uri_allowlist() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let user_msg = TranscriptItem::user("u-img", "查看附图", "10:00");
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-img",
+        vec![user_msg.clone()],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-img".to_owned());
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let focus_restored = Rc::new(Cell::new(0usize));
+    let focus_cb = Rc::clone(&focus_restored);
+    let host = MessageHostContext {
+        row_key: RowKey::local("thr-img", "u-img"),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(move || {
+            focus_cb.set(focus_cb.get() + 1);
+        }),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+
+    // Mounting `render_message_extras` registers `host.restore_focus` for this row.
+    let _ = cx
+        .ports
+        .message_extras
+        .render_message_extras(&cx, &host, &user_msg);
+
+    // Real `207` `on_image_press` path dispatches `Custom("message_extras", "open_lightbox")`.
+    let opened = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::Custom {
+            domain: "message_extras",
+            action: "open_lightbox".to_owned(),
+            payload: Some("u-img|https://example.com/pic.png".to_owned()),
+        },
+    );
+    assert!(opened);
+    assert!(cx.store.overlays.borrow().lightbox_open);
+    assert!(matches!(
+        ctrl.lightbox.borrow().as_ref(),
+        Some(LightboxContent::Image(img))
+            if img.resolved_uri.as_deref() == Some("https://example.com/pic.png")
+                && img.error.is_none()
+    ));
+
+    // Closing lightbox MUST invoke `host.restore_focus` exactly once.
+    let closed = cx.store.intent_handlers.dispatch(
+        &cx.store,
+        &UiIntent::DismissOverlay(OverlayDismissTarget::Lightbox),
+    );
+    assert!(closed);
+    assert!(!cx.store.overlays.borrow().lightbox_open);
+    assert_eq!(focus_restored.get(), 1);
+
+    // `P2-5`: inline URI scheme allowlist accepts safe schemes and rejects `file://` / local paths.
+    assert!(is_allowed_inline_image_uri("https://example.com/a.png"));
+    assert!(is_allowed_inline_image_uri("http://127.0.0.1:8080/a.png"));
+    assert!(is_allowed_inline_image_uri("data:image/png;base64,AAAA"));
+    assert!(is_allowed_inline_image_uri("workbench-attachment://att-1"));
+    assert!(!is_allowed_inline_image_uri("file:///etc/passwd"));
+    assert!(!is_allowed_inline_image_uri(r"C:\Users\secret.png"));
+    assert!(!is_allowed_inline_image_uri("javascript:alert(1)"));
+
+    let blocked = resolve_image_lightbox_state(
+        &cx.store,
+        &LightboxOpenRequest {
+            row_key: RowKey::local("thr-img", "u-img"),
+            kind: LightboxTargetKind::Image,
+            source_id: "file:///etc/passwd".to_owned(),
+            title: None,
+        },
+    );
+    assert!(blocked.resolved_uri.is_none());
+    assert!(blocked.error.is_some());
 }
