@@ -83,8 +83,8 @@ use crate::right_panel::{
 use crate::right_panel::files::RightPanelFilesState;
 use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
-    ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
-    SidebarHostFilter, ThreadContextMenuState, ThreadDragThresholdTracker,
+    ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, PinnedDragHoverTarget,
+    RenameThreadModalState, SidebarHostFilter, ThreadContextMenuState, ThreadDragThresholdTracker,
     WorkspaceContextMenuState,
 };
 use navigation::WorkspaceEmptyDraftCache;
@@ -1439,6 +1439,8 @@ pub struct WorkbenchShell {
     empty_drafts: WorkspaceEmptyDraftCache,
     pending_composer_draft_sync: bool,
     drag_tracker: ThreadDragThresholdTracker,
+    pinned_drag_target: Option<PinnedDragHoverTarget>,
+    sidebar_scroll_drag_inside: bool,
     question_inputs: BTreeMap<String, (Entity<InputState>, Subscription)>,
     question_textareas: BTreeMap<String, (Entity<TextareaState>, Subscription)>,
     editing_user_message: Option<(String, String)>,
@@ -2460,6 +2462,8 @@ impl WorkbenchShell {
             },
             pending_composer_draft_sync: false,
             drag_tracker: ThreadDragThresholdTracker::default(),
+            pinned_drag_target: None,
+            sidebar_scroll_drag_inside: false,
             question_inputs,
             question_textareas,
             editing_user_message: None,

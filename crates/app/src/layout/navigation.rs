@@ -12,8 +12,8 @@ use workbench_core::store::WorkbenchDb;
 
 use crate::composer::slash::ConfirmedSlashCommand;
 use crate::sidebar::{
-    ArchiveThreadConfirmState, RenameThreadModalState, ThreadContextMenuState,
-    WorkspaceContextMenuState,
+    ArchiveThreadConfirmState, RenameThreadModalState, SidebarRowPressTarget,
+    ThreadContextMenuState, WorkspaceContextMenuState,
 };
 
 use super::WorkbenchShell;
@@ -2484,6 +2484,134 @@ impl WorkbenchShell {
     pub fn should_suppress_remote_sidebar_row_click(&self, host_id: &str, thread_id: &str) -> bool {
         self.drag_tracker
             .should_suppress_remote_click(host_id, thread_id)
+    }
+
+    pub(super) fn activate_sidebar_row_press_target(
+        &mut self,
+        target: SidebarRowPressTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SidebarRowPressTarget::Local {
+                thread_id,
+                focus_interaction_id,
+            } => {
+                let body_hit = if focus_interaction_id.is_none() {
+                    self.store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .and_then(|t| self.store.effective_search_result_for(t))
+                        .and_then(|res| res.body_hit)
+                } else {
+                    None
+                };
+                if let Some(hit) = body_hit {
+                    self.select_thread_at_search_hit(thread_id, hit, window, cx);
+                } else {
+                    self.select_thread(thread_id, focus_interaction_id, window, cx);
+                }
+            }
+            SidebarRowPressTarget::Remote {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.open_remote_thread(
+                    host_id,
+                    thread_id,
+                    Some(shared_workspace_id),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Tracks whether the pointer is currently inside the visible sidebar scroll viewport while
+    /// dragging a thread, clearing any pinned-reorder drop indicator once outside (`WO-157`).
+    pub fn set_sidebar_scroll_drag_inside(&mut self, inside: bool, cx: &mut Context<Self>) {
+        self.sidebar_scroll_drag_inside = inside;
+        if !inside {
+            self.clear_pinned_drag_target(cx);
+        }
+    }
+
+    /// Clears the active pinned-section drop indicator when dragging leaves valid slots (`WO-157`).
+    pub fn clear_pinned_drag_target(&mut self, cx: &mut Context<Self>) {
+        if self.pinned_drag_target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Updates the hovered pinned top-level drop target and placement during a sidebar drag (`WO-157`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pinned_drag_hover(
+        &mut self,
+        visible_pinned_keys: &[String],
+        dragged_key: &str,
+        target_key: &str,
+        pointer_y: f32,
+        row_top_y: f32,
+        row_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if self.sidebar_scroll_drag_inside && self.drag_tracker.has_exceeded_threshold()
+        {
+            crate::sidebar::resolve_pinned_drag_target(
+                visible_pinned_keys,
+                dragged_key,
+                target_key,
+                pointer_y,
+                row_top_y,
+                row_height,
+            )
+        } else {
+            None
+        };
+        if self.pinned_drag_target != next {
+            self.pinned_drag_target = next;
+            cx.notify();
+        }
+    }
+
+    /// Handles dropping a dragged pinned top-level session onto another pinned slot (`WO-157`).
+    ///
+    /// Commits the new `pinned_order` immediately to preferences (persisted on disk) while
+    /// preserving shaky-click (< 6px) row activation and never mutating unpinned/child items.
+    pub fn drop_pinned_thread_on_target(
+        &mut self,
+        dragged: &crate::composer::DraggedThreadRef,
+        target_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hover = self.pinned_drag_target.take();
+        self.sidebar_scroll_drag_inside = false;
+        if !self.drag_tracker.has_exceeded_threshold() {
+            if let Some(target) = self.drag_tracker.finish_mouse_up_target() {
+                self.activate_sidebar_row_press_target(target, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.drag_tracker.mark_dropped();
+        let _ = self.drag_tracker.finish_mouse_up_target();
+        let dragged_key = crate::theme::thread_reference_pref_key(&dragged.0);
+        if let Some(hover) = hover
+            && hover.dragged_key == dragged_key
+            && hover.target_key == target_key
+            && crate::theme::reorder_pinned_thread_preference(
+                &dragged_key,
+                target_key,
+                hover.placement,
+                cx,
+            )
+        {
+            self.sync_pinned_threads_to_store(cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn on_search_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
