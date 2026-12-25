@@ -558,13 +558,12 @@ pub fn render_annotation_shelf(
     }
 
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
-    let code_font = px(theme.typo.code_size.max(13.));
     let (collapsed, stale_ids) = {
         let st = runtime.state.borrow();
-        let locked = st
+        let locked: std::collections::BTreeSet<String> = st
             .stale_locks
             .get(&draft.draft_key)
-            .map(|l| l.locked_annotation_ids.clone())
+            .map(|l| l.locked_annotations.keys().cloned().collect())
             .unwrap_or_default();
         (st.annotation_shelf_collapsed, locked)
     };
@@ -691,8 +690,7 @@ pub fn render_annotation_shelf(
                             .gap(px(6.))
                             .child(
                                 text(SharedString::from(badge))
-                                    .font_family(theme.fonts.mono_stack.clone())
-                                    .text_size(code_font)
+                                    .text_size(ui_font)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_stale {
                                         theme.bad_ink
@@ -856,7 +854,7 @@ pub fn render_composer_chip_tray(
                 .when_some(remote_tag, |c, tag| {
                     c.child(
                         text(SharedString::from(tag))
-                            .text_size(code_font)
+                            .text_size(ui_font)
                             .text_color(theme.text_muted),
                     )
                 })

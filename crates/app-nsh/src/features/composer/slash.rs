@@ -28,6 +28,7 @@ use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::store::UiStore;
 use crate::theme::{MIN_DANGEROUS_HIT_SIZE, NshTheme, with_neutral_focus};
 
+use super::popovers::clamp_composer_popover_list_max_height;
 use super::state::ComposerRuntime;
 
 /// Kind of confirmed `/` chip attached to a composer draft (`WO-063`, `WO-009`).
@@ -303,9 +304,8 @@ pub fn update_slash_trigger_from_draft(
     );
     let item_count = projection.selectable_items().len();
 
-    let changed = {
+    {
         let mut st = runtime.state.borrow_mut();
-        let was_open = st.slash_overlay.open;
         st.slash_overlay.open = true;
         st.slash_overlay.trigger = Some(trigger);
         st.slash_overlay.projection = projection;
@@ -315,13 +315,11 @@ pub fn update_slash_trigger_from_draft(
             st.slash_overlay.selected_index.min(item_count - 1)
         };
         st.slash_overlay.dismissed_for_text = None;
-        // Close mutually exclusive mention menu when `/` activates.
+        // Close mutually exclusive mention menu & toolbar/usage popovers when `/` activates (`P2-6`).
         st.mention_overlay.open = false;
-        !was_open || true
-    };
-    if changed {
-        runtime.bump_overlay_local(store);
+        st.open_popover = None;
     }
+    runtime.bump_overlay_local(store);
 }
 
 /// Closes the `/` autocomplete overlay and synchronizes `store.overlays`.
@@ -373,12 +371,25 @@ pub fn accept_slash_item(cx: &FeatureCtx, runtime: &ComposerRuntime, index: Opti
         (selected, st.slash_overlay.trigger.clone())
     };
 
-    let (active_owner, current_text, is_new_thread) = {
+    let (active_owner, current_text, is_new_thread, local_tid, remote_target) = {
         let model = cx.store.model.borrow();
         let owner = model.active_composer_draft_key();
         let text = model.draft_for(owner.as_deref()).to_owned();
-        let is_new = model.active_thread_id.is_none() && model.active_remote_thread.is_none();
-        (owner, text, is_new)
+        let is_new = model.active_thread_id.is_none()
+            && model.active_remote_thread.is_none()
+            && model.remote_new_thread_draft.is_none();
+        let local_tid = model
+            .active_thread()
+            .filter(|_| model.active_remote_thread.is_none())
+            .map(|t| t.id.clone());
+        let remote_target = model.active_remote_thread.as_ref().map(|rt| {
+            (
+                rt.host_id.clone(),
+                rt.summary.thread_id.clone(),
+                Some(rt.shared_workspace_id.clone()).filter(|s| !s.trim().is_empty()),
+            )
+        });
+        (owner, text, is_new, local_tid, remote_target)
     };
     let draft_key = active_owner.clone().unwrap_or_default();
     let target = match active_owner {
@@ -399,13 +410,36 @@ pub fn accept_slash_item(cx: &FeatureCtx, runtime: &ComposerRuntime, index: Opti
                     shared_workspace_id: None,
                 });
             }
-            {
+            // P1-2: scope model/thinking overrides strictly to `draft_key` and immediately dispatch
+            // authoritative thread config updates for existing local/remote threads.
+            if tpl.model.is_some() || tpl.thinking.is_some() {
+                if let Some((host_id, thread_id, shared_workspace_id)) = remote_target.clone() {
+                    cx.dispatch(UiIntent::DispatchCore(Box::new(
+                        UiCommand::UpdateRemoteThreadConfig {
+                            host_id,
+                            thread_id,
+                            shared_workspace_id,
+                            model_id: tpl.model.clone(),
+                            thinking_level: tpl.thinking,
+                        },
+                    )));
+                } else if let Some(thread_id) = local_tid.clone() {
+                    cx.dispatch(UiIntent::DispatchCore(Box::new(
+                        UiCommand::UpdateThreadConfig {
+                            thread_id,
+                            model_id: tpl.model.clone(),
+                            thinking_level: tpl.thinking,
+                        },
+                    )));
+                }
                 let mut st = runtime.state.borrow_mut();
                 if let Some(ref model_id) = tpl.model {
-                    st.template_override_model = Some(model_id.clone());
+                    st.draft_model_overrides
+                        .insert(draft_key.clone(), model_id.clone());
                 }
                 if let Some(thinking) = tpl.thinking {
-                    st.template_override_thinking = Some(thinking);
+                    st.draft_thinking_overrides
+                        .insert(draft_key.clone(), thinking);
                 }
             }
             ConfirmedSlashCommand {
@@ -554,6 +588,8 @@ pub fn render_slash_popover(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
     theme: &NshTheme,
+    viewport_height: f32,
+    is_empty_centered: bool,
 ) -> Option<AnyElement> {
     let (open, proj, selected_idx) = {
         let st = runtime.state.borrow();
@@ -982,7 +1018,16 @@ pub fn render_slash_popover(
                         theme,
                     )),
             )
-            .child(scroll().max_h(px(300.)).w_full().child(list_col))
+            .child(
+                scroll()
+                    .max_h(px(clamp_composer_popover_list_max_height(
+                        300.0,
+                        viewport_height,
+                        is_empty_centered,
+                    )))
+                    .w_full()
+                    .child(list_col),
+            )
             .into_element(),
     )
 }

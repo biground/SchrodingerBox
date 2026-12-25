@@ -111,6 +111,14 @@ impl ComposerQueueManager {
             .unwrap_or_default()
     }
 
+    /// Looks up one queued item by `(owner_key, queue_id)` without mutating queue order (`P1-3`).
+    pub fn find_item(&self, owner_key: &str, queue_id: u64) -> Option<&QueuedDraftItem> {
+        self.queues
+            .get(owner_key)?
+            .iter()
+            .find(|item| item.queue_id == queue_id)
+    }
+
     pub fn len_for(&self, owner_key: &str) -> usize {
         self.queues.get(owner_key).map_or(0, VecDeque::len)
     }
@@ -328,19 +336,79 @@ pub fn dispatch_queued_item_now(
     Some(decision)
 }
 
-/// Pops a queued item back into the live composer draft for editing (`MutateDraft` single writer).
+/// Removes a queued item and cancels any in-flight async preflight snapshot bound to it (`P1-3`).
+pub fn remove_queued_item_for_composer(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    owner_key: &str,
+    queue_id: u64,
+) -> Option<QueuedDraftItem> {
+    let (removed, cleared_pending) = {
+        let mut st = runtime.state.borrow_mut();
+        let removed = st.queue.remove_item(owner_key, queue_id);
+        let cleared_pending = if st
+            .pending_preflight_submit
+            .as_ref()
+            .is_some_and(|p| p.source_queue_id == Some(queue_id))
+        {
+            st.pending_preflight_submit = None;
+            true
+        } else {
+            false
+        };
+        (removed, cleared_pending)
+    };
+    if cleared_pending {
+        let _ = ui.clear_pending_preflight_review();
+    }
+    if removed.is_some() {
+        runtime.bump_queue();
+        runtime.bump_local();
+    }
+    removed
+}
+
+/// Immediately sends/steers ALL queued items for `owner_key` in FIFO order (`WO-134`, `P1-5`).
+/// Stops on the first item whose preflight returns non-`Dispatched` and preserves remaining FIFO items.
+pub fn dispatch_all_queued_for_owner(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    owner_key: &str,
+) -> Vec<(u64, ComposerSubmitDecision)> {
+    let mut results = Vec::new();
+    if *ui.shutdown_closing.borrow() {
+        return results;
+    }
+    loop {
+        let next = runtime.state.borrow_mut().queue.pop_front(owner_key);
+        let Some(item) = next else {
+            break;
+        };
+        let qid = item.queue_id;
+        let decision = submit_with_preflight(ui, runtime, item.payload.clone(), Some(qid));
+        let dispatched = matches!(decision, ComposerSubmitDecision::Dispatched);
+        if !dispatched {
+            runtime.state.borrow_mut().queue.push_front(item);
+            results.push((qid, decision));
+            break;
+        }
+        results.push((qid, decision));
+    }
+    if !results.is_empty() {
+        runtime.bump_queue();
+    }
+    results
+}
+
+/// Pops a queued item back into the live composer draft for editing (`MutateDraft` single writer),
+/// also cancelling any pending async preflight snapshot referencing that `queue_id` (`P1-3`).
 pub fn edit_queued_item_in_composer(
     ui: &UiStore,
     runtime: &ComposerRuntime,
     owner_key: &str,
     queue_id: u64,
 ) -> bool {
-    let Some(item) = runtime
-        .state
-        .borrow_mut()
-        .queue
-        .remove_item(owner_key, queue_id)
-    else {
+    let Some(item) = remove_queued_item_for_composer(ui, runtime, owner_key, queue_id) else {
         return false;
     };
     let target = DraftTarget::from_target_owner(Some(&item.payload.draft_key));

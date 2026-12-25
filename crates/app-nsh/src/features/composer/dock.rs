@@ -48,12 +48,17 @@ use super::prediction::{
     can_accept_ghost_tab, measure_ghost_text_width, plan_ghost_with_measure,
 };
 use super::preflight::submit_with_preflight;
-use super::queue::{dispatch_queued_item_now, edit_queued_item_in_composer, queue_owner_key};
+use super::queue::{
+    dispatch_all_queued_for_owner, dispatch_queued_item_now, edit_queued_item_in_composer,
+    queue_owner_key, remove_queued_item_for_composer,
+};
 use super::slash::{
     accept_slash_item, close_slash_menu, move_slash_selection, render_slash_popover,
     render_slash_template_modal, update_slash_trigger_from_draft,
 };
-use super::state::{ComposerRuntime, MountedComposerSignals, runtime_for_store};
+use super::state::{
+    ComposerRuntime, MountedComposerSignals, has_blocking_modal_overlay, runtime_for_store,
+};
 use super::usage_bar::{render_composer_usage_bar, render_usage_detail_popover};
 
 /// Fixed 32x32 square button size shared across minimalist bottom toolbar icons (`WO-016`).
@@ -199,8 +204,8 @@ pub fn snapshot_active_composer_target(
     let (override_model, override_thinking) = {
         let st = runtime.state.borrow();
         (
-            st.template_override_model.clone(),
-            st.template_override_thinking,
+            st.draft_model_overrides.get(&draft.draft_key).cloned(),
+            st.draft_thinking_overrides.get(&draft.draft_key).copied(),
         )
     };
     let model_id = override_model
@@ -324,9 +329,165 @@ pub fn build_active_send_payload(
     })
 }
 
-/// Triggers either direct send (via unified `preflight::submit_with_preflight`) or queue enqueue
-/// (via `UiIntent::QueueDraft`) depending on `force_queue` and active turn run state.
-pub fn trigger_composer_submit(cx: &FeatureCtx, runtime: &ComposerRuntime, force_queue: bool) {
+/// Submission routing mode aligned with GPUI baseline `ComposerSubmitMode` (`WO-134`, `P1-5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerSubmitMode {
+    /// Normal Enter: queue when active thread is running, direct send when idle.
+    Normal,
+    /// Explicit "加入排队": enqueue when bound to a thread, else direct send.
+    ForceQueue,
+    /// Secondary Enter (`Ctrl/Cmd+Enter`): bypass running queue and directly send/steer (`WO-134`).
+    BypassQueueDirectSend,
+}
+
+/// Secondary Enter (`Ctrl/Cmd+Enter`) decision matching GPUI baseline (`WO-134`, `P1-5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryEnterAction {
+    DirectSendDraft,
+    SendAllQueued,
+    Noop,
+}
+
+/// Pure decision function for `Ctrl/Cmd+Enter` (`WO-134`, `P1-5`).
+pub const fn decide_secondary_enter_action(
+    has_draft: bool,
+    has_queued: bool,
+) -> SecondaryEnterAction {
+    if has_draft {
+        SecondaryEnterAction::DirectSendDraft
+    } else if has_queued {
+        SecondaryEnterAction::SendAllQueued
+    } else {
+        SecondaryEnterAction::Noop
+    }
+}
+
+/// Derives the edited UTF-16 caret offset from `(prev_text, next_text, prev_selection)` so
+/// `/` and `@` triggers activate immediately on NSH's `ChangeText` BEFORE `SelectionChange`
+/// arrives (`P1-1`).
+pub fn estimate_post_edit_cursor_utf16(
+    prev_text: &str,
+    next_text: &str,
+    prev_selection: Selection,
+) -> u32 {
+    let prev_u16: Vec<u16> = prev_text.encode_utf16().collect();
+    let next_u16: Vec<u16> = next_text.encode_utf16().collect();
+    if prev_u16 == next_u16 {
+        return prev_selection.end.min(next_u16.len() as u32);
+    }
+    let mut prefix = 0usize;
+    let min_len = prev_u16.len().min(next_u16.len());
+    while prefix < min_len && prev_u16[prefix] == next_u16[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && prev_u16[prev_u16.len() - 1 - suffix] == next_u16[next_u16.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let caret = next_u16.len().saturating_sub(suffix);
+    caret.min(u32::MAX as usize) as u32
+}
+
+/// Handles native `<Input>` `ChangeText` (`P1-1`): derives the post-edit caret before NSH's
+/// subsequent `SelectionChange`, writes `MutateDraft::SetText`, updates `/` & `@` triggers, and
+/// refreshes the ghost prediction plan.
+pub fn handle_composer_text_change(cx: &FeatureCtx, runtime: &ComposerRuntime, next_text: &str) {
+    if *cx.store.shutdown_closing.borrow() {
+        return;
+    }
+    let (target, draft_key, prev_store_text) = {
+        let model = cx.store.model.borrow();
+        let owner = model.active_composer_draft_key();
+        let prev = model.draft_for(owner.as_deref()).to_owned();
+        let dk = owner.clone().unwrap_or_default();
+        let target = match owner {
+            None => DraftTarget::LocalNewThread,
+            Some(o) => DraftTarget::Thread(o),
+        };
+        (target, dk, prev)
+    };
+    let cursor_u16 = {
+        let mut st = runtime.state.borrow_mut();
+        let prev_text = st
+            .last_observed_draft_text
+            .get(&draft_key)
+            .cloned()
+            .unwrap_or(prev_store_text);
+        let estimated = estimate_post_edit_cursor_utf16(&prev_text, next_text, st.selection);
+        st.selection = Selection {
+            start: estimated,
+            end: estimated,
+        };
+        st.last_observed_draft_text
+            .insert(draft_key, next_text.to_owned());
+        st.consumed_ghost_key = None;
+        st.local_notice = None;
+        estimated
+    };
+    cx.dispatch(UiIntent::MutateDraft {
+        target_owner: target.into_target_owner(),
+        expected_version: None,
+        mutation: DraftMutation::SetText(next_text.to_owned()),
+    });
+    update_slash_trigger_from_draft(&cx.store, runtime, next_text, cursor_u16);
+    if !runtime.state.borrow().slash_overlay.open {
+        update_mention_trigger_from_draft(&cx.store, runtime, next_text, cursor_u16);
+    }
+    refresh_ghost_plan_for_active_draft(&cx.store, runtime, 0);
+}
+
+/// Handles native `<Input>` `SelectionChange` (`P1-1`): updates selection, invalidates ghost
+/// geometry, and synchronously recomputes `/` & `@` triggers against `(draft, sel.end)` so moving
+/// the caret into or out of a trigger span opens/updates/closes overlays accurately.
+pub fn handle_composer_selection_change(
+    cx: &FeatureCtx,
+    runtime: &ComposerRuntime,
+    sel: Selection,
+) {
+    {
+        let mut st = runtime.state.borrow_mut();
+        st.selection = sel;
+        st.bump_layout_rev();
+    }
+    let current_text = {
+        let model = cx.store.model.borrow();
+        let owner = model.active_composer_draft_key();
+        model.draft_for(owner.as_deref()).to_owned()
+    };
+    update_slash_trigger_from_draft(&cx.store, runtime, &current_text, sel.end);
+    if !runtime.state.borrow().slash_overlay.open {
+        update_mention_trigger_from_draft(&cx.store, runtime, &current_text, sel.end);
+    }
+    refresh_ghost_plan_for_active_draft(&cx.store, runtime, 0);
+}
+
+/// Returns whether the active composer draft carries any submittable content (`P1-5`, `P2-11`).
+pub fn has_submittable_active_draft(store: &UiStore, runtime: &ComposerRuntime) -> bool {
+    let target = snapshot_active_composer_target(store, runtime);
+    if target.is_archived {
+        return false;
+    }
+    let has_slash = runtime
+        .state
+        .borrow()
+        .confirmed_slash_by_draft
+        .contains_key(&target.draft.draft_key);
+    !target.draft.text.trim().is_empty()
+        || !target.draft.annotations.is_empty()
+        || !target.draft.images.is_empty()
+        || !target.draft.files.is_empty()
+        || !target.draft.references.is_empty()
+        || has_slash
+}
+
+/// Triggers composer submission according to [`ComposerSubmitMode`] (`P1-5`, `P2-10`).
+pub fn trigger_composer_submit_with_mode(
+    cx: &FeatureCtx,
+    runtime: &ComposerRuntime,
+    mode: ComposerSubmitMode,
+) {
     if *cx.store.shutdown_closing.borrow() {
         return;
     }
@@ -343,16 +504,22 @@ pub fn trigger_composer_submit(cx: &FeatureCtx, runtime: &ComposerRuntime, force
         return;
     }
 
-    let should_queue = (force_queue || target.is_running)
-        && target
-            .thread_id
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty());
+    let has_thread = target
+        .thread_id
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let should_queue = match mode {
+        ComposerSubmitMode::Normal => target.is_running && has_thread,
+        ComposerSubmitMode::ForceQueue => has_thread,
+        ComposerSubmitMode::BypassQueueDirectSend => false,
+    };
 
     let source = if should_queue {
         DraftSubmitSource::Queued {
             queue_item_id: String::new(),
         }
+    } else if mode == ComposerSubmitMode::BypassQueueDirectSend && target.is_running {
+        DraftSubmitSource::Steer
     } else {
         DraftSubmitSource::Direct
     };
@@ -360,17 +527,81 @@ pub fn trigger_composer_submit(cx: &FeatureCtx, runtime: &ComposerRuntime, force
         return;
     };
 
-    // Clear confirmed slash chip for this draft once handed off to send/queue.
-    runtime
-        .state
-        .borrow_mut()
-        .confirmed_slash_by_draft
-        .remove(&payload.draft_key);
-
     if should_queue {
+        // Queue handoff captures the composed slash text inside `payload.content`, so clear chip
+        // and scoped overrides once handed off to the queue.
+        let dk = payload.draft_key.clone();
         cx.dispatch(UiIntent::QueueDraft(payload));
+        let mut st = runtime.state.borrow_mut();
+        st.confirmed_slash_by_draft.remove(&dk);
+        st.clear_draft_config_overrides(&dk);
     } else {
+        // P2-10: `submit_with_preflight` clears `confirmed_slash_by_draft` and scoped overrides
+        // strictly upon `Dispatched`; `Blocked`/`StaleLocked`/`Awaiting*` preserve the chip!
         let _ = submit_with_preflight(&cx.store, runtime, payload, None);
+    }
+}
+
+/// Triggers either direct send (via unified `preflight::submit_with_preflight`) or queue enqueue
+/// (via `UiIntent::QueueDraft`) depending on `force_queue` and active turn run state.
+pub fn trigger_composer_submit(cx: &FeatureCtx, runtime: &ComposerRuntime, force_queue: bool) {
+    let mode = if force_queue {
+        ComposerSubmitMode::ForceQueue
+    } else {
+        ComposerSubmitMode::Normal
+    };
+    trigger_composer_submit_with_mode(cx, runtime, mode);
+}
+
+/// Handles secondary Enter (`Ctrl+Enter` / `Cmd+Enter`) matching GPUI `WO-134` (`P1-5`):
+/// - Blocked / consumed without submitting whenever IME, `/`, `@`, toolbar popover, template
+///   modal, dangerous confirm, or any global blocking modal is open;
+/// - When draft has submittable content -> bypasses queue and immediately sends/steers;
+/// - When draft is empty and queue is non-empty -> sends/steers all queued items;
+/// - Otherwise no-op.
+pub fn handle_secondary_enter_action(cx: &FeatureCtx, runtime: &ComposerRuntime) -> bool {
+    if *cx.store.shutdown_closing.borrow() || has_blocking_modal_overlay(&cx.store) {
+        return false;
+    }
+    {
+        let st = runtime.state.borrow();
+        if st.composing
+            || st.slash_overlay.open
+            || st.mention_overlay.open
+            || st.open_popover.is_some()
+            || st.slash_template_modal.open
+            || st.pending_dangerous_permission.is_some()
+        {
+            return false;
+        }
+    }
+
+    let target = snapshot_active_composer_target(&cx.store, runtime);
+    if target.is_archived {
+        return false;
+    }
+    let has_draft = has_submittable_active_draft(&cx.store, runtime);
+    let owner_key = target
+        .thread_id
+        .as_deref()
+        .map(|tid| queue_owner_key(target.remote_host_id.as_deref(), tid))
+        .unwrap_or_default();
+    let has_queued = !owner_key.is_empty() && runtime.state.borrow().queue.len_for(&owner_key) > 0;
+
+    match decide_secondary_enter_action(has_draft, has_queued) {
+        SecondaryEnterAction::DirectSendDraft => {
+            trigger_composer_submit_with_mode(
+                cx,
+                runtime,
+                ComposerSubmitMode::BypassQueueDirectSend,
+            );
+            true
+        }
+        SecondaryEnterAction::SendAllQueued => {
+            let _ = dispatch_all_queued_for_owner(&cx.store, runtime, &owner_key);
+            true
+        }
+        SecondaryEnterAction::Noop => false,
     }
 }
 
@@ -578,11 +809,11 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             let theme = current_theme();
             let host_w = (vw - 64.0).clamp(320.0, 960.0);
 
-            let slash_el = render_slash_popover(&cx_ov, &rt_ov, &theme);
-            let mention_el = render_mention_popover(&cx_ov, &rt_ov, &theme);
+            let slash_el = render_slash_popover(&cx_ov, &rt_ov, &theme, vh, is_empty);
+            let mention_el = render_mention_popover(&cx_ov, &rt_ov, &theme, vh, is_empty);
             let toolbar_el =
                 render_active_toolbar_popover(&cx_ov, &rt_ov, &theme, host_w, vh, is_empty);
-            let usage_el = render_usage_detail_popover(&cx_ov, &rt_ov, &theme);
+            let usage_el = render_usage_detail_popover(&cx_ov, &rt_ov, &theme, vh, is_empty);
             let tpl_modal_el = render_slash_template_modal(&cx_ov, &rt_ov, &theme);
             let danger_el = render_dangerous_permission_confirm(&cx_ov, &rt_ov, &theme);
 
@@ -662,6 +893,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
     let rt_change = Rc::clone(&runtime);
     let cx_sel = cx.clone();
     let rt_sel = Rc::clone(&runtime);
+    let store_caret = Rc::clone(&cx.store);
     let rt_caret = Rc::clone(&runtime);
     let cx_comp = cx.clone();
     let rt_comp = Rc::clone(&runtime);
@@ -706,49 +938,18 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
         .submit_behavior(SubmitBehavior::Submit)
         .paste_behavior(PasteBehavior::Insert)
         .on_change(move |next_text: &str| {
-            if *cx_change.store.shutdown_closing.borrow() {
-                return;
-            }
-            let target = match cx_change.store.model.borrow().active_composer_draft_key() {
-                None => DraftTarget::LocalNewThread,
-                Some(owner) => DraftTarget::Thread(owner),
-            };
-            {
-                let mut st = rt_change.state.borrow_mut();
-                st.consumed_ghost_key = None;
-                st.local_notice = None;
-            }
-            cx_change.dispatch(UiIntent::MutateDraft {
-                target_owner: target.into_target_owner(),
-                expected_version: None,
-                mutation: DraftMutation::SetText(next_text.to_owned()),
-            });
-            let cursor_u16 = rt_change.state.borrow().selection.end;
-            update_slash_trigger_from_draft(&cx_change.store, &rt_change, next_text, cursor_u16);
-            if !rt_change.state.borrow().slash_overlay.open {
-                update_mention_trigger_from_draft(
-                    &cx_change.store,
-                    &rt_change,
-                    next_text,
-                    cursor_u16,
-                );
-            }
-            refresh_ghost_plan_for_active_draft(&cx_change.store, &rt_change, 0);
+            handle_composer_text_change(&cx_change, &rt_change, next_text);
         })
         .on_selection_change(move |sel: &Selection| {
-            {
-                let mut st = rt_sel.state.borrow_mut();
-                st.selection = *sel;
-                st.bump_layout_rev();
-            }
-            refresh_ghost_plan_for_active_draft(&cx_sel.store, &rt_sel, 0);
+            handle_composer_selection_change(&cx_sel, &rt_sel, *sel);
         })
         .on_caret_move(move |ev: &CaretEvent| {
-            let mut st = rt_caret.state.borrow_mut();
-            st.caret_bounds = ev.bounds;
-            st.bump_layout_rev();
-            drop(st);
-            rt_caret.bump_ghost();
+            {
+                let mut st = rt_caret.state.borrow_mut();
+                st.caret_bounds = ev.bounds;
+                st.bump_layout_rev();
+            }
+            refresh_ghost_plan_for_active_draft(&store_caret, &rt_caret, 0);
         })
         .on_composition_change(move |comp: &Composition| {
             {
@@ -776,7 +977,15 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             refresh_ghost_plan_for_active_draft(&cx_focus.store, &rt_focus, 0);
         })
         .on_blur(move || {
-            rt_blur.state.borrow_mut().invalidate_ghost_on_window_blur();
+            {
+                let mut st = rt_blur.state.borrow_mut();
+                st.invalidate_ghost_on_window_blur();
+                // P2-5: close slash/mention menus on blur so focus loss never leaves stale menu keys active.
+                st.slash_overlay.open = false;
+                st.slash_overlay.trigger = None;
+                st.mention_overlay.open = false;
+                st.mention_overlay.trigger = None;
+            }
             rt_blur.bump_overlay_local(&cx_blur.store);
             rt_blur.bump_ghost();
             cx_blur.dispatch(UiIntent::FlushDirtyDrafts);
@@ -786,11 +995,10 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             let _ = handle_composer_paste_event(&cx_paste, &rt_paste, ev, &root);
         })
         .on_submit(move |submitted_text: &str| {
-            let st = rt_submit.state.borrow();
-            let composing = st.composing;
-            let slash_open = st.slash_overlay.open;
-            let mention_open = st.mention_overlay.open;
-            drop(st);
+            let (composing, slash_open, mention_open) = {
+                let st = rt_submit.state.borrow();
+                (st.composing, st.slash_overlay.open, st.mention_overlay.open)
+            };
 
             if composing {
                 return;
@@ -803,9 +1011,16 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
                 let _ = accept_mention_item(&cx_submit, &rt_submit, None);
                 return;
             }
-            match decide_composer_enter_action(false, false, !submitted_text.trim().is_empty()) {
+            // P2-11: allow Enter submission for annotation/image/file/slash-only drafts too.
+            let has_content = !submitted_text.trim().is_empty()
+                || has_submittable_active_draft(&cx_submit.store, &rt_submit);
+            match decide_composer_enter_action(false, false, has_content) {
                 ComposerEnterAction::Submit => {
-                    trigger_composer_submit(&cx_submit, &rt_submit, false);
+                    trigger_composer_submit_with_mode(
+                        &cx_submit,
+                        &rt_submit,
+                        ComposerSubmitMode::Normal,
+                    );
                 }
                 ComposerEnterAction::DeferToIme
                 | ComposerEnterAction::InsertNewline
@@ -819,8 +1034,21 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
         let rt_g = Rc::clone(&runtime);
         dynamic(move || {
             let _ = ghost_rev.get();
+            let _ = store_g.signals.active_thread.get();
+            let _ = store_g.signals.composer_rev.get();
             let _ = store_g.signals.theme_mode.get();
-            let plan = rt_g.state.borrow().active_ghost_plan.clone();
+            let (cur_owner, cur_rev) = {
+                let m = store_g.model.borrow();
+                let o = m.active_composer_draft_key();
+                let p = m.draft_payload_for(o.as_deref());
+                (p.draft_key, p.version)
+            };
+            let plan = rt_g
+                .state
+                .borrow()
+                .active_ghost_plan
+                .clone()
+                .filter(|p| p.key.owner == cur_owner && p.key.draft_rev == cur_rev);
             let Some(plan) = plan else {
                 return view()
                     .test_id("composer-ghost-empty")
@@ -927,6 +1155,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
     let rt_fdrop = Rc::clone(&runtime);
     let rt_fenter = Rc::clone(&runtime);
     let rt_fleave = Rc::clone(&runtime);
+    let store_clip_layout = Rc::clone(&cx.store);
     let rt_clip_layout = Rc::clone(&runtime);
 
     let initial_theme = current_theme();
@@ -1022,17 +1251,29 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
                                 .w_full()
                                 .overflow_hidden()
                                 .on_layout(move |bounds: &Bounds<Points>| {
-                                    let mut st = rt_clip_layout.state.borrow_mut();
-                                    let next_clip = Bounds {
-                                        origin: point(px(12.), px(8.)),
-                                        size: size(
-                                            px((bounds.size.width.0 - 24.0).max(0.0)),
-                                            px((bounds.size.height.0 - 16.0).max(0.0)),
-                                        ),
+                                    let changed = {
+                                        let mut st = rt_clip_layout.state.borrow_mut();
+                                        let next_clip = Bounds {
+                                            origin: point(px(12.), px(8.)),
+                                            size: size(
+                                                px((bounds.size.width.0 - 24.0).max(0.0)),
+                                                px((bounds.size.height.0 - 16.0).max(0.0)),
+                                            ),
+                                        };
+                                        if st.editor_clip_bounds != next_clip {
+                                            st.editor_clip_bounds = next_clip;
+                                            st.bump_layout_rev();
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     };
-                                    if st.editor_clip_bounds != next_clip {
-                                        st.editor_clip_bounds = next_clip;
-                                        st.bump_layout_rev();
+                                    if changed {
+                                        refresh_ghost_plan_for_active_draft(
+                                            &store_clip_layout,
+                                            &rt_clip_layout,
+                                            0,
+                                        );
                                     }
                                 })
                                 .child(native_input)
@@ -1061,15 +1302,23 @@ fn install_conditional_composer_keys(
         over_focused: Default::default(),
     };
 
-    // 1. `mod+enter` queues or sends immediately from the composer when focused & not composing.
+    // 1. `mod+enter` (`Ctrl/Cmd+Enter`, WO-134 / P1-5):
+    //    - Active only while composer is focused and no IME/blocking modal is open;
+    //    - When `/` or `@` or a toolbar popover is open, consumes key as no-op (never submits raw trigger);
+    //    - Otherwise sends/steers draft directly (bypassing queue) or sends all queued items when empty.
     {
         let cx_mod_enter = cx.clone();
         let rt_mod_enter = Rc::clone(runtime);
         effect(move || {
             let _ = overlay_local_rev.get();
+            let _ = cx_mod_enter.store.signals.overlay_rev.get();
             let active = {
                 let st = rt_mod_enter.state.borrow();
-                st.focused && !st.composing && !st.slash_template_modal.open
+                st.focused
+                    && !st.composing
+                    && !st.slash_template_modal.open
+                    && st.pending_dangerous_permission.is_none()
+                    && !has_blocking_modal_overlay(&cx_mod_enter.store)
             };
             if !active {
                 return;
@@ -1077,28 +1326,41 @@ fn install_conditional_composer_keys(
             let cx_k = cx_mod_enter.clone();
             let rt_k = Rc::clone(&rt_mod_enter);
             on_key_with("mod+enter", always_opts, move |_| {
-                trigger_composer_submit(&cx_k, &rt_k, true);
+                let _ = handle_secondary_enter_action(&cx_k, &rt_k);
             });
         });
     }
 
-    // 2. `/` and `@` overlay keyboard navigation (`Up`/`Down`/`Enter`/`Tab`/`Escape`), auto-unbound during IME.
+    // 2. `/` and `@` overlay keyboard navigation (`Up`/`Down`/`Enter`/`Tab`/`Escape`),
+    //    strictly gated on focus, !composing, and absence of blocking modals (`P2-5`).
     {
         let cx_menu = cx.clone();
         let rt_menu = Rc::clone(runtime);
         effect(move || {
             let _ = overlay_local_rev.get();
-            let (slash_open, mention_open, composing) = {
+            let _ = cx_menu.store.signals.overlay_rev.get();
+            let (focused, slash_open, mention_open, composing, blocked) = {
                 let st = rt_menu.state.borrow();
-                (st.slash_overlay.open, st.mention_overlay.open, st.composing)
+                (
+                    st.focused,
+                    st.slash_overlay.open,
+                    st.mention_overlay.open,
+                    st.composing,
+                    st.slash_template_modal.open
+                        || st.pending_dangerous_permission.is_some()
+                        || has_blocking_modal_overlay(&cx_menu.store),
+                )
             };
-            if composing || (!slash_open && !mention_open) {
+            if !focused || composing || blocked || (!slash_open && !mention_open) {
                 return;
             }
             for (stroke, delta) in [("up", -1_isize), ("down", 1_isize)] {
                 let store_k = Rc::clone(&cx_menu.store);
                 let rt_k = Rc::clone(&rt_menu);
                 on_key_with(stroke, always_opts, move |_| {
+                    if has_blocking_modal_overlay(&store_k) || !rt_k.state.borrow().focused {
+                        return;
+                    }
                     if slash_open {
                         let _ = move_slash_selection(&store_k, &rt_k, delta);
                     } else if mention_open {
@@ -1110,6 +1372,9 @@ fn install_conditional_composer_keys(
                 let cx_k = cx_menu.clone();
                 let rt_k = Rc::clone(&rt_menu);
                 on_key_with(stroke, always_opts, move |_| {
+                    if has_blocking_modal_overlay(&cx_k.store) || !rt_k.state.borrow().focused {
+                        return;
+                    }
                     if slash_open {
                         let _ = accept_slash_item(&cx_k, &rt_k, None);
                     } else if mention_open {
@@ -1121,6 +1386,9 @@ fn install_conditional_composer_keys(
                 let store_k = Rc::clone(&cx_menu.store);
                 let rt_k = Rc::clone(&rt_menu);
                 on_key_with("escape", always_opts, move |_| {
+                    if has_blocking_modal_overlay(&store_k) || !rt_k.state.borrow().focused {
+                        return;
+                    }
                     if slash_open {
                         let cur = {
                             let m = store_k.model.borrow();
@@ -1144,7 +1412,7 @@ fn install_conditional_composer_keys(
     }
 
     // 3. Ghost-text prediction keys (`Tab`, `Esc`, `Alt+[`, `Alt+]`, plus `Up`/`Down` when >1 candidate).
-    // Strictly bound ONLY when a verified presented ghost plan exists and no IME/menu blocks it!
+    // Strictly bound ONLY when a verified presented ghost plan matches current `(owner, draft_rev, selection)` (`P1-4`)!
     {
         let store_g = Rc::clone(&cx.store);
         let rt_g = Rc::clone(runtime);
@@ -1152,23 +1420,28 @@ fn install_conditional_composer_keys(
         effect(move || {
             let _ = ghost_rev.get();
             let _ = overlay_local_rev.get();
+            let _ = store_g.signals.overlay_rev.get();
+            let _ = store_g.signals.active_thread.get();
+            let _ = store_g.signals.composer_rev.get();
             let (can_tab, multi_candidates) = {
                 let st = rt_g.state.borrow();
                 let Some(ref plan) = st.active_ghost_plan else {
                     return;
                 };
-                let draft = {
+                let (current_owner, current_draft_rev, draft) = {
                     let m = store_g.model.borrow();
                     let o = m.active_composer_draft_key();
-                    m.draft_for(o.as_deref()).to_owned()
+                    let p = m.draft_payload_for(o.as_deref());
+                    (p.draft_key, p.version, p.text)
                 };
                 let gate = PredictionInput {
                     focused: st.focused,
-                    owner_matches: true,
+                    owner_matches: plan.key.owner == current_owner,
                     composing: st.composing,
                     popup: st.open_popover.is_some()
                         || st.slash_template_modal.open
-                        || st.pending_dangerous_permission.is_some(),
+                        || st.pending_dangerous_permission.is_some()
+                        || has_blocking_modal_overlay(&store_g),
                     mention: st.mention_overlay.open,
                     slash: st.slash_overlay.open,
                     single_caret: PredictionInput::single_caret_selection(st.selection),
@@ -1179,6 +1452,8 @@ fn install_conditional_composer_keys(
                     plan,
                     st.consumed_ghost_key.as_ref(),
                     gate,
+                    &current_owner,
+                    current_draft_rev,
                     &draft,
                     st.selection,
                     &st.window_id,
@@ -1191,29 +1466,32 @@ fn install_conditional_composer_keys(
                 return;
             }
 
-            // Tab: invalidate key first, then call `ElementRef::insert_text(full_suffix)` ONCE.
+            // Tab: invalidate key first, release `RefMut`, then call `ElementRef::insert_text(full_suffix)` ONCE (`P2-16`).
             {
                 let store_tab = Rc::clone(&store_g);
                 let rt_tab = Rc::clone(&rt_g);
                 let ref_tab = inp_ref.clone();
                 on_key_with("tab", always_opts, move |_| {
-                    let draft = {
+                    let (current_owner, current_draft_rev, draft) = {
                         let m = store_tab.model.borrow();
                         let o = m.active_composer_draft_key();
-                        m.draft_for(o.as_deref()).to_owned()
+                        let p = m.draft_payload_for(o.as_deref());
+                        (p.draft_key, p.version, p.text)
                     };
-                    let adopted = {
+                    let mut suffix_to_insert: Option<String> = None;
+                    {
                         let mut st = rt_tab.state.borrow_mut();
                         let Some(plan) = st.active_ghost_plan.clone() else {
                             return;
                         };
                         let gate = PredictionInput {
                             focused: st.focused,
-                            owner_matches: true,
+                            owner_matches: plan.key.owner == current_owner,
                             composing: st.composing,
                             popup: st.open_popover.is_some()
                                 || st.slash_template_modal.open
-                                || st.pending_dangerous_permission.is_some(),
+                                || st.pending_dangerous_permission.is_some()
+                                || has_blocking_modal_overlay(&store_tab),
                             mention: st.mention_overlay.open,
                             slash: st.slash_overlay.open,
                             single_caret: PredictionInput::single_caret_selection(st.selection),
@@ -1227,12 +1505,14 @@ fn install_conditional_composer_keys(
                             &plan,
                             &mut consumed,
                             gate,
+                            &current_owner,
+                            current_draft_rev,
                             &draft,
                             sel,
                             &win_id,
                             1,
                             |full_suffix| {
-                                ref_tab.insert_text(full_suffix);
+                                suffix_to_insert = Some(full_suffix.to_owned());
                             },
                         );
                         st.consumed_ghost_key = consumed;
@@ -1240,9 +1520,10 @@ fn install_conditional_composer_keys(
                             st.active_ghost_plan = None;
                             st.pending_ghost_frame = None;
                         }
-                        res.is_some()
-                    };
-                    if adopted {
+                    }
+                    // RefCell borrow is now released before invoking native `insert_text` (`P2-16`).
+                    if let Some(suffix) = suffix_to_insert {
+                        ref_tab.insert_text(suffix);
                         rt_tab.bump_ghost();
                     }
                 });
@@ -1359,13 +1640,12 @@ fn render_top_shelf_and_chips(
         .flex_col();
 
     // 1. Scheme A Unified Dock Cap (running stopwatch / waiting user / queued toggle + stop button)
-    if dock_cap.kind != DockCapKind::Hidden {
-        let sig = match dock_cap.kind {
-            DockCapKind::WaitingUser => theme.signal(SignalPriority::Pending),
-            DockCapKind::Running => theme.signal(SignalPriority::Running),
-            DockCapKind::QueuedIdle => theme.signal(SignalPriority::Idle),
-            DockCapKind::Hidden => unreachable!(),
-        };
+    if let Some(sig) = match dock_cap.kind {
+        DockCapKind::WaitingUser => Some(theme.signal(SignalPriority::Pending)),
+        DockCapKind::Running => Some(theme.signal(SignalPriority::Running)),
+        DockCapKind::QueuedIdle => Some(theme.signal(SignalPriority::Idle)),
+        DockCapKind::Hidden => None,
+    } {
         let cx_pending = cx.clone();
         let cx_stop = cx.clone();
         let rt_qtoggle = Rc::clone(runtime);
@@ -1507,6 +1787,7 @@ fn render_top_shelf_and_chips(
             let owner_edit = item.owner_key.clone();
             let qid_edit = item.queue_id;
 
+            let store_del = Rc::clone(&cx.store);
             let rt_del = Rc::clone(runtime);
             let owner_del = item.owner_key.clone();
             let qid_del = item.queue_id;
@@ -1595,12 +1876,9 @@ fn render_top_shelf_and_chips(
                                     .items_center()
                                     .justify_center()
                                     .on_press(move || {
-                                        let _ = rt_del
-                                            .state
-                                            .borrow_mut()
-                                            .queue
-                                            .remove_item(&owner_del, qid_del);
-                                        rt_del.bump_queue();
+                                        let _ = remove_queued_item_for_composer(
+                                            &store_del, &rt_del, &owner_del, qid_del,
+                                        );
                                     })
                                     .child(text("×").text_size(ui_font).text_color(theme.bad_ink)),
                             ),

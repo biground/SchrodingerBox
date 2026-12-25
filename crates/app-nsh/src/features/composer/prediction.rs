@@ -818,6 +818,9 @@ pub fn confirm_ghost_frame_presented(
 }
 
 /// Verifies every safety invariant required before Tab may adopt the active ghost candidate:
+/// - `plan.key.owner == current_owner` (strict cross-thread / owner isolation, `P1-4`),
+/// - `plan.key.draft_rev == current_draft_rev` (strict draft version drift guard, `P1-4`),
+/// - `plan.key.selection_utf16 == selection.end as usize` (caret position match, `P1-4`),
 /// - `input_gate` (`focused`, `owner_matches`, `single_caret`, `at_end`, `!composing`, `!popup`,
 ///   `!mention`, `!slash`),
 /// - `plan.readable`,
@@ -831,12 +834,20 @@ pub fn can_accept_ghost_tab(
     plan: &GhostPlan,
     consumed_key: Option<&GhostPresentKey>,
     input_gate: PredictionInput,
+    current_owner: &str,
+    current_draft_rev: u64,
     draft: &str,
     selection: Selection,
     expected_window_id: &str,
     min_frame_id: u64,
 ) -> bool {
     if !plan.readable || consumed_key == Some(&plan.key) {
+        return false;
+    }
+    if plan.key.owner != current_owner
+        || plan.key.draft_rev != current_draft_rev
+        || plan.key.selection_utf16 != selection.end as usize
+    {
         return false;
     }
     if !PredictionInput::is_caret_at_utf16_end(draft, selection) {
@@ -867,6 +878,8 @@ pub fn accept_ghost_tab_with<F>(
     plan: &GhostPlan,
     consumed_key: &mut Option<GhostPresentKey>,
     input_gate: PredictionInput,
+    current_owner: &str,
+    current_draft_rev: u64,
     draft: &str,
     selection: Selection,
     expected_window_id: &str,
@@ -881,6 +894,8 @@ where
         plan,
         consumed_key.as_ref(),
         input_gate,
+        current_owner,
+        current_draft_rev,
         draft,
         selection,
         expected_window_id,

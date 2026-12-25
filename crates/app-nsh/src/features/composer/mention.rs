@@ -24,6 +24,7 @@ use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::store::UiStore;
 use crate::theme::NshTheme;
 
+use super::popovers::clamp_composer_popover_list_max_height;
 use super::slash::utf16_offset_to_utf8_byte;
 use super::state::ComposerRuntime;
 
@@ -193,6 +194,7 @@ pub fn update_mention_trigger_from_draft(
         };
         st.mention_overlay.dismissed_for_text = None;
         st.slash_overlay.open = false;
+        st.open_popover = None;
     }
     runtime.bump_overlay_local(store);
 }
@@ -315,6 +317,8 @@ pub fn render_mention_popover(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
     theme: &NshTheme,
+    viewport_height: f32,
+    is_empty_centered: bool,
 ) -> Option<AnyElement> {
     let (open, proj, selected_idx) = {
         let st = runtime.state.borrow();
@@ -479,7 +483,7 @@ pub fn render_mention_popover(
                             .when_some(remote_tag, |row, tag| {
                                 row.child(
                                     text(SharedString::from(tag))
-                                        .text_size(code_font)
+                                        .text_size(ui_font)
                                         .text_color(theme.text_muted),
                                 )
                             })
@@ -618,7 +622,16 @@ pub fn render_mention_popover(
                             .text_color(theme.text_faint),
                     ),
             )
-            .child(scroll().max_h(px(320.)).w_full().child(list_col))
+            .child(
+                scroll()
+                    .max_h(px(clamp_composer_popover_list_max_height(
+                        320.0,
+                        viewport_height,
+                        is_empty_centered,
+                    )))
+                    .w_full()
+                    .child(list_col),
+            )
             .into_element(),
     )
 }

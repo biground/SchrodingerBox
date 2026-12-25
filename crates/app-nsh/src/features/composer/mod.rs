@@ -27,12 +27,16 @@ pub mod usage_bar;
 mod tests;
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
 
-use crate::contracts::{FeatureCtx, OverlayDismissTarget, PreflightRevalidateNotice, UiIntent};
+use crate::contracts::{
+    FeatureCtx, OverlayDismissTarget, PreflightRevalidateNotice, UiIntent,
+    set_ghost_present_receipt_hook,
+};
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::UiStore;
 
@@ -50,7 +54,10 @@ use self::queue::{
     enqueue_draft_for_composer, handle_steer_or_queue_intent, process_pending_thread_transitions,
 };
 use self::slash::{close_slash_menu, close_slash_template_modal};
-use self::state::{ComposerRuntime, runtime_for_store, try_runtime_for_store_ref};
+use self::state::{
+    ComposerRuntime, route_ghost_present_receipt_to_runtimes, runtime_for_store,
+    try_runtime_for_store_ref,
+};
 
 /// One-time root installation hook for WO-208 (`features/composer`).
 ///
@@ -106,6 +113,12 @@ pub fn install(cx: &FeatureCtx) {
             let _ = handle_preflight_revalidate_notice(ui, &rt, notice);
         },
     );
+
+    // 5. Shared ghost-text presentation receipt hook (`P2-2`: routes genuine presented receipts
+    //    emitted by `202`/`216` into live composer trackers without ever synthesizing receipts).
+    set_ghost_present_receipt_hook(Some(Arc::new(|receipt| {
+        route_ghost_present_receipt_to_runtimes(receipt);
+    })));
 }
 
 /// Mounts the floating optical composer dock slot ONCE into `shell/layout.rs`.
@@ -141,6 +154,30 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 // Keep `208` template manager & `/` menu synchronized bidirectionally with `214`.
                 needs_local_bump = true;
             }
+            CoreEvent::ThreadSelected { .. }
+            | CoreEvent::ThreadCreated { .. }
+            | CoreEvent::RemoteThreadOpened { .. }
+            | CoreEvent::RemoteThreadClosed { .. } => {
+                // P1-4: synchronously invalidate stale ghost plan/tracker on active thread switch.
+                st.invalidate_ghost_on_owner_or_draft_change();
+                st.slash_overlay.open = false;
+                st.mention_overlay.open = false;
+                needs_ghost_bump = true;
+                needs_local_bump = true;
+            }
+            CoreEvent::ThreadConfigUpdated { thread_id, .. } => {
+                // P1-2: once authoritative thread config arrives, drop scoped override for that thread.
+                st.clear_draft_config_overrides(thread_id);
+                needs_local_bump = true;
+            }
+            CoreEvent::RemoteThreadConfigUpdated {
+                host_id, thread_id, ..
+            } => {
+                let remote_key =
+                    workbench_core::model::WorkbenchStore::remote_draft_key(host_id, thread_id);
+                st.clear_draft_config_overrides(&remote_key);
+                needs_local_bump = true;
+            }
             CoreEvent::ThreadArchived {
                 archived_thread_ids,
                 ..
@@ -149,12 +186,16 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                     st.queue.clear_owner(tid);
                     st.confirmed_slash_by_draft.remove(tid);
                     st.stale_locks.remove(tid);
+                    st.clear_draft_config_overrides(tid);
                 }
+                st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
+                needs_ghost_bump = true;
             }
             CoreEvent::PairedPeerRemoved { host_id, .. } => {
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
+                st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
             }
@@ -163,6 +204,7 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             } if *revoked => {
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
+                st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
             }
@@ -174,6 +216,8 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 needs_local_bump = true;
             }
             CoreEvent::DraftSaved { .. } => {
+                st.invalidate_ghost_on_owner_or_draft_change();
+                needs_ghost_bump = true;
                 needs_local_bump = true;
             }
             _ => {}

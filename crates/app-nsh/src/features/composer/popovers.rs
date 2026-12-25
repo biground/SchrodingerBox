@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use nsh_core::prelude::*;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    AgyModeOption, CODEX_MODE_AUTO, HarnessKind, agy_mode_label, codex_permission_catalog,
-    format_compact_tokens, is_codex_full_access_mode, normalize_codex_permission_mode,
+    AgyModeOption, CODEX_MODE_AUTO, HarnessKind, ThinkingLevel, agy_mode_label,
+    codex_permission_catalog, format_compact_tokens, is_codex_full_access_mode,
+    normalize_codex_permission_mode,
 };
 use workbench_core::theme::SignalPriority;
 
@@ -139,7 +140,7 @@ pub fn render_active_toolbar_popover(
         ComposerPopoverKind::Model => (380.0, 420.0, 320.0),
         ComposerPopoverKind::Thinking => (236.0, 280.0, 300.0),
         ComposerPopoverKind::Permission => (400.0, 420.0, 360.0),
-        ComposerPopoverKind::Usage(_) => unreachable!(),
+        ComposerPopoverKind::Usage(_) => return None,
     };
     let (_, width) = clamp_composer_popover_horizontal(0.0, pref_w, max_w, host_width);
     let list_max_h =
@@ -151,7 +152,7 @@ pub fn render_active_toolbar_popover(
         ComposerPopoverKind::Model => render_model_popover_body(cx, runtime, theme),
         ComposerPopoverKind::Thinking => render_thinking_popover_body(cx, runtime, theme),
         ComposerPopoverKind::Permission => render_permission_popover_body(cx, runtime, theme),
-        ComposerPopoverKind::Usage(_) => unreachable!(),
+        ComposerPopoverKind::Usage(_) => return None,
     };
 
     let store_close = Rc::clone(&cx.store);
@@ -507,6 +508,150 @@ fn render_harness_popover_body(
     col.into_element()
 }
 
+/// Applies a user model selection strictly scoped to the active target (`P1-2`):
+/// - Existing remote thread -> dispatches `UiCommand::UpdateRemoteThreadConfig` (never global default);
+/// - Existing local thread -> dispatches `UiCommand::UpdateThreadConfig` + scoped `draft_key` override;
+/// - Local blank new-thread draft -> scoped `draft_key` override + `ManualDefaultModel` preference;
+/// - Remote new-thread draft -> scoped `draft_key` override (never polluting global local default).
+pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_id: String) {
+    let (draft_key, harness, local_tid, remote_target, is_remote_new) = {
+        let model = cx.store.model.borrow();
+        let dk = model.active_composer_draft_key().unwrap_or_default();
+        let h = model.active_harness();
+        let remote_t = model.active_remote_thread.as_ref().map(|rt| {
+            (
+                rt.host_id.clone(),
+                rt.summary.thread_id.clone(),
+                Some(rt.shared_workspace_id.clone()).filter(|s| !s.trim().is_empty()),
+            )
+        });
+        let local_t = model
+            .active_thread()
+            .filter(|_| remote_t.is_none() && model.remote_new_thread_draft.is_none())
+            .map(|t| t.id.clone());
+        let is_rem_new = remote_t.is_none() && model.remote_new_thread_draft.is_some();
+        (dk, h, local_t, remote_t, is_rem_new)
+    };
+
+    if let Some((host_id, thread_id, shared_workspace_id)) = remote_target {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_model_overrides
+            .insert(draft_key, model_id.clone());
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::UpdateRemoteThreadConfig {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                model_id: Some(model_id),
+                thinking_level: None,
+            },
+        )));
+    } else if let Some(thread_id) = local_tid {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_model_overrides
+            .insert(draft_key, model_id.clone());
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(model_id),
+                thinking_level: None,
+            },
+        )));
+    } else {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_model_overrides
+            .insert(draft_key, model_id.clone());
+        if !is_remote_new {
+            cx.dispatch(UiIntent::UpdatePreferencePatch(
+                UiPreferencePatch::ManualDefaultModel {
+                    harness,
+                    model_id: Some(model_id),
+                },
+            ));
+        }
+    }
+    let _ = close_composer_popover(&cx.store, runtime);
+    runtime.bump_local();
+}
+
+/// Applies a user thinking-level selection strictly scoped to the active target (`P1-2`):
+/// - Existing remote thread -> dispatches `UiCommand::UpdateRemoteThreadConfig`;
+/// - Existing local thread -> dispatches `UiCommand::UpdateThreadConfig`;
+/// - Local blank new-thread draft -> scoped `draft_key` override + `DefaultThinkingLevel` preference;
+/// - Remote new-thread draft -> scoped `draft_key` override.
+pub fn apply_thinking_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, level: ThinkingLevel) {
+    let (draft_key, harness, local_tid, remote_target, is_remote_new) = {
+        let model = cx.store.model.borrow();
+        let dk = model.active_composer_draft_key().unwrap_or_default();
+        let h = model.active_harness();
+        let remote_t = model.active_remote_thread.as_ref().map(|rt| {
+            (
+                rt.host_id.clone(),
+                rt.summary.thread_id.clone(),
+                Some(rt.shared_workspace_id.clone()).filter(|s| !s.trim().is_empty()),
+            )
+        });
+        let local_t = model
+            .active_thread()
+            .filter(|_| remote_t.is_none() && model.remote_new_thread_draft.is_none())
+            .map(|t| t.id.clone());
+        let is_rem_new = remote_t.is_none() && model.remote_new_thread_draft.is_some();
+        (dk, h, local_t, remote_t, is_rem_new)
+    };
+
+    if let Some((host_id, thread_id, shared_workspace_id)) = remote_target {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_thinking_overrides
+            .insert(draft_key, level);
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::UpdateRemoteThreadConfig {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                model_id: None,
+                thinking_level: Some(level),
+            },
+        )));
+    } else if let Some(thread_id) = local_tid {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_thinking_overrides
+            .insert(draft_key, level);
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: None,
+                thinking_level: Some(level),
+            },
+        )));
+    } else {
+        runtime
+            .state
+            .borrow_mut()
+            .draft_thinking_overrides
+            .insert(draft_key, level);
+        if !is_remote_new {
+            cx.dispatch(UiIntent::UpdatePreferencePatch(
+                UiPreferencePatch::DefaultThinkingLevel {
+                    harness,
+                    level: Some(level),
+                },
+            ));
+        }
+    }
+    let _ = close_composer_popover(&cx.store, runtime);
+    runtime.bump_local();
+}
+
 fn render_model_popover_body(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
@@ -517,9 +662,15 @@ fn render_model_popover_body(
 
     let (harness, models, selected_id) = {
         let model = cx.store.model.borrow();
+        let dk = model.active_composer_draft_key().unwrap_or_default();
         let h = model.active_harness();
         let list = model.active_available_models();
-        let override_id = runtime.state.borrow().template_override_model.clone();
+        let override_id = runtime
+            .state
+            .borrow()
+            .draft_model_overrides
+            .get(&dk)
+            .cloned();
         let cur = override_id
             .or_else(|| model.active_selected_model().map(|m| m.id))
             .unwrap_or_else(|| model.selected_model_id.clone());
@@ -597,15 +748,7 @@ fn render_model_popover_body(
                 is_sel,
                 hover_bg,
                 move || {
-                    rt_pick.state.borrow_mut().template_override_model = Some(opt_id.clone());
-                    cx_pick.dispatch(UiIntent::UpdatePreferencePatch(
-                        UiPreferencePatch::ManualDefaultModel {
-                            harness,
-                            model_id: Some(opt_id.clone()),
-                        },
-                    ));
-                    let _ = close_composer_popover(&cx_pick.store, &rt_pick);
-                    rt_pick.bump_local();
+                    apply_model_selection(&cx_pick, &rt_pick, opt_id.clone());
                 },
             ));
         }
@@ -620,16 +763,18 @@ fn render_thinking_popover_body(
     theme: &NshTheme,
 ) -> AnyElement {
     let hover_bg = theme.hover;
-    let (harness, levels, current) = {
+    let (levels, current) = {
         let model = cx.store.model.borrow();
-        let h = model.active_harness();
+        let dk = model.active_composer_draft_key().unwrap_or_default();
         let lvls = model.active_thinking_levels();
         let cur = runtime
             .state
             .borrow()
-            .template_override_thinking
+            .draft_thinking_overrides
+            .get(&dk)
+            .copied()
             .unwrap_or_else(|| model.active_thinking_level());
-        (h, lvls, cur)
+        (lvls, cur)
     };
 
     let mut col = view()
@@ -652,15 +797,7 @@ fn render_thinking_popover_body(
             selected,
             hover_bg,
             move || {
-                rt_pick.state.borrow_mut().template_override_thinking = Some(level);
-                cx_pick.dispatch(UiIntent::UpdatePreferencePatch(
-                    UiPreferencePatch::DefaultThinkingLevel {
-                        harness,
-                        level: Some(level),
-                    },
-                ));
-                let _ = close_composer_popover(&cx_pick.store, &rt_pick);
-                rt_pick.bump_local();
+                apply_thinking_selection(&cx_pick, &rt_pick, level);
             },
         ));
     }

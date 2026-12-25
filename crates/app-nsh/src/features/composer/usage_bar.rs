@@ -28,7 +28,10 @@ use crate::store::{
 };
 use crate::theme::NshTheme;
 
-use super::popovers::{ComposerPopoverKind, close_composer_popover, toggle_composer_popover};
+use super::popovers::{
+    ComposerPopoverKind, clamp_composer_popover_list_max_height, close_composer_popover,
+    toggle_composer_popover,
+};
 use super::state::ComposerRuntime;
 
 /// Vertical height (DIP) of the integrated composer bottom metrics bar (`WO-104`).
@@ -290,7 +293,7 @@ pub fn format_iso_reset_local_time(raw_iso: Option<&str>, now_unix_secs: i64) ->
         return "重置时间未知".to_owned();
     };
     let Some(secs) = parse_iso8601_utc_secs(raw) else {
-        return raw.to_owned();
+        return "重置时间未知".to_owned();
     };
     format_codex_reset_local_time(Some(secs), now_unix_secs)
 }
@@ -703,6 +706,8 @@ pub fn render_usage_detail_popover(
     cx: &FeatureCtx,
     runtime: &Rc<ComposerRuntime>,
     theme: &NshTheme,
+    viewport_height: f32,
+    is_empty_centered: bool,
 ) -> Option<AnyElement> {
     let ComposerPopoverKind::Usage(kind) = runtime.state.borrow().open_popover? else {
         return None;
@@ -776,7 +781,16 @@ pub fn render_usage_detail_popover(
                             .child(text("关闭").text_size(ui_font).text_color(theme.text_muted)),
                     ),
             )
-            .child(scroll().max_h(px(340.)).w_full().child(content))
+            .child(
+                scroll()
+                    .max_h(px(clamp_composer_popover_list_max_height(
+                        340.0,
+                        viewport_height,
+                        is_empty_centered,
+                    )))
+                    .w_full()
+                    .child(content),
+            )
             .into_element(),
     )
 }
@@ -878,16 +892,15 @@ fn render_codex_window_card(
     now_secs: i64,
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
-    let used = window.used_percent.unwrap_or(0).min(100);
-    let rem = 100u8.saturating_sub(used);
-    let reset_text = format_codex_reset_local_time(window.resets_at, now_secs);
-    let bar_color = if rem <= 10 {
-        theme.bad
-    } else if rem <= 25 {
-        theme.caution
-    } else {
-        theme.good
+    // P2-7: NEVER fabricate 0% used / 100% remaining when `used_percent` is unmeasured (`None`).
+    let rem_opt = window
+        .used_percent
+        .map(|u| 100u8.saturating_sub(u.min(100)));
+    let rem_label = match rem_opt {
+        Some(rem) => format!("剩余 {rem}%"),
+        None => "剩余 —".to_owned(),
     };
+    let reset_text = format_codex_reset_local_time(window.resets_at, now_secs);
 
     view()
         .p(px(10.))
@@ -910,25 +923,38 @@ fn render_codex_window_card(
                         .text_color(theme.text),
                 )
                 .child(
-                    text(SharedString::from(format!("剩余 {rem}%")))
+                    text(SharedString::from(rem_label))
                         .text_size(ui_font)
-                        .text_color(theme.text),
+                        .text_color(if rem_opt.is_some() {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .h(px(6.))
-                .rounded(px(3.))
-                .bg(theme.panel)
-                .overflow_hidden()
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative((f32::from(rem) / 100.0).clamp(0.0, 1.0)))
-                        .bg(bar_color),
-                ),
-        )
+        .when_some(rem_opt, |card, rem| {
+            let bar_color = if rem <= 10 {
+                theme.bad
+            } else if rem <= 25 {
+                theme.caution
+            } else {
+                theme.good
+            };
+            card.child(
+                view()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded(px(3.))
+                    .bg(theme.panel)
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .h_full()
+                            .w(relative((f32::from(rem) / 100.0).clamp(0.0, 1.0)))
+                            .bg(bar_color),
+                    ),
+            )
+        })
         .child(
             text(SharedString::from(reset_text))
                 .text_size(ui_font)

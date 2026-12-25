@@ -18,7 +18,6 @@
 //!   `draft_key`, `draft_version`, unchanged annotations, unclosed shutdown seal, and absence of
 //!   active `StaleLocked` before dispatching.
 
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use workbench_core::model::DEFAULT_TRANSCRIPT_PAGE_SIZE;
@@ -31,7 +30,7 @@ use crate::contracts::{
 use crate::store::{DirtyFlags, PendingPreflightReview, UiStore};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
-use super::state::{ComposerRuntime, PendingSubmitSnapshot, StaleLockLatch};
+use super::state::{ComposerRuntime, PendingSubmitSnapshot};
 
 /// Structured outcome of WO-208's unified preflight orchestration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +71,10 @@ pub fn submit_with_preflight(
             let mut st = runtime.state.borrow_mut();
             st.pending_preflight_submit = None;
             st.stale_locks.remove(&payload.draft_key);
+            if source_queue_id.is_none() {
+                st.confirmed_slash_by_draft.remove(&payload.draft_key);
+                st.clear_draft_config_overrides(&payload.draft_key);
+            }
         }
         handle_intent(ui, UiIntent::SendDraft(payload));
         runtime.bump_local();
@@ -79,12 +82,12 @@ pub fn submit_with_preflight(
     }
 
     // Reconcile any existing stale lock against the payload's annotations; if any locked ID is
-    // still present, remain fail-closed until explicitly rebound or deleted.
+    // still present with an unchanged anchor/quote fingerprint, remain fail-closed (`P2-1`).
     {
         let mut st = runtime.state.borrow_mut();
         st.reconcile_stale_lock_for_draft(&payload.draft_key, &payload.annotations);
         if let Some(lock) = st.stale_locks.get(&payload.draft_key).cloned() {
-            let ids: Vec<String> = lock.locked_annotation_ids.into_iter().collect();
+            let ids: Vec<String> = lock.locked_annotations.keys().cloned().collect();
             record_submit_notice(ui, &lock.reason, None);
             return ComposerSubmitDecision::StaleLocked {
                 stale_annotation_ids: ids,
@@ -124,6 +127,10 @@ fn apply_preflight_outcome(
                 let mut st = runtime.state.borrow_mut();
                 st.pending_preflight_submit = None;
                 st.stale_locks.remove(&payload.draft_key);
+                if source_queue_id.is_none() {
+                    st.confirmed_slash_by_draft.remove(&payload.draft_key);
+                    st.clear_draft_config_overrides(&payload.draft_key);
+                }
             }
             let _ = ui.clear_pending_preflight_review();
             handle_intent(ui, UiIntent::SendDraft(payload));
@@ -225,7 +232,6 @@ fn apply_preflight_outcome(
             stale_annotation_ids,
             reason,
         } => {
-            let locked_set: BTreeSet<String> = stale_annotation_ids.iter().cloned().collect();
             let pending = PendingPreflightReview {
                 request_id,
                 draft_key: req.draft_key.clone(),
@@ -242,12 +248,11 @@ fn apply_preflight_outcome(
             {
                 let mut st = runtime.state.borrow_mut();
                 st.pending_preflight_submit = None;
-                st.stale_locks.insert(
-                    payload.draft_key.clone(),
-                    StaleLockLatch {
-                        locked_annotation_ids: locked_set,
-                        reason: reason.clone(),
-                    },
+                st.record_stale_lock(
+                    &payload.draft_key,
+                    &stale_annotation_ids,
+                    &payload.annotations,
+                    reason.clone(),
                 );
                 st.local_notice = Some((true, reason.clone()));
             }
@@ -322,7 +327,33 @@ pub fn handle_preflight_revalidate_notice(
     };
 
     // Direct sends must verify owner, draft_version, and exact annotations haven't drifted.
-    if snapshot.source_queue_id.is_none() {
+    // Queued sends (`P1-3`) MUST verify the queued item still exists in its owner's queue AND
+    // its payload has not been edited or removed while waiting for async preflight revalidation.
+    if let Some(qid) = snapshot.source_queue_id {
+        let queue_intact = {
+            let st = runtime.state.borrow();
+            snapshot
+                .payload
+                .thread_id
+                .as_deref()
+                .map(|tid| {
+                    let owner_key = super::queue::queue_owner_key(
+                        snapshot.payload.remote_host_id.as_deref(),
+                        tid,
+                    );
+                    st.queue
+                        .find_item(&owner_key, qid)
+                        .is_some_and(|item| item.payload == snapshot.payload)
+                })
+                .unwrap_or(false)
+        };
+        if !queue_intact {
+            runtime.state.borrow_mut().pending_preflight_submit = None;
+            let _ = ui.clear_pending_preflight_review();
+            runtime.bump_local();
+            return None;
+        }
+    } else {
         let (active_owner, current_version, current_annotations) = {
             let model = ui.model.borrow();
             let active = model.active_composer_draft_key();
@@ -377,7 +408,21 @@ pub fn handle_preflight_revalidate_notice(
                         snapshot.payload.remote_host_id.as_deref(),
                         tid,
                     );
+                    // Re-verify right before dequeue that the item was not removed/mutated (`P1-3`).
+                    let still_same = st
+                        .queue
+                        .find_item(&owner_key, qid)
+                        .is_some_and(|item| item.payload == snapshot.payload);
+                    if !still_same {
+                        drop(st);
+                        let _ = ui.clear_pending_preflight_review();
+                        runtime.bump_local();
+                        return None;
+                    }
                     let _ = st.queue.remove_item(&owner_key, qid);
+                } else {
+                    st.confirmed_slash_by_draft.remove(&snapshot.draft_key);
+                    st.clear_draft_config_overrides(&snapshot.draft_key);
                 }
             }
             let _ = ui.clear_pending_preflight_review();
@@ -391,16 +436,14 @@ pub fn handle_preflight_revalidate_notice(
             stale_annotation_ids,
             reason,
         } => {
-            let locked_set: BTreeSet<String> = stale_annotation_ids.iter().cloned().collect();
             {
                 let mut st = runtime.state.borrow_mut();
                 st.pending_preflight_submit = None;
-                st.stale_locks.insert(
-                    snapshot.draft_key.clone(),
-                    StaleLockLatch {
-                        locked_annotation_ids: locked_set,
-                        reason: reason.clone(),
-                    },
+                st.record_stale_lock(
+                    &snapshot.draft_key,
+                    &stale_annotation_ids,
+                    &snapshot.annotations,
+                    reason.clone(),
                 );
                 st.local_notice = Some((true, reason.clone()));
             }

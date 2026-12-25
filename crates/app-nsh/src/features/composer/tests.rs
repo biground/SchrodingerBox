@@ -33,17 +33,19 @@ use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
-    AgySlashCommand, DraftAnnotation, HarnessKind, SlashPromptTemplate, ThinkingLevel,
-    ThreadReference, ThreadRunState, ThreadSummary, TurnMetrics, WorkbenchStore,
+    ActiveRemoteThreadState, AgySlashCommand, DraftAnnotation, HarnessKind, SlashPromptTemplate,
+    ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
+    WorkbenchStore,
 };
+use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::ThemeMode;
 
 use crate::bridge::dispatch::handle_intent;
 use crate::contracts::{
     DIFF_ANNOTATION_TARGET_PREFIX, DraftSubmitSource, FeatureCtx, GhostPresentKey,
-    PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PreflightRevalidateNotice,
-    PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
-    QUEUED_SUBMIT_ORIGIN_PREFIX, SendDraftPayload, UiIntent, WindowScope,
+    GhostPresentReceipt, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+    PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
+    QUEUED_SUBMIT_ORIGIN_PREFIX, SendDraftPayload, UiIntent, WindowScope, ghost_presented_receipt,
 };
 use crate::features::build_feature_ports;
 use crate::platform_open::LocalDateTime;
@@ -60,11 +62,14 @@ use super::attachments::{
 use super::dock::{
     COMPOSER_PLACEHOLDER_DEFAULT, COMPOSER_PLACEHOLDER_QUEUED, COMPOSER_PLACEHOLDER_RUNNING,
     DockCapKind, build_composer_placeholder, compute_dock_cap_state, format_elapsed_stopwatch,
+    handle_composer_selection_change, handle_composer_text_change, handle_secondary_enter_action,
+    snapshot_active_composer_target,
 };
 use super::install;
 use super::mention::{collect_mention_thread_candidates, update_mention_trigger_from_draft};
 use super::popovers::{
-    ComposerPopoverKind, clamp_composer_popover_horizontal, clamp_composer_popover_list_max_height,
+    ComposerPopoverKind, apply_model_selection, apply_thinking_selection,
+    clamp_composer_popover_horizontal, clamp_composer_popover_list_max_height,
     close_composer_popover, toggle_composer_popover,
 };
 use super::prediction::{
@@ -76,10 +81,12 @@ use super::prediction::{
 use super::preflight::{ComposerSubmitDecision, submit_with_preflight};
 use super::queue::{
     dispatch_queued_item_now, edit_queued_item_in_composer, process_pending_thread_transitions,
+    remove_queued_item_for_composer,
 };
 use super::slash::{
-    accept_slash_item, confirm_delete_slash_template, open_slash_template_modal,
-    request_delete_slash_template, save_current_slash_template, update_slash_trigger_from_draft,
+    ConfirmedSlashCommand, ConfirmedSlashKind, accept_slash_item, confirm_delete_slash_template,
+    open_slash_template_modal, request_delete_slash_template, save_current_slash_template,
+    update_slash_trigger_from_draft,
 };
 use super::state::runtime_for_store;
 use super::usage_bar::{
@@ -365,6 +372,8 @@ fn ghost_pending_candidate_cannot_steal_tab_before_present_receipt() {
                     &plan,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -385,6 +394,8 @@ fn ghost_pending_candidate_cannot_steal_tab_before_present_receipt() {
                     &plan,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -464,6 +475,8 @@ fn ghost_present_rejects_wrong_window_old_frame_skipped_blur_occlusion_and_stale
                     &plan0,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -494,6 +507,8 @@ fn ghost_present_rejects_wrong_window_old_frame_skipped_blur_occlusion_and_stale
                     &plan1,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "settings-window",
@@ -504,6 +519,8 @@ fn ghost_present_rejects_wrong_window_old_frame_skipped_blur_occlusion_and_stale
                     &plan1,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -517,6 +534,8 @@ fn ghost_present_rejects_wrong_window_old_frame_skipped_blur_occlusion_and_stale
                     &plan1,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -549,6 +568,8 @@ fn ghost_present_rejects_wrong_window_old_frame_skipped_blur_occlusion_and_stale
                     &plan2,
                     None,
                     default_prediction_gate(),
+                    "thr-1",
+                    1,
                     draft,
                     sel,
                     "workbench",
@@ -627,6 +648,8 @@ fn ghost_multiline_wrap_clip_cjk_emoji_and_no_ellipsis_on_accept() {
         &plan,
         &mut consumed,
         default_prediction_gate(),
+        "thr-cjk",
+        2,
         draft,
         sel,
         "workbench",
@@ -642,6 +665,8 @@ fn ghost_multiline_wrap_clip_cjk_emoji_and_no_ellipsis_on_accept() {
         &plan,
         &mut consumed,
         default_prediction_gate(),
+        "thr-cjk",
+        2,
         draft,
         sel,
         "workbench",
@@ -1664,7 +1689,644 @@ fn static_guard_no_sub_15px_ui_fonts_and_zero_raw_token_subscriptions() {
             }
             rest = after;
         }
+        // Iron law 3 (`P2-16`): zero `unreachable!()`, `.unwrap()`, or `.expect(` in production code.
+        for forbidden_panic in ["unreachable!(", ".unwrap()", ".expect("] {
+            assert!(
+                !src.contains(forbidden_panic),
+                "{} must not contain panic macro/method `{forbidden_panic}` in production code",
+                path.display()
+            );
+        }
     }
 
     assert!(checked_files >= 10, "expected >= 10 composer source files");
+}
+
+// =========================================================================
+// 9. Round-1 Review P1 & P2 Regression Tests
+// =========================================================================
+
+#[test]
+fn slash_and_mention_trigger_real_nsh_event_order_change_then_selection() {
+    TestHarness::run(
+        store_with_threads(
+            vec![make_thread("thr-ev", ThreadRunState::Idle)],
+            Some("thr-ev"),
+        ),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+            h.cx.store.model.borrow_mut().agy_workspace_commands.insert(
+                "ws-1".to_owned(),
+                Arc::new(vec![AgySlashCommand {
+                    name: "review".to_owned(),
+                    description: "代码审查".to_owned(),
+                    input_hint: None,
+                }]),
+            );
+
+            // Real NSH platform order: `ChangeText` fires BEFORE `SelectionChange` while
+            // `st.selection` is still stale at (0, 0). Typing single `/` MUST open slash overlay!
+            assert_eq!(rt.state.borrow().selection, Selection { start: 0, end: 0 });
+            handle_composer_text_change(&h.cx, &rt, "/");
+            assert!(
+                rt.state.borrow().slash_overlay.open,
+                "single `/` must open slash overlay immediately on ChangeText before SelectionChange"
+            );
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 1, end: 1 });
+            assert!(rt.state.borrow().slash_overlay.open);
+
+            // Continue typing `/review` following ChangeText -> SelectionChange sequence.
+            handle_composer_text_change(&h.cx, &rt, "/review");
+            assert!(rt.state.borrow().slash_overlay.open);
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 7, end: 7 });
+            assert!(rt.state.borrow().slash_overlay.open);
+
+            // Moving caret back to index 0 (before `/`) via SelectionChange MUST close slash overlay.
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 0, end: 0 });
+            assert!(
+                !rt.state.borrow().slash_overlay.open,
+                "moving caret out of `/` trigger span must close slash overlay"
+            );
+
+            // Typing single `@` with stale selection (0, 0) MUST open mention overlay immediately.
+            handle_composer_text_change(&h.cx, &rt, "@");
+            assert!(
+                rt.state.borrow().mention_overlay.open,
+                "single `@` must open mention overlay immediately on ChangeText"
+            );
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 1, end: 1 });
+            assert!(rt.state.borrow().mention_overlay.open);
+
+            // Moving caret out of `@` closes mention overlay; IME composing short-circuits both.
+            handle_composer_text_change(&h.cx, &rt, "hi @doc");
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 7, end: 7 });
+            assert!(rt.state.borrow().mention_overlay.open);
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 1, end: 1 });
+            assert!(!rt.state.borrow().mention_overlay.open);
+
+            rt.state.borrow_mut().composing = true;
+            handle_composer_selection_change(&h.cx, &rt, Selection { start: 7, end: 7 });
+            assert!(!rt.state.borrow().mention_overlay.open);
+            assert!(!rt.state.borrow().slash_overlay.open);
+        },
+    );
+}
+
+#[test]
+fn model_thinking_and_template_overrides_isolated_across_threads_and_dispatch_remote_config() {
+    let mut thr_a = make_thread("thr-a", ThreadRunState::Idle);
+    thr_a.model_id = Some("gpt-5.3-codex".to_owned());
+    thr_a.thinking_level = Some(ThinkingLevel::High);
+
+    let mut thr_b = make_thread("thr-b", ThreadRunState::Idle);
+    thr_b.model_id = Some("o3".to_owned());
+    thr_b.thinking_level = Some(ThinkingLevel::Low);
+
+    let mut model = store_with_threads(vec![thr_a, thr_b], Some("thr-a"));
+    model.slash_templates = vec![SlashPromptTemplate {
+        name: "audit".to_owned(),
+        description: "安全审计".to_owned(),
+        body: "Audit this".to_owned(),
+        harness: Some(HarnessKind::Codex),
+        model: Some("gpt-5.4-special".to_owned()),
+        thinking: Some(ThinkingLevel::XHigh),
+    }];
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Selecting model & thinking on local thread A dispatches UpdateThreadConfig
+        //    and MUST NOT leak into thread B when switching threads.
+        apply_model_selection(&h.cx, &rt, "gpt-5.4-codex".to_owned());
+        apply_thinking_selection(&h.cx, &rt, ThinkingLevel::XHigh);
+
+        let cmds_a = h.take_commands();
+        assert!(cmds_a.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(m),
+                ..
+            } if thread_id == "thr-a" && m == "gpt-5.4-codex"
+        )));
+        assert!(cmds_a.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateThreadConfig {
+                thread_id,
+                thinking_level: Some(ThinkingLevel::XHigh),
+                ..
+            } if thread_id == "thr-a"
+        )));
+
+        // Switch active thread to B -> target snapshot must reflect B's own config, never A's!
+        h.cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
+        let snap_b = snapshot_active_composer_target(&h.cx.store, &rt);
+        assert_eq!(snap_b.model_id.as_deref(), Some("o3"));
+        assert_eq!(snap_b.thinking_level, Some(ThinkingLevel::Low));
+
+        // 2. Apply local template on blank new-thread draft -> scoped to "" draft_key only,
+        //    zero leak when switching back to thread B.
+        h.cx.store.model.borrow_mut().active_thread_id = None;
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(None, "/audit".to_owned());
+        update_slash_trigger_from_draft(&h.cx.store, &rt, "/audit", 6);
+        let audit_idx = rt
+            .state
+            .borrow()
+            .slash_overlay
+            .projection
+            .selectable_items()
+            .iter()
+            .position(|item| item.command_name() == "audit")
+            .expect("audit template must be selectable");
+        assert!(accept_slash_item(&h.cx, &rt, Some(audit_idx)));
+        let snap_new = snapshot_active_composer_target(&h.cx.store, &rt);
+        assert_eq!(snap_new.model_id.as_deref(), Some("gpt-5.4-special"));
+        assert_eq!(snap_new.thinking_level, Some(ThinkingLevel::XHigh));
+
+        h.cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
+        let snap_b_after = snapshot_active_composer_target(&h.cx.store, &rt);
+        assert_eq!(snap_b_after.model_id.as_deref(), Some("o3"));
+        assert_eq!(snap_b_after.thinking_level, Some(ThinkingLevel::Low));
+
+        // 3. Active remote thread model/thinking selection MUST dispatch UpdateRemoteThreadConfig
+        //    and NEVER pollute local manual_default_model preference.
+        let prev_local_default =
+            h.cx.store
+                .preferences
+                .get_untracked()
+                .manual_default_models
+                .clone();
+        let remote_summary = RemoteThreadSummary {
+            host_id: "host-r".to_owned(),
+            shared_workspace_id: "sw-r".to_owned(),
+            thread_id: "rem-1".to_owned(),
+            title: "远端会话".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".to_owned()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let empty_page = TranscriptPage {
+            thread_id: "rem-1".to_owned(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        h.cx.store.model.borrow_mut().active_remote_thread =
+            Some(ActiveRemoteThreadState::from_opened(
+                "host-r".to_owned(),
+                "Host R".to_owned(),
+                remote_summary,
+                empty_page,
+                1,
+            ));
+        let _ = h.take_commands();
+
+        apply_model_selection(&h.cx, &rt, "remote-only-model".to_owned());
+        apply_thinking_selection(&h.cx, &rt, ThinkingLevel::Max);
+        let remote_cmds = h.take_commands();
+        assert!(remote_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateRemoteThreadConfig {
+                host_id,
+                thread_id,
+                model_id: Some(m),
+                ..
+            } if host_id == "host-r" && thread_id == "rem-1" && m == "remote-only-model"
+        )));
+        assert!(remote_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateRemoteThreadConfig {
+                host_id,
+                thread_id,
+                thinking_level: Some(ThinkingLevel::Max),
+                ..
+            } if host_id == "host-r" && thread_id == "rem-1"
+        )));
+        assert_eq!(
+            h.cx.store.preferences.get_untracked().manual_default_models,
+            prev_local_default,
+            "remote config selection must NEVER pollute local global default model"
+        );
+    });
+}
+
+#[test]
+fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
+    TestHarness::run(
+        store_with_threads(
+            vec![make_thread("thr-q", ThreadRunState::Running)],
+            Some("thr-q"),
+        ),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+
+            let (msg_stub, msg_outcome, _) =
+                StubReviewer::new(PreflightReviewOutcome::Loading { request_id: 0 });
+            h.cx.register_preflight_reviewer(PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, msg_stub);
+
+            // Case A: Queued item enters Loading -> user deletes it -> reviewer flips Ready -> ZERO sends!
+            let ann_a = DraftAnnotation::new("ann-qa", "msg-1", 0..4, "code", "fix a");
+            h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+                Some("thr-q"),
+                "thr-q",
+                1,
+                "queued item A",
+                vec![ann_a],
+            )));
+            let qid_a = rt.state.borrow().queue.items_for("thr-q")[0].queue_id;
+            let dec_a = dispatch_queued_item_now(&h.cx.store, &rt, "thr-q", qid_a);
+            let req_a = match dec_a {
+                Some(ComposerSubmitDecision::AwaitingLoading { request_id }) => request_id,
+                other => panic!("expected AwaitingLoading for queued item A, got {other:?}"),
+            };
+            assert!(h.take_commands().is_empty());
+
+            // Delete queued item A while preflight is in-flight.
+            assert!(remove_queued_item_for_composer(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_a
+            ));
+            assert!(rt.state.borrow().pending_preflight_submit.is_none());
+
+            // Now reviewer resolves Ready and fires notice -> MUST NOT send!
+            *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+            h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+                request_id: req_a,
+                draft_key: "thr-q".to_owned(),
+                draft_version: 1,
+                source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            });
+            assert!(
+                h.take_commands().is_empty(),
+                "deleted queued item must NEVER send when late Ready notice arrives"
+            );
+
+            // Case B: Queued item enters NeedPage -> user edits it back into composer -> Ready -> ZERO sends!
+            *msg_outcome.borrow_mut() = PreflightReviewOutcome::NeedPage {
+                request_id: 0,
+                thread_id: "thr-q".to_owned(),
+                item_id: Some("msg-2".to_owned()),
+            };
+            let ann_b = DraftAnnotation::new("ann-qb", "msg-2", 0..4, "body", "fix b");
+            h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+                Some("thr-q"),
+                "thr-q",
+                2,
+                "queued item B",
+                vec![ann_b],
+            )));
+            let qid_b = rt.state.borrow().queue.items_for("thr-q")[0].queue_id;
+            let dec_b = dispatch_queued_item_now(&h.cx.store, &rt, "thr-q", qid_b);
+            let req_b = match dec_b {
+                Some(ComposerSubmitDecision::AwaitingPage { request_id, .. }) => request_id,
+                other => panic!("expected AwaitingPage for queued item B, got {other:?}"),
+            };
+            let _ = h.take_commands(); // clear LoadOlderTranscript
+
+            assert!(edit_queued_item_in_composer(
+                &h.cx.store,
+                &rt,
+                "thr-q",
+                qid_b
+            ));
+
+            *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+            h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+                request_id: req_b,
+                draft_key: "thr-q".to_owned(),
+                draft_version: 2,
+                source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            });
+            assert!(
+                h.take_commands().is_empty(),
+                "edited queued item must NEVER send when late Ready notice arrives"
+            );
+        },
+    );
+}
+
+#[test]
+fn ghost_tab_rejects_cross_thread_switch_draft_rev_drift_layout_bump_and_routes_present_receipt_hook()
+ {
+    let thr_a = make_thread("thr-a", ThreadRunState::Idle);
+    let thr_b = make_thread("thr-b", ThreadRunState::Idle);
+    TestHarness::run(
+        store_with_threads(vec![thr_a, thr_b.clone()], Some("thr-a")),
+        |h| {
+            let rt = runtime_for_store(&h.cx.store);
+
+            let draft = "test";
+            let sel = Selection { start: 4, end: 4 };
+            let key = sample_ghost_key("thr-a", 0);
+            let plan = plan_ghost_with_measure(
+                key.clone(),
+                Bounds {
+                    origin: point(px(36.), px(8.)),
+                    size: size(px(2.), px(22.)),
+                },
+                Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(400.), px(80.)),
+                },
+                " completion",
+                px(22.),
+                px(0.),
+                0,
+                1,
+                |s| fallback_measure_text_width(s, 15.0),
+            )
+            .expect("ghost plan");
+
+            let pending = {
+                let mut st = rt.state.borrow_mut();
+                let mut nf = st.next_ghost_frame_id;
+                let frame =
+                    begin_ghost_present_frame(&mut st.ghost_tracker, &mut nf, "workbench", &plan);
+                st.next_ghost_frame_id = nf;
+                st.active_ghost_plan = Some(plan.clone());
+                st.pending_ghost_frame = Some(frame.clone());
+                frame
+            };
+
+            // P2-2: External presenter receipt flows through `set_ghost_present_receipt_hook`
+            // installed by `install(&cx)` to confirm `ghost_tracker`!
+            ghost_presented_receipt(&GhostPresentReceipt {
+                key: pending.key.clone(),
+                window_id: pending.window_id.clone(),
+                frame_id: pending.frame_id,
+                invalidation_generation: pending.invalidation_generation,
+                presented_at: Instant::now(),
+            });
+
+            {
+                let st = rt.state.borrow();
+                assert!(
+                    can_accept_ghost_tab(
+                        &st.ghost_tracker,
+                        &plan,
+                        None,
+                        default_prediction_gate(),
+                        "thr-a",
+                        1,
+                        draft,
+                        sel,
+                        "workbench",
+                        1,
+                    ),
+                    "receipt hook must confirm ghost_tracker for matching owner & draft_rev"
+                );
+
+                // P1-4: Switching active owner (even without a selection event) MUST reject Tab!
+                assert!(
+                    !can_accept_ghost_tab(
+                        &st.ghost_tracker,
+                        &plan,
+                        None,
+                        default_prediction_gate(),
+                        "thr-b",
+                        1,
+                        draft,
+                        sel,
+                        "workbench",
+                        1,
+                    ),
+                    "mismatched current_owner must reject ghost Tab"
+                );
+
+                // P1-4: Draft version drift MUST reject Tab!
+                assert!(
+                    !can_accept_ghost_tab(
+                        &st.ghost_tracker,
+                        &plan,
+                        None,
+                        default_prediction_gate(),
+                        "thr-a",
+                        2,
+                        draft,
+                        sel,
+                        "workbench",
+                        1,
+                    ),
+                    "drifted current_draft_rev must reject ghost Tab"
+                );
+            }
+
+            // P2-4: Layout/caret/clip geometry bump invalidates presented ghost immediately.
+            rt.state.borrow_mut().bump_layout_rev();
+            assert!(rt.state.borrow().active_ghost_plan.is_none());
+            assert!(!can_accept_ghost_tab(
+                &rt.state.borrow().ghost_tracker,
+                &plan,
+                None,
+                default_prediction_gate(),
+                "thr-a",
+                1,
+                draft,
+                sel,
+                "workbench",
+                1,
+            ));
+
+            // P1-4: CoreEvent::ThreadSelected synchronously clears active_ghost_plan.
+            rt.state.borrow_mut().active_ghost_plan = Some(plan);
+            let switch_event = CoreEvent::ThreadSelected {
+                thread: thr_b,
+                tail_page: TranscriptPage {
+                    thread_id: "thr-b".to_owned(),
+                    items: Vec::new(),
+                    earliest_seq: None,
+                    latest_seq: None,
+                    total_items: 0,
+                    has_more: false,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                },
+                draft: None,
+                usage: None,
+            };
+            h.cx.store
+                .event_observers
+                .notify(&h.cx.store, &switch_event);
+            assert!(
+                rt.state.borrow().active_ghost_plan.is_none(),
+                "ThreadSelected must synchronously invalidate active_ghost_plan"
+            );
+        },
+    );
+}
+
+#[test]
+fn secondary_enter_direct_sends_idle_steers_running_sends_queue_when_empty_and_blocks_during_overlays()
+ {
+    let mut model = store_with_threads(
+        vec![make_thread("thr-se", ThreadRunState::Idle)],
+        Some("thr-se"),
+    );
+    model.set_draft(Some("thr-se"), "idle direct prompt".to_owned());
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Idle thread + non-empty draft -> Ctrl/Cmd+Enter sends directly (NEVER stuck in queue!).
+        assert!(handle_secondary_enter_action(&h.cx, &rt));
+        let idle_cmds = h.take_commands();
+        assert_eq!(idle_cmds.len(), 1);
+        assert!(matches!(idle_cmds[0], UiCommand::SubmitPrompt { .. }));
+        assert_eq!(rt.state.borrow().queue.len_for("thr-se"), 0);
+
+        // 2. Running thread + non-empty draft -> Ctrl/Cmd+Enter steers directly (bypasses queue).
+        h.cx.store.model.borrow_mut().threads[0].state = ThreadRunState::Running;
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-se"), "urgent steer".to_owned());
+        assert!(handle_secondary_enter_action(&h.cx, &rt));
+        let steer_cmds = h.take_commands();
+        assert_eq!(steer_cmds.len(), 1);
+        assert!(matches!(steer_cmds[0], UiCommand::SubmitPrompt { .. }));
+        assert_eq!(rt.state.borrow().queue.len_for("thr-se"), 0);
+
+        // 3. Running thread + empty draft + 2 queued items -> Ctrl/Cmd+Enter dispatches all queued!
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-se"), String::new());
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-se"),
+            "thr-se",
+            1,
+            "queued 1",
+            Vec::new(),
+        )));
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-se"),
+            "thr-se",
+            2,
+            "queued 2",
+            Vec::new(),
+        )));
+        assert_eq!(rt.state.borrow().queue.len_for("thr-se"), 2);
+        assert!(handle_secondary_enter_action(&h.cx, &rt));
+        let queued_cmds = h.take_commands();
+        assert_eq!(queued_cmds.len(), 2);
+        assert_eq!(rt.state.borrow().queue.len_for("thr-se"), 0);
+
+        // 4. `/` or `@` overlay open -> Ctrl/Cmd+Enter MUST block & dispatch ZERO prompts!
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-se"), "/qu".to_owned());
+        rt.state.borrow_mut().slash_overlay.open = true;
+        assert!(!handle_secondary_enter_action(&h.cx, &rt));
+        assert!(h.take_commands().is_empty());
+
+        rt.state.borrow_mut().slash_overlay.open = false;
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-se"), "@fi".to_owned());
+        rt.state.borrow_mut().mention_overlay.open = true;
+        assert!(!handle_secondary_enter_action(&h.cx, &rt));
+        assert!(h.take_commands().is_empty());
+    });
+}
+
+#[test]
+fn stale_locked_rebind_auto_unlocks_bidirectional_menu_mutex_and_slash_chip_preserved_on_block() {
+    let mut model = store_with_threads(
+        vec![make_thread("thr-p2", ThreadRunState::Idle)],
+        Some("thr-p2"),
+    );
+    let ann_orig = DraftAnnotation::new("ann-rb", "msg-1", 0..5, "old quote", "check");
+    model.upsert_draft_annotation(Some("thr-p2"), ann_orig.clone());
+    let ver1 = model.draft_version_for(Some("thr-p2"));
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // P2-6: Opening `/` or `@` closes any open toolbar popover (bidirectional mutex).
+        assert_eq!(
+            toggle_composer_popover(&h.cx.store, &rt, ComposerPopoverKind::Model),
+            Some(ComposerPopoverKind::Model)
+        );
+        update_slash_trigger_from_draft(&h.cx.store, &rt, "/", 1);
+        assert!(rt.state.borrow().slash_overlay.open);
+        assert_eq!(rt.state.borrow().open_popover, None);
+
+        // P2-10: Blocked/StaleLocked preflight MUST preserve confirmed slash chip until Dispatched.
+        rt.state.borrow_mut().confirmed_slash_by_draft.insert(
+            "thr-p2".to_owned(),
+            ConfirmedSlashCommand {
+                name: "review".to_owned(),
+                kind: ConfirmedSlashKind::AgyCommand,
+            },
+        );
+        let (msg_stub, msg_outcome, _) = StubReviewer::new(PreflightReviewOutcome::StaleLocked {
+            request_id: 0,
+            stale_annotation_ids: vec!["ann-rb".to_owned()],
+            reason: "anchor stale".to_owned(),
+        });
+        h.cx.register_preflight_reviewer(PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, msg_stub);
+
+        let dec1 = submit_with_preflight(
+            &h.cx.store,
+            &rt,
+            make_payload(Some("thr-p2"), "thr-p2", ver1, "body", vec![ann_orig]),
+            None,
+        );
+        assert!(matches!(dec1, ComposerSubmitDecision::StaleLocked { .. }));
+        assert!(
+            rt.state
+                .borrow()
+                .confirmed_slash_by_draft
+                .contains_key("thr-p2"),
+            "StaleLocked must preserve confirmed slash chip"
+        );
+
+        // P2-1: Rebind the SAME annotation ID (`ann-rb`) with new range/quote -> auto-unlocks!
+        let ann_rebound =
+            DraftAnnotation::new("ann-rb", "msg-1", 10..20, "new rebound quote", "check");
+        let ver2 = {
+            let mut m = h.cx.store.model.borrow_mut();
+            m.upsert_draft_annotation(Some("thr-p2"), ann_rebound.clone());
+            m.draft_version_for(Some("thr-p2"))
+        };
+        *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+
+        let dec2 = submit_with_preflight(
+            &h.cx.store,
+            &rt,
+            make_payload(Some("thr-p2"), "thr-p2", ver2, "body", vec![ann_rebound]),
+            None,
+        );
+        assert_eq!(
+            dec2,
+            ComposerSubmitDecision::Dispatched,
+            "rebinding same annotation ID with updated anchor/quote must auto-unlock StaleLocked"
+        );
+        assert!(
+            !rt.state
+                .borrow()
+                .confirmed_slash_by_draft
+                .contains_key("thr-p2"),
+            "Dispatched must clear confirmed slash chip"
+        );
+    });
 }

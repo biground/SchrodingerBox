@@ -10,9 +10,11 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use nsh_core::prelude::*;
-use workbench_core::model::{AgyPlanSnapshot, DraftAnnotation, HarnessKind, ThinkingLevel};
+use workbench_core::model::{DraftAnnotation, HarnessKind, ThinkingLevel};
 
-use crate::contracts::{GhostPresentKey, GhostPresentTracker, SendDraftPayload};
+use crate::contracts::{
+    GhostPresentKey, GhostPresentReceipt, GhostPresentTracker, SendDraftPayload,
+};
 use crate::store::UiStore;
 
 use super::mention::MentionOverlayState;
@@ -42,13 +44,36 @@ pub struct PendingSubmitSnapshot {
     pub revalidated_once: bool,
 }
 
-/// Active latched stale-annotation barrier keyed by draft owner (`Prep-B`).
+/// Immutable content fingerprint of an annotation locked by `StaleLocked` (`P2-1`).
+///
+/// Rebinding the same annotation ID (mutating `target_item_id`, `source_start`, `source_end`, or
+/// `quote`) changes its fingerprint and automatically unlocks it without requiring deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleAnnotationFingerprint {
+    pub target_item_id: String,
+    pub source_start: usize,
+    pub source_end: usize,
+    pub quote: String,
+}
+
+impl StaleAnnotationFingerprint {
+    pub fn from_annotation(ann: &DraftAnnotation) -> Self {
+        Self {
+            target_item_id: ann.target_item_id.clone(),
+            source_start: ann.source_start,
+            source_end: ann.source_end,
+            quote: ann.quote.clone(),
+        }
+    }
+}
+
+/// Active latched stale-annotation barrier keyed by draft owner (`Prep-B`, `P2-1`).
 ///
 /// Once `StaleLocked` is reported for one or more annotations, sending remains blocked until the
-/// user explicitly rebinds (changing the anchor/quote) or removes every locked annotation ID.
+/// user explicitly rebinds (changing the anchor/quote fingerprint) or removes every locked ID.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StaleLockLatch {
-    pub locked_annotation_ids: BTreeSet<String>,
+    pub locked_annotations: BTreeMap<String, Option<StaleAnnotationFingerprint>>,
     pub reason: String,
 }
 
@@ -107,12 +132,8 @@ pub struct ComposerState {
     pub last_popover_close_at: Option<(ComposerPopoverKind, Instant)>,
     /// Per-thread expanded state for the collapsible execution plan bar above the dock.
     pub expanded_plans: BTreeSet<String>,
-    /// Cached latest execution plan mirror (falls back to `model.agy_plans`).
-    pub cached_plans: BTreeMap<String, AgyPlanSnapshot>,
     /// Collapsed state for the annotation shelf inside the composer tray.
     pub annotation_shelf_collapsed: bool,
-    /// Annotation currently being edited inline in the shelf (`annotation_id`, `draft_note`).
-    pub editing_annotation: Option<(String, String)>,
     /// Whether the user is hovering a valid `DraggedThreadRef` over the dock / empty dropzone.
     pub drag_over_thread_ref: bool,
     /// Whether the user is hovering external OS files over the composer.
@@ -131,11 +152,13 @@ pub struct ComposerState {
     pub local_version: u64,
     /// Optional explicit window ID override (defaults to `"workbench"`).
     pub window_id: String,
-    /// Local workspace root for cached skill/file scanning.
-    pub scanned_workspace_root: Option<String>,
-    /// Whether the new-thread draft explicitly overrides harness/model/thinking via template.
-    pub template_override_model: Option<String>,
-    pub template_override_thinking: Option<ThinkingLevel>,
+    /// Scoped per-draft model overrides keyed by `draft_key` (`P1-2`, cleared on switch/submit).
+    pub draft_model_overrides: BTreeMap<String, String>,
+    /// Scoped per-draft thinking overrides keyed by `draft_key` (`P1-2`, cleared on switch/submit).
+    pub draft_thinking_overrides: BTreeMap<String, ThinkingLevel>,
+    /// Last draft text seen in `on_change` per `draft_key` to derive accurate post-edit caret
+    /// offsets before NSH's subsequent `SelectionChange` arrives (`P1-1`).
+    pub last_observed_draft_text: BTreeMap<String, String>,
 }
 
 impl Default for ComposerState {
@@ -169,9 +192,7 @@ impl Default for ComposerState {
             open_popover: None,
             last_popover_close_at: None,
             expanded_plans: BTreeSet::new(),
-            cached_plans: BTreeMap::new(),
             annotation_shelf_collapsed: false,
-            editing_annotation: None,
             drag_over_thread_ref: false,
             drag_over_files: false,
             running_started_at: HashMap::new(),
@@ -181,19 +202,32 @@ impl Default for ComposerState {
             local_notice: None,
             local_version: 0,
             window_id: "workbench".to_owned(),
-            scanned_workspace_root: None,
-            template_override_model: None,
-            template_override_thinking: None,
+            draft_model_overrides: BTreeMap::new(),
+            draft_thinking_overrides: BTreeMap::new(),
+            last_observed_draft_text: BTreeMap::new(),
         }
     }
 }
 
 impl ComposerState {
-    /// Increments `layout_rev` whenever visual geometry, scroll, focus, occlusion, or window ID
-    /// changes so stale ghost-text keys can never match across layout shifts (`Prep-E`).
+    /// Increments `layout_rev` AND invalidates any pending/presented ghost state whenever visual
+    /// geometry, scroll, caret, or clip bounds change (`Prep-E`, `P2-4`).
     pub fn bump_layout_rev(&mut self) -> u64 {
         self.layout_rev = self.layout_rev.saturating_add(1);
+        self.active_ghost_plan = None;
+        self.pending_ghost_frame = None;
+        self.ghost_tracker.clear();
         self.layout_rev
+    }
+
+    /// Synchronously invalidates ghost state whenever active thread/owner or draft changes externally
+    /// (`P1-4`, `Prep-E`).
+    pub fn invalidate_ghost_on_owner_or_draft_change(&mut self) {
+        self.active_ghost_plan = None;
+        self.pending_ghost_frame = None;
+        self.consumed_ghost_key = None;
+        self.ghost_tracker.clear();
+        self.layout_rev = self.layout_rev.saturating_add(1);
     }
 
     /// Synchronously invalidates ghost-text presentation and advances `layout_rev` on blur,
@@ -202,8 +236,9 @@ impl ComposerState {
         self.focused = false;
         self.active_ghost_plan = None;
         self.pending_ghost_frame = None;
+        self.consumed_ghost_key = None;
         self.ghost_tracker.invalidate_on_window_blur();
-        self.bump_layout_rev();
+        self.layout_rev = self.layout_rev.saturating_add(1);
     }
 
     /// Synchronously updates window active state; losing active state invalidates ghost state
@@ -213,7 +248,8 @@ impl ComposerState {
         if !active {
             self.active_ghost_plan = None;
             self.pending_ghost_frame = None;
-            self.bump_layout_rev();
+            self.consumed_ghost_key = None;
+            self.layout_rev = self.layout_rev.saturating_add(1);
         }
     }
 
@@ -224,7 +260,8 @@ impl ComposerState {
         if occluded {
             self.active_ghost_plan = None;
             self.pending_ghost_frame = None;
-            self.bump_layout_rev();
+            self.consumed_ghost_key = None;
+            self.layout_rev = self.layout_rev.saturating_add(1);
         }
     }
 
@@ -237,7 +274,8 @@ impl ComposerState {
             self.ghost_tracker.set_expected_window_id(next);
             self.active_ghost_plan = None;
             self.pending_ghost_frame = None;
-            self.bump_layout_rev();
+            self.consumed_ghost_key = None;
+            self.layout_rev = self.layout_rev.saturating_add(1);
         }
     }
 
@@ -245,21 +283,64 @@ impl ComposerState {
     pub fn record_ghost_frame_skipped_or_failed(&mut self, frame_id: u64) {
         self.ghost_tracker.record_frame_skipped_or_failed(frame_id);
         self.pending_ghost_frame = None;
-        self.bump_layout_rev();
+        self.layout_rev = self.layout_rev.saturating_add(1);
+    }
+
+    /// Records a `StaleLocked` latch capturing immutable fingerprints for each locked annotation
+    /// so explicit rebinding (changing target/range/quote) unlocks automatically (`P2-1`).
+    pub fn record_stale_lock(
+        &mut self,
+        draft_key: &str,
+        stale_ids: &[String],
+        annotations: &[DraftAnnotation],
+        reason: String,
+    ) {
+        let mut map = BTreeMap::new();
+        for id in stale_ids {
+            let fp = annotations
+                .iter()
+                .find(|a| &a.id == id)
+                .map(StaleAnnotationFingerprint::from_annotation);
+            map.insert(id.clone(), fp);
+        }
+        if !map.is_empty() {
+            self.stale_locks.insert(
+                draft_key.to_owned(),
+                StaleLockLatch {
+                    locked_annotations: map,
+                    reason,
+                },
+            );
+        }
     }
 
     /// Reconciles latched `StaleLocked` barriers against the draft's live annotations:
-    /// removing or rebinding (mutating target/range/quote) every locked annotation clears the lock.
+    /// removing or rebinding (mutating target/range/quote fingerprint) unlocks those IDs (`P2-1`).
     pub fn reconcile_stale_lock_for_draft(
         &mut self,
         draft_key: &str,
         live_annotations: &[DraftAnnotation],
     ) {
         let should_clear = self.stale_locks.get_mut(draft_key).is_some_and(|lock| {
-            let live_ids: BTreeSet<&str> = live_annotations.iter().map(|a| a.id.as_str()).collect();
-            lock.locked_annotation_ids
-                .retain(|id| live_ids.contains(id.as_str()));
-            lock.locked_annotation_ids.is_empty()
+            let live_by_id: HashMap<&str, StaleAnnotationFingerprint> = live_annotations
+                .iter()
+                .map(|a| {
+                    (
+                        a.id.as_str(),
+                        StaleAnnotationFingerprint::from_annotation(a),
+                    )
+                })
+                .collect();
+            lock.locked_annotations.retain(|id, locked_fp| {
+                let Some(live_fp) = live_by_id.get(id.as_str()) else {
+                    return false;
+                };
+                match locked_fp {
+                    Some(orig_fp) => orig_fp == live_fp,
+                    None => true,
+                }
+            });
+            lock.locked_annotations.is_empty()
         });
         if should_clear {
             self.stale_locks.remove(draft_key);
@@ -269,8 +350,8 @@ impl ComposerState {
     /// Releases a specific annotation ID from the stale lock after an explicit user rebind/remove.
     pub fn unlock_stale_annotation(&mut self, draft_key: &str, annotation_id: &str) {
         let empty = self.stale_locks.get_mut(draft_key).is_some_and(|lock| {
-            lock.locked_annotation_ids.remove(annotation_id);
-            lock.locked_annotation_ids.is_empty()
+            lock.locked_annotations.remove(annotation_id);
+            lock.locked_annotations.is_empty()
         });
         if empty {
             self.stale_locks.remove(draft_key);
@@ -281,7 +362,13 @@ impl ComposerState {
     pub fn has_stale_lock(&self, draft_key: &str) -> bool {
         self.stale_locks
             .get(draft_key)
-            .is_some_and(|l| !l.locked_annotation_ids.is_empty())
+            .is_some_and(|l| !l.locked_annotations.is_empty())
+    }
+
+    /// Clears scoped model & thinking overrides for `draft_key` (`P1-2`).
+    pub fn clear_draft_config_overrides(&mut self, draft_key: &str) {
+        self.draft_model_overrides.remove(draft_key);
+        self.draft_thinking_overrides.remove(draft_key);
     }
 }
 
@@ -396,6 +483,55 @@ pub fn try_runtime_for_store_ref(store: &UiStore) -> Option<Rc<ComposerRuntime>>
             .filter(|entry| entry.store_weak.strong_count() > 0)
             .map(|entry| Rc::clone(&entry.runtime))
     })
+}
+
+/// Routes an external [`GhostPresentReceipt`] (emitted by `202`/`216` via
+/// `contracts::viewport::ghost_presented_receipt`) to matching live composer runtimes (`P2-2`).
+///
+/// Uses `try_borrow_mut` so direct synchronous confirmation paths never re-entrantly panic, and
+/// NEVER synthesizes receipts without a genuine presented frame.
+pub fn route_ghost_present_receipt_to_runtimes(receipt: &GhostPresentReceipt) {
+    let runtimes: Vec<Rc<ComposerRuntime>> = COMPOSER_RUNTIMES.with(|cell| {
+        cell.borrow()
+            .values()
+            .filter(|entry| entry.store_weak.strong_count() > 0)
+            .map(|entry| Rc::clone(&entry.runtime))
+            .collect()
+    });
+    for runtime in runtimes {
+        let accepted = if let Ok(mut st) = runtime.state.try_borrow_mut() {
+            if st.window_id == receipt.window_id
+                && st
+                    .active_ghost_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.key == receipt.key)
+            {
+                st.ghost_tracker.confirm_presented(receipt.clone())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if accepted {
+            runtime.bump_ghost();
+        }
+    }
+}
+
+/// Returns `true` when any global blocking modal overlay outside the composer is open (`P1-5`, `P2-5`).
+pub fn has_blocking_modal_overlay(store: &UiStore) -> bool {
+    let ov = store.overlays.borrow();
+    ov.palette_open
+        || ov.peer_manager_open
+        || ov.rename_modal_open
+        || ov.archive_confirm_open
+        || ov.runtime_monitor_open
+        || ov.import_sessions_open
+        || ov.scratchpad_conflict_open
+        || ov.lightbox_open
+        || ov.dangerous_confirm_open
+        || ov.slash_template_modal_open
 }
 
 /// Synchronizes WO-208's overlay & focus flags into `UiStore::overlays` so `shell`'s global
