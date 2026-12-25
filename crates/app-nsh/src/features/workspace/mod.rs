@@ -85,33 +85,50 @@ use self::review_pending::{
 /// approvals settle purely via snapshots without individual resolution events (`D08`).
 const MAX_SUBMITTED_PENDING_REASON_BACKUPS: usize = 256;
 
-/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or
-/// queued `PageConsumer::LibraryInspector` request (`C02`).
+/// Returns `true` when `PageCoordinatorState` still tracks ANY valid active, pending-dispatch, or
+/// queued `PageConsumer::LibraryInspector` request (`C02`, `F06`).
 pub(crate) fn coord_has_any_inspector_work(coord: &PageCoordinatorState) -> bool {
+    let is_valid_inspector = |r: &ActivePageRequest| {
+        r.consumer == PageConsumer::LibraryInspector
+            && coord.is_generation_valid(r.consumer, r.direction, r.generation)
+    };
     coord
         .older_in_flight
         .as_ref()
-        .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+        .is_some_and(is_valid_inspector)
         || coord
             .older_pending_dispatch
             .as_ref()
-            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-        || coord.queued_older_inspector.is_some()
-        || !coord.extra_queued_older_inspector.is_empty()
+            .is_some_and(is_valid_inspector)
+        || coord
+            .queued_older_inspector
+            .as_ref()
+            .is_some_and(is_valid_inspector)
+        || coord
+            .extra_queued_older_inspector
+            .iter()
+            .any(is_valid_inspector)
         || coord
             .newer_in_flight
             .as_ref()
-            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+            .is_some_and(is_valid_inspector)
         || coord
             .newer_pending_dispatch
             .as_ref()
-            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-        || coord.queued_newer_inspector.is_some()
-        || !coord.extra_queued_newer_inspector.is_empty()
+            .is_some_and(is_valid_inspector)
+        || coord
+            .queued_newer_inspector
+            .as_ref()
+            .is_some_and(is_valid_inspector)
+        || coord
+            .extra_queued_newer_inspector
+            .iter()
+            .any(is_valid_inspector)
 }
 
-/// Returns `true` when `PageCoordinatorState` still tracks an active, pending-dispatch, or queued
-/// `PageConsumer::LibraryInspector` older-page request for `(thread_id, generation)` (`C02`).
+/// Returns `true` when `PageCoordinatorState` still tracks a valid active, pending-dispatch, or
+/// queued `PageConsumer::LibraryInspector` older-page request for `(thread_id, generation)`
+/// (`C02`, `F06`).
 pub(crate) fn coord_has_inspector_older_generation(
     coord: &PageCoordinatorState,
     thread_id: &str,
@@ -123,6 +140,7 @@ pub(crate) fn coord_has_inspector_older_generation(
             && r.thread_id == thread_id
             && r.direction == PageDirection::Older
             && r.generation == generation
+            && coord.is_generation_valid(r.consumer, r.direction, r.generation)
     };
     coord.older_in_flight.as_ref().is_some_and(matches)
         || coord.older_pending_dispatch.as_ref().is_some_and(matches)
@@ -130,8 +148,9 @@ pub(crate) fn coord_has_inspector_older_generation(
         || coord.extra_queued_older_inspector.iter().any(matches)
 }
 
-/// Returns the actual coordinator `generation` of the active/pending/queued
-/// `PageConsumer::LibraryInspector` older-page request matching `(thread_id, cursor_seq)` (`C02`).
+/// Returns the latest valid coordinator `generation` among active/pending/queued
+/// `PageConsumer::LibraryInspector` older-page requests matching `(thread_id, cursor_seq)`
+/// (`C02`, `F06`).
 pub(crate) fn coord_find_inspector_older_generation(
     coord: &PageCoordinatorState,
     thread_id: &str,
@@ -143,21 +162,17 @@ pub(crate) fn coord_find_inspector_older_generation(
             && r.thread_id == thread_id
             && r.direction == PageDirection::Older
             && r.cursor_seq == cursor_seq
+            && coord.is_generation_valid(r.consumer, r.direction, r.generation)
     };
-    if let Some(r) = coord.older_in_flight.as_ref().filter(|r| matches(r)) {
-        return Some(r.generation);
-    }
-    if let Some(r) = coord.older_pending_dispatch.as_ref().filter(|r| matches(r)) {
-        return Some(r.generation);
-    }
-    if let Some(r) = coord.queued_older_inspector.as_ref().filter(|r| matches(r)) {
-        return Some(r.generation);
-    }
     coord
-        .extra_queued_older_inspector
+        .older_in_flight
         .iter()
-        .find(|r| matches(r))
+        .chain(coord.older_pending_dispatch.iter())
+        .chain(coord.queued_older_inspector.iter())
+        .chain(coord.extra_queued_older_inspector.iter())
+        .filter(|r| matches(r))
         .map(|r| r.generation)
+        .max()
 }
 
 /// Unified workspace Toast publisher (`P1-1`): records the toast item, clears any stale action
@@ -933,13 +948,52 @@ impl WorkspaceController {
         restored
     }
 
+    /// Collects the set of distinct non-empty remote `shared_workspace_id` values currently stored
+    /// in local rejection drafts or submitted backups for `(host, thread, interaction)` (`F09`).
+    pub(crate) fn stored_remote_workspaces_for(
+        &self,
+        host: &str,
+        thread: &str,
+        interaction: &str,
+    ) -> BTreeSet<String> {
+        let mut stored = BTreeSet::new();
+        for k in self.pending_reason_drafts.borrow().keys() {
+            if k.remote
+                && k.host == host
+                && k.thread == thread
+                && k.interaction == interaction
+                && !k.workspace.trim().is_empty()
+            {
+                stored.insert(k.workspace.clone());
+            }
+        }
+        for k in self.submitted_pending_reason_backups.borrow().keys() {
+            if k.host_id.as_deref() == Some(host)
+                && k.thread_id == thread
+                && k.interaction_id == interaction
+                && let Some(sw) = k
+                    .shared_workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                stored.insert(sw.to_owned());
+            }
+        }
+        stored
+    }
+
     /// Permanently clears both rejection reason drafts and submitted backups once Core confirms
-    /// `InteractionResolved` or `RemoteInteractionResolved` (`N05`, `D09`).
+    /// `InteractionResolved` or `RemoteInteractionResolved` (`N05`, `D09`, `F09`).
     ///
     /// For remote interactions, enforces exact `shared_workspace_id` isolation whenever provided
     /// (`Some(sw)`). When the event omits `shared_workspace_id` (`None`), consults the
     /// authoritative model so colliding `(host_id, thread_id, interaction_id)` entries in ANOTHER
     /// shared workspace that are still live in `pending_interactions` are NEVER mistakenly cleared.
+    /// Furthermore, if the reducer already cleared `host_state.pending_interactions` for `thread`
+    /// (`live_remote_workspaces` empty) while >= 2 distinct local workspaces exist for that same
+    /// `(host, thread, interaction)` and no active remote view disambiguates them, conservatively
+    /// preserves all entries rather than blindly deleting both workspaces (`F09`).
     pub fn clear_pending_reason_and_backup_for(
         &self,
         remote: bool,
@@ -950,48 +1004,89 @@ impl WorkspaceController {
     ) {
         let explicit_sw = shared_workspace_id.map(str::trim).filter(|s| !s.is_empty());
 
-        let (resolved_unique_sw, live_remote_workspaces): (Option<String>, BTreeSet<String>) =
-            if remote && explicit_sw.is_none() {
-                if let Some(ui) = self.store_weak.borrow().as_ref().and_then(Weak::upgrade) {
-                    let model = ui.model.borrow();
-                    let live_ws: BTreeSet<String> = collect_pending_requests(&model)
-                        .into_iter()
-                        .filter(|r| {
-                            r.key.remote
-                                && r.key.host == host
-                                && r.key.thread == thread
-                                && r.key.interaction == interaction
-                        })
-                        .map(|r| r.key.workspace)
-                        .collect();
-                    let mut known_thread_ws: BTreeSet<String> = BTreeSet::new();
-                    if let Some(active) = model.active_remote_thread.as_ref()
-                        && active.host_id == host
-                        && active.summary.thread_id == thread
-                        && !active.shared_workspace_id.is_empty()
-                    {
-                        known_thread_ws.insert(active.shared_workspace_id.clone());
-                    }
-                    if let Some(host_state) = model.remote_host_states.get(host) {
-                        for p in &host_state.pending_interactions {
-                            if p.thread_id == thread && !p.shared_workspace_id.is_empty() {
-                                known_thread_ws.insert(p.shared_workspace_id.clone());
-                            }
+        let stored_remote_ws: BTreeSet<String> = if remote && explicit_sw.is_none() {
+            self.stored_remote_workspaces_for(host, thread, interaction)
+        } else {
+            BTreeSet::new()
+        };
+
+        let (resolved_unique_sw, active_resolved_sw, live_remote_workspaces): (
+            Option<String>,
+            Option<String>,
+            BTreeSet<String>,
+        ) = if remote && explicit_sw.is_none() {
+            if let Some(ui) = self.store_weak.borrow().as_ref().and_then(Weak::upgrade) {
+                let model = ui.model.borrow();
+                let live_ws: BTreeSet<String> = collect_pending_requests(&model)
+                    .into_iter()
+                    .filter(|r| {
+                        r.key.remote
+                            && r.key.host == host
+                            && r.key.thread == thread
+                            && r.key.interaction == interaction
+                    })
+                    .map(|r| r.key.workspace)
+                    .collect();
+                let active_sw = model
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|active| {
+                        active.host_id == host
+                            && active.summary.thread_id == thread
+                            && !active.shared_workspace_id.is_empty()
+                            && !live_ws.contains(&active.shared_workspace_id)
+                    })
+                    .map(|active| active.shared_workspace_id.clone());
+                let mut known_thread_ws: BTreeSet<String> = BTreeSet::new();
+                if let Some(ref sw) = active_sw {
+                    known_thread_ws.insert(sw.clone());
+                }
+                if let Some(host_state) = model.remote_host_states.get(host) {
+                    for p in &host_state.pending_interactions {
+                        if p.thread_id == thread && !p.shared_workspace_id.is_empty() {
+                            known_thread_ws.insert(p.shared_workspace_id.clone());
                         }
                     }
-                    let unique = (known_thread_ws.len() == 1)
-                        .then(|| known_thread_ws.into_iter().next())
-                        .flatten()
-                        .filter(|sw| !live_ws.contains(sw));
-                    (unique, live_ws)
+                }
+                let unique = (known_thread_ws.len() == 1)
+                    .then(|| known_thread_ws.into_iter().next())
+                    .flatten()
+                    .filter(|sw| !live_ws.contains(sw));
+                (unique, active_sw, live_ws)
+            } else {
+                (None, None, BTreeSet::new())
+            }
+        } else {
+            (None, None, BTreeSet::new())
+        };
+
+        // F09: when `shared_workspace_id` was omitted and `live_remote_workspaces` is empty (e.g.
+        // reducer already cleared `host_state.pending_interactions` by `thread_id`), distinguish:
+        // - 1 stored workspace -> safe unique clear;
+        // - >= 2 stored workspaces -> clear ONLY active remote view's `sw` if viewing one, else
+        //   conservatively preserve both rather than blindly wiping colliding workspaces!
+        let f09_disambiguated_sw: Option<String> =
+            if remote && explicit_sw.is_none() && live_remote_workspaces.is_empty() {
+                if stored_remote_ws.len() == 1 {
+                    stored_remote_ws.iter().next().cloned()
+                } else if stored_remote_ws.len() >= 2 {
+                    if let Some(active_sw) =
+                        active_resolved_sw.filter(|sw| stored_remote_ws.contains(sw))
+                    {
+                        Some(active_sw)
+                    } else {
+                        return;
+                    }
                 } else {
-                    (None, BTreeSet::new())
+                    None
                 }
             } else {
-                (None, BTreeSet::new())
+                None
             };
 
-        let target_sw = explicit_sw.or(resolved_unique_sw.as_deref());
+        let target_sw = explicit_sw
+            .or(f09_disambiguated_sw.as_deref())
+            .or(resolved_unique_sw.as_deref());
         let workspace_should_clear = |entry_ws: Option<&str>| -> bool {
             if !remote {
                 return true;
@@ -2810,6 +2905,10 @@ pub fn install(cx: &FeatureCtx) {
                         .map(|r| r.shared_workspace_id.clone());
                     (active_sw, live)
                 };
+                let stored_ws_before =
+                    ctl_obs.stored_remote_workspaces_for(host_id, thread_id, interaction_id);
+                let ambiguous_multi_ws =
+                    resolved_sw.is_none() && live_ws.is_empty() && stored_ws_before.len() >= 2;
                 ctl_obs.clear_pending_reason_and_backup_for(
                     true,
                     host_id,
@@ -2818,16 +2917,17 @@ pub fn install(cx: &FeatureCtx) {
                     interaction_id,
                 );
                 let mut cmp = ctl_obs.pending_compare.borrow_mut();
-                let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
-                    r.key.remote
-                        && r.key.host == *host_id
-                        && r.key.thread == *thread_id
-                        && r.key.interaction == *interaction_id
-                        && match resolved_sw.as_deref() {
-                            Some(sw) => r.key.workspace == sw,
-                            None => !live_ws.contains(&r.key.workspace),
-                        }
-                });
+                let cleared_primary = !ambiguous_multi_ws
+                    && cmp.primary.as_ref().is_some_and(|r| {
+                        r.key.remote
+                            && r.key.host == *host_id
+                            && r.key.thread == *thread_id
+                            && r.key.interaction == *interaction_id
+                            && match resolved_sw.as_deref() {
+                                Some(sw) => r.key.workspace == sw,
+                                None => !live_ws.contains(&r.key.workspace),
+                            }
+                    });
                 if cleared_primary {
                     cmp.primary = None;
                 }
@@ -2908,32 +3008,11 @@ pub fn install(cx: &FeatureCtx) {
                 } else if operation.contains("LoadOlderTranscriptPage")
                     || operation.contains("LoadNewerTranscriptPage")
                 {
-                    // P2-03: Only clear Library loading when `PageConsumer::LibraryInspector`
-                    // no longer has an active/queued request in `page_coordinator` (never let a
-                    // `PageConsumer::Transcript` main-stream failure wipe Library's own loading!).
-                    let inspector_still_pending = {
-                        let coord = ui.page_coordinator.borrow();
-                        coord
-                            .older_in_flight
-                            .as_ref()
-                            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-                            || coord
-                                .older_pending_dispatch
-                                .as_ref()
-                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-                            || coord.queued_older_inspector.is_some()
-                            || !coord.extra_queued_older_inspector.is_empty()
-                            || coord
-                                .newer_in_flight
-                                .as_ref()
-                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-                            || coord
-                                .newer_pending_dispatch
-                                .as_ref()
-                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
-                            || coord.queued_newer_inspector.is_some()
-                            || !coord.extra_queued_newer_inspector.is_empty()
-                    };
+                    // P2-03 / F06: Only clear Library loading when `PageConsumer::LibraryInspector`
+                    // no longer has a valid active/queued request in `page_coordinator` (never let
+                    // a `PageConsumer::Transcript` main-stream failure wipe Library's own loading!).
+                    let inspector_still_pending =
+                        coord_has_any_inspector_work(&ui.page_coordinator.borrow());
                     if !inspector_still_pending {
                         ctl_obs.clear_library_history_loading();
                     }

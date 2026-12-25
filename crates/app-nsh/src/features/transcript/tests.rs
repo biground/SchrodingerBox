@@ -5842,7 +5842,9 @@ fn wo213j_d06_and_d07_superseded_failed_preserves_new_pagination_and_dedup_ages_
         assert!(ui.toast.borrow().current().is_none());
 
         // 2. D07: verify expired `recent_failed_page_outcomes` (> 50ms) and cross-target entries
-        //    never swallow a later independent `CoreEvent::Error` with identical message text.
+        //    never swallow a later independent `CoreEvent::Error` with identical message text
+        //    once no active coordinator slot guards this target.
+        ui.page_coordinator.borrow_mut().older_pending_dispatch = None;
         ctrl.recent_failed_page_outcomes.borrow_mut().clear();
         ctrl.recent_failed_page_outcomes
             .borrow_mut()
@@ -6014,6 +6016,330 @@ fn wo213j_d11_turn_process_collapse_and_stale_selection_close_unpersisted_popove
             "saved annotation edit popover must remain unaffected by TurnProcess collapse"
         );
         assert!(ui.overlays.borrow().annotation_popover_open);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213l_f07_remote_queued_pages_and_cursor_precise_failed_guard() {
+    use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
+    use workbench_core::command::SendDisposition;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let remote_summary = RemoteThreadSummary {
+            host_id: "peer-f07".to_owned(),
+            shared_workspace_id: "sw-f07".to_owned(),
+            thread_id: "thr-f07".to_owned(),
+            title: "Remote F07".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 50,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let remote_snap = TranscriptPage {
+            thread_id: "thr-f07".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 40,
+                item: TranscriptItem::assistant("ra-40", "远端尾页", "10:00", false),
+            }],
+            earliest_seq: Some(40),
+            latest_seq: Some(40),
+            total_items: 50,
+            has_more: true,
+            has_newer: true,
+            payload_blobs: Vec::new(),
+        };
+        model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+            "peer-f07".to_owned(),
+            "Peer F07".to_owned(),
+            remote_summary,
+            remote_snap,
+            1,
+        ));
+
+        let ui = make_ui_store(model);
+        let ports = Rc::new(build_feature_ports(
+            Rc::clone(&ui.event_observers),
+            Rc::clone(&ui.intent_handlers),
+            ui.preflight_review.borrow().clone(),
+            Rc::clone(&ui.settings_close_interceptors),
+            Rc::clone(&ui.focus_consumers),
+        ));
+        let ui_emit = Rc::clone(&ui);
+        let cx = FeatureCtx {
+            store: Rc::clone(&ui),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&ui_emit, intent);
+            }),
+            ports,
+            window_scope: WindowScope::Workbench,
+        };
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+
+        // 1. Arm an active Newer slot first so 207's Older cursor=40 enters `remote_queued_pages`!
+        {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            let gen_newer = coord.bump_generation(PageConsumer::Transcript, PageDirection::Newer);
+            coord.remote_in_flight_pages.push_back((
+                ActivePageRequest {
+                    consumer: PageConsumer::Transcript,
+                    host_id: Some("peer-f07".to_owned()),
+                    thread_id: "thr-f07".to_owned(),
+                    direction: PageDirection::Newer,
+                    cursor_seq: 40,
+                    limit: 50,
+                    until_seq: None,
+                    generation: gen_newer,
+                },
+                Some("sw-f07".to_owned()),
+            ));
+        }
+        assert!(ctrl.handle_jump_tool_item(&cx, &ui, Some("thr-f07|tool-old")));
+        assert_eq!(ui.page_coordinator.borrow().remote_queued_pages.len(), 1);
+        assert_eq!(ctrl.pagination.borrow().pending_older_cursor, Some(40));
+        assert!(ctrl.active_reveal.borrow().is_some());
+
+        // Old superseded cursor=50 Failed MUST preserve cursor=40 sitting in `remote_queued_pages`!
+        ui.page_outcomes.notify(
+            &ui,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::Transcript,
+                host_id: Some("peer-f07".to_owned()),
+                shared_workspace_id: Some("sw-f07".to_owned()),
+                thread_id: "thr-f07".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 50,
+                generation: 1,
+                outcome: PageOutcomeKind::Failed {
+                    reason: "old cursor 50 failed".to_owned(),
+                },
+            },
+        );
+        assert!(
+            ctrl.pagination.borrow().pending_older.is_some(),
+            "F07: active cursor 40 in remote_queued_pages must survive old cursor 50 Failed"
+        );
+        assert!(ctrl.active_reveal.borrow().is_some());
+
+        // 2. Now replace cursor=40 in `remote_queued_pages` with a DIFFERENT cursor=30 and emit
+        //    Failed for cursor=40 -> 207's own wait (cursor=40) MUST NOT be masked by cursor=30!
+        {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            coord.remote_queued_pages.clear();
+            let gen_other = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+            coord.remote_queued_pages.push_back((
+                ActivePageRequest {
+                    consumer: PageConsumer::Transcript,
+                    host_id: Some("peer-f07".to_owned()),
+                    thread_id: "thr-f07".to_owned(),
+                    direction: PageDirection::Older,
+                    cursor_seq: 30,
+                    limit: 50,
+                    until_seq: None,
+                    generation: gen_other,
+                },
+                Some("sw-f07".to_owned()),
+            ));
+        }
+        ui.page_outcomes.notify(
+            &ui,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::Transcript,
+                host_id: Some("peer-f07".to_owned()),
+                shared_workspace_id: Some("sw-f07".to_owned()),
+                thread_id: "thr-f07".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 40,
+                generation: 2,
+                outcome: PageOutcomeKind::Failed {
+                    reason: "cursor 40 genuinely failed".to_owned(),
+                },
+            },
+        );
+        assert!(
+            ctrl.pagination.borrow().pending_older.is_none(),
+            "F07: genuine failure of 207's own cursor 40 must NOT be masked by unrelated cursor 30"
+        );
+        assert!(ctrl.active_reveal.borrow().is_none());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213l_f10_unrelated_or_unresolvable_turn_process_collapse_preserves_other_message_unpersisted_popover()
+ {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-f10",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-0", "开始", "10:00"),
+                make_tool_call("tool-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+                TranscriptItem::assistant("m1-proc", "alpha beta", "10:01", false),
+                TranscriptItem::assistant("m2-final", "gamma delta", "10:02", false),
+            ],
+        ));
+        model.active_thread_id = Some("t-f10".to_owned());
+
+        let ui = make_ui_store(model);
+        let ports = Rc::new(build_feature_ports(
+            Rc::clone(&ui.event_observers),
+            Rc::clone(&ui.intent_handlers),
+            ui.preflight_review.borrow().clone(),
+            Rc::clone(&ui.settings_close_interceptors),
+            Rc::clone(&ui.focus_consumers),
+        ));
+        let ui_emit = Rc::clone(&ui);
+        let cx = FeatureCtx {
+            store: Rc::clone(&ui),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&ui_emit, intent);
+            }),
+            ports,
+            window_scope: WindowScope::Workbench,
+        };
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        let proj = build_transcript_display_projection(&ui.model.borrow().threads[0].transcript);
+        let turn_key = match &proj.rows[1] {
+            TranscriptDisplayRow::TurnProcess { turn_key, .. } => turn_key.clone(),
+            other => panic!("expected TurnProcess row at index 1, got {other:?}"),
+        };
+        let state_key_g1 = turn_process_state_key("t-f10", &turn_key);
+        let rk_m1 = make_row_key(&Origin::Local, "t-f10", "m1-proc");
+        let rk_m2 = make_row_key(&Origin::Local, "t-f10", "m2-final");
+        let _ = ui.rows.borrow_mut().ensure_slot(rk_m1.clone());
+        let _ = ui.rows.borrow_mut().ensure_slot(rk_m2.clone());
+        ctrl.register_test_source_map(rk_m1.clone(), make_literal_test_sourcemap("alpha beta"));
+        extras_ctrl
+            .register_test_source_map(rk_m1.clone(), make_literal_test_sourcemap("alpha beta"));
+        ctrl.register_test_source_map(rk_m2.clone(), make_literal_test_sourcemap("gamma delta"));
+        extras_ctrl
+            .register_test_source_map(rk_m2.clone(), make_literal_test_sourcemap("gamma delta"));
+
+        // Expand G1 first so it can later be collapsed while a popover is open on M2.
+        ctrl.toggle_turn_process_expanded(&ui, &state_key_g1);
+        *ctrl.last_projection.borrow_mut() = proj;
+
+        // 1. Select text on M2 (`m2-final`, row index 2) and open an UNPERSISTED popover
+        //    (`annotation_id == None`).
+        let mut ev_m2 = TextSelectionEvent::default();
+        ev_m2.text = "delta".to_owned();
+        let mut a2 = TextSelectionEndpoint::default();
+        a2.key = "2".to_owned();
+        a2.offset = 6;
+        let mut f2 = TextSelectionEndpoint::default();
+        f2.key = "2".to_owned();
+        f2.offset = 11;
+        ev_m2.anchor = Some(a2);
+        ev_m2.focus = Some(f2);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-f10", &ev_m2);
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_m2),
+            "unpersisted popover must be open on M2"
+        );
+
+        // 2. Collapse UNRELATED TurnProcess G1 (contains M1, not M2) -> M2's unpersisted popover
+        //    MUST stay open!
+        ctrl.toggle_turn_process_expanded(&ui, &state_key_g1);
+        assert!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_m2),
+            "F10: collapsing unrelated TurnProcess G1 must NOT close M2's unpersisted popover"
+        );
+
+        // 3. Collapse an UNRESOLVABLE TurnProcess key (cannot resolve any item_ids from projection)
+        //    -> M2's unpersisted popover MUST stay open!
+        let missing_key = turn_process_state_key("t-f10", "nonexistent-turn-group");
+        ctrl.expanded_turn_processes
+            .borrow_mut()
+            .insert(missing_key.clone());
+        ctrl.toggle_turn_process_expanded(&ui, &missing_key);
+        assert!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_m2),
+            "F10: collapsing an unresolvable TurnProcess must NOT wildcard-close M2's unpersisted popover"
+        );
+
+        // 4. Directly dispatching 3-part empty-items payload `"local|t-f10|"` or 2-part `"local|t-f10"`
+        //    MUST NOT wildcard-close M2's unpersisted popover!
+        for bad_payload in ["local|t-f10|", "local|t-f10"] {
+            let _ = ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "message_extras",
+                    action: "close_unpersisted_selection_popover".to_owned(),
+                    payload: Some(bad_payload.to_owned()),
+                },
+            );
+            assert!(
+                extras_ctrl
+                    .annotation_popover
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_m2),
+                "F10: payload `{bad_payload}` must NOT close M2's unpersisted popover"
+            );
+        }
+
+        // 5. Control check: open an unpersisted popover on M1 (`m1-proc` inside G1) and collapse G1
+        //    -> M1's unpersisted popover IS cleanly closed!
+        ctrl.toggle_turn_process_expanded(&ui, &state_key_g1);
+        let mut ev_m1 = TextSelectionEvent::default();
+        ev_m1.text = "beta".to_owned();
+        let mut a1 = TextSelectionEndpoint::default();
+        a1.key = "1".to_owned();
+        a1.offset = 6;
+        let mut f1 = TextSelectionEndpoint::default();
+        f1.key = "1".to_owned();
+        f1.offset = 10;
+        ev_m1.anchor = Some(a1);
+        ev_m1.focus = Some(f1);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-f10", &ev_m1);
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_m1)
+        );
+        ctrl.toggle_turn_process_expanded(&ui, &state_key_g1);
+        assert!(
+            extras_ctrl.annotation_popover.borrow().is_none(),
+            "F10: collapsing TurnProcess G1 containing M1 must cleanly close M1's unpersisted popover"
+        );
+        assert!(!ui.overlays.borrow().annotation_popover_open);
     });
     owner.dispose();
 }

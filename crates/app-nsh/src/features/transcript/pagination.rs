@@ -105,8 +105,11 @@ pub struct PaginationState {
     pub scroll_anchor: ScrollAnchorState,
     pub detached_updates: DetachedUpdates,
     pub pending_older: Option<PendingHistoryAnchor>,
+    pub pending_older_cursor: Option<i64>,
     pub pending_newer_thread_key: Option<String>,
+    pub pending_newer_cursor: Option<i64>,
     pub pending_until_seq: Option<(String, i64)>,
+    pub pending_until_seq_cursor: Option<i64>,
     pub viewport: TranscriptViewportSnapshot,
     pub last_signed_seq: u64,
 }
@@ -117,8 +120,11 @@ impl Default for PaginationState {
             scroll_anchor: ScrollAnchorState::AtBottom,
             detached_updates: DetachedUpdates::default(),
             pending_older: None,
+            pending_older_cursor: None,
             pending_newer_thread_key: None,
+            pending_newer_cursor: None,
             pending_until_seq: None,
+            pending_until_seq_cursor: None,
             viewport: TranscriptViewportSnapshot {
                 is_at_bottom: true,
                 ..Default::default()
@@ -133,8 +139,11 @@ impl PaginationState {
         self.scroll_anchor = ScrollAnchorState::AtBottom;
         self.detached_updates.clear();
         self.pending_older = None;
+        self.pending_older_cursor = None;
         self.pending_newer_thread_key = None;
+        self.pending_newer_cursor = None;
         self.pending_until_seq = None;
+        self.pending_until_seq_cursor = None;
         self.viewport = TranscriptViewportSnapshot {
             is_at_bottom: true,
             ..Default::default()
@@ -228,6 +237,7 @@ pub fn prepare_load_older_for_active_thread(
             thread_key: key,
             top_anchor,
         });
+        pagination.pending_older_cursor = Some(before_seq);
         return Some((
             TranscriptPageKind::Older,
             Some(UiIntent::DispatchCore(Box::new(
@@ -263,6 +273,7 @@ pub fn prepare_load_older_for_active_thread(
             thread_key: thread_id.clone(),
             top_anchor,
         });
+        pagination.pending_older_cursor = Some(before_seq);
         return Some((
             TranscriptPageKind::Older,
             Some(UiIntent::LoadOlderTranscript {
@@ -316,6 +327,7 @@ pub fn prepare_load_newer_for_active_thread(
         }
         let after_seq = remote.thread.latest_loaded_seq?;
         pagination.pending_newer_thread_key = Some(key);
+        pagination.pending_newer_cursor = Some(after_seq);
         return Some((
             TranscriptPageKind::Newer,
             Some(UiIntent::DispatchCore(Box::new(
@@ -345,6 +357,7 @@ pub fn prepare_load_newer_for_active_thread(
     }
     let after_seq = after_seq?;
     pagination.pending_newer_thread_key = Some(thread_id.clone());
+    pagination.pending_newer_cursor = Some(after_seq);
     Some((
         TranscriptPageKind::Newer,
         Some(UiIntent::LoadNewerTranscript {
@@ -380,6 +393,7 @@ pub fn dispatch_load_until_seq(
     before_seq: i64,
 ) -> TranscriptPageKind {
     pagination.pending_until_seq = Some((thread_id.clone(), target_seq));
+    pagination.pending_until_seq_cursor = Some(before_seq);
     cx.dispatch(UiIntent::DispatchCore(Box::new(
         UiCommand::LoadTranscriptUntilSeq {
             thread_id,
