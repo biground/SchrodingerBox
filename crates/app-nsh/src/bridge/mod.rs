@@ -263,6 +263,7 @@ mod tests {
 
     #[test]
     fn sixty_tps_stream_coalescing_matches_sync_reference_byte_for_byte() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -567,6 +568,7 @@ mod tests {
 
     #[test]
     fn p1_1_background_mode_workbench_open_toggles_cleanly_on_hide_and_reopen() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -604,6 +606,7 @@ mod tests {
 
     #[test]
     fn p1_2_remote_open_and_stream_deltas_in_same_batch_preserve_all_tokens() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -709,6 +712,7 @@ mod tests {
 
     #[test]
     fn p1_3_non_resident_stream_flush_marks_needs_page_reload_without_advancing_last_applied() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -855,6 +859,7 @@ mod tests {
 
     #[test]
     fn p1_5_graceful_quit_seals_new_commands_and_flushes_buffered_streams() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -906,6 +911,7 @@ mod tests {
 
     #[test]
     fn p1_6_backpressure_retry_respects_idempotent_vs_mutating_bounds_in_fifo_order() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1406,6 +1412,7 @@ mod tests {
 
     #[test]
     fn p2_2_p2_4_p2_8_retry_rearm_transient_import_and_drawer_dismiss_reentrancy() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1514,6 +1521,7 @@ mod tests {
 
     #[test]
     fn f1_disabling_background_mode_while_hidden_restores_workbench_window() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1545,6 +1553,7 @@ mod tests {
 
     #[test]
     fn f2_single_writer_draft_remote_create_queued_receipt_and_annotation_preflight_block() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1736,6 +1745,7 @@ mod tests {
 
     #[test]
     fn f3_backpressure_preserves_causal_order_and_retains_exhausted_payload() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1804,6 +1814,7 @@ mod tests {
 
     #[test]
     fn f4_search_palette_isolation_and_non_active_tail_page_never_steal_focus() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -1944,6 +1955,7 @@ mod tests {
 
     #[test]
     fn f5_interaction_resolved_bumps_real_transcript_item_meta_rev_without_rebuilding_keys() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -2124,6 +2136,7 @@ mod tests {
 
     #[test]
     fn f7_f8_narrow_right_drawer_reachability_and_budget_yield_with_unified_latency() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -2350,6 +2363,7 @@ mod tests {
 
     #[test]
     fn p2_1_p2_3_stale_events_notify_observers_and_new_thread_blocks_late_tail_page() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -2641,6 +2655,7 @@ mod tests {
 
     #[test]
     fn r2_01_headless_real_root_desktop_coupled_close_settings_coexistence_and_quit_idempotency() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         use nsh_core::geometry::{px, size};
 
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(8);
@@ -2852,6 +2867,7 @@ mod tests {
 
     #[test]
     fn r2_01_draft_saved_timeout_applied_false_rejected_flush_and_offline_reports() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -3028,6 +3044,7 @@ mod tests {
 
     #[test]
     fn r2_02_head_of_line_manual_blocking_retry_cancel_disconnected_coalesce_and_oneshot() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -3705,6 +3722,7 @@ mod tests {
 
     #[test]
     fn r2_04_consumer_isolated_single_flight_search_and_history_paging() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
@@ -4613,6 +4631,7 @@ mod tests {
 
     #[test]
     fn r2_07_pump_128_yield_2ms_budget_ab_timestamps_tail_flush_and_scoped_latency_present() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -4873,6 +4892,7 @@ mod tests {
 
     #[test]
     fn prep_a_b_c_e_per_event_transitions_composite_preflight_host_contexts_and_narrow_overlay() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -7734,6 +7754,7 @@ mod tests {
 
     #[test]
     fn r3_prep_b_e_shutdown_draft_seal_and_empty_visible_scope_guards() {
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let _latency_guard = LatencyTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
