@@ -1613,18 +1613,13 @@ mod tests {
         let iplist = build_macos_launchd_plist(&interval, cli, db, logs, UTC8).unwrap();
         assert!(iplist.contains("<key>StartInterval</key>\n  <integer>900</integer>"));
 
+        let expected_posix_plist =
+            "/Users/alice/Library/LaunchAgents/com.schrodingerbox.schedule.sched-mac-1.plist";
         let plist_path = macos_launchd_plist_path(Path::new("/Users/alice"), "sched-mac-1");
+        assert_eq!(plist_path, PathBuf::from(expected_posix_plist));
         assert_eq!(
-            plist_path,
-            PathBuf::from("/Users/alice/Library/LaunchAgents/com.schrodingerbox.schedule.sched-mac-1.plist")
-        );
-        assert_eq!(
-            build_macos_launchctl_bootstrap_args(501, &plist_path),
-            vec![
-                "bootstrap",
-                "gui/501",
-                "/Users/alice/Library/LaunchAgents/com.schrodingerbox.schedule.sched-mac-1.plist"
-            ]
+            build_macos_launchctl_bootstrap_args(501, Path::new(expected_posix_plist)),
+            vec!["bootstrap", "gui/501", expected_posix_plist]
         );
         assert_eq!(
             build_macos_launchctl_bootout_args(501, &macos_launchd_label("sched-mac-1")),

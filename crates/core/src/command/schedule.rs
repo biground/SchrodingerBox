@@ -563,7 +563,7 @@ mod tests {
     use super::*;
     use crate::schedule::{SYSTEM_SCHEDULER_THREAD_ID, ScheduleSpec};
 
-    fn recv_until<F, T>(handle: &CoreHandle, mut pred: F) -> T
+    fn recv_until<F, T>(handle: &CoreHandle, label: &str, mut pred: F) -> T
     where
         F: FnMut(CoreEvent) -> Option<T>,
     {
@@ -575,27 +575,24 @@ mod tests {
                 return found;
             }
         }
-        panic!("timed out waiting for expected CoreEvent");
+        panic!("timed out waiting for expected CoreEvent ({label})");
     }
 
     #[test]
     fn wo_159_core_runtime_scheduled_task_lifecycle_and_control_security() {
         // CoreRuntimeConfig::default() keeps enable_os_scheduler_sync == false (Noop driver),
         // strictly guaranteeing zero mutation to the host OS task scheduler.
-        let cfg = CoreRuntimeConfig::default();
+        let cfg = CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        };
         assert!(!cfg.enable_os_scheduler_sync);
         let handle = CoreRuntime::spawn_in_memory(cfg);
-
-        // Drain initial snapshot
-        let _ = recv_until(&handle, |ev| match ev {
-            CoreEvent::InitialStateLoaded(snap) => Some(snap),
-            _ => None,
-        });
 
         handle
             .try_send(UiCommand::OpenUncategorizedWorkspace)
             .expect("open uncategorized workspace");
-        let ws_id = recv_until(&handle, |ev| match ev {
+        let ws_id = recv_until(&handle, "WorkspaceOpened", |ev| match ev {
             CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
             _ => None,
         });
@@ -617,7 +614,7 @@ mod tests {
                 },
             })
             .expect("upsert scheduled task");
-        let tasks = recv_until(&handle, |ev| match ev {
+        let tasks = recv_until(&handle, "ScheduledTasksUpdated(upsert)", |ev| match ev {
             CoreEvent::ScheduledTasksUpdated { tasks } if !tasks.is_empty() => Some(tasks),
             _ => None,
         });
@@ -666,23 +663,49 @@ mod tests {
                 Duration::from_secs(3),
             )
             .expect("system trigger call");
-        match triggered {
+        let triggered_thread_id = match triggered {
             ControlResponse::SessionToolResult(reply) => {
                 assert!(reply.ok, "unexpected trigger error: {:?}", reply.body);
                 assert_eq!(reply.body["mode"].as_str(), Some("live_desktop"));
-                assert!(reply.body["run"]["thread_id"].as_str().is_some());
+                reply.body["run"]["thread_id"]
+                    .as_str()
+                    .expect("triggered thread_id")
+                    .to_string()
             }
             other => panic!("unexpected response: {other:?}"),
-        }
+        };
 
         // Verify PromptSubmitted carries SubmitOrigin::ScheduledTask
-        let submitted_origin = recv_until(&handle, |ev| match ev {
+        let submitted_origin = recv_until(&handle, "PromptSubmitted", |ev| match ev {
             CoreEvent::PromptSubmitted { origin, .. } => Some(origin),
             _ => None,
         });
         assert_eq!(
             submitted_origin.scheduled_task_ref().map(|(tid, _)| tid),
             Some(task_id.as_str())
+        );
+
+        // Verify LoadInitialState hydrates scheduled_tasks, runs, and thread links
+        handle
+            .try_send(UiCommand::LoadInitialState {
+                thread_page_size: 50,
+            })
+            .expect("load initial state");
+        let snap = recv_until(&handle, "InitialStateLoaded", |ev| match ev {
+            CoreEvent::InitialStateLoaded(snap) => Some(snap),
+            _ => None,
+        });
+        assert_eq!(snap.scheduled_tasks.len(), 1);
+        assert_eq!(
+            snap.scheduled_thread_links
+                .get(&triggered_thread_id)
+                .map(String::as_str),
+            Some(task_id.as_str())
+        );
+        assert!(
+            snap.scheduled_task_runs
+                .get(&task_id)
+                .is_some_and(|runs| !runs.is_empty())
         );
 
         // 4. Pause & Delete
@@ -692,7 +715,7 @@ mod tests {
                 enabled: false,
             })
             .expect("pause task");
-        let paused = recv_until(&handle, |ev| match ev {
+        let paused = recv_until(&handle, "ScheduledTasksUpdated(paused)", |ev| match ev {
             CoreEvent::ScheduledTasksUpdated { tasks }
                 if tasks.iter().any(|t| t.id == task_id && !t.enabled) =>
             {
@@ -707,7 +730,7 @@ mod tests {
                 task_id: task_id.clone(),
             })
             .expect("delete task");
-        let remaining = recv_until(&handle, |ev| match ev {
+        let remaining = recv_until(&handle, "ScheduledTasksUpdated(deleted)", |ev| match ev {
             CoreEvent::ScheduledTasksUpdated { tasks } if tasks.is_empty() => Some(tasks),
             _ => None,
         });
