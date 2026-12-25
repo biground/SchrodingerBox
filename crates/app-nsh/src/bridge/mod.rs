@@ -137,6 +137,10 @@ mod tests {
             reset_render_latency_telemetry();
             set_replay_enqueue_time_lookup(None);
             crate::contracts::set_render_latency_sink(None);
+            set_table_viewport_context_hook(None);
+            crate::contracts::set_table_viewport_hook(None);
+            crate::contracts::set_ghost_present_hook(None);
+            crate::contracts::set_ghost_present_receipt_hook(None);
             Self { _lock: lock }
         }
     }
@@ -148,6 +152,8 @@ mod tests {
             crate::contracts::set_render_latency_sink(None);
             set_table_viewport_context_hook(None);
             crate::contracts::set_table_viewport_hook(None);
+            crate::contracts::set_ghost_present_hook(None);
+            crate::contracts::set_ghost_present_receipt_hook(None);
         }
     }
 
@@ -5202,30 +5208,34 @@ mod tests {
                 selection_utf16: 5,
                 layout_rev: 1,
             };
-            let mk_receipt = |win: &str, frame_id: u64| GhostPresentReceipt {
+            let mk_receipt = |win: &str, frame_id: u64, gen_id: u64| GhostPresentReceipt {
                 key: key.clone(),
                 window_id: win.to_owned(),
                 frame_id,
+                invalidation_generation: gen_id,
                 presented_at: Instant::now(),
             };
             let mut tracker = GhostPresentTracker::new("workbench");
             tracker.mark_candidate_pending(key.clone());
-            assert!(!tracker.confirm_presented(mk_receipt("settings", 10)));
+            let gen0 = tracker.invalidation_generation();
+            assert!(!tracker.confirm_presented(mk_receipt("settings", 10, gen0)));
             tracker.set_window_occluded(true);
-            assert!(!tracker.confirm_presented(mk_receipt("workbench", 10)));
+            assert!(!tracker.confirm_presented(mk_receipt("workbench", 10, gen0)));
             tracker.set_window_occluded(false);
-            // Prep-E: occlusion invalidated pending key + advanced frame floor!
-            assert!(!tracker.confirm_presented(mk_receipt("workbench", 10)));
+            // Prep-E: occlusion invalidated pending key + advanced frame floor & generation!
+            assert!(!tracker.confirm_presented(mk_receipt("workbench", 10, gen0)));
             let key_re = GhostPresentKey {
                 layout_rev: key.layout_rev + 1,
                 ..key.clone()
             };
             tracker.mark_candidate_pending(key_re.clone());
+            let gen1 = tracker.invalidation_generation();
             let f_ok = tracker.min_valid_frame_id();
             assert!(tracker.confirm_presented(GhostPresentReceipt {
                 key: key_re.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f_ok,
+                invalidation_generation: gen1,
                 presented_at: Instant::now(),
             }));
             assert!(tracker.is_presented_for(&key_re, "workbench", f_ok));
@@ -5233,6 +5243,7 @@ mod tests {
                 key: key_re.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f_ok.saturating_sub(1),
+                invalidation_generation: gen1,
                 presented_at: Instant::now(),
             }));
             tracker.record_frame_skipped_or_failed(f_ok + 1);
@@ -5241,6 +5252,7 @@ mod tests {
                 key: key_re.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f_ok + 2,
+                invalidation_generation: gen1,
                 presented_at: Instant::now(),
             }));
             tracker.invalidate_on_window_blur();
@@ -5395,21 +5407,29 @@ mod tests {
                 "unrelated SubmitPrompt error must never clear remote pending create"
             );
 
-            // P2-09: Timeout releases single-flight lock while preserving draft (no auto-resend).
+            // P2-09 / R2-03: Timeout transitions accepted create into `ExpiredAwaitingVerification`
+            // (retaining identity to block duplicates) while preserving draft (no auto-resend).
             let future = Instant::now()
                 + crate::store::PENDING_THREAD_CREATE_TIMEOUT
                 + Duration::from_secs(1);
             assert!(check_pending_thread_create_timeout(&ui, future));
-            assert!(ui.pending_thread_create.borrow().is_none());
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification()),
+                "timeout must transition accepted pending create to ExpiredAwaitingVerification"
+            );
             assert_eq!(
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
                 "重要远端新稿"
             );
             assert!(ui.transient.borrow().last_submit_rejection.is_some());
 
-            // P2-09b + R2-P2-04: Completing Lagged recovery releases pre-recovery pending create
-            // (`created_at <= recovery_started_at`), while a creation submitted *during* recovery
-            // (`created_at > recovery_started_at`) is NOT prematurely released!
+            // P2-09b + R2-P2-04 + R2-03: Completing Lagged recovery marks pre-recovery pending
+            // create (`accepted_at <= recovery_started_at`) as `ExpiredAwaitingVerification`,
+            // while a creation submitted *during* recovery (`accepted_at > recovery_started_at`)
+            // stays `AcceptedAwaitingReply`!
             let pre_recovery_at = Instant::now();
             *ui.pending_thread_create.borrow_mut() = Some(crate::store::PendingThreadCreate {
                 origin: crate::store::PendingCreateOrigin::Remote,
@@ -5418,6 +5438,7 @@ mod tests {
                     accepted_at: pre_recovery_at,
                 },
                 selection_gen: 99,
+                prev_latest_selection: None,
                 host_id: Some("peer-p2".to_owned()),
                 shared_workspace_id: Some("sw-p2".to_owned()),
                 workspace_id: String::new(),
@@ -5443,8 +5464,11 @@ mod tests {
                 15,
             );
             assert!(
-                ui.pending_thread_create.borrow().is_none(),
-                "post-Lagged recovery completion must clear pre-recovery pending create"
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification()),
+                "post-Lagged recovery completion must mark pre-recovery pending create ExpiredAwaitingVerification"
             );
             assert_eq!(
                 ui.model.borrow().draft_payload_for(Some(&rkey)).text,
@@ -5468,6 +5492,7 @@ mod tests {
                     accepted_at: during_recovery_at,
                 },
                 selection_gen: 100,
+                prev_latest_selection: None,
                 host_id: Some("peer-p2".to_owned()),
                 shared_workspace_id: Some("sw-p2".to_owned()),
                 workspace_id: String::new(),
@@ -5487,8 +5512,11 @@ mod tests {
                 25,
             );
             assert!(
-                ui.pending_thread_create.borrow().is_some(),
-                "pending create submitted during recovery must NOT be released when recovery finishes"
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted()),
+                "pending create submitted during recovery must stay AcceptedAwaitingReply when recovery finishes"
             );
             *ui.pending_thread_create.borrow_mut() = None;
 
@@ -6770,22 +6798,31 @@ mod tests {
                 },
             );
 
-            // Lagged swallows in-flight Palette search & LibraryInspector page -> releases slots
-            // and emits tracked successor commands for Sidebar search & Transcript older page!
+            // R2-04 FIFO snapshot fence: Lagged releases in-flight Palette & Inspector slots,
+            // arms `lagged_fence_until_initial_snapshot`, and holds queued Sidebar/Transcript
+            // successors until confirmed post-Lagged `InitialStateLoaded` arrives!
             let mut driver = PumpDriver::new();
             let lag_out =
                 driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
             assert!(ui.search_coordinator.borrow().in_flight.is_none());
             assert!(ui.page_coordinator.borrow().older_in_flight.is_none());
-            assert_eq!(lag_out.commands.len(), 2);
-            for (idx, cmd) in lag_out.commands.into_iter().enumerate() {
-                let meta = lag_out.command_read_metas[idx]
-                    .clone()
-                    .expect("tracked read meta");
-                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
-            }
+            assert!(
+                ui.search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert!(
+                ui.page_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert!(
+                lag_out.commands.is_empty(),
+                "R2-04 FIFO fence must hold read successors until confirmed InitialStateLoaded"
+            );
 
-            // Late cross-domain reply from pre-Lagged Palette & Inspector must be dropped!
+            // Late cross-domain replies from pre-Lagged Palette & Inspector arrive BEFORE
+            // InitialStateLoaded -> dropped by FIFO fence!
             let _ = driver.process_frames(
                 &ui,
                 vec![
@@ -6818,8 +6855,40 @@ mod tests {
                             payload_blobs: Vec::new(),
                         }),
                     }),
+                ],
+                5,
+            );
+            assert!(ui.transient.borrow().palette_search_results.is_none());
+            assert!(ui.transient.borrow().library_inspector_page.is_none());
+
+            // Confirmed post-Lagged InitialStateLoaded lifts the FIFO fence and emits the 2
+            // tracked successor commands for Sidebar search & Transcript older page!
+            let mut snap_r = empty_initial_snapshot();
+            snap_r
+                .threads_page
+                .threads
+                .push(make_active_thread_store("thr-lag-r").threads.remove(0));
+            let snap_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 12,
+                    event: CoreEvent::InitialStateLoaded(snap_r),
+                })],
+                8,
+            );
+            assert_eq!(snap_out.commands.len(), 2);
+            for (idx, cmd) in snap_out.commands.into_iter().enumerate() {
+                let meta = snap_out.command_read_metas[idx]
+                    .clone()
+                    .expect("tracked read meta");
+                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
+            }
+
+            let _ = driver.process_frames(
+                &ui,
+                vec![
                     SubscriberFrame::Event(SequencedEvent {
-                        seq: 12,
+                        seq: 13,
                         event: CoreEvent::SearchResults(ThreadSearchPage {
                             query: "queued-sidebar".to_owned(),
                             inbox_only: false,
@@ -6832,7 +6901,7 @@ mod tests {
                         }),
                     }),
                     SubscriberFrame::Event(SequencedEvent {
-                        seq: 13,
+                        seq: 14,
                         event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
                             thread_id: "thr-lag-r".to_owned(),
                             items: vec![SequencedTranscriptItem {
@@ -7921,6 +7990,7 @@ mod tests {
                 key: k1.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: 100,
+                invalidation_generation: gen0,
                 presented_at: Instant::now(),
             }));
             assert!(!tracker.is_presented_for(&k1, "workbench", 1));
@@ -7931,11 +8001,13 @@ mod tests {
                 ..k1.clone()
             };
             tracker.mark_candidate_pending(k2.clone());
+            let gen1 = tracker.invalidation_generation();
             let f2 = tracker.min_valid_frame_id();
             assert!(tracker.confirm_presented(GhostPresentReceipt {
                 key: k2.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f2,
+                invalidation_generation: gen1,
                 presented_at: Instant::now(),
             }));
             assert!(tracker.is_presented_for(&k2, "workbench", f2));
@@ -7947,6 +8019,7 @@ mod tests {
                 key: k2.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f2 + 1,
+                invalidation_generation: gen1,
                 presented_at: Instant::now(),
             }));
             assert!(!tracker.is_presented_for(&k2, "workbench", f2));
@@ -7956,11 +8029,13 @@ mod tests {
                 ..k2
             };
             tracker.mark_candidate_pending(k3.clone());
+            let gen2 = tracker.invalidation_generation();
             let f3 = tracker.min_valid_frame_id();
             assert!(tracker.confirm_presented(GhostPresentReceipt {
                 key: k3.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: f3,
+                invalidation_generation: gen2,
                 presented_at: Instant::now(),
             }));
             assert!(tracker.is_presented_for(&k3, "workbench", f3));
@@ -8154,49 +8229,12 @@ mod tests {
             let mut driver = PumpDriver::new();
             let lag_out =
                 driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
-            assert_eq!(
-                lag_out
-                    .commands
-                    .iter()
-                    .filter(
-                        |c| matches!(c, UiCommand::SearchThreads { query, .. } if query == "AB")
-                    )
-                    .count(),
-                1,
-                "P1-01: same-consumer queued SearchThreads(\"AB\") must survive Lagged"
+            assert!(
+                lag_out.commands.is_empty(),
+                "R2-04 FIFO fence must hold same-consumer successors until confirmed InitialStateLoaded"
             );
-            assert_eq!(
-                lag_out
-                    .commands
-                    .iter()
-                    .filter(|c| matches!(
-                        c,
-                        UiCommand::LoadOlderTranscriptPage { before_seq: 20, .. }
-                    ))
-                    .count(),
-                1,
-                "P1-01: same-consumer queued Older page must survive Lagged"
-            );
-            assert_eq!(
-                lag_out
-                    .commands
-                    .iter()
-                    .filter(|c| matches!(
-                        c,
-                        UiCommand::LoadNewerTranscriptPage { after_seq: 25, .. }
-                    ))
-                    .count(),
-                1,
-                "P1-01: same-consumer queued Newer page must survive Lagged"
-            );
-            for (idx, cmd) in lag_out.commands.into_iter().enumerate() {
-                let meta = lag_out.command_read_metas[idx]
-                    .clone()
-                    .expect("tracked read meta");
-                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
-            }
 
-            // Late stale replies from pre-Lagged requests must be dropped; fresh successors apply!
+            // Late stale replies from pre-Lagged requests arriving before snapshot are dropped!
             let _ = driver.process_frames(
                 &ui,
                 vec![
@@ -8260,11 +8298,68 @@ mod tests {
             );
             assert_eq!(ui.model.borrow().search_total_matches, 0);
 
+            // Confirmed InitialStateLoaded lifts FIFO fence and promotes all 3 surviving
+            // same-consumer successors ("AB", Older before 20, Newer after 25)!
+            let mut snap_p101 = empty_initial_snapshot();
+            snap_p101
+                .threads_page
+                .threads
+                .push(make_active_thread_store("thr-p101").threads.remove(0));
+            let snap_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 13,
+                    event: CoreEvent::InitialStateLoaded(snap_p101),
+                })],
+                8,
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(
+                        |c| matches!(c, UiCommand::SearchThreads { query, .. } if query == "AB")
+                    )
+                    .count(),
+                1,
+                "P1-01: same-consumer queued SearchThreads(\"AB\") must survive Lagged + FIFO fence"
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadOlderTranscriptPage { before_seq: 20, .. }
+                    ))
+                    .count(),
+                1,
+                "P1-01: same-consumer queued Older page must survive Lagged + FIFO fence"
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadNewerTranscriptPage { after_seq: 25, .. }
+                    ))
+                    .count(),
+                1,
+                "P1-01: same-consumer queued Newer page must survive Lagged + FIFO fence"
+            );
+            for (idx, cmd) in snap_out.commands.into_iter().enumerate() {
+                let meta = snap_out.command_read_metas[idx]
+                    .clone()
+                    .expect("tracked read meta");
+                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
+            }
+
             let _ = driver.process_frames(
                 &ui,
                 vec![
                     SubscriberFrame::Event(SequencedEvent {
-                        seq: 13,
+                        seq: 14,
                         event: CoreEvent::SearchResults(ThreadSearchPage {
                             query: "AB".to_owned(),
                             inbox_only: false,
@@ -8277,7 +8372,7 @@ mod tests {
                         }),
                     }),
                     SubscriberFrame::Event(SequencedEvent {
-                        seq: 14,
+                        seq: 15,
                         event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
                             thread_id: "thr-p101".to_owned(),
                             items: vec![SequencedTranscriptItem {
@@ -8298,7 +8393,7 @@ mod tests {
                         }),
                     }),
                     SubscriberFrame::Event(SequencedEvent {
-                        seq: 15,
+                        seq: 16,
                         event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
                             thread_id: "thr-p101".to_owned(),
                             items: vec![SequencedTranscriptItem {
@@ -8522,10 +8617,12 @@ mod tests {
                 layout_rev: 1,
             };
             tracker.mark_candidate_pending(k1.clone());
+            let gen0 = tracker.invalidation_generation();
             assert!(tracker.confirm_presented(GhostPresentReceipt {
                 key: k1.clone(),
                 window_id: "workbench".to_owned(),
                 frame_id: 10,
+                invalidation_generation: gen0,
                 presented_at: Instant::now(),
             }));
             assert_eq!(tracker.min_valid_frame_id(), 11);
@@ -8552,6 +8649,7 @@ mod tests {
                     key: k2.clone(),
                     window_id: "workbench".to_owned(),
                     frame_id: 11,
+                    invalidation_generation: gen_after_first_blur,
                     presented_at: Instant::now(),
                 }),
                 "frame_id == last_confirmed + 1 must be accepted after refocus + re-register"
@@ -8775,5 +8873,2090 @@ mod tests {
         }
 
         owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_03_expired_verification_taint_guard_no_transport_disconnect_and_unmatched_local() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let mk_remote_payload =
+            |host: &str, sw: &str, rkey: &str, text: &str, ver: u64| SendDraftPayload {
+                workspace_id: String::new(),
+                thread_id: None,
+                remote_host_id: Some(host.to_owned()),
+                remote_shared_workspace_id: Some(sw.to_owned()),
+                content: text.to_owned(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+                files: Vec::new(),
+                request_next_prompts: false,
+                draft_key: rkey.to_owned(),
+                draft_version: ver,
+                submit_source: DraftSubmitSource::Direct,
+            };
+
+        // Scene A: H/W v1 accepted -> 15s timeout -> ExpiredAwaitingVerification -> edit v2 ->
+        // duplicate create Y blocked (actual_creates == 1, v2 intact) -> late X reconciles &
+        // updates sidebar summary ONLY without clearing v2 or switching selection!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-base"));
+            let actual_creates = Rc::new(Cell::new(0usize));
+            let ac = Rc::clone(&actual_creates);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::CreateRemoteThread { .. }) {
+                    ac.set(ac.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some("peer-r4".to_owned()),
+                    shared_workspace_id: Some("sw-r4".to_owned()),
+                },
+            );
+            let rkey = WorkbenchStore::remote_new_thread_draft_key("peer-r4", "sw-r4");
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(0),
+                    mutation: DraftMutation::SetText("v1-first".to_owned()),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload("peer-r4", "sw-r4", &rkey, "v1-first", 1)),
+            );
+            assert_eq!(actual_creates.get(), 1);
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted())
+            );
+
+            let future = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future));
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification()),
+                "15s timeout MUST transition to ExpiredAwaitingVerification instead of clearing slot"
+            );
+
+            // Edit to v2 and attempt to submit Y while ExpiredAwaitingVerification is active.
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(1),
+                    mutation: DraftMutation::SetText("v2-precious".to_owned()),
+                },
+            );
+            let sel_before_y = ui.latest_selection.borrow().clone();
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    "peer-r4",
+                    "sw-r4",
+                    &rkey,
+                    "v2-precious",
+                    2,
+                )),
+            );
+            assert_eq!(
+                actual_creates.get(),
+                1,
+                "ExpiredAwaitingVerification must block indistinguishable create Y"
+            );
+            assert_eq!(*ui.latest_selection.borrow(), sel_before_y);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "v2-precious"
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification())
+            );
+
+            // Late RemoteThreadOpened(X) arrives -> sidebar summary only, v2 intact, no focus steal,
+            // and reconciles ExpiredAwaitingVerification cleanly!
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r4".to_owned(),
+                        thread: make_remote_summary("peer-r4", "sw-r4", "rem-late-x"),
+                        snapshot: make_remote_snapshot("rem-late-x", "m-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 201,
+                    },
+                })],
+                0,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+            assert_eq!(*ui.latest_selection.borrow(), sel_before_y);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "v2-precious",
+                "late X during ExpiredAwaitingVerification must NEVER clear v2 draft"
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .remote_host_states
+                    .get("peer-r4")
+                    .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == "rem-late-x"))
+            );
+        }
+
+        // Scene B: Post-recovery uncertain -> ExpiredAwaitingVerification -> user explicitly
+        // finishes verification -> submits v2 (Y) -> late X arrives first -> disambiguation taint
+        // consumes X as sidebar summary ONLY (never claims Y, never wipes v2, never selects X) ->
+        // Y returns CoreEvent::Error -> Y cleared & v2 draft + save receipt remain 100% intact!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-base"));
+            let actual_creates = Rc::new(Cell::new(0usize));
+            let ac = Rc::clone(&actual_creates);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                if matches!(cmd, UiCommand::CreateRemoteThread { .. }) {
+                    ac.set(ac.get() + 1);
+                }
+                Ok(SendDisposition::Queued)
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some("peer-b".to_owned()),
+                    shared_workspace_id: Some("sw-b".to_owned()),
+                },
+            );
+            let rkey = WorkbenchStore::remote_new_thread_draft_key("peer-b", "sw-b");
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(0),
+                    mutation: DraftMutation::SetText("v1-before-lag".to_owned()),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    "peer-b",
+                    "sw-b",
+                    &rkey,
+                    "v1-before-lag",
+                    1,
+                )),
+            );
+            assert_eq!(actual_creates.get(), 1);
+            std::thread::sleep(Duration::from_millis(2));
+
+            // Lagged recovery finishes without reply for X -> transitions to ExpiredAwaitingVerification.
+            let mut driver = PumpDriver::new();
+            let _ =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                5,
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired_awaiting_verification())
+            );
+
+            // Edit to v2 and confirm DraftSaved receipt for v2.
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(1),
+                    mutation: DraftMutation::SetText("v2-must-survive".to_owned()),
+                },
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 11,
+                    event: CoreEvent::DraftSaved {
+                        draft_key: rkey.clone(),
+                        version: 2,
+                        saved_len: 15,
+                        applied: true,
+                    },
+                })],
+                6,
+            );
+            assert_eq!(
+                ui.confirmed_draft_versions.borrow().get(&rkey),
+                Some(&(2, true))
+            );
+
+            // User finishes verification via Custom intent -> unlocks slot & arms taint counter!
+            handle_intent(
+                &ui,
+                UiIntent::Custom {
+                    domain: "composer",
+                    action: "finish_expired_create_verification".to_owned(),
+                    payload: None,
+                },
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&("peer-b".to_owned(), "sw-b".to_owned())),
+                Some(&1)
+            );
+
+            // Submit v2 (Y).
+            let sel_y = ui.latest_selection.borrow().clone();
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    "peer-b",
+                    "sw-b",
+                    &rkey,
+                    "v2-must-survive",
+                    2,
+                )),
+            );
+            assert_eq!(actual_creates.get(), 2);
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.draft_version == 2)
+            );
+
+            // Late X arrives FIRST -> MUST decrement taint counter and ONLY update sidebar summary!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 12,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-b".to_owned(),
+                        thread: make_remote_summary("peer-b", "sw-b", "rem-x-late"),
+                        snapshot: make_remote_snapshot("rem-x-late", "m-xl"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 202,
+                    },
+                })],
+                10,
+            );
+            assert!(
+                ui.unresolved_expired_remote_creates.borrow().is_empty(),
+                "late X must consume the unresolved disambiguation count"
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.draft_version == 2),
+                "late X must NEVER steal Y's AcceptedAwaitingReply slot"
+            );
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+            assert_eq!(*ui.latest_selection.borrow(), sel_y);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "v2-must-survive",
+                "late X must NEVER clear Y's v2 draft"
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .remote_host_states
+                    .get("peer-b")
+                    .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == "rem-x-late"))
+            );
+
+            // Now Y fails -> clears Y's pending slot, while v2 draft & save receipt stay intact!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 13,
+                    event: CoreEvent::Error {
+                        operation: "CreateRemoteThread(peer-b/sw-b)".to_owned(),
+                        message: "remote rejected Y".to_owned(),
+                    },
+                })],
+                15,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "v2-must-survive"
+            );
+            assert_eq!(
+                ui.confirmed_draft_versions.borrow().get(&rkey),
+                Some(&(2, true))
+            );
+        }
+
+        // Scene C: No live transport AND immediate Disconnected MUST NOT falsely accept and MUST
+        // atomically roll back `latest_selection` to the pre-submit selection!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-keep"));
+            let prev_sel = LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-keep".to_owned(),
+                generation: 42,
+            };
+            *ui.latest_selection.borrow_mut() = Some(prev_sel.clone());
+
+            // C1: no core & no command_sink.
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: "ws-1".to_owned(),
+                    thread_id: None,
+                    remote_host_id: None,
+                    remote_shared_workspace_id: None,
+                    content: "offline local create".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: String::new(),
+                    draft_version: 1,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_none(),
+                "no-transport submit must NEVER falsely accept pending_thread_create"
+            );
+            assert_eq!(
+                *ui.latest_selection.borrow(),
+                Some(prev_sel.clone()),
+                "no-transport submit must roll back latest_selection"
+            );
+
+            // C2: live command_sink immediately returns Disconnected.
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Err(CommandSendError::Disconnected)));
+            let rkey = WorkbenchStore::remote_new_thread_draft_key("peer-dc", "sw-dc");
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload("peer-dc", "sw-dc", &rkey, "dc create", 1)),
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_none(),
+                "immediate Disconnected must clear pending_thread_create"
+            );
+            assert_eq!(
+                *ui.latest_selection.borrow(),
+                Some(prev_sel),
+                "immediate Disconnected must roll back latest_selection"
+            );
+        }
+
+        // Scene D: Local PromptSubmitted { created_new_thread: true } when pending is None,
+        // version-mismatched, or ExpiredAwaitingVerification (even while on blank local NewThread)
+        // MUST insert background summary only — NEVER activate or clear current local draft!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-old"));
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: Some("ws-1".to_owned()),
+                    harness: Some(HarnessKind::Codex),
+                    host_id: None,
+                    shared_workspace_id: None,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(String::new()),
+                    expected_version: Some(0),
+                    mutation: DraftMutation::SetText("当前本地新稿v1".to_owned()),
+                },
+            );
+            let sel_new = ui.latest_selection.borrow().clone();
+            let mut driver = PumpDriver::new();
+
+            // D1: pending_thread_create == None on blank local NewThread.
+            let t_unmatched = make_active_thread_store("thr-unmatched-none")
+                .threads
+                .remove(0);
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::PromptSubmitted {
+                        thread: t_unmatched,
+                        user_item: SequencedTranscriptItem {
+                            item_seq: 1,
+                            item: TranscriptItem::user("u-none", "旧发", "刚刚"),
+                        },
+                        created_new_thread: true,
+                        origin: SubmitOrigin::User {
+                            draft_key: String::new(),
+                            draft_version: 1,
+                        },
+                    },
+                })],
+                0,
+            );
+            assert_eq!(ui.model.borrow().active_thread_id, None);
+            assert_eq!(*ui.latest_selection.borrow(), sel_new);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(None).text,
+                "当前本地新稿v1"
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .threads
+                    .iter()
+                    .any(|t| t.id == "thr-unmatched-none")
+            );
+
+            // D2: pending accepted for v2, but late PromptSubmitted arrives with v1.
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(String::new()),
+                    expected_version: Some(1),
+                    mutation: DraftMutation::SetText("当前本地新稿v2".to_owned()),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: "ws-1".to_owned(),
+                    thread_id: None,
+                    remote_host_id: None,
+                    remote_shared_workspace_id: None,
+                    content: "当前本地新稿v2".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: String::new(),
+                    draft_version: 2,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            let t_mismatch = make_active_thread_store("thr-unmatched-v1")
+                .threads
+                .remove(0);
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::PromptSubmitted {
+                        thread: t_mismatch,
+                        user_item: SequencedTranscriptItem {
+                            item_seq: 1,
+                            item: TranscriptItem::user("u-v1", "旧v1", "刚刚"),
+                        },
+                        created_new_thread: true,
+                        origin: SubmitOrigin::User {
+                            draft_key: String::new(),
+                            draft_version: 1,
+                        },
+                    },
+                })],
+                5,
+            );
+            assert_eq!(ui.model.borrow().active_thread_id, None);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(None).text,
+                "当前本地新稿v2"
+            );
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.draft_version == 2),
+                "version-mismatched local PromptSubmitted must NOT consume v2 pending create"
+            );
+
+            // D3: timeout v2 -> ExpiredAwaitingVerification -> edit to v3 -> late v2 arrives ->
+            // reconciles ExpiredAwaitingVerification without stealing focus or clearing v3!
+            let future = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(String::new()),
+                    expected_version: Some(2),
+                    mutation: DraftMutation::SetText("当前本地新稿v3".to_owned()),
+                },
+            );
+            let t_exp_v2 = make_active_thread_store("thr-expired-v2").threads.remove(0);
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::PromptSubmitted {
+                        thread: t_exp_v2,
+                        user_item: SequencedTranscriptItem {
+                            item_seq: 1,
+                            item: TranscriptItem::user("u-v2", "旧v2", "刚刚"),
+                        },
+                        created_new_thread: true,
+                        origin: SubmitOrigin::User {
+                            draft_key: String::new(),
+                            draft_version: 2,
+                        },
+                    },
+                })],
+                10,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(ui.model.borrow().active_thread_id, None);
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(None).text,
+                "当前本地新稿v3"
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .threads
+                    .iter()
+                    .any(|t| t.id == "thr-expired-v2")
+            );
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_04_lagged_fifo_snapshot_fence_overlapping_pages_same_search_zero_page_size_and_disconnect()
+     {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        let mk_seq_items = |range: std::ops::RangeInclusive<i64>, prefix: &str| {
+            range
+                .map(|s| SequencedTranscriptItem {
+                    item_seq: s,
+                    item: TranscriptItem::assistant(
+                        format!("{prefix}-{s}"),
+                        format!("{prefix} {s}"),
+                        "刚刚",
+                        false,
+                    ),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Overlapping Older (10..=19 < 50), reverse-overlapping Newer (81..=85 > 59), empty
+        //    page, identical dual-domain search params, and late pre-Lagged errors are ALL dropped
+        //    behind the FIFO snapshot fence; confirmed InitialStateLoaded lifts fence and dispatches
+        //    each latest successor ONCE, preserving strict contiguous transcript sequence!
+        {
+            let mut store = make_active_thread_store("thr-seq");
+            store.threads[0].transcript = (50..=59)
+                .map(|s| {
+                    TranscriptItem::assistant(
+                        format!("base-{s}"),
+                        format!("base {s}"),
+                        "刚刚",
+                        false,
+                    )
+                })
+                .collect();
+            store.threads[0].earliest_loaded_seq = Some(50);
+            store.threads[0].latest_loaded_seq = Some(59);
+            store.threads[0].total_transcript_items = 90;
+            store.threads[0].transcript_loaded = true;
+
+            let ui = make_test_ui_store(store);
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::OpenPalette {
+                    initial_query: Some("same-q".to_owned()),
+                },
+            );
+            // Dual-domain IDENTICAL search params: Palette in_flight, Sidebar queued!
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Palette,
+                    query: "same-q".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "same-q".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            // Overlapping Older: Inspector before=20 in_flight, Transcript before=50 queued!
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-seq".to_owned(),
+                    before_seq: 20,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-seq".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                },
+            );
+            // Reverse-overlapping Newer: Inspector after=80 in_flight, Transcript after=59 queued!
+            handle_intent(
+                &ui,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-seq".to_owned(),
+                    after_seq: 80,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadNewerTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-seq".to_owned(),
+                    after_seq: 59,
+                    limit: 10,
+                },
+            );
+            assert_eq!(sent.borrow().len(), 3);
+            sent.borrow_mut().clear();
+
+            // Lagged arms FIFO snapshot fence and emits ZERO read commands before snapshot!
+            let mut driver = PumpDriver::new();
+            let lag_out =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            assert!(lag_out.commands.is_empty());
+            assert!(
+                ui.search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert!(
+                ui.page_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+
+            // All pre-Lagged replies/errors arriving BEFORE InitialStateLoaded are dropped!
+            let _ = driver.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 10,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-seq".to_owned(),
+                            items: mk_seq_items(10..=19, "stale-old"),
+                            total_items: 90,
+                            earliest_seq: Some(10),
+                            latest_seq: Some(19),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 11,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-seq".to_owned(),
+                            items: Vec::new(),
+                            total_items: 90,
+                            earliest_seq: None,
+                            latest_seq: None,
+                            has_more: false,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 12,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-seq".to_owned(),
+                            items: mk_seq_items(81..=85, "stale-new"),
+                            total_items: 90,
+                            earliest_seq: Some(81),
+                            latest_seq: Some(85),
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 13,
+                        event: CoreEvent::SearchResults(ThreadSearchPage {
+                            query: "same-q".to_owned(),
+                            inbox_only: false,
+                            threads: Vec::new(),
+                            results: Vec::new(),
+                            total_matches: 999,
+                            page: 0,
+                            page_size: 20,
+                            has_more: false,
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 14,
+                        event: CoreEvent::Error {
+                            operation: "LoadOlderTranscriptPage".to_owned(),
+                            message: "stale older error".to_owned(),
+                        },
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 15,
+                        event: CoreEvent::Error {
+                            operation: "SearchThreads".to_owned(),
+                            message: "stale search error".to_owned(),
+                        },
+                    }),
+                ],
+                5,
+            );
+            assert_eq!(ui.model.borrow().search_total_matches, 0);
+            assert!(ui.transient.borrow().palette_search_results.is_none());
+            assert!(ui.transient.borrow().library_inspector_page.is_none());
+
+            // Confirmed InitialStateLoaded lifts FIFO fence and dispatches each latest successor ONCE!
+            let mut snap = empty_initial_snapshot();
+            snap.threads_page
+                .threads
+                .push(make_active_thread_store("thr-seq").threads.remove(0));
+            let snap_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 16,
+                    event: CoreEvent::InitialStateLoaded(snap),
+                })],
+                10,
+            );
+            assert!(
+                !ui.search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert!(
+                !ui.page_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert_eq!(snap_out.commands.len(), 3);
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadOlderTranscriptPage { before_seq: 50, .. }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadNewerTranscriptPage { after_seq: 59, .. }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(c, UiCommand::SearchThreads { query, page_size: 20, .. } if query == "same-q"))
+                    .count(),
+                1
+            );
+            for (idx, cmd) in snap_out.commands.into_iter().enumerate() {
+                let meta = snap_out.command_read_metas[idx]
+                    .clone()
+                    .expect("tracked read meta");
+                assert!(super::dispatch::dispatch_tracked_read_command(&ui, cmd, meta).is_ok());
+            }
+
+            // Reload active tail 50..=59, then deliver real new Older 40..=49, Newer 60..=69, Search!
+            let base_thread = make_active_thread_store("thr-seq").threads.remove(0);
+            let _ = driver.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 17,
+                        event: CoreEvent::ThreadSelected {
+                            thread: base_thread,
+                            tail_page: TranscriptPage {
+                                thread_id: "thr-seq".to_owned(),
+                                items: mk_seq_items(50..=59, "base"),
+                                total_items: 90,
+                                earliest_seq: Some(50),
+                                latest_seq: Some(59),
+                                has_more: true,
+                                has_newer: true,
+                                payload_blobs: Vec::new(),
+                            },
+                            draft: None,
+                            usage: None,
+                        },
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 18,
+                        event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-seq".to_owned(),
+                            items: mk_seq_items(40..=49, "fresh-old"),
+                            total_items: 90,
+                            earliest_seq: Some(40),
+                            latest_seq: Some(49),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 19,
+                        event: CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: "thr-seq".to_owned(),
+                            items: mk_seq_items(60..=69, "fresh-new"),
+                            total_items: 90,
+                            earliest_seq: Some(60),
+                            latest_seq: Some(69),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        }),
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 20,
+                        event: CoreEvent::SearchResults(ThreadSearchPage {
+                            query: "same-q".to_owned(),
+                            inbox_only: false,
+                            threads: Vec::new(),
+                            results: Vec::new(),
+                            total_matches: 7,
+                            page: 0,
+                            page_size: 20,
+                            has_more: false,
+                        }),
+                    }),
+                ],
+                15,
+            );
+
+            let model = ui.model.borrow();
+            assert_eq!(model.search_total_matches, 7);
+            assert!(ui.transient.borrow().palette_search_results.is_none());
+            assert!(ui.transient.borrow().library_inspector_page.is_none());
+            let thr = model
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-seq")
+                .expect("thr-seq");
+            assert_eq!(thr.earliest_loaded_seq, Some(40));
+            assert_eq!(thr.latest_loaded_seq, Some(69));
+            assert_eq!(thr.transcript.len(), 30);
+            assert!(
+                !thr.transcript
+                    .iter()
+                    .any(|i| i.id().starts_with("stale-old") || i.id().starts_with("stale-new")),
+                "overlapping stale pages must never contaminate Transcript"
+            );
+            assert!(ui.search_coordinator.borrow().in_flight.is_none());
+            assert!(ui.page_coordinator.borrow().older_in_flight.is_none());
+            assert!(ui.page_coordinator.borrow().newer_in_flight.is_none());
+        }
+
+        // 2. LoadTranscriptUntilSeq behind Lagged fence + page_size == 0 normalization!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-until"));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "zero-ps".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 0,
+                },
+            );
+            assert!(matches!(
+                sent.borrow().as_slice(),
+                [UiCommand::SearchThreads { query, page_size: 1, .. }] if query == "zero-ps"
+            ));
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::SearchResults(ThreadSearchPage {
+                        query: "zero-ps".to_owned(),
+                        inbox_only: false,
+                        threads: Vec::new(),
+                        results: Vec::new(),
+                        total_matches: 3,
+                        page: 0,
+                        page_size: 1,
+                        has_more: false,
+                    }),
+                })],
+                0,
+            );
+            assert_eq!(ui.model.borrow().search_total_matches, 3);
+            assert!(ui.search_coordinator.borrow().in_flight.is_none());
+
+            // Inspector in_flight Older(before=20) + Transcript queued UntilSeq(before=50, target=35)
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-until".to_owned(),
+                    before_seq: 20,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id: "thr-until".to_owned(),
+                    target_seq: 35,
+                    before_seq: 50,
+                })),
+            );
+            let lag_out =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 2 }], 5);
+            assert!(lag_out.commands.is_empty());
+            let snap_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                10,
+            );
+            assert_eq!(
+                snap_out
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadTranscriptUntilSeq {
+                            target_seq: 35,
+                            before_seq: 50,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
+
+        // 3. Disconnect drains queued cross-domain successors with explicit error (zero hang),
+        //    and reconnecting allows immediate fresh dispatch!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-dc"));
+            let mode = Rc::new(Cell::new(0u8)); // 0=backpressure, 1=disconnected, 2=ok
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let m_c = Rc::clone(&mode);
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| match m_c.get() {
+                0 => Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                }),
+                1 => Err(CommandSendError::Disconnected),
+                _ => {
+                    s_c.borrow_mut().push(cmd);
+                    Ok(SendDisposition::Queued)
+                }
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Palette,
+                    query: "bp-a".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "queued-b".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 20,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-dc".to_owned(),
+                    before_seq: 20,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-dc".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                },
+            );
+
+            // Switch transport to Disconnected and trigger retry -> BOTH coordinators drain cleanly!
+            mode.set(1);
+            let _ = retry_backpressured_commands(&ui);
+            {
+                let sc = ui.search_coordinator.borrow();
+                assert!(sc.in_flight.is_none());
+                assert!(sc.pending_dispatch.is_none());
+                assert!(sc.queued_sidebar.is_none());
+                assert!(sc.queued_palette.is_none());
+                assert!(sc.last_error.is_some());
+            }
+            {
+                let pc = ui.page_coordinator.borrow();
+                assert!(pc.older_in_flight.is_none());
+                assert!(pc.older_pending_dispatch.is_none());
+                assert!(pc.queued_older_transcript.is_none());
+                assert!(pc.queued_older_inspector.is_none());
+                assert!(pc.last_error.is_some());
+            }
+
+            // Reconnect transport -> new requests dispatch immediately!
+            mode.set(2);
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "after-reconnect".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::Transcript,
+                    thread_id: "thr-dc".to_owned(),
+                    before_seq: 30,
+                    limit: 10,
+                },
+            );
+            assert_eq!(sent.borrow().len(), 2);
+            assert!(ui.search_coordinator.borrow().in_flight.is_some());
+            assert!(ui.page_coordinator.borrow().older_in_flight.is_some());
+
+            // Recovery timeout while fenced must also explicitly fail and drain fenced queued reads!
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Palette,
+                    query: "fenced-timeout-q".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 10,
+                },
+            );
+            let mut drv_abort = PumpDriver::new();
+            let _ = drv_abort.process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                0,
+            );
+            assert!(
+                ui.search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            let expired = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+            assert!(drv_abort.check_recovery_timeout(&ui, expired).is_some());
+            {
+                let sc = ui.search_coordinator.borrow();
+                assert!(!sc.lagged_fence_until_initial_snapshot);
+                assert!(sc.queued_palette.is_none());
+                assert!(sc.last_error.is_some());
+            }
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_05_active_thread_reload_double_lag_local_and_remote_confirm_refetch() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        // 1. Real capacity-1 subscription, local active target T:
+        //    Gen 1 SelectThread(T) accepted, its ThreadSelected(T) triggers Lagged #2 (skipped!).
+        //    Gen 2 InitialStateLoaded proves Gen 1 local SelectThread finished (clears stale_local)
+        //    -> Gen 2's SOLE ThreadSelected(T) converges immediately to Idle without 6s timeout!
+        {
+            let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
+            let sub = bus.subscribe(1);
+            let ui = make_test_ui_store(make_active_thread_store("thr-act"));
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-act".to_owned(),
+                generation: 1,
+            });
+            let mut driver = PumpDriver::new();
+
+            // Lagged #1 -> InitialStateLoaded -> SelectThread(thr-act) accepted.
+            let lag1 =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag1.post_ack_commands[0].meta());
+
+            let mut snap1 = empty_initial_snapshot();
+            snap1
+                .threads_page
+                .threads
+                .push(make_active_thread_store("thr-act").threads.remove(0));
+            let _ = bus.publish(
+                2,
+                &SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(snap1.clone()),
+                },
+            );
+            let s1_out = driver.process_frames(&ui, sub.drain_ready(), 5);
+            assert_eq!(s1_out.recovery_commands.len(), 1);
+            driver
+                .recovery
+                .record_command_accepted(&s1_out.recovery_commands[0].meta());
+            assert!(matches!(
+                driver.recovery.stage,
+                RecoveryStage::AwaitingActiveThreadReload { generation: 1, .. }
+            ));
+
+            // Fill cap-1 with NativeSessionFileUpdated, then ThreadSelected(thr-act) triggers Lagged #2!
+            let _ = bus.publish(
+                3,
+                &SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::NativeSessionFileUpdated {
+                        thread_id: "thr-act".to_owned(),
+                        native_session_file: "/tmp/s1".to_owned(),
+                    },
+                },
+            );
+            let st_lag2 = bus.publish(
+                4,
+                &SequencedEvent {
+                    seq: 4,
+                    event: CoreEvent::ThreadSelected {
+                        thread: make_active_thread_store("thr-act").threads.remove(0),
+                        tail_page: make_remote_snapshot("thr-act", "lost-g1"),
+                        draft: None,
+                        usage: None,
+                    },
+                },
+            );
+            assert_eq!(st_lag2.newly_lagged, 1);
+
+            let lag2 = driver.process_frames(&ui, sub.drain_ready(), 10);
+            assert!(lag2.needs_ack_resync);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag2.post_ack_commands[0].meta());
+
+            // Gen 2 InitialStateLoaded arrives -> clears stale_local_to_drain via FIFO proof!
+            let _ = bus.publish(
+                5,
+                &SequencedEvent {
+                    seq: 5,
+                    event: CoreEvent::InitialStateLoaded(snap1),
+                },
+            );
+            let s2_out = driver.process_frames(&ui, sub.drain_ready(), 15);
+            assert_eq!(s2_out.recovery_commands.len(), 1);
+            driver
+                .recovery
+                .record_command_accepted(&s2_out.recovery_commands[0].meta());
+
+            // Gen 2's SOLE ThreadSelected(thr-act) arrives -> accepted immediately, NO false timeout!
+            let _ = bus.publish(
+                6,
+                &SequencedEvent {
+                    seq: 6,
+                    event: CoreEvent::ThreadSelected {
+                        thread: make_active_thread_store("thr-act").threads.remove(0),
+                        tail_page: make_remote_snapshot("thr-act", "fresh-g2-local"),
+                        draft: None,
+                        usage: None,
+                    },
+                },
+            );
+            let final_out = driver.process_frames(&ui, sub.drain_ready(), 20);
+            assert!(final_out.recovery_commands.is_empty());
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+            assert!(
+                ui.model.borrow().threads[0]
+                    .transcript
+                    .iter()
+                    .any(|i| i.id() == "fresh-g2-local")
+            );
+        }
+
+        // 2. Real capacity-1 subscription, remote active target (H, T):
+        //    Gen 1 OpenRemoteThread(H, T) accepted -> skipped in Lagged #2 -> Gen 2 InitialStateLoaded
+        //    MUST NOT clear stale_remote_to_drain -> Gen 2's first RemoteThreadOpened triggers
+        //    bounded DropAmbiguousAndRefetch -> confirmation RemoteThreadOpened converges to Idle!
+        {
+            let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
+            let sub = bus.subscribe(1);
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some("peer-r5".to_owned()),
+                shared_workspace_id: Some("sw-r5".to_owned()),
+                thread_id: "rem-act".to_owned(),
+                generation: 1,
+            });
+            let mut driver = PumpDriver::new();
+
+            let lag1 =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag1.post_ack_commands[0].meta());
+
+            let _ = bus.publish(
+                2,
+                &SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                },
+            );
+            let s1_out = driver.process_frames(&ui, sub.drain_ready(), 5);
+            assert_eq!(s1_out.recovery_commands.len(), 1);
+            driver
+                .recovery
+                .record_command_accepted(&s1_out.recovery_commands[0].meta());
+
+            // Lagged #2 skips Gen 1's RemoteThreadOpened!
+            let _ = bus.publish(
+                3,
+                &SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::CodexConfigWarning {
+                        message: "fill".to_owned(),
+                    },
+                },
+            );
+            let st_lag2 = bus.publish(
+                4,
+                &SequencedEvent {
+                    seq: 4,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5".to_owned(),
+                        thread: make_remote_summary("peer-r5", "sw-r5", "rem-act"),
+                        snapshot: make_remote_snapshot("rem-act", "lost-rem-g1"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 1,
+                    },
+                },
+            );
+            assert_eq!(st_lag2.newly_lagged, 1);
+
+            let lag2 = driver.process_frames(&ui, sub.drain_ready(), 10);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag2.post_ack_commands[0].meta());
+
+            let _ = bus.publish(
+                5,
+                &SequencedEvent {
+                    seq: 5,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                },
+            );
+            let s2_out = driver.process_frames(&ui, sub.drain_ready(), 15);
+            assert_eq!(s2_out.recovery_commands.len(), 1);
+            driver
+                .recovery
+                .record_command_accepted(&s2_out.recovery_commands[0].meta());
+
+            // First RemoteThreadOpened in Gen 2 is ambiguous -> DropAmbiguousAndRefetch!
+            let _ = bus.publish(
+                6,
+                &SequencedEvent {
+                    seq: 6,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5".to_owned(),
+                        thread: make_remote_summary("peer-r5", "sw-r5", "rem-act"),
+                        snapshot: make_remote_snapshot("rem-act", "ambig-g2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 2,
+                    },
+                },
+            );
+            let ambig_out = driver.process_frames(&ui, sub.drain_ready(), 20);
+            assert_eq!(
+                ambig_out.recovery_commands.len(),
+                1,
+                "ambiguous remote active reload must emit bounded confirmation OpenRemoteThread"
+            );
+            assert!(matches!(
+                &ambig_out.recovery_commands[0].command,
+                UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id,
+                    ..
+                } if host_id == "peer-r5"
+                    && thread_id == "rem-act"
+                    && shared_workspace_id.as_deref() == Some("sw-r5")
+            ));
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+            driver
+                .recovery
+                .record_command_accepted(&ambig_out.recovery_commands[0].meta());
+
+            // Confirmation reply arrives -> accepted cleanly & finishes to Idle!
+            let _ = bus.publish(
+                7,
+                &SequencedEvent {
+                    seq: 7,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5".to_owned(),
+                        thread: make_remote_summary("peer-r5", "sw-r5", "rem-act"),
+                        snapshot: make_remote_snapshot("rem-act", "confirmed-rem-g2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 3,
+                    },
+                },
+            );
+            let done_out = driver.process_frames(&ui, sub.drain_ready(), 25);
+            assert!(done_out.recovery_commands.is_empty());
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+            assert!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .expect("remote active")
+                    .thread
+                    .transcript
+                    .iter()
+                    .any(|i| i.id() == "confirmed-rem-g2")
+            );
+        }
+
+        // 2b. Remote old + new BOTH arrive on Gen 2 (real cap-2 subscription): old is dropped &
+        //     triggers bounded confirmation, fresh Gen 2 reply completes to Idle without poisoning!
+        {
+            let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
+            let sub = bus.subscribe(2);
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some("peer-r5b".to_owned()),
+                shared_workspace_id: Some("sw-r5b".to_owned()),
+                thread_id: "rem-both".to_owned(),
+                generation: 1,
+            });
+            let mut driver = PumpDriver::new();
+
+            let lag1 =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag1.post_ack_commands[0].meta());
+            let _ = bus.publish(
+                2,
+                &SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                },
+            );
+            let s1 = driver.process_frames(&ui, sub.drain_ready(), 5);
+            driver
+                .recovery
+                .record_command_accepted(&s1.recovery_commands[0].meta());
+
+            // Lagged #2 happens due to unrelated bursts while Gen 1's RemoteThreadOpened is still in flight.
+            for k in 3..=5u64 {
+                let _ = bus.publish(
+                    k,
+                    &SequencedEvent {
+                        seq: k,
+                        event: CoreEvent::CodexConfigWarning {
+                            message: format!("burst-{k}"),
+                        },
+                    },
+                );
+            }
+            let lag2 = driver.process_frames(&ui, sub.drain_ready(), 10);
+            assert!(lag2.needs_ack_resync);
+            sub.ack_resync();
+            driver
+                .recovery
+                .record_command_accepted(&lag2.post_ack_commands[0].meta());
+
+            let _ = bus.publish(
+                6,
+                &SequencedEvent {
+                    seq: 6,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                },
+            );
+            let s2 = driver.process_frames(&ui, sub.drain_ready(), 15);
+            driver
+                .recovery
+                .record_command_accepted(&s2.recovery_commands[0].meta());
+
+            // BOTH old Gen 1 reply AND fresh Gen 2 reply arrive!
+            let _ = bus.publish(
+                7,
+                &SequencedEvent {
+                    seq: 7,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5b".to_owned(),
+                        thread: make_remote_summary("peer-r5b", "sw-r5b", "rem-both"),
+                        snapshot: make_remote_snapshot("rem-both", "stale-rem-g1"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 21,
+                    },
+                },
+            );
+            let _ = bus.publish(
+                8,
+                &SequencedEvent {
+                    seq: 8,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5b".to_owned(),
+                        thread: make_remote_summary("peer-r5b", "sw-r5b", "rem-both"),
+                        snapshot: make_remote_snapshot("rem-both", "fresh-rem-g2"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 22,
+                    },
+                },
+            );
+            let _ = driver.process_frames(&ui, sub.drain_ready(), 20);
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+            let active_rem = ui
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .expect("active remote")
+                .thread
+                .transcript
+                .clone();
+            assert!(active_rem.iter().any(|i| i.id() == "fresh-rem-g2"));
+            assert!(!active_rem.iter().any(|i| i.id() == "stale-rem-g1"));
+        }
+
+        // 3. Target switch mid-recovery excludes old target + Idle failure drop protection!
+        {
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some("peer-r5".to_owned()),
+                shared_workspace_id: Some("sw-r5".to_owned()),
+                thread_id: "rem-old".to_owned(),
+                generation: 1,
+            });
+            let mut driver = PumpDriver::new();
+            let lag1 =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            driver
+                .recovery
+                .record_command_accepted(&lag1.post_ack_commands[0].meta());
+            let s1 = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                5,
+            );
+            driver
+                .recovery
+                .record_command_accepted(&s1.recovery_commands[0].meta());
+
+            // Switch target to rem-new mid-recovery!
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some("peer-r5".to_owned()),
+                shared_workspace_id: Some("sw-r5".to_owned()),
+                thread_id: "rem-new".to_owned(),
+                generation: 2,
+            });
+            driver.recovery.update_user_target(
+                None,
+                Some((
+                    "peer-r5".to_owned(),
+                    "rem-new".to_owned(),
+                    Some("sw-r5".to_owned()),
+                )),
+            );
+            // Late rem-old arrives -> dropped as stale (no refetch, no model mutation)!
+            let old_out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5".to_owned(),
+                        thread: make_remote_summary("peer-r5", "sw-r5", "rem-old"),
+                        snapshot: make_remote_snapshot("rem-old", "m-old"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 10,
+                    },
+                })],
+                10,
+            );
+            assert!(old_out.recovery_commands.is_empty());
+            assert!(ui.model.borrow().active_remote_thread.is_none());
+
+            // Timeout on rem-new -> Idle block rejects unsolicited late rem-new!
+            let rec_cmd = driver.recovery.build_active_reload_command().expect("cmd");
+            driver.recovery.record_command_accepted(&rec_cmd.meta());
+            let expired = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+            assert!(driver.check_recovery_timeout(&ui, expired).is_some());
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 4,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-r5".to_owned(),
+                        thread: make_remote_summary("peer-r5", "sw-r5", "rem-new"),
+                        snapshot: make_remote_snapshot("rem-new", "late-idle-rem"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 11,
+                    },
+                })],
+                15,
+            );
+            assert!(
+                ui.model.borrow().active_remote_thread.is_none(),
+                "abandoned recovery remote open arriving in Idle must be dropped"
+            );
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_r2_06_intra_batch_recovery_target_sync_revocation_removal_archive() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        // Test matrix:
+        // - event_kind: 0=PairedPeerRevocationUpdated(H), 1=PairedPeerRemoved(H), 2=ThreadArchived(A)
+        // - b_mode: 0=B resident, 1=B non-resident, 2=no B (blank NewThread)
+        // - reverse_order: false=[PinnedHydrated, Event], true=[Event, PinnedHydrated]
+        for event_kind in 0..3u8 {
+            for b_mode in 0..3u8 {
+                for reverse_order in [false, true] {
+                    update_ui_preferences(|p| *p = UiPreferences::default());
+                    let is_remote_case = event_kind != 2;
+
+                    let mut prefs = UiPreferences::default();
+                    let mut model = WorkbenchStore::empty_state();
+                    if is_remote_case {
+                        prefs.open_session_tab("remote:peer-h:rem-t".to_owned(), None);
+                        if b_mode != 2 {
+                            prefs.open_session_tab("local:thr-b".to_owned(), None);
+                        }
+                        prefs.set_session_tab_active(Some("remote:peer-h:rem-t".to_owned()));
+                        model.set_paired_peers(vec![PairedPeerRecord {
+                            host_id: "peer-h".to_owned(),
+                            display_name: "Peer H".to_owned(),
+                            cert_sha256: "fp".to_owned(),
+                            endpoints: Vec::new(),
+                            relay_url: None,
+                            paired_at_ms: 1,
+                            revoked: false,
+                            updated_at_ms: 1,
+                        }]);
+                        model.apply_remote_thread_opened_with_pending(
+                            "peer-h".to_owned(),
+                            make_remote_summary("peer-h", "sw-h", "rem-t"),
+                            make_remote_snapshot("rem-t", "m-rt"),
+                            Vec::new(),
+                            77,
+                        );
+                    } else {
+                        prefs.open_session_tab("local:thr-a".to_owned(), None);
+                        if b_mode != 2 {
+                            prefs.open_session_tab("local:thr-b".to_owned(), None);
+                        }
+                        prefs.set_session_tab_active(Some("local:thr-a".to_owned()));
+                        model
+                            .threads
+                            .push(make_active_thread_store("thr-a").threads.remove(0));
+                        model.active_thread_id = Some("thr-a".to_owned());
+                    }
+
+                    // Ensure PinnedThreadsHydrated stage is always entered even when b_mode == 2
+                    // (by pinning an unrelated local thread `thr-pin` if needed, NOT in tabs!).
+                    prefs.pinned_threads.push("local:thr-pin".to_owned());
+                    let mut thr_b = make_active_thread_store("thr-b").threads.remove(0);
+                    if b_mode == 1 {
+                        thr_b.transcript_loaded = false;
+                        thr_b.transcript.clear();
+                    }
+                    if b_mode != 2 {
+                        model.threads.push(thr_b.clone());
+                    }
+                    update_ui_preferences(|p| *p = prefs.clone());
+
+                    let ui = Rc::new(UiStore::new(
+                        model,
+                        None,
+                        prefs,
+                        ThemeMode::Dark,
+                        WindowChromeMode::Native,
+                        1440.0,
+                        900.0,
+                        false,
+                        None,
+                        false,
+                        false,
+                    ));
+                    let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+                    let s_c = Rc::clone(&sent);
+                    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                        s_c.borrow_mut().push(cmd);
+                        Ok(SendDisposition::Queued)
+                    }));
+                    *ui.latest_selection.borrow_mut() = Some(if is_remote_case {
+                        LatestSelectionTarget::Thread {
+                            host_id: Some("peer-h".to_owned()),
+                            shared_workspace_id: Some("sw-h".to_owned()),
+                            thread_id: "rem-t".to_owned(),
+                            generation: 1,
+                        }
+                    } else {
+                        LatestSelectionTarget::Thread {
+                            host_id: None,
+                            shared_workspace_id: None,
+                            thread_id: "thr-a".to_owned(),
+                            generation: 1,
+                        }
+                    });
+
+                    // Wire recovery_target_hook identically to spawn_event_pump (borrowing driver
+                    // during process_frames makes try_borrow_mut fail, reproducing the exact R4 bug!).
+                    let driver = Rc::new(RefCell::new(PumpDriver::new()));
+                    {
+                        let drv_t = Rc::clone(&driver);
+                        let ui_w = Rc::downgrade(&ui);
+                        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |loc, rem| {
+                            if let Ok(mut drv) = drv_t.try_borrow_mut() {
+                                drv.recovery.update_user_target(loc, rem);
+                                if let Some(u) = ui_w.upgrade() {
+                                    *u.pending_recovery_target.borrow_mut() = None;
+                                }
+                            }
+                        }));
+                    }
+                    {
+                        let drv_acc = Rc::clone(&driver);
+                        *ui.recovery_accepted_hook.borrow_mut() = Some(Rc::new(move |meta| {
+                            if let Ok(mut drv) = drv_acc.try_borrow_mut() {
+                                drv.recovery.record_command_accepted(meta);
+                            }
+                        }));
+                    }
+
+                    // Advance recovery to `AwaitingPinnedHydration`.
+                    let lag = driver.borrow_mut().process_frames(
+                        &ui,
+                        vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                        0,
+                    );
+                    driver
+                        .borrow_mut()
+                        .recovery
+                        .record_command_accepted(&lag.post_ack_commands[0].meta());
+
+                    let mut snap = empty_initial_snapshot();
+                    if is_remote_case {
+                        snap.paired_peers.push(PairedPeerRecord {
+                            host_id: "peer-h".to_owned(),
+                            display_name: "Peer H".to_owned(),
+                            cert_sha256: "fp".to_owned(),
+                            endpoints: Vec::new(),
+                            relay_url: None,
+                            paired_at_ms: 1,
+                            revoked: false,
+                            updated_at_ms: 1,
+                        });
+                    } else {
+                        snap.threads_page
+                            .threads
+                            .push(make_active_thread_store("thr-a").threads.remove(0));
+                    }
+                    if b_mode != 2 {
+                        snap.threads_page.threads.push(thr_b.clone());
+                    }
+                    let init_out = driver.borrow_mut().process_frames(
+                        &ui,
+                        vec![SubscriberFrame::Event(SequencedEvent {
+                            seq: 10,
+                            event: CoreEvent::InitialStateLoaded(snap),
+                        })],
+                        5,
+                    );
+                    assert!(matches!(
+                        driver.borrow().recovery.stage,
+                        RecoveryStage::AwaitingPinnedHydration { .. }
+                    ));
+                    driver
+                        .borrow_mut()
+                        .recovery
+                        .record_command_accepted(&init_out.recovery_commands[0].meta());
+
+                    // Build the single-batch pair of frames!
+                    let hydrated_ev = CoreEvent::PinnedThreadsHydrated {
+                        threads: vec![make_active_thread_store("thr-pin").threads.remove(0)],
+                    };
+                    let removal_ev = match event_kind {
+                        0 => CoreEvent::PairedPeerRevocationUpdated {
+                            host_id: "peer-h".to_owned(),
+                            revoked: true,
+                            peers: vec![PairedPeerRecord {
+                                host_id: "peer-h".to_owned(),
+                                display_name: "Peer H".to_owned(),
+                                cert_sha256: "fp".to_owned(),
+                                endpoints: Vec::new(),
+                                relay_url: None,
+                                paired_at_ms: 1,
+                                revoked: true,
+                                updated_at_ms: 2,
+                            }],
+                        },
+                        1 => CoreEvent::PairedPeerRemoved {
+                            host_id: "peer-h".to_owned(),
+                            peers: Vec::new(),
+                        },
+                        _ => CoreEvent::ThreadArchived {
+                            root_thread_id: "thr-a".to_owned(),
+                            archived_thread_ids: vec!["thr-a".to_owned()],
+                            archived_threads: Vec::new(),
+                            native_archive_synced_count: 1,
+                        },
+                    };
+                    let batch_frames = if reverse_order {
+                        vec![
+                            SubscriberFrame::Event(SequencedEvent {
+                                seq: 11,
+                                event: removal_ev,
+                            }),
+                            SubscriberFrame::Event(SequencedEvent {
+                                seq: 12,
+                                event: hydrated_ev,
+                            }),
+                        ]
+                    } else {
+                        vec![
+                            SubscriberFrame::Event(SequencedEvent {
+                                seq: 11,
+                                event: hydrated_ev,
+                            }),
+                            SubscriberFrame::Event(SequencedEvent {
+                                seq: 12,
+                                event: removal_ev,
+                            }),
+                        ]
+                    };
+
+                    // Process batch under RefCell borrow (mirrors spawn_event_pump!).
+                    let out = driver.borrow_mut().process_frames(&ui, batch_frames, 10);
+
+                    // Dispatch output commands exactly as spawn_event_pump does!
+                    for rcmd in &out.recovery_commands {
+                        if driver.borrow().recovery.is_command_valid(rcmd) {
+                            let _ = dispatch_recovery_command(&ui, rcmd.clone());
+                        }
+                    }
+                    for cmd in &out.commands {
+                        let _ = dispatch_core_command(&ui, cmd.clone());
+                    }
+
+                    // 1. ZERO old target commands in BOTH outcome AND actual sent channel!
+                    let has_stale_old = |cmd: &UiCommand| {
+                        if is_remote_case {
+                            matches!(cmd, UiCommand::OpenRemoteThread { host_id, .. } if host_id == "peer-h")
+                        } else {
+                            matches!(cmd, UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-a")
+                        }
+                    };
+                    assert!(
+                        !out.recovery_commands
+                            .iter()
+                            .any(|rc| has_stale_old(&rc.command))
+                            && !out.commands.iter().any(has_stale_old)
+                            && !sent.borrow().iter().any(has_stale_old),
+                        "case ({event_kind},{b_mode},{reverse_order}): stale old target MUST be 0 in outcome & sent!"
+                    );
+
+                    // 2. Verify all 6 surfaces + exact load count + clean recovery completion!
+                    let b_loads_sent = sent
+                        .borrow()
+                        .iter()
+                        .filter(|c| matches!(c, UiCommand::SelectThread { thread_id, .. } if thread_id == "thr-b"))
+                        .count();
+                    if b_mode == 2 {
+                        // No B -> blank NewThread & Idle immediately, 0 loads!
+                        assert_eq!(b_loads_sent, 0);
+                        assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                        assert_eq!(ui.session_tabs.borrow().active_tab, None);
+                        assert_eq!(current_ui_preferences().session_tab_active, None);
+                        assert_eq!(ui.model.borrow().active_thread_id, None);
+                        assert!(ui.model.borrow().active_remote_thread.is_none());
+                        assert!(matches!(
+                            &*ui.latest_selection.borrow(),
+                            Some(LatestSelectionTarget::NewThread { host_id: None, .. })
+                        ));
+                    } else {
+                        assert_eq!(
+                            ui.session_tabs.borrow().active_tab.as_deref(),
+                            Some("local:thr-b")
+                        );
+                        assert_eq!(
+                            current_ui_preferences().session_tab_active.as_deref(),
+                            Some("local:thr-b")
+                        );
+                        assert_eq!(ui.model.borrow().active_thread_id.as_deref(), Some("thr-b"));
+                        assert!(ui.model.borrow().active_remote_thread.is_none());
+                        assert!(matches!(
+                            &*ui.latest_selection.borrow(),
+                            Some(LatestSelectionTarget::Thread {
+                                host_id: None,
+                                thread_id,
+                                ..
+                            }) if thread_id == "thr-b"
+                        ));
+                        assert!(ui.model.borrow().session_tab_thread_ids.contains("thr-b"));
+
+                        if b_mode == 1 || reverse_order {
+                            assert_eq!(
+                                b_loads_sent, 1,
+                                "case ({event_kind},{b_mode},{reverse_order}): SelectThread(B) must be sent EXACTLY ONCE"
+                            );
+                            // Deliver ThreadSelected(B) -> finishes recovery cleanly to Idle!
+                            let _ = driver.borrow_mut().process_frames(
+                                &ui,
+                                vec![SubscriberFrame::Event(SequencedEvent {
+                                    seq: 13,
+                                    event: CoreEvent::ThreadSelected {
+                                        thread: make_active_thread_store("thr-b").threads.remove(0),
+                                        tail_page: make_remote_snapshot("thr-b", "m-b-rec"),
+                                        draft: None,
+                                        usage: None,
+                                    },
+                                })],
+                                15,
+                            );
+                            assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                        } else {
+                            // [Hydrated, Event] with already-resident B -> 0 redundant loads & Idle!
+                            assert_eq!(b_loads_sent, 0);
+                            assert_eq!(driver.borrow().recovery.stage, RecoveryStage::Idle);
+                        }
+                    }
+                }
+            }
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r4_prep_e_same_key_reregister_invalidation_generation_guard() {
+        let _latency_guard = LatencyTestGuard::acquire();
+        let mut tracker = GhostPresentTracker::new("workbench");
+        let k = GhostPresentKey {
+            owner: "thr-prep-e-r4".to_owned(),
+            draft_rev: 1,
+            round: 1,
+            candidate_index: 0,
+            selection_utf16: 6,
+            layout_rev: 1,
+        };
+
+        // 1. Confirm frame 10 under gen0 -> register same K -> blur -> refocus -> re-register EXACT
+        //    SAME K -> pre-blur old frame 11 (gen0) arrives FIRST -> MUST reject -> new frame 11
+        //    (gen1) arrives NEXT -> MUST pass immediately (zero dropped frames)!
+        tracker.mark_candidate_pending(k.clone());
+        let gen0 = tracker.invalidation_generation();
+        assert!(tracker.confirm_presented(GhostPresentReceipt {
+            key: k.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: 10,
+            invalidation_generation: gen0,
+            presented_at: Instant::now(),
+        }));
+        assert!(tracker.is_presented(&k));
+
+        tracker.mark_candidate_pending(k.clone());
+        tracker.invalidate_on_window_blur();
+        let gen1 = tracker.invalidation_generation();
+        assert!(gen1 > gen0);
+        tracker.set_window_active(true);
+        // Re-register EXACT SAME key K before old frame 11 arrives!
+        tracker.mark_candidate_pending(k.clone());
+
+        assert!(
+            !tracker.confirm_presented(GhostPresentReceipt {
+                key: k.clone(),
+                window_id: "workbench".to_owned(),
+                frame_id: 11,
+                invalidation_generation: gen0,
+                presented_at: Instant::now(),
+            }),
+            "pre-blur frame 11 with stale invalidation_generation must be rejected even with identical key K"
+        );
+        assert!(!tracker.is_presented(&k));
+
+        assert!(
+            tracker.confirm_presented(GhostPresentReceipt {
+                key: k.clone(),
+                window_id: "workbench".to_owned(),
+                frame_id: 11,
+                invalidation_generation: gen1,
+                presented_at: Instant::now(),
+            }),
+            "post-refocus frame 11 with new invalidation_generation must pass immediately"
+        );
+        assert!(tracker.is_presented(&k));
+        assert!(tracker.is_presented_for(&k, "workbench", 11));
+
+        // 2. Occlusion -> unocclude -> same-key re-register -> stale frame 12 (gen1) rejected ->
+        //    fresh frame 12 (gen2) passes immediately!
+        tracker.set_window_occluded(true);
+        let gen2 = tracker.invalidation_generation();
+        assert!(gen2 > gen1);
+        tracker.set_window_occluded(false);
+        tracker.mark_candidate_pending(k.clone());
+
+        assert!(!tracker.confirm_presented(GhostPresentReceipt {
+            key: k.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: 12,
+            invalidation_generation: gen1,
+            presented_at: Instant::now(),
+        }));
+        assert!(!tracker.is_presented(&k));
+        assert!(tracker.confirm_presented(GhostPresentReceipt {
+            key: k.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: 12,
+            invalidation_generation: gen2,
+            presented_at: Instant::now(),
+        }));
+        assert!(tracker.is_presented(&k));
+
+        // 3. Window switch -> switch back -> same-key re-register -> stale frame 13 (gen2)
+        //    rejected -> fresh frame 13 (gen_back) passes immediately!
+        tracker.set_expected_window_id("workbench-other");
+        tracker.set_expected_window_id("workbench");
+        let gen_back = tracker.invalidation_generation();
+        assert!(gen_back > gen2);
+        tracker.mark_candidate_pending(k.clone());
+
+        assert!(!tracker.confirm_presented(GhostPresentReceipt {
+            key: k.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: 13,
+            invalidation_generation: gen2,
+            presented_at: Instant::now(),
+        }));
+        assert!(!tracker.is_presented(&k));
+        assert!(tracker.confirm_presented(GhostPresentReceipt {
+            key: k.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: 13,
+            invalidation_generation: gen_back,
+            presented_at: Instant::now(),
+        }));
+        assert!(tracker.is_presented(&k));
     }
 }

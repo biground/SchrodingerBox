@@ -34,12 +34,13 @@ use crate::window::TrayCommand;
 
 use super::dispatch::{
     build_page_command, check_pending_thread_create_timeout, dispatch_core_command,
-    dispatch_recovery_command, dispatch_tracked_read_command, handle_intent,
-    release_ambiguous_pending_create_after_recovery, retry_backpressured_commands,
+    dispatch_recovery_command, dispatch_tracked_read_command, fail_all_reads_on_disconnect,
+    handle_intent, mark_pending_thread_create_uncertain_on_recovery, retry_backpressured_commands,
 };
 use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands_with_options};
 use super::recovery::{
-    RecoveryCommand, RecoveryCoordinator, RecoveryEventDisposition, SeqCheck, SequenceTracker,
+    RecoveryCommand, RecoveryCoordinator, RecoveryEventDisposition, RecoveryStage, RecoveryTarget,
+    SeqCheck, SequenceTracker,
 };
 use super::reducer::{
     EffectRequest, StreamFlushOutcome, apply_local_stream_flush, apply_remote_stream_flush,
@@ -88,16 +89,130 @@ impl PumpDriver {
 
     /// Applies any user target change buffered during a transient `RefCell` borrow conflict (`R2-05`).
     pub fn flush_pending_recovery_target(&mut self, ui: &UiStore) {
-        if let Some((local, remote)) = ui.pending_recovery_target.borrow_mut().take() {
+        if let Some((local, remote)) = ui.take_pending_recovery_target() {
             self.recovery.update_user_target(local, remote);
         }
     }
 
+    /// Synchronizes any `pending_recovery_target` emitted during the current batch, immediately
+    /// pruning invalidated old-target commands from `outcome` and `effects`, deduplicating plain
+    /// vs recovery loads, and ensuring `AwaitingActiveThreadReload` either completes cleanly for
+    /// resident/empty targets or emits strictly ONE reload command for unloaded successors (`R2-06`).
+    pub fn consume_pending_recovery_target_in_batch(
+        &mut self,
+        ui: &UiStore,
+        effects: &mut Vec<EffectRequest>,
+        outcome: &mut PumpStepOutcome,
+    ) {
+        while let Some((new_local, new_remote)) = ui.take_pending_recovery_target() {
+            self.recovery
+                .update_user_target(new_local.clone(), new_remote.clone());
+            outcome
+                .recovery_commands
+                .retain(|rcmd| self.recovery.is_command_valid(rcmd));
+            outcome
+                .post_ack_commands
+                .retain(|rcmd| self.recovery.is_command_valid(rcmd));
+            prune_stale_target_commands(
+                effects,
+                &mut outcome.commands,
+                &mut outcome.command_read_metas,
+                new_local.as_deref(),
+                new_remote
+                    .as_ref()
+                    .map(|(h, t, _)| (h.as_str(), t.as_str())),
+            );
+
+            if matches!(
+                self.recovery.stage,
+                RecoveryStage::AwaitingActiveThreadReload { .. }
+            ) {
+                if let Some(ref tid) = new_local
+                    && new_remote.is_none()
+                {
+                    let had_plain_load = take_plain_local_load(
+                        tid,
+                        effects,
+                        &mut outcome.commands,
+                        &mut outcome.command_read_metas,
+                    );
+                    let already_in_recovery = outcome
+                        .recovery_commands
+                        .iter()
+                        .any(|rc| matches!(&rc.target, RecoveryTarget::LocalThread(t) if t == tid));
+                    if had_plain_load {
+                        if !already_in_recovery
+                            && let Some(rcmd) = self.recovery.build_active_reload_command()
+                        {
+                            outcome.recovery_commands.push(rcmd);
+                        }
+                    } else if !already_in_recovery {
+                        let is_resident = ui
+                            .model
+                            .borrow()
+                            .threads
+                            .iter()
+                            .find(|t| t.id == *tid)
+                            .is_some_and(|t| t.transcript_loaded);
+                        if is_resident {
+                            let _ = self.recovery.complete_active_reload_already_resident();
+                        } else if let Some(rcmd) = self.recovery.build_active_reload_command() {
+                            outcome.recovery_commands.push(rcmd);
+                        }
+                    }
+                } else if let Some((ref hid, ref tid, _)) = new_remote {
+                    let had_plain_load = take_plain_remote_load(
+                        hid,
+                        tid,
+                        effects,
+                        &mut outcome.commands,
+                        &mut outcome.command_read_metas,
+                    );
+                    let already_in_recovery = outcome.recovery_commands.iter().any(|rc| {
+                        matches!(
+                            &rc.target,
+                            RecoveryTarget::RemoteThread { host_id, thread_id }
+                                if host_id == hid && thread_id == tid
+                        )
+                    });
+                    if had_plain_load {
+                        if !already_in_recovery
+                            && let Some(rcmd) = self.recovery.build_active_reload_command()
+                        {
+                            outcome.recovery_commands.push(rcmd);
+                        }
+                    } else if !already_in_recovery {
+                        let is_resident = ui
+                            .model
+                            .borrow()
+                            .active_remote_thread
+                            .as_ref()
+                            .is_some_and(|v| v.host_id == *hid && v.summary.thread_id == *tid);
+                        if is_resident {
+                            let _ = self.recovery.complete_active_reload_already_resident();
+                        } else if let Some(rcmd) = self.recovery.build_active_reload_command() {
+                            outcome.recovery_commands.push(rcmd);
+                        }
+                    }
+                }
+            }
+        }
+
+        dedup_plain_loads_covered_by_recovery(
+            &outcome.recovery_commands,
+            effects,
+            &mut outcome.commands,
+            &mut outcome.command_read_metas,
+        );
+    }
+
     /// Evaluates the active recovery stage's bounded deadline (`R2-05`). If timed out, lifts
-    /// isolation, marks unaligned targets `NeedsPageReload`, sets `recovery_error`, and shows Toast.
+    /// isolation, marks unaligned targets `NeedsPageReload`, fails any fenced read requests,
+    /// sets `recovery_error`, and shows Toast.
     pub fn check_recovery_timeout(&mut self, ui: &UiStore, now: Instant) -> Option<String> {
         let isolated = self.recovery.isolated_targets();
         let err = self.recovery.check_stage_timeout(now)?;
+        fail_fenced_reads_on_recovery_abort(ui, &err);
         let mut dirty = DirtyFlags::default();
         mark_isolated_targets_needs_reload(ui, isolated, &mut dirty);
         ui.signals.recovery_error.set(Some(err.clone()));
@@ -224,9 +339,10 @@ impl PumpDriver {
                     let prefs_snapshot = ui.preferences.get_untracked();
                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
 
-                    // 4. R2-04: release any accepted in-flight Search / Page requests whose reply
-                    //    may have been dropped in the Lagged gap and promote valid queued work.
-                    reset_in_flight_reads_on_lagged(ui, &mut outcome);
+                    // 4. R2-04: arm the post-Lagged FIFO snapshot fence, release accepted
+                    //    in-flight Search / Page slots, and hold valid queued successors until
+                    //    the confirmed post-Lagged `InitialStateLoaded` arrives!
+                    reset_in_flight_reads_on_lagged(ui);
 
                     // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
@@ -322,6 +438,10 @@ impl PumpDriver {
                         &mut effects,
                         &mut outcome,
                     );
+                    // R2-06: immediately synchronize any target change produced by this frame
+                    // (e.g. peer revocation, peer removal, thread archive) BEFORE the next frame
+                    // or command pruning runs in this same batch!
+                    self.consume_pending_recovery_target_in_batch(ui, &mut effects, &mut outcome);
                 }
             }
 
@@ -336,6 +456,9 @@ impl PumpDriver {
             }
         }
         outcome.processed_frames = processed;
+
+        // R2-06: final intra-batch synchronization & pruning before publishing effects.
+        self.consume_pending_recovery_target_in_batch(ui, &mut effects, &mut outcome);
 
         // Prune any recovery commands invalidated by a later generation in this same batch (`F4`).
         outcome
@@ -404,9 +527,16 @@ impl PumpDriver {
             }
         }
 
-        // P2-09 / R2-P2-04: if a Lagged recovery cycle just completed back to Idle, release any
-        // unresolved `PendingThreadCreate` created at or before `recovery_started_at` (leaving
-        // creations submitted *during* recovery untouched!).
+        // R2-06: re-sync and deduplicate once more after executing effects in case an effect
+        // emitted a target update or queued a load covered by recovery.
+        let mut empty_effects = Vec::new();
+        self.consume_pending_recovery_target_in_batch(ui, &mut empty_effects, &mut outcome);
+
+        // R2-03 / P2-09 / R2-P2-04: if a Lagged recovery cycle just completed back to Idle,
+        // transition any unresolved `PendingThreadCreate` accepted at or before
+        // `recovery_started_at` into `ExpiredAwaitingVerification` (leaving creations submitted
+        // *during* recovery untouched!).
+        let now_after = Instant::now();
         if entered_recovery
             && !self.recovery.is_recovering()
             && let Some(started_at) = self
@@ -414,9 +544,9 @@ impl PumpDriver {
                 .last_finished_recovery_started_at()
                 .or(recovery_started_at)
         {
-            let _ = release_ambiguous_pending_create_after_recovery(ui, started_at);
+            let _ = mark_pending_thread_create_uncertain_on_recovery(ui, started_at, now_after);
         }
-        let _ = check_pending_thread_create_timeout(ui, Instant::now());
+        let _ = check_pending_thread_create_timeout(ui, now_after);
 
         outcome
     }
@@ -751,6 +881,10 @@ impl PumpDriver {
                     let frame_gen = self.recovery.current_generation();
                     match advance {
                         InBandRecoveryAdvance::InitialState => {
+                            let was_awaiting_initial = matches!(
+                                self.recovery.stage,
+                                RecoveryStage::AwaitingInitialState { .. }
+                            );
                             let prefs_snapshot = ui.preferences.get_untracked();
                             if let Some(rcmd) = self
                                 .recovery
@@ -760,6 +894,12 @@ impl PumpDriver {
                                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 }
                                 outcome.recovery_commands.push(rcmd);
+                            }
+                            // R2-04: confirmed post-Lagged `InitialStateLoaded` accepted! Core's
+                            // FIFO command queue guarantees all pre-Lagged synchronous local reads
+                            // have finished; lift the fence and dispatch latest queued successors.
+                            if was_awaiting_initial {
+                                release_lagged_read_fence_and_promote(ui, outcome);
                             }
                             ui.signals.recovery_error.set(None);
                         }
@@ -784,6 +924,7 @@ impl PumpDriver {
                             if let Some(err) =
                                 self.recovery.on_recovery_failure(&operation, &message)
                             {
+                                fail_fenced_reads_on_recovery_abort(ui, &err);
                                 mark_isolated_targets_needs_reload(ui, isolated, dirty);
                                 ui.signals.recovery_error.set(Some(err));
                                 dirty.app = true;
@@ -1029,12 +1170,15 @@ fn active_reload_targets(
     (model.active_thread_id.clone(), remote)
 }
 
-/// Releases any accepted in-flight Search or Page requests whose replies may have been dropped in
-/// a `SubscriberFrame::Lagged` gap, bumps their consumer generations to reject late replies, and
-/// promotes valid queued successors (`R2-04`).
-fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) {
-    let next_search = {
+/// Arms the post-`Lagged` FIFO snapshot fence on Search & Page coordinators, releases accepted
+/// in-flight slots whose replies may have been lost or delayed, keeps valid queued successors
+/// (updating same-consumer generations per `P1-01`), and holds dispatching until confirmed
+/// post-`Lagged` `InitialStateLoaded` arrives (`R2-04`).
+fn reset_in_flight_reads_on_lagged(ui: &UiStore) {
+    let mut cancelled_reads: Vec<ReadTrackMeta> = Vec::new();
+    {
         let mut coord = ui.search_coordinator.borrow_mut();
+        coord.lagged_fence_until_initial_snapshot = true;
         if let Some(lost) = coord.in_flight.take() {
             let prev_gen = coord.current_generation(lost.consumer);
             let next_gen = coord.bump_generation(lost.consumer);
@@ -1049,19 +1193,131 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) 
             {
                 queued.generation = next_gen;
             }
-            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明搜索槽".to_owned());
+            coord.last_error =
+                Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
         }
-        if !coord.is_busy() {
-            if let Some(next) = coord.take_next_queued() {
-                coord.pending_dispatch = Some(next.clone());
-                *ui.active_search.borrow_mut() = Some(next.clone());
-                Some(next)
+        if let Some(pending) = coord.pending_dispatch.take() {
+            cancelled_reads.push(ReadTrackMeta::Search {
+                consumer: pending.consumer,
+                generation: pending.generation,
+            });
+            let slot = match pending.consumer {
+                crate::contracts::SearchConsumer::Sidebar => &mut coord.queued_sidebar,
+                crate::contracts::SearchConsumer::Palette => &mut coord.queued_palette,
+            };
+            if slot.is_none() && pending.generation == coord.current_generation(pending.consumer) {
+                *slot = Some(pending);
+            }
+        }
+        *ui.active_search.borrow_mut() = None;
+    }
+
+    {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        coord.lagged_fence_until_initial_snapshot = true;
+        if let Some(lost) = coord.older_in_flight.take() {
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Older);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Older);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_older_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_older_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
+            coord.last_error =
+                Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
+        }
+        if let Some(lost) = coord.newer_in_flight.take() {
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Newer);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Newer);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_newer_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_newer_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
+            coord.last_error =
+                Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
+        }
+        if let Some(pending) = coord.older_pending_dispatch.take() {
+            cancelled_reads.push(ReadTrackMeta::Page {
+                consumer: pending.consumer,
+                direction: PageDirection::Older,
+                generation: pending.generation,
+            });
+            let expected_gen = coord.current_generation(pending.consumer, PageDirection::Older);
+            let slot = match pending.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_older_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_older_inspector
+                }
+            };
+            if slot.is_none() && pending.generation == expected_gen {
+                *slot = Some(pending);
+            }
+        }
+        if let Some(pending) = coord.newer_pending_dispatch.take() {
+            cancelled_reads.push(ReadTrackMeta::Page {
+                consumer: pending.consumer,
+                direction: PageDirection::Newer,
+                generation: pending.generation,
+            });
+            let expected_gen = coord.current_generation(pending.consumer, PageDirection::Newer);
+            let slot = match pending.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_newer_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_newer_inspector
+                }
+            };
+            if slot.is_none() && pending.generation == expected_gen {
+                *slot = Some(pending);
+            }
+        }
+        *ui.active_page_request.borrow_mut() = None;
+    }
+
+    if !cancelled_reads.is_empty() {
+        ui.pending_backpressure.borrow_mut().retain(|entry| {
+            entry
+                .read_track
+                .as_ref()
+                .is_none_or(|meta| !cancelled_reads.contains(meta))
+        });
+    }
+}
+
+/// Lifts the post-`Lagged` FIFO snapshot fence once the confirmed `InitialStateLoaded` is
+/// accepted and dispatches at most one latest valid queued search + one `Older` + one `Newer`
+/// page request (`R2-04`).
+fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOutcome) {
+    let next_search = {
+        let mut coord = ui.search_coordinator.borrow_mut();
+        if !coord.lagged_fence_until_initial_snapshot {
+            None
+        } else {
+            coord.lagged_fence_until_initial_snapshot = false;
+            if !coord.is_busy() {
+                if let Some(next) = coord.take_next_queued() {
+                    coord.pending_dispatch = Some(next.clone());
+                    *ui.active_search.borrow_mut() = Some(next.clone());
+                    Some(next)
+                } else {
+                    *ui.active_search.borrow_mut() = None;
+                    None
+                }
             } else {
-                *ui.active_search.borrow_mut() = None;
                 None
             }
-        } else {
-            None
         }
     };
     if let Some(next) = next_search {
@@ -1082,60 +1338,33 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) 
 
     let next_pages = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        if let Some(lost) = coord.older_in_flight.take() {
-            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Older);
-            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Older);
-            let same_queued = match lost.consumer {
-                crate::contracts::PageConsumer::Transcript => &mut coord.queued_older_transcript,
-                crate::contracts::PageConsumer::LibraryInspector => {
-                    &mut coord.queued_older_inspector
-                }
-            };
-            if let Some(ref mut queued) = *same_queued
-                && queued.generation == prev_gen
+        if !coord.lagged_fence_until_initial_snapshot {
+            Vec::new()
+        } else {
+            coord.lagged_fence_until_initial_snapshot = false;
+            let mut promoted = Vec::new();
+            if coord.older_in_flight.is_none()
+                && coord.older_pending_dispatch.is_none()
+                && let Some(next) = coord.take_next_queued(PageDirection::Older)
             {
-                queued.generation = next_gen;
+                coord.older_pending_dispatch = Some(next.clone());
+                promoted.push(next);
             }
-            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
-        }
-        if let Some(lost) = coord.newer_in_flight.take() {
-            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Newer);
-            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Newer);
-            let same_queued = match lost.consumer {
-                crate::contracts::PageConsumer::Transcript => &mut coord.queued_newer_transcript,
-                crate::contracts::PageConsumer::LibraryInspector => {
-                    &mut coord.queued_newer_inspector
-                }
-            };
-            if let Some(ref mut queued) = *same_queued
-                && queued.generation == prev_gen
+            if coord.newer_in_flight.is_none()
+                && coord.newer_pending_dispatch.is_none()
+                && let Some(next) = coord.take_next_queued(PageDirection::Newer)
             {
-                queued.generation = next_gen;
+                coord.newer_pending_dispatch = Some(next.clone());
+                promoted.push(next);
             }
-            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
+            *ui.active_page_request.borrow_mut() = coord
+                .older_in_flight
+                .clone()
+                .or_else(|| coord.older_pending_dispatch.clone())
+                .or_else(|| coord.newer_in_flight.clone())
+                .or_else(|| coord.newer_pending_dispatch.clone());
+            promoted
         }
-        let mut promoted = Vec::new();
-        if coord.older_in_flight.is_none()
-            && coord.older_pending_dispatch.is_none()
-            && let Some(next) = coord.take_next_queued(PageDirection::Older)
-        {
-            coord.older_pending_dispatch = Some(next.clone());
-            promoted.push(next);
-        }
-        if coord.newer_in_flight.is_none()
-            && coord.newer_pending_dispatch.is_none()
-            && let Some(next) = coord.take_next_queued(PageDirection::Newer)
-        {
-            coord.newer_pending_dispatch = Some(next.clone());
-            promoted.push(next);
-        }
-        *ui.active_page_request.borrow_mut() = coord
-            .older_in_flight
-            .clone()
-            .or_else(|| coord.older_pending_dispatch.clone())
-            .or_else(|| coord.newer_in_flight.clone())
-            .or_else(|| coord.newer_pending_dispatch.clone());
-        promoted
     };
     for next in next_pages {
         let meta = ReadTrackMeta::Page {
@@ -1144,6 +1373,157 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) 
             generation: next.generation,
         };
         outcome.push_tracked_read(build_page_command(&next), meta);
+    }
+}
+
+/// Explicitly fails and clears any read requests held behind the post-`Lagged` fence when recovery
+/// fails, times out, or disconnects back to `Idle` without ever obtaining `InitialStateLoaded` (`R2-04`).
+fn fail_fenced_reads_on_recovery_abort(ui: &UiStore, reason: &str) {
+    let any_fenced = ui
+        .search_coordinator
+        .borrow()
+        .lagged_fence_until_initial_snapshot
+        || ui
+            .page_coordinator
+            .borrow()
+            .lagged_fence_until_initial_snapshot;
+    if any_fenced {
+        fail_all_reads_on_disconnect(ui, reason);
+    }
+}
+
+fn command_matches_active_target(
+    cmd: &UiCommand,
+    new_local: Option<&str>,
+    new_remote: Option<(&str, &str)>,
+) -> bool {
+    match cmd {
+        UiCommand::OpenRemoteThread {
+            host_id, thread_id, ..
+        } => new_remote.is_some_and(|(h, t)| h == host_id && t == thread_id),
+        UiCommand::SelectThread { thread_id, .. }
+        | UiCommand::SelectThreadAtSeq { thread_id, .. } => {
+            new_remote.is_none() && new_local == Some(thread_id.as_str())
+        }
+        _ => true,
+    }
+}
+
+fn prune_stale_target_commands(
+    effects: &mut Vec<EffectRequest>,
+    commands: &mut Vec<UiCommand>,
+    metas: &mut Vec<Option<ReadTrackMeta>>,
+    new_local: Option<&str>,
+    new_remote: Option<(&str, &str)>,
+) {
+    effects.retain(|eff| match eff {
+        EffectRequest::DispatchCommand(cmd) => {
+            command_matches_active_target(cmd, new_local, new_remote)
+        }
+        _ => true,
+    });
+    let mut kept_cmds = Vec::with_capacity(commands.len());
+    let mut kept_metas = Vec::with_capacity(metas.len());
+    for (idx, cmd) in commands.drain(..).enumerate() {
+        let meta = metas.get_mut(idx).and_then(Option::take);
+        if command_matches_active_target(&cmd, new_local, new_remote) {
+            kept_cmds.push(cmd);
+            kept_metas.push(meta);
+        }
+    }
+    *commands = kept_cmds;
+    *metas = kept_metas;
+}
+
+fn take_plain_local_load(
+    target_tid: &str,
+    effects: &mut Vec<EffectRequest>,
+    commands: &mut Vec<UiCommand>,
+    metas: &mut Vec<Option<ReadTrackMeta>>,
+) -> bool {
+    let mut found = false;
+    effects.retain(|eff| match eff {
+        EffectRequest::DispatchCommand(cmd)
+            if matches!(&**cmd, UiCommand::SelectThread { thread_id, .. } if thread_id == target_tid) =>
+        {
+            found = true;
+            false
+        }
+        _ => true,
+    });
+    let mut kept_cmds = Vec::with_capacity(commands.len());
+    let mut kept_metas = Vec::with_capacity(metas.len());
+    for (idx, cmd) in commands.drain(..).enumerate() {
+        let meta = metas.get_mut(idx).and_then(Option::take);
+        if matches!(&cmd, UiCommand::SelectThread { thread_id, .. } if thread_id == target_tid) {
+            found = true;
+        } else {
+            kept_cmds.push(cmd);
+            kept_metas.push(meta);
+        }
+    }
+    *commands = kept_cmds;
+    *metas = kept_metas;
+    found
+}
+
+fn take_plain_remote_load(
+    target_host: &str,
+    target_tid: &str,
+    effects: &mut Vec<EffectRequest>,
+    commands: &mut Vec<UiCommand>,
+    metas: &mut Vec<Option<ReadTrackMeta>>,
+) -> bool {
+    let mut found = false;
+    effects.retain(|eff| match eff {
+        EffectRequest::DispatchCommand(cmd)
+            if matches!(
+                &**cmd,
+                UiCommand::OpenRemoteThread { host_id, thread_id, .. }
+                    if host_id == target_host && thread_id == target_tid
+            ) =>
+        {
+            found = true;
+            false
+        }
+        _ => true,
+    });
+    let mut kept_cmds = Vec::with_capacity(commands.len());
+    let mut kept_metas = Vec::with_capacity(metas.len());
+    for (idx, cmd) in commands.drain(..).enumerate() {
+        let meta = metas.get_mut(idx).and_then(Option::take);
+        if matches!(
+            &cmd,
+            UiCommand::OpenRemoteThread { host_id, thread_id, .. }
+                if host_id == target_host && thread_id == target_tid
+        ) {
+            found = true;
+        } else {
+            kept_cmds.push(cmd);
+            kept_metas.push(meta);
+        }
+    }
+    *commands = kept_cmds;
+    *metas = kept_metas;
+    found
+}
+
+fn dedup_plain_loads_covered_by_recovery(
+    recovery_commands: &[RecoveryCommand],
+    effects: &mut Vec<EffectRequest>,
+    commands: &mut Vec<UiCommand>,
+    metas: &mut Vec<Option<ReadTrackMeta>>,
+) {
+    for rcmd in recovery_commands {
+        match &rcmd.target {
+            RecoveryTarget::LocalThread(tid) => {
+                let _ = take_plain_local_load(tid, effects, commands, metas);
+            }
+            RecoveryTarget::RemoteThread { host_id, thread_id } => {
+                let _ = take_plain_remote_load(host_id, thread_id, effects, commands, metas);
+            }
+            RecoveryTarget::InitialSnapshot | RecoveryTarget::PinnedHydration => {}
+        }
     }
 }
 
@@ -1357,6 +1737,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
             if let Ok(mut drv) = drv_fail.try_borrow_mut() {
                 let isolated = drv.recovery.isolated_targets();
                 if let Some(err) = drv.recovery.on_recovery_failure(operation, message) {
+                    fail_fenced_reads_on_recovery_abort(&ui_live, &err);
                     let mut dirty = DirtyFlags::default();
                     mark_isolated_targets_needs_reload(&ui_live, isolated, &mut dirty);
                     ui_live.signals.recovery_error.set(Some(err));
@@ -1449,6 +1830,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                                 (iso, err)
                             };
                             if let Some(msg) = err {
+                                fail_fenced_reads_on_recovery_abort(&ui_loop, &msg);
                                 let mut dirty = DirtyFlags::default();
                                 mark_isolated_targets_needs_reload(&ui_loop, isolated, &mut dirty);
                                 ui_loop.signals.recovery_error.set(Some(msg));
@@ -1495,8 +1877,18 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                 }
                 let need_yield = should_yield_after_pump_step(overflow.len(), &outcome);
 
-                // 4. Execute `ack_resync()` strictly BEFORE post-ack recovery commands, and
-                //    dispatch recovery commands with full `RecoveryCommandMeta` (`F4`, `R2-05`).
+                // 4. R2-06: final verification that no pending recovery target remains buffered
+                //    before dispatching commands, then execute `ack_resync()` strictly BEFORE
+                //    post-ack recovery commands (`F4`, `R2-05`, `R2-06`).
+                {
+                    let mut drv = driver_loop.borrow_mut();
+                    let mut empty_effects = Vec::new();
+                    drv.consume_pending_recovery_target_in_batch(
+                        &ui_loop,
+                        &mut empty_effects,
+                        &mut outcome,
+                    );
+                }
                 if outcome.needs_ack_resync {
                     rx.ack_resync();
                     for rcmd in outcome.post_ack_commands {

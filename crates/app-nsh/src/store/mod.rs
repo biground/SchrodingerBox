@@ -157,6 +157,10 @@ pub struct SearchCoordinatorState {
     pub pending_dispatch: Option<ActiveSearchRequest>,
     pub queued_sidebar: Option<ActiveSearchRequest>,
     pub queued_palette: Option<ActiveSearchRequest>,
+    /// FIFO snapshot fence armed on `SubscriberFrame::Lagged` until the confirmed post-Lagged
+    /// `InitialStateLoaded` arrives (drops pre-Lagged replies/errors and holds queued successors,
+    /// `R2-04`).
+    pub lagged_fence_until_initial_snapshot: bool,
     /// Observable error message recorded when retries exhaust or transport disconnects.
     pub last_error: Option<String>,
 }
@@ -188,6 +192,15 @@ impl SearchCoordinatorState {
 
     pub fn is_busy(&self) -> bool {
         self.in_flight.is_some() || self.pending_dispatch.is_some()
+    }
+
+    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) {
+        self.in_flight = None;
+        self.pending_dispatch = None;
+        self.queued_sidebar = None;
+        self.queued_palette = None;
+        self.lagged_fence_until_initial_snapshot = false;
+        self.last_error = Some(reason.into());
     }
 
     pub fn take_next_queued(&mut self) -> Option<ActiveSearchRequest> {
@@ -249,11 +262,28 @@ pub struct PageCoordinatorState {
     pub queued_older_inspector: Option<ActivePageRequest>,
     pub queued_newer_transcript: Option<ActivePageRequest>,
     pub queued_newer_inspector: Option<ActivePageRequest>,
+    /// FIFO snapshot fence armed on `SubscriberFrame::Lagged` until the confirmed post-Lagged
+    /// `InitialStateLoaded` arrives (drops pre-Lagged overlapping/empty/reverse pages and errors
+    /// and holds queued successors, `R2-04`).
+    pub lagged_fence_until_initial_snapshot: bool,
     /// Observable error message recorded when retries exhaust or transport disconnects.
     pub last_error: Option<String>,
 }
 
 impl PageCoordinatorState {
+    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) {
+        self.older_in_flight = None;
+        self.older_pending_dispatch = None;
+        self.newer_in_flight = None;
+        self.newer_pending_dispatch = None;
+        self.queued_older_transcript = None;
+        self.queued_older_inspector = None;
+        self.queued_newer_transcript = None;
+        self.queued_newer_inspector = None;
+        self.lagged_fence_until_initial_snapshot = false;
+        self.last_error = Some(reason.into());
+    }
+
     pub fn has_any_request(&self) -> bool {
         self.transcript_older_generation > 0
             || self.transcript_newer_generation > 0
@@ -374,8 +404,10 @@ pub enum PendingCreateOrigin {
 /// The 15 s [`PENDING_THREAD_CREATE_TIMEOUT`] ONLY begins once Core genuinely accepts the
 /// command (`AcceptedAwaitingReply`). While still queued behind backpressure or a waiting-manual
 /// write barrier (`QueuedUnaccepted`), it NEVER expires early so the write queue and pending
-/// identity stay atomically consistent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// identity stay atomically consistent. Once timed out or rendered uncertain by `Lagged` recovery,
+/// it transitions to `ExpiredAwaitingVerification` — retaining its identity and blocking
+/// indistinguishable duplicate creates until reconciled or explicitly verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingCreateLifecycle {
     /// Queued in `pending_backpressure` or `exhausted_backpressure`, not yet accepted by Core.
     QueuedUnaccepted { command_id: u64 },
@@ -383,6 +415,14 @@ pub enum PendingCreateLifecycle {
     AcceptedAwaitingReply {
         command_id: u64,
         accepted_at: std::time::Instant,
+    },
+    /// Reply timed out or became ambiguous across recovery; slot remains occupied until
+    /// reconciled by a late reply/snapshot/error or explicitly cleared via verification (`R2-03`).
+    ExpiredAwaitingVerification {
+        command_id: u64,
+        accepted_at: std::time::Instant,
+        expired_at: std::time::Instant,
+        reason: String,
     },
 }
 
@@ -392,6 +432,10 @@ pub struct PendingThreadCreate {
     pub origin: PendingCreateOrigin,
     pub lifecycle: PendingCreateLifecycle,
     pub selection_gen: u64,
+    /// Selection target active immediately before this creation was submitted, enabling atomic
+    /// rollback when transport is absent, immediately disconnected, or the queued create is
+    /// cancelled (`R2-03`).
+    pub prev_latest_selection: Option<LatestSelectionTarget>,
     pub host_id: Option<String>,
     pub shared_workspace_id: Option<String>,
     pub workspace_id: String,
@@ -409,44 +453,95 @@ pub struct PendingThreadCreate {
 }
 
 impl PendingThreadCreate {
-    pub const fn command_id(&self) -> u64 {
-        match self.lifecycle {
+    pub fn command_id(&self) -> u64 {
+        match &self.lifecycle {
             PendingCreateLifecycle::QueuedUnaccepted { command_id }
-            | PendingCreateLifecycle::AcceptedAwaitingReply { command_id, .. } => command_id,
+            | PendingCreateLifecycle::AcceptedAwaitingReply { command_id, .. }
+            | PendingCreateLifecycle::ExpiredAwaitingVerification { command_id, .. } => *command_id,
         }
     }
 
-    pub const fn is_accepted(&self) -> bool {
+    pub fn is_accepted(&self) -> bool {
         matches!(
             self.lifecycle,
             PendingCreateLifecycle::AcceptedAwaitingReply { .. }
         )
     }
 
+    pub fn is_expired_awaiting_verification(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            PendingCreateLifecycle::ExpiredAwaitingVerification { .. }
+        )
+    }
+
     pub fn accepted_at(&self) -> Option<std::time::Instant> {
-        match self.lifecycle {
+        match &self.lifecycle {
             PendingCreateLifecycle::QueuedUnaccepted { .. } => None,
-            PendingCreateLifecycle::AcceptedAwaitingReply { accepted_at, .. } => Some(accepted_at),
+            PendingCreateLifecycle::AcceptedAwaitingReply { accepted_at, .. }
+            | PendingCreateLifecycle::ExpiredAwaitingVerification { accepted_at, .. } => {
+                Some(*accepted_at)
+            }
+        }
+    }
+
+    pub fn expired_at(&self) -> Option<std::time::Instant> {
+        match &self.lifecycle {
+            PendingCreateLifecycle::ExpiredAwaitingVerification { expired_at, .. } => {
+                Some(*expired_at)
+            }
+            PendingCreateLifecycle::QueuedUnaccepted { .. }
+            | PendingCreateLifecycle::AcceptedAwaitingReply { .. } => None,
         }
     }
 
     /// Transitions this creation from `QueuedUnaccepted` to `AcceptedAwaitingReply` starting the
     /// bounded reply timeout clock at `accepted_at`.
     pub fn mark_accepted(&mut self, accepted_at: std::time::Instant) {
-        let command_id = self.command_id();
-        self.lifecycle = PendingCreateLifecycle::AcceptedAwaitingReply {
+        if let PendingCreateLifecycle::QueuedUnaccepted { command_id } = &self.lifecycle {
+            let command_id = *command_id;
+            self.lifecycle = PendingCreateLifecycle::AcceptedAwaitingReply {
+                command_id,
+                accepted_at,
+            };
+        }
+    }
+
+    /// Transitions an `AcceptedAwaitingReply` creation into `ExpiredAwaitingVerification` without
+    /// discarding its identity (`R2-03`). Returns `true` strictly on a real state transition.
+    pub fn mark_expired_awaiting_verification(
+        &mut self,
+        expired_at: std::time::Instant,
+        reason: String,
+    ) -> bool {
+        if let PendingCreateLifecycle::AcceptedAwaitingReply {
             command_id,
             accepted_at,
-        };
+        } = &self.lifecycle
+        {
+            let command_id = *command_id;
+            let accepted_at = *accepted_at;
+            self.lifecycle = PendingCreateLifecycle::ExpiredAwaitingVerification {
+                command_id,
+                accepted_at,
+                expired_at,
+                reason,
+            };
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `true` strictly when Core has accepted this creation AND the reply wait has
-    /// exceeded [`PENDING_THREAD_CREATE_TIMEOUT`]. Unaccepted queued commands NEVER time out.
+    /// exceeded [`PENDING_THREAD_CREATE_TIMEOUT`]. Unaccepted queued commands and already-expired
+    /// verifications NEVER time out again.
     pub fn is_timed_out(&self, now: std::time::Instant) -> bool {
-        match self.lifecycle {
-            PendingCreateLifecycle::QueuedUnaccepted { .. } => false,
+        match &self.lifecycle {
+            PendingCreateLifecycle::QueuedUnaccepted { .. }
+            | PendingCreateLifecycle::ExpiredAwaitingVerification { .. } => false,
             PendingCreateLifecycle::AcceptedAwaitingReply { accepted_at, .. } => {
-                now.saturating_duration_since(accepted_at) >= PENDING_THREAD_CREATE_TIMEOUT
+                now.saturating_duration_since(*accepted_at) >= PENDING_THREAD_CREATE_TIMEOUT
             }
         }
     }
@@ -804,6 +899,10 @@ pub struct UiStore {
     pub latest_selection: RefCell<Option<LatestSelectionTarget>>,
     /// Registered in-flight local/remote thread creation identity (`R2-03`).
     pub pending_thread_create: RefCell<Option<PendingThreadCreate>>,
+    /// Count of manually-released unresolved expired remote creates per `(host_id, shared_workspace_id)`
+    /// (`R2-03`): while `> 0`, an unassociated `RemoteThreadOpened` on that `(H, W)` decrements
+    /// this counter and updates sidebar summary only, NEVER claiming a newer create `Y` or wiping `v2`!
+    pub unresolved_expired_remote_creates: RefCell<BTreeMap<(String, String), usize>>,
     /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
     /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-P2-01`).
     pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
@@ -1046,6 +1145,7 @@ impl UiStore {
             page_coordinator: RefCell::new(PageCoordinatorState::default()),
             latest_selection: RefCell::new(None),
             pending_thread_create: RefCell::new(None),
+            unresolved_expired_remote_creates: RefCell::new(BTreeMap::new()),
             in_flight_remote_opens: RefCell::new(HashSet::new()),
             pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
@@ -1317,6 +1417,20 @@ impl UiStore {
         if let Some(hook) = self.recovery_target_hook.borrow().clone() {
             hook(local_thread, remote_thread);
         }
+    }
+
+    /// Consumes any buffered pending recovery target queued while `PumpDriver` was borrowed (`R2-06`).
+    pub fn take_pending_recovery_target(
+        &self,
+    ) -> Option<(Option<String>, Option<(String, String, Option<String>)>)> {
+        self.pending_recovery_target.borrow_mut().take()
+    }
+
+    /// Explicitly finishes verification for an `ExpiredAwaitingVerification` pending creation,
+    /// unlocking the single create slot while recording an unresolved remote disambiguation guard
+    /// when a remote creation was manually released prior to receiving its reply or error (`R2-03`).
+    pub fn finish_expired_pending_create_verification(&self) -> bool {
+        crate::bridge::dispatch::finish_expired_pending_create_verification(self)
     }
 
     /// Marks `draft_key` as having unsaved/unconfirmed edits at `version` (`F2`/`F3`).
