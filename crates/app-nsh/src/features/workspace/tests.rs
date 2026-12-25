@@ -4002,8 +4002,12 @@ fn r213h_n05_rejection_reason_restores_on_async_failure_and_preserves_newer_user
             "async CoreEvent::Error must automatically restore the submitted rejection note"
         );
 
-        // 3. If the user types a NEW rejection note after unlocking, a backup restore MUST NEVER
-        //    clobber the user's newer edit!
+        // 3. If the user clears the restored note or types a NEW rejection note after unlocking,
+        //    an old backup MUST NEVER resurrect cleared text or clobber the user's newer edit!
+        ctl.backup_submitted_pending_reason(&key, Some(98), "应被用户清空废弃的旧理由".to_owned());
+        ctl.set_pending_reason_draft_for(key.clone(), String::new());
+        assert_eq!(ctl.pending_reason_draft_for(&key), "");
+
         ctl.backup_submitted_pending_reason(&key, Some(99), "更早的旧理由".to_owned());
         ctl.set_pending_reason_draft_for(key.clone(), "用户新输入的精确拒绝理由".to_owned());
         let _ = ctl.restore_failed_pending_reason_backups(&cx.store);

@@ -32,7 +32,7 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
@@ -118,9 +118,13 @@ fn store_key(store: &UiStore) -> usize {
 pub(crate) fn controller_for_store(store: &Rc<UiStore>) -> Rc<WorkspaceController> {
     let key = store_key(store);
     if let Some(existing) = CONTROLLERS.with(|reg| reg.borrow().get(&key).cloned()) {
+        if existing.store_weak.borrow().is_none() {
+            *existing.store_weak.borrow_mut() = Some(Rc::downgrade(store));
+        }
         return existing;
     }
     let ctl = Rc::new(WorkspaceController::new());
+    *ctl.store_weak.borrow_mut() = Some(Rc::downgrade(store));
     ctl.bind_task_owner(store.app_owner);
     {
         let ctl_pf = Rc::clone(&ctl);
@@ -291,6 +295,10 @@ pub struct WorkspaceController {
     /// Stable long-lived NSH Owner used to spawn async tasks (Git refresh, HTML preview, Diff
     /// preflight) so inner `dynamic` re-renders never cancel active work (`P1-08`).
     pub task_owner: RefCell<Option<Owner>>,
+    /// Weak handle back to the owning `UiStore` for lock-free on-demand reconciliation (e.g.
+    /// restoring backed-up rejection notes when an async approval attempt fails without going
+    /// through `CoreEvent` observers, `N05`).
+    pub store_weak: RefCell<Option<Weak<UiStore>>>,
 
     /// Last remembered sub-tab per permanent top-level tab.
     pub last_review_sub: RefCell<ReviewSubTab>,
@@ -377,6 +385,7 @@ impl WorkspaceController {
             library_query: signal(String::new()),
             show_ignored_files: signal(false),
             task_owner: RefCell::new(None),
+            store_weak: RefCell::new(None),
             last_review_sub: RefCell::new(ReviewSubTab::Pending),
             last_files_sub: RefCell::new(FilesSubTab::Library),
             last_session_sub: RefCell::new(SessionSubTab::Context),
@@ -582,7 +591,46 @@ impl WorkspaceController {
         self.bump_local();
     }
 
+    fn reconcile_failed_pending_reason_for_key(&self, key: &PendingTarget) {
+        let shared_key = key.to_shared_interaction_key();
+        if !self
+            .submitted_pending_reason_backups
+            .borrow()
+            .contains_key(&shared_key)
+        {
+            return;
+        }
+        let Some(ui) = self.store_weak.borrow().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let state = ui.interaction_submission_state(&shared_key);
+        let should_restore = match state {
+            Some(SharedSubmissionState::Failed(_)) => true,
+            None => key.is_live_approval(&ui.model.borrow()),
+            Some(SharedSubmissionState::InFlight) => false,
+        };
+        if !should_restore {
+            return;
+        }
+        let Some((target, _token, note)) = self
+            .submitted_pending_reason_backups
+            .borrow_mut()
+            .remove(&shared_key)
+        else {
+            return;
+        };
+        let mut drafts = self.pending_reason_drafts.borrow_mut();
+        let user_has_newer_edit = drafts
+            .get(key)
+            .or_else(|| drafts.get(&target))
+            .is_some_and(|existing| !existing.trim().is_empty());
+        if !user_has_newer_edit && !note.trim().is_empty() {
+            drafts.insert(key.clone(), note);
+        }
+    }
+
     pub fn pending_reason_draft_for(&self, key: &PendingTarget) -> String {
+        self.reconcile_failed_pending_reason_for_key(key);
         self.pending_reason_drafts
             .borrow()
             .get(key)
@@ -591,14 +639,28 @@ impl WorkspaceController {
     }
 
     pub fn set_pending_reason_draft_for(&self, key: PendingTarget, text: String) {
+        let shared_key = key.to_shared_interaction_key();
         if text.is_empty() {
             self.pending_reason_drafts.borrow_mut().remove(&key);
+            // N05: when the user explicitly clears the draft after failure/unlock (not `InFlight`),
+            // drop any stale backup so subsequent reads never resurrect the cleared note.
+            let is_in_flight = self
+                .store_weak
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|ui| ui.is_interaction_submitting(&shared_key));
+            if !is_in_flight {
+                self.submitted_pending_reason_backups
+                    .borrow_mut()
+                    .remove(&shared_key);
+            }
         } else {
             // N05: once the user actively types a newer rejection note, discard any older
             // submitted backup for this interaction so auto-restore never overwrites new edits.
             self.submitted_pending_reason_backups
                 .borrow_mut()
-                .remove(&key.to_shared_interaction_key());
+                .remove(&shared_key);
             self.pending_reason_drafts.borrow_mut().insert(key, text);
         }
     }
