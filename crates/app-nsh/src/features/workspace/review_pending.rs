@@ -5,8 +5,8 @@
 //!   `remote(host_id, Some(shared_workspace_id), thread_id)`) and delegates rendering of live
 //!   interaction cards to `cx.ports.cards.render_interaction_card` without cross-thread mixing.
 //! - Isolates rejection reason drafts strictly per [`PendingTarget`] (`P1-7`), attaches notes
-//!   exclusively to rejections (never approvals, `P2-9`), and guards against double-submit via
-//!   `pending_submitting`.
+//!   exclusively to rejections (never approvals, `P2-9`), and shares the unified parent-layer
+//!   `UiStore::shared_interaction_submissions` lock with `209` cards (`P1-07`).
 //! - Uses `ui_font` (`>= 15px`) for all UI metadata including 4-tuple verification (`P2-12`),
 //!   and `code_font` (`>= 13px`) strictly for command/diff code blocks.
 
@@ -18,7 +18,9 @@ use workbench_core::model::{
 };
 use workbench_core::theme::SignalPriority;
 
+use crate::contracts::ports::InspectApprovalPayload;
 use crate::contracts::{ApprovalDecision, CardTargetContext, FeatureCtx, UiIntent};
+use crate::store::{ApprovalDispatchOutcome, SharedInteractionKey, SharedSubmissionState};
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
 use super::review_diff::render_unified_diff_readonly;
@@ -93,6 +95,216 @@ impl PendingTarget {
             CardTargetContext::local(self.thread.clone())
         }
     }
+
+    /// Constructs the unified [`SharedInteractionKey`] shared across `209` cards and `211`
+    /// Pending (`P1-07`).
+    pub fn to_shared_interaction_key(&self) -> SharedInteractionKey {
+        SharedInteractionKey {
+            host_id: self.remote.then(|| self.host.clone()),
+            shared_workspace_id: self.remote.then(|| self.workspace.clone()),
+            thread_id: self.thread.clone(),
+            interaction_id: self.interaction.clone(),
+        }
+    }
+}
+
+/// Decodes either the structured JSON [`InspectApprovalPayload`] (`213b` / `P1-06`) OR the legacy
+/// pipe-delimited `host|workspace|thread|interaction` format emitted by `cards / inspect_approval`.
+pub fn decode_inspect_approval_payload(raw: &str) -> Option<InspectApprovalPayload> {
+    if let Some(decoded) = InspectApprovalPayload::decode(raw) {
+        if !decoded.thread_id.trim().is_empty() && !decoded.interaction_id.trim().is_empty() {
+            return Some(decoded);
+        }
+        return None;
+    }
+    let mut parts = raw.splitn(4, '|');
+    let host_raw = parts.next()?.trim();
+    let workspace_raw = parts.next()?.trim();
+    let thread_id = parts.next()?.trim().to_owned();
+    let interaction_id = parts.next()?.trim().to_owned();
+    if thread_id.is_empty() || interaction_id.is_empty() {
+        return None;
+    }
+    Some(InspectApprovalPayload {
+        host_id: (!host_raw.is_empty()).then(|| host_raw.to_owned()),
+        shared_workspace_id: (!workspace_raw.is_empty()).then(|| workspace_raw.to_owned()),
+        thread_id,
+        interaction_id,
+    })
+}
+
+/// Finds an exact live pending request matching the 4-tuple [`InspectApprovalPayload`] (`P1-06`).
+pub fn find_pending_request_by_quad(
+    store: &WorkbenchStore,
+    payload: &InspectApprovalPayload,
+) -> Option<PendingRequest> {
+    let all = collect_pending_requests(store);
+    let host_opt = payload
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ws_opt = payload
+        .shared_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(host) = host_opt {
+        if let Some(remote_hit) = all.iter().find(|req| {
+            req.key.remote
+                && req.key.host == host
+                && ws_opt.is_none_or(|ws| req.key.workspace == ws)
+                && req.key.thread == payload.thread_id
+                && req.key.interaction == payload.interaction_id
+        }) {
+            return Some(remote_hit.clone());
+        }
+        // Fallback when caller explicitly encoded the local host identity in `host_id`.
+        let local_host = local_host_id(store);
+        if host == local_host || host == "local" {
+            return all.into_iter().find(|req| {
+                !req.key.remote
+                    && ws_opt.is_none_or(|ws| req.key.workspace == ws)
+                    && req.key.thread == payload.thread_id
+                    && req.key.interaction == payload.interaction_id
+            });
+        }
+        None
+    } else {
+        all.into_iter().find(|req| {
+            !req.key.remote
+                && ws_opt.is_none_or(|ws| req.key.workspace == ws)
+                && req.key.thread == payload.thread_id
+                && req.key.interaction == payload.interaction_id
+        })
+    }
+}
+
+/// Submits an approval/rejection decision from `211` Pending using the parent `UiStore` unified
+/// [`SharedInteractionKey`] submission lock (`P1-07`):
+/// - Rejects duplicates whenever `209` cards OR `211` Pending already has the same interaction
+///   in flight;
+/// - Independent interactions never block each other;
+/// - Never clears the lock immediately after dispatch (released solely by `bridge/dispatch.rs`
+///   and `bridge/reducer.rs` on immediate failure, disconnect, backpressure exhaustion, core
+///   error, or resolution receipt).
+pub fn try_submit_pending_approval(
+    cx: &FeatureCtx,
+    ctl: &WorkspaceController,
+    key: &PendingTarget,
+    approved: bool,
+) -> bool {
+    let shared_key = key.to_shared_interaction_key();
+    if cx.store.is_interaction_submitting(&shared_key) {
+        return false;
+    }
+
+    // P2-9: approval NEVER carries a rejection reason note.
+    let note = if approved {
+        None
+    } else {
+        ctl.take_pending_reason_note_for(key)
+    };
+
+    let prev_receipt_seq = cx.store.transient.borrow().approval_dispatch_seq;
+    let prev_disconnected = *cx.store.transport_disconnected.borrow();
+    let prev_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
+
+    cx.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
+        host_id: key.remote.then(|| key.host.clone()),
+        shared_workspace_id: key.remote.then(|| key.workspace.clone()),
+        thread_id: key.thread.clone(),
+        interaction_id: key.interaction.clone(),
+        approved,
+        for_session: false,
+        note,
+    }));
+
+    let latest_receipt = {
+        let tr = cx.store.transient.borrow();
+        if tr.approval_dispatch_seq > prev_receipt_seq {
+            tr.last_approval_dispatch_receipt.clone()
+        } else {
+            None
+        }
+    };
+
+    if let Some(receipt) = latest_receipt {
+        match receipt.outcome {
+            ApprovalDispatchOutcome::Accepted | ApprovalDispatchOutcome::QueuedBackpressure => {
+                show_workspace_toast(
+                    &cx.store,
+                    if approved {
+                        ToastTone::Success
+                    } else {
+                        ToastTone::Info
+                    },
+                    if approved {
+                        "已提交批准请求"
+                    } else {
+                        "已提交拒绝决定"
+                    },
+                );
+                ctl.bump_local();
+                return true;
+            }
+            ApprovalDispatchOutcome::Rejected(reason) => {
+                if !cx.store.is_interaction_submitting(&shared_key) {
+                    show_workspace_toast(&cx.store, ToastTone::Error, reason);
+                }
+                ctl.bump_local();
+                return false;
+            }
+            ApprovalDispatchOutcome::Disconnected => {
+                show_workspace_toast(
+                    &cx.store,
+                    ToastTone::Error,
+                    "后台核心通道已断开，审批未送达，请重连后重试",
+                );
+                ctl.bump_local();
+                return false;
+            }
+        }
+    }
+
+    // Fallback for isolated unit tests whose mock `cx.emit` does not route through
+    // `bridge::dispatch::handle_intent`: keep `UiStore` shared lock aligned.
+    let now_disconnected = *cx.store.transport_disconnected.borrow();
+    let now_exhausted_len = cx.store.exhausted_backpressure.borrow().len();
+    let immediate_failure = if now_exhausted_len > prev_exhausted_len {
+        Some("命令队列背压已耗尽，审批未送达，请重试".to_owned())
+    } else if now_disconnected && (!prev_disconnected || cx.store.core.is_some()) {
+        Some("后台核心通道已断开，审批未送达，请重连后重试".to_owned())
+    } else {
+        None
+    };
+
+    if let Some(reason) = immediate_failure {
+        let _ = cx
+            .store
+            .fail_interaction_submission(&shared_key, reason.clone());
+        show_workspace_toast(&cx.store, ToastTone::Error, reason);
+        ctl.bump_local();
+        return false;
+    }
+
+    let _ = cx.store.begin_interaction_submission(shared_key);
+    show_workspace_toast(
+        &cx.store,
+        if approved {
+            ToastTone::Success
+        } else {
+            ToastTone::Info
+        },
+        if approved {
+            "已提交批准请求"
+        } else {
+            "已提交拒绝决定"
+        },
+    );
+    ctl.bump_local();
+    true
 }
 
 /// Aggregates every live pending approval and question across all local threads and active
@@ -266,14 +478,13 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let code_font = px(theme.typo.code_size.max(13.));
 
-    let (all_requests, compare_state, expanded_reason, submitting_target, copied_key) = {
+    let (all_requests, compare_state, expanded_reason, copied_key) = {
         let model = cx.store.model.borrow();
         let reqs = collect_pending_requests(&model);
         let cmp = ctl.pending_compare.borrow().clone();
         let exp = ctl.pending_expanded_reason.borrow().clone();
-        let sub = ctl.pending_submitting.borrow().clone();
         let copied = ctl.copied_key.borrow().clone();
-        (reqs, cmp, exp, sub, copied)
+        (reqs, cmp, exp, copied)
     };
 
     if let Some(selected_snap) = compare_state.primary.clone() {
@@ -284,6 +495,9 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
             .cloned()
             .unwrap_or(selected_snap);
         let reason_draft = ctl.pending_reason_draft_for(&selected.key);
+        let submission_state = cx
+            .store
+            .interaction_submission_state(&selected.key.to_shared_interaction_key());
         return render_pending_detail_view(
             cx,
             ctl,
@@ -295,7 +509,7 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
             all_requests,
             expanded_reason,
             reason_draft,
-            submitting_target,
+            submission_state,
             copied_key,
         );
     }
@@ -577,14 +791,18 @@ fn render_pending_detail_view(
     all_requests: Vec<PendingRequest>,
     expanded_reason: Option<PendingTarget>,
     reason_draft: String,
-    submitting_target: Option<PendingTarget>,
+    submission_state: Option<SharedSubmissionState>,
     copied_key: Option<String>,
 ) -> AnyElement {
     let key = &selected.key;
     let live = all_requests
         .iter()
         .any(|r| r.key == *key && r.kind == selected.kind);
-    let busy = submitting_target.as_ref() == Some(key);
+    let busy = matches!(submission_state, Some(SharedSubmissionState::InFlight));
+    let failed_error = match submission_state {
+        Some(SharedSubmissionState::Failed(msg)) => Some(msg),
+        _ => None,
+    };
     let (detail, resident_card) = {
         let model = cx.store.model.borrow();
         (
@@ -1111,7 +1329,28 @@ fn render_pending_detail_view(
             );
         }
 
-        let can_submit = submitting_target.is_none();
+        if let Some(err_msg) = failed_error {
+            body = body.child(
+                view()
+                    .test_id("workspace-pending-submit-error")
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.bad.opacity(0.45))
+                    .child(
+                        text(SharedString::from(format!(
+                            "上次提交未送达：{err_msg}（可重试）"
+                        )))
+                        .text_size(ui_font)
+                        .text_color(theme.bad)
+                        .whitespace_normal(),
+                    ),
+            );
+        }
+
+        let can_submit = !busy;
         let mut controls = view()
             .w_full()
             .flex()
@@ -1130,30 +1369,12 @@ fn render_pending_detail_view(
                         el.cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_press(move || {
-                                if !ctl_reject.begin_pending_submit(key_reject.clone()) {
-                                    return;
-                                }
-                                let note = ctl_reject.take_pending_reason_note_for(&key_reject);
-                                cx_reject.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
-                                    host_id: key_reject.remote.then(|| key_reject.host.clone()),
-                                    shared_workspace_id: key_reject
-                                        .remote
-                                        .then(|| key_reject.workspace.clone()),
-                                    thread_id: key_reject.thread.clone(),
-                                    interaction_id: key_reject.interaction.clone(),
-                                    approved: false,
-                                    for_session: false,
-                                    note,
-                                }));
-                                show_workspace_toast(
-                                    &cx_reject.store,
-                                    ToastTone::Info,
-                                    "已提交拒绝决定",
+                                let _ = try_submit_pending_approval(
+                                    &cx_reject,
+                                    &ctl_reject,
+                                    &key_reject,
+                                    false,
                                 );
-                                if !key_reject.remote {
-                                    ctl_reject.finish_local_pending_submit(&key_reject);
-                                    ctl_reject.clear_selected_pending();
-                                }
                             })
                     })
                     .child(text("拒绝").text_size(ui_font).text_color(theme.bad)),
@@ -1193,30 +1414,12 @@ fn render_pending_detail_view(
                     .bg(theme.text)
                     .cursor_pointer()
                     .on_press(move || {
-                        if !ctl_approve.begin_pending_submit(key_approve.clone()) {
-                            return;
-                        }
-                        // P2-9: approval NEVER carries a rejection reason note.
-                        cx_approve.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
-                            host_id: key_approve.remote.then(|| key_approve.host.clone()),
-                            shared_workspace_id: key_approve
-                                .remote
-                                .then(|| key_approve.workspace.clone()),
-                            thread_id: key_approve.thread.clone(),
-                            interaction_id: key_approve.interaction.clone(),
-                            approved: true,
-                            for_session: false,
-                            note: None,
-                        }));
-                        show_workspace_toast(
-                            &cx_approve.store,
-                            ToastTone::Success,
-                            "已提交批准请求",
+                        let _ = try_submit_pending_approval(
+                            &cx_approve,
+                            &ctl_approve,
+                            &key_approve,
+                            true,
                         );
-                        if !key_approve.remote {
-                            ctl_approve.finish_local_pending_submit(&key_approve);
-                            ctl_approve.clear_selected_pending();
-                        }
                     })
                     .child(
                         text(SharedString::from(format!(

@@ -23,9 +23,9 @@ use workbench_core::theme::ToolCategory;
 
 use crate::contracts::{FeatureCtx, FilesSubTab, PageConsumer, RightPanelRoute, UiIntent};
 use crate::platform_open::{
-    build_headless_screenshot_args, detect_headless_browser, file_cache_fingerprint,
-    file_path_to_file_url, html_thumb_cache_dir, open_file_in_os, reveal_file_in_os,
-    strip_windows_verbatim_prefix,
+    build_headless_screenshot_args, canonicalize_regular_file_with_fingerprint_blocking,
+    detect_headless_browser, file_cache_fingerprint, file_path_to_file_url, html_thumb_cache_dir,
+    open_file_in_os, reveal_file_in_os, strip_windows_verbatim_prefix,
 };
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
@@ -36,6 +36,89 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const MAX_HTML_SKELETON_READ_BYTES: usize = 24 * 1024;
 /// Upper bound waiting for a headless browser screenshot child before killing it (`P1-8`).
 const HTML_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Complete target identity isolating Library inspector history pages, HTML preview details,
+/// pagination loading state, and late async callbacks across local workspaces, remote hosts,
+/// and identical `thread_id`s (`P1-10`, `P2-03`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LibraryTargetKey {
+    pub is_remote: bool,
+    pub host_id: Option<String>,
+    pub workspace_scope: String,
+    pub thread_id: String,
+}
+
+fn normalize_library_workspace_scope(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = strip_windows_verbatim_prefix(PathBuf::from(trimmed));
+    let mut norm = cleaned.to_string_lossy().replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') && !norm.ends_with(":/") {
+        norm.pop();
+    }
+    if cfg!(windows) {
+        norm = norm.to_ascii_lowercase();
+    }
+    norm
+}
+
+/// Constructs the exact [`LibraryTargetKey`] for the currently active thread in `store` (`P1-10`).
+pub fn active_library_target_key(store: &WorkbenchStore) -> Option<LibraryTargetKey> {
+    if let Some(remote) = store.active_remote_thread.as_ref() {
+        return Some(LibraryTargetKey {
+            is_remote: true,
+            host_id: Some(remote.host_id.clone()),
+            workspace_scope: remote.shared_workspace_id.clone(),
+            thread_id: remote.summary.thread_id.clone(),
+        });
+    }
+    if store.is_remote_composer_target() {
+        return None;
+    }
+    let thread = store.active_display_thread()?;
+    Some(local_library_target_key_for_thread(store, &thread.id))
+}
+
+/// Constructs the local [`LibraryTargetKey`] for a specific local `thread_id` (`P1-10`).
+pub fn local_library_target_key_for_thread(
+    store: &WorkbenchStore,
+    thread_id: &str,
+) -> LibraryTargetKey {
+    let ws_scope = store
+        .thread_worktree_for(thread_id)
+        .map(|wt| wt.path.clone())
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .or_else(|| {
+                    store
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == thread_id)
+                })
+                .and_then(|t| {
+                    store
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == t.workspace_id)
+                        .map(|w| w.path.clone())
+                        .filter(|p| !p.trim().is_empty())
+                        .or_else(|| Some(t.workspace_id.clone()))
+                })
+        })
+        .unwrap_or_default();
+    LibraryTargetKey {
+        is_remote: false,
+        host_id: None,
+        workspace_scope: normalize_library_workspace_scope(&ws_scope),
+        thread_id: thread_id.to_owned(),
+    }
+}
 
 /// Filter chip selection for `会话资源库`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -393,6 +476,9 @@ pub struct HtmlSkeletonPreview {
 pub struct HtmlDetailState {
     pub key: String,
     pub display_name: String,
+    pub workspace_root: Option<String>,
+    pub display_path: String,
+    pub raw_resolved_path: Option<PathBuf>,
     pub resolved_path: Option<PathBuf>,
     pub loading: bool,
     pub skeleton: Option<HtmlSkeletonPreview>,
@@ -417,6 +503,69 @@ pub fn read_html_skeleton_bounded(
     Some(parse_html_skeleton(&raw, fallback_title))
 }
 
+/// Pure in-memory lexical precheck for HTML preview inputs (`P2-07`: zero filesystem I/O on UI
+/// thread; full canonicalization, file-type check, and trusted-root enforcement run inside
+/// background `blocking`).
+pub fn precheck_html_preview_input_syntax(
+    workspace_root: Option<&str>,
+    display_path: &str,
+    resolved: Option<&Path>,
+) -> Result<(), String> {
+    let trimmed = display_path.trim();
+    if trimmed.is_empty() && resolved.is_none() {
+        return Err("缺少有效的本地 HTML 文件路径".to_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err("HTML 预览路径包含非法字符".to_owned());
+    }
+    if !trimmed.is_empty() && !is_absolute_asset_path(trimmed) {
+        if workspace_root.filter(|r| !r.trim().is_empty()).is_none() {
+            return Err("当前会话未绑定本地工作区，拒绝预览相对 HTML 路径".to_owned());
+        }
+        if normalize_workspace_relative_path(Path::new(trimmed)).is_none() {
+            return Err("HTML 预览相对路径越界或非法".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Validates that an HTML preview target stays strictly inside the active local workspace or a
+/// trusted Agy artifact directory, returning `(canonical_path, fingerprint)` in a single
+/// background-only helper (`P1-8` / `P2-07`). Call exclusively from `blocking` tasks.
+pub fn resolve_html_preview_with_fingerprint_blocking(
+    workspace_root: Option<&str>,
+    display_path: &str,
+    resolved: Option<&Path>,
+) -> Result<(PathBuf, Option<(u64, u32, u64)>), String> {
+    precheck_html_preview_input_syntax(workspace_root, display_path, resolved)?;
+    let trimmed = display_path.trim();
+    if !trimmed.is_empty() && !is_absolute_asset_path(trimmed) {
+        let Some(root) = workspace_root.filter(|r| !r.trim().is_empty()) else {
+            return Err("当前会话未绑定本地工作区，拒绝预览相对 HTML 路径".to_owned());
+        };
+        let (canon, _) = resolve_workspace_path(Path::new(root), trimmed, false)
+            .map_err(|err| format!("HTML 预览路径越界或不可读：{err}"))?;
+        let (canon, fp) = canonicalize_regular_file_with_fingerprint_blocking(&canon)
+            .map_err(|_| "目标 HTML 文件不存在或不是普通文件".to_owned())?;
+        return Ok((canon, fp));
+    }
+    let abs = resolved
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(trimmed));
+    let (canon, fp) = canonicalize_regular_file_with_fingerprint_blocking(&abs)
+        .map_err(|err| format!("无法访问目标 HTML 文件：{err}"))?;
+    if is_trusted_agy_artifact_path(&canon) {
+        return Ok((canon, fp));
+    }
+    if let Some(root) = workspace_root.filter(|r| !r.trim().is_empty())
+        && let Ok(canon_root) = std::fs::canonicalize(root)
+        && canon.starts_with(&canon_root)
+    {
+        return Ok((canon, fp));
+    }
+    Err("安全限制：仅允许预览当前工作区或受信任产物目录内的 HTML 文件".to_owned())
+}
+
 /// Validates that an HTML preview target stays strictly inside the active local workspace or a
 /// trusted Agy artifact directory, rejecting `..` traversal and arbitrary outside paths (`P1-8`/`P2-7`).
 pub fn validate_html_preview_path(
@@ -424,39 +573,8 @@ pub fn validate_html_preview_path(
     display_path: &str,
     resolved: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let trimmed = display_path.trim();
-    if trimmed.is_empty() && resolved.is_none() {
-        return Err("缺少有效的本地 HTML 文件路径".to_owned());
-    }
-    if !trimmed.is_empty() && !is_absolute_asset_path(trimmed) {
-        let Some(root) = workspace_root.filter(|r| !r.trim().is_empty()) else {
-            return Err("当前会话未绑定本地工作区，拒绝预览相对 HTML 路径".to_owned());
-        };
-        let (canon, _) = resolve_workspace_path(Path::new(root), trimmed, false)
-            .map_err(|err| format!("HTML 预览路径越界或不可读：{err}"))?;
-        if !canon.is_file() {
-            return Err("目标 HTML 文件不存在".to_owned());
-        }
-        return Ok(canon);
-    }
-    let abs = resolved
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(trimmed));
-    let canon =
-        std::fs::canonicalize(&abs).map_err(|err| format!("无法访问目标 HTML 文件：{err}"))?;
-    if !canon.is_file() {
-        return Err("目标 HTML 路径不是普通文件".to_owned());
-    }
-    if is_trusted_agy_artifact_path(&canon) {
-        return Ok(canon);
-    }
-    if let Some(root) = workspace_root.filter(|r| !r.trim().is_empty())
-        && let Ok(canon_root) = std::fs::canonicalize(root)
-        && canon.starts_with(&canon_root)
-    {
-        return Ok(canon);
-    }
-    Err("安全限制：仅允许预览当前工作区或受信任产物目录内的 HTML 文件".to_owned())
+    resolve_html_preview_with_fingerprint_blocking(workspace_root, display_path, resolved)
+        .map(|(canon, _)| canon)
 }
 
 pub fn parse_html_skeleton(raw_html: &str, fallback_title: &str) -> HtmlSkeletonPreview {
@@ -1053,16 +1171,20 @@ pub fn collect_session_assets(
             );
         }
 
-        // Convert isolated `LibraryInspector` history pages for this exact thread into item slices.
-        let inspector_slices: Vec<(Vec<TranscriptItem>, Vec<i64>)> = inspector_pages
-            .iter()
-            .filter(|page| page.thread_id == source_thread_id)
-            .map(|page| {
-                let items = page.items.iter().map(|s| s.item.clone()).collect();
-                let seqs = page.items.iter().map(|s| s.item_seq).collect();
-                (items, seqs)
-            })
-            .collect();
+        // P1-10: Remote threads MUST NEVER scan local `LibraryInspector` history pages.
+        let inspector_slices: Vec<(Vec<TranscriptItem>, Vec<i64>)> = if is_remote {
+            Vec::new()
+        } else {
+            inspector_pages
+                .iter()
+                .filter(|page| page.thread_id == source_thread_id)
+                .map(|page| {
+                    let items = page.items.iter().map(|s| s.item.clone()).collect();
+                    let seqs = page.items.iter().map(|s| s.item_seq).collect();
+                    (items, seqs)
+                })
+                .collect()
+        };
 
         let scan_items = |items: &[TranscriptItem],
                           explicit_seqs: Option<&[i64]>,
@@ -1339,25 +1461,34 @@ pub fn collect_session_assets(
 }
 
 /// Dispatches an isolated `PageConsumer::LibraryInspector` history load for the active local
-/// thread (never competing with `PageConsumer::Transcript`), guarded by single-flight state (`P2-14`).
+/// thread (never competing with `PageConsumer::Transcript`), guarded by single-flight state
+/// keyed by complete [`LibraryTargetKey`] (`P1-10`, `P2-03`, `P2-14`).
 pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController) -> bool {
     let target = {
         let model = cx.store.model.borrow();
-        if model.is_remote_composer_target() {
+        let Some(target_key) = active_library_target_key(&model) else {
+            return false;
+        };
+        if target_key.is_remote {
             return false;
         }
         model.active_display_thread().and_then(|thread| {
             let cursor = ctl
-                .earliest_inspector_seq(&thread.id)
+                .earliest_inspector_seq_for(&target_key)
                 .or(thread.earliest_loaded_seq)
                 .filter(|&s| s > 1)?;
-            Some((thread.id.clone(), cursor))
+            Some((target_key, thread.id.clone(), cursor))
         })
     };
-    let Some((thread_id, before_seq)) = target else {
+    let Some((target_key, thread_id, before_seq)) = target else {
         return false;
     };
-    if !ctl.begin_library_history_load(&thread_id, before_seq) {
+    let base_gen = cx
+        .store
+        .page_coordinator
+        .borrow()
+        .inspector_older_generation;
+    if !ctl.begin_library_history_load_for(target_key.clone(), before_seq, base_gen) {
         return false;
     }
     cx.dispatch(UiIntent::LoadOlderTranscript {
@@ -1366,6 +1497,12 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
         before_seq,
         limit: 50,
     });
+    let dispatched_gen = cx
+        .store
+        .page_coordinator
+        .borrow()
+        .inspector_older_generation;
+    ctl.bind_library_history_loading_generation(&target_key, before_seq, dispatched_gen);
     true
 }
 
@@ -1377,12 +1514,9 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
 
     let filter = ctl.library_filter.get();
     let query = ctl.library_query.get();
-    let html_detail = ctl.html_detail_state.borrow().clone();
-    if let Some(detail) = html_detail {
-        return render_html_detail_view(cx, ctl, &theme, ui_font, detail);
-    }
 
     let (
+        active_target_key,
         is_remote,
         workspace_root,
         active_tid,
@@ -1392,6 +1526,7 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
         assets,
     ) = {
         let model = cx.store.model.borrow();
+        let target_key = active_library_target_key(&model);
         let is_remote = model.is_remote_composer_target();
         let ws_root = (!is_remote)
             .then(|| model.active_thread_workspace().map(|w| w.path.clone()))
@@ -1411,14 +1546,27 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                     .as_ref()
                     .map(|d| (d.host_id.clone(), d.shared_workspace_id.clone()))
             });
-        let pages = ctl.inspector_pages_snapshot();
+        // P1-10: strictly isolate inspector pages by full `LibraryTargetKey` and NEVER scan
+        // local inspector pages while viewing a remote thread.
+        let pages = if is_remote {
+            Vec::new()
+        } else {
+            target_key
+                .as_ref()
+                .map(|k| ctl.inspector_pages_for(k))
+                .unwrap_or_default()
+        };
         let has_older = !is_remote
             && model.active_display_thread().is_some_and(|t| {
-                let earliest = ctl.earliest_inspector_seq(&t.id).or(t.earliest_loaded_seq);
+                let earliest = target_key
+                    .as_ref()
+                    .and_then(|k| ctl.earliest_inspector_seq_for(k))
+                    .or(t.earliest_loaded_seq);
                 earliest.is_some_and(|s| s > 1)
             });
         let assets = collect_session_assets(&model, ws_root.as_deref(), &pages);
         (
+            target_key,
             is_remote,
             ws_root,
             active_tid,
@@ -1429,7 +1577,23 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
         )
     };
 
-    let loading_older = ctl.is_library_history_loading();
+    // P1-10: only render HTML detail when active `LibraryTargetKey` matches its owning target
+    // and we are in a local session — never leak local HTML details onto same-ID remote threads.
+    let html_detail = if !is_remote
+        && ctl.html_detail_target_scope.borrow().as_ref() == active_target_key.as_ref()
+        && active_target_key.is_some()
+    {
+        ctl.html_detail_state.borrow().clone()
+    } else {
+        None
+    };
+    if let Some(detail) = html_detail {
+        return render_html_detail_view(cx, ctl, &theme, ui_font, detail);
+    }
+
+    let loading_older = active_target_key
+        .as_ref()
+        .is_some_and(|k| ctl.is_library_history_loading_for(k));
     let layout = partition_library_assets(&assets, filter, &query);
     let ctl_search = Rc::clone(&ctl);
 

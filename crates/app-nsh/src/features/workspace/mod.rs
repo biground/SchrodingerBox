@@ -43,11 +43,14 @@ use workbench_core::model::{
     is_ignored_workspace_dir, read_artifact_markdown_preview, read_workspace_file_preview,
 };
 
-use crate::contracts::{
-    DraftMutation, FeatureCtx, FilesSubTab, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PaletteCommandSpec,
-    PreflightReviewPort, ReviewSubTab, RightPanelRoute, SessionSubTab, UiIntent,
+use crate::contracts::ports::{
+    ACTION_DOMAIN_WORKSPACE, ACTION_INSPECT_APPROVAL, InspectApprovalPayload,
 };
-use crate::platform_open::file_cache_fingerprint;
+use crate::contracts::{
+    DraftMutation, FeatureCtx, FilesSubTab, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PageConsumer,
+    PaletteCommandSpec, PreflightReviewPort, ReviewSubTab, RightPanelRoute, SessionSubTab,
+    UiIntent,
+};
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::UiStore;
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
@@ -57,15 +60,20 @@ use self::diff_preflight::{
     DiffPreflightReviewer, GitRow, GitSnapshot, git_snapshot,
 };
 use self::files_library::{
-    HtmlDetailState, LibraryFilter, load_or_capture_html_snapshot_blocking,
-    read_html_skeleton_bounded, validate_html_preview_path,
+    HtmlDetailState, LibraryFilter, LibraryTargetKey, active_library_target_key,
+    load_or_capture_html_snapshot_blocking, local_library_target_key_for_thread,
+    precheck_html_preview_input_syntax, read_html_skeleton_bounded,
+    resolve_html_preview_with_fingerprint_blocking,
 };
 use self::files_tree::{
     RemoteFileBrowserState, dispatch_load_remote_dir, dispatch_read_remote_file,
     is_permission_denied_message,
 };
 use self::review_diff::DiffSectionMode;
-use self::review_pending::{PendingCompareState, PendingRequest, PendingTarget};
+use self::review_pending::{
+    PendingCompareState, PendingRequest, PendingTarget, decode_inspect_approval_payload,
+    find_pending_request_by_quad,
+};
 
 /// Unified workspace Toast publisher (`P1-1`): records the toast item, clears any stale action
 /// binding, schedules auto-expiry via `UiStore::schedule_toast_expiry`, and bumps `toast_rev`
@@ -111,6 +119,7 @@ pub(crate) fn controller_for_store(store: &Rc<UiStore>) -> Rc<WorkspaceControlle
         return existing;
     }
     let ctl = Rc::new(WorkspaceController::new());
+    ctl.bind_task_owner(store.app_owner);
     {
         let ctl_pf = Rc::clone(&ctl);
         ctl.preflight.set_on_state_updated(move || {
@@ -131,6 +140,142 @@ pub(crate) fn controller_for_store(store: &Rc<UiStore>) -> Rc<WorkspaceControlle
     ctl
 }
 
+/// Snapshot of a Diff annotation captured before background Git re-verification so late
+/// results never overwrite newer user edits, rebinds, or deletions (`P1-09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiffAnnotationCheckInput {
+    pub(crate) ann_id: String,
+    pub(crate) source_start: usize,
+    pub(crate) source_end: usize,
+    pub(crate) quote: String,
+    pub(crate) anchor: DiffAnchor,
+}
+
+impl DiffAnnotationCheckInput {
+    pub(crate) fn from_annotation(
+        ann: &workbench_core::model::DraftAnnotation,
+        anchor: DiffAnchor,
+    ) -> Self {
+        Self {
+            ann_id: ann.id.clone(),
+            source_start: ann.source_start,
+            source_end: ann.source_end,
+            quote: ann.quote.clone(),
+            anchor,
+        }
+    }
+
+    fn matches_live_anchor(
+        &self,
+        live_ann: &workbench_core::model::DraftAnnotation,
+        live_anchor: &DiffAnchor,
+    ) -> bool {
+        live_ann.id == self.ann_id
+            && live_ann.source_start == self.source_start
+            && live_ann.source_end == self.source_end
+            && live_ann.quote == self.quote
+            && live_anchor.thread == self.anchor.thread
+            && live_anchor.root == self.anchor.root
+            && live_anchor.path == self.anchor.path
+            && live_anchor.base == self.anchor.base
+            && live_anchor.group == self.anchor.group
+            && live_anchor.old == self.anchor.old
+            && live_anchor.number == self.anchor.number
+            && live_anchor.original == self.anchor.original
+    }
+}
+
+/// Active `PageConsumer::LibraryInspector` history loading state scoped strictly to its exact
+/// [`LibraryTargetKey`], cursor, and coordinator generation (`P1-10`, `P2-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryHistoryLoadingState {
+    pub target: LibraryTargetKey,
+    pub before_seq: i64,
+    pub generation: u64,
+}
+
+/// RAII cleanup guard ensuring canceled/dropped Worktree Git refresh tasks ALWAYS clear
+/// `git_refreshing_scope` and bump `local_rev` (`P1-08`).
+pub(crate) struct GitRefreshGuard {
+    ctl: Rc<WorkspaceController>,
+    req_gen: u64,
+    armed: bool,
+}
+
+impl GitRefreshGuard {
+    pub(crate) fn new(ctl: Rc<WorkspaceController>, req_gen: u64) -> Self {
+        Self {
+            ctl,
+            req_gen,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GitRefreshGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.ctl.git_request_gen.get() == self.req_gen
+            && self.ctl.git_refreshing_scope.borrow_mut().take().is_some()
+        {
+            self.ctl.bump_local();
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring canceled/dropped HTML detail preview tasks ALWAYS clear
+/// `html_detail_state.loading` and bump `local_rev` (`P1-08`).
+pub(crate) struct HtmlDetailLoadGuard {
+    ctl: Rc<WorkspaceController>,
+    detail_gen: u64,
+    armed: bool,
+}
+
+impl HtmlDetailLoadGuard {
+    pub(crate) fn new(ctl: Rc<WorkspaceController>, detail_gen: u64) -> Self {
+        Self {
+            ctl,
+            detail_gen,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HtmlDetailLoadGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.ctl.html_detail_gen.get() != self.detail_gen {
+            return;
+        }
+        let mut changed = false;
+        if let Some(ref mut st) = *self.ctl.html_detail_state.borrow_mut()
+            && st.generation == self.detail_gen
+            && st.loading
+        {
+            st.loading = false;
+            if st.error.is_none() {
+                st.error = Some("HTML 预览后台任务已中断，请点击重试".to_owned());
+            }
+            changed = true;
+        }
+        if changed {
+            self.ctl.bump_local();
+        }
+    }
+}
+
 /// Shared per-workbench controller backing WO-211 UI, observers, intent handlers, F6 focus, and
 /// the independent `PREFLIGHT_SLOT_DIFF_ANNOTATIONS` coordinator.
 pub struct WorkspaceController {
@@ -140,6 +285,10 @@ pub struct WorkspaceController {
     pub library_filter: Signal<LibraryFilter>,
     pub library_query: Signal<String>,
     pub show_ignored_files: Signal<bool>,
+
+    /// Stable long-lived NSH Owner used to spawn async tasks (Git refresh, HTML preview, Diff
+    /// preflight) so inner `dynamic` re-renders never cancel active work (`P1-08`).
+    pub task_owner: RefCell<Option<Owner>>,
 
     /// Last remembered sub-tab per permanent top-level tab.
     pub last_review_sub: RefCell<ReviewSubTab>,
@@ -153,12 +302,11 @@ pub struct WorkspaceController {
     /// Independent Diff annotation preflight reviewer coordinator (works even when panel closed).
     pub preflight: Rc<DiffPreflightCoordinator>,
 
-    /// Pending approval/question selection, Compare View, per-target rejection drafts (`P1-7`),
-    /// and in-flight anti-double-submit guard (`P2-9`).
+    /// Pending approval/question selection, Compare View, and per-target rejection drafts (`P1-7`).
+    /// Submission locking is unified in `UiStore::shared_interaction_submissions` (`P1-07`).
     pub pending_compare: RefCell<PendingCompareState>,
     pub pending_expanded_reason: RefCell<Option<PendingTarget>>,
     pub pending_reason_drafts: RefCell<BTreeMap<PendingTarget, String>>,
-    pub pending_submitting: RefCell<Option<PendingTarget>>,
 
     /// Confirmed diff collapse/full-expand keys, focus path, read-mark tracking & Worktree Git
     /// state strictly isolated per `(thread_id, dir)` with monotonic request generation (`P1-5`).
@@ -176,12 +324,13 @@ pub struct WorkspaceController {
     pub diff_editors: RefCell<BTreeMap<String, (DiffAnchor, String)>>,
     next_diff_ann_seq: RefCell<u64>,
 
-    /// Isolated `PageConsumer::LibraryInspector` history pages (never touches main transcript),
-    /// single-flight pagination guard (`P2-14`), and async HTML detail state (`P1-8`).
-    pub inspector_pages: RefCell<Vec<TranscriptPage>>,
-    pub library_history_loading: RefCell<Option<(String, i64)>>,
+    /// Isolated `PageConsumer::LibraryInspector` history pages keyed strictly by
+    /// [`LibraryTargetKey`] (never touches main transcript or crosses local/remote/host scopes),
+    /// single-flight pagination guard (`P2-03`, `P2-14`), and async HTML detail state (`P1-8`, `P1-10`).
+    pub inspector_pages: RefCell<BTreeMap<LibraryTargetKey, Vec<TranscriptPage>>>,
+    pub library_history_loading: RefCell<Option<LibraryHistoryLoadingState>>,
     pub html_detail_state: RefCell<Option<HtmlDetailState>>,
-    pub html_detail_thread_scope: RefCell<Option<String>>,
+    pub html_detail_target_scope: RefCell<Option<LibraryTargetKey>>,
     pub html_detail_gen: Cell<u64>,
     /// Successful PNG snapshot cache keyed strictly by `(canonical_path, mtime_secs, mtime_nanos, len)`.
     pub html_snapshot_cache: RefCell<BTreeMap<(PathBuf, u64, u32, u64), PathBuf>>,
@@ -220,6 +369,7 @@ impl WorkspaceController {
             library_filter: signal(LibraryFilter::All),
             library_query: signal(String::new()),
             show_ignored_files: signal(false),
+            task_owner: RefCell::new(None),
             last_review_sub: RefCell::new(ReviewSubTab::Pending),
             last_files_sub: RefCell::new(FilesSubTab::Library),
             last_session_sub: RefCell::new(SessionSubTab::Context),
@@ -229,7 +379,6 @@ impl WorkspaceController {
             pending_compare: RefCell::new(PendingCompareState::default()),
             pending_expanded_reason: RefCell::new(None),
             pending_reason_drafts: RefCell::new(BTreeMap::new()),
-            pending_submitting: RefCell::new(None),
             collapsed_diff_keys: RefCell::new(BTreeSet::new()),
             focus_change_path: RefCell::new(None),
             marked_changes_read_threads: RefCell::new(BTreeSet::new()),
@@ -242,10 +391,10 @@ impl WorkspaceController {
             selected_git_row: RefCell::new(None),
             diff_editors: RefCell::new(BTreeMap::new()),
             next_diff_ann_seq: RefCell::new(1),
-            inspector_pages: RefCell::new(Vec::new()),
+            inspector_pages: RefCell::new(BTreeMap::new()),
             library_history_loading: RefCell::new(None),
             html_detail_state: RefCell::new(None),
-            html_detail_thread_scope: RefCell::new(None),
+            html_detail_target_scope: RefCell::new(None),
             html_detail_gen: Cell::new(0),
             html_snapshot_cache: RefCell::new(BTreeMap::new()),
             local_workspace_root: RefCell::new(None),
@@ -260,6 +409,21 @@ impl WorkspaceController {
             dismissed_context_keys: RefCell::new(BTreeMap::new()),
             copied_key: RefCell::new(None),
         }
+    }
+
+    pub fn bind_task_owner(&self, owner: Owner) {
+        *self.task_owner.borrow_mut() = Some(owner);
+        self.preflight.set_task_owner(owner);
+    }
+
+    fn spawn_on_stable_owner<F>(&self, ui: &UiStore, fut: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        let owner = self.task_owner.borrow().unwrap_or(ui.app_owner);
+        owner.run(move || {
+            let _task = spawn(fut);
+        });
     }
 
     pub fn bump_local(&self) {
@@ -297,34 +461,29 @@ impl WorkspaceController {
         )
     }
 
-    /// Reconciles active-thread-scoped caches whenever `active_thread` or workspace changes (`P1-5`).
+    /// Reconciles active-thread-scoped caches whenever `active_thread` or workspace changes
+    /// (`P1-5`, `P1-10`). Uses complete [`LibraryTargetKey`] so local & remote same-ID threads
+    /// NEVER share HTML detail or history loading state.
     pub fn sync_on_active_thread_change(&self, cx: &FeatureCtx) {
         let mut changed = self.sync_git_scope(&cx.store);
-        let active_tid = cx
-            .store
-            .model
-            .borrow()
-            .active_display_thread()
-            .map(|t| t.id.clone());
+        let active_target = active_library_target_key(&cx.store.model.borrow());
 
         let stale_html_detail = self.html_detail_state.borrow().is_some()
-            && *self.html_detail_thread_scope.borrow() != active_tid;
+            && *self.html_detail_target_scope.borrow() != active_target;
         if stale_html_detail {
             self.html_detail_gen
                 .set(self.html_detail_gen.get().saturating_add(1));
             *self.html_detail_state.borrow_mut() = None;
-            *self.html_detail_thread_scope.borrow_mut() = None;
+            *self.html_detail_target_scope.borrow_mut() = None;
             changed = true;
         }
 
-        let loading_tid = self
+        let loading_mismatch = self
             .library_history_loading
             .borrow()
             .as_ref()
-            .map(|(tid, _)| tid.clone());
-        if let Some(loading_tid) = loading_tid
-            && active_tid.as_deref() != Some(loading_tid.as_str())
-        {
+            .is_some_and(|st| active_target.as_ref() != Some(&st.target));
+        if loading_mismatch {
             *self.library_history_loading.borrow_mut() = None;
             changed = true;
         }
@@ -441,23 +600,37 @@ impl WorkspaceController {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    pub fn begin_pending_submit(&self, key: PendingTarget) -> bool {
-        let mut slot = self.pending_submitting.borrow_mut();
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(key);
-        drop(slot);
-        self.bump_local();
-        true
-    }
-
-    pub fn finish_local_pending_submit(&self, key: &PendingTarget) {
-        if !key.remote {
-            let mut slot = self.pending_submitting.borrow_mut();
-            if slot.as_ref() == Some(key) {
-                *slot = None;
+    /// Consumes a Watch / cross-domain 4-tuple approval target (`P1-06`):
+    /// - If found in live pending requests, forces `pending_compare.primary` to that exact target
+    ///   (never shadowed by a previously selected primary!) and opens `Review(Pending)`.
+    /// - If already resolved or missing, clears any stale `pending_compare.primary`, shows an
+    ///   explicit warning Toast, and opens `Review(Pending)`.
+    pub fn inspect_approval_by_quad(
+        &self,
+        cx: &FeatureCtx,
+        payload: InspectApprovalPayload,
+    ) -> bool {
+        self.remember_review_sub(ReviewSubTab::Pending);
+        let found = {
+            let model = cx.store.model.borrow();
+            find_pending_request_by_quad(&model, &payload)
+        };
+        let target_route = RightPanelRoute::Review(ReviewSubTab::Pending);
+        let need_open_route = !cx.store.signals.right_panel_open.get_untracked()
+            || cx.store.signals.right_panel_route.get_untracked() != target_route;
+        if let Some(req) = found {
+            self.select_pending_request(req);
+            if need_open_route {
+                cx.dispatch(UiIntent::OpenRightRoute(target_route));
             }
+            true
+        } else {
+            self.clear_selected_pending();
+            show_workspace_toast(&cx.store, ToastTone::Warning, "该审批已处理或已失效");
+            if need_open_route {
+                cx.dispatch(UiIntent::OpenRightRoute(target_route));
+            }
+            false
         }
     }
 
@@ -469,8 +642,9 @@ impl WorkspaceController {
             .insert(thread_id.to_owned())
     }
 
-    /// Executes the foreground `MarkChangesRead` gate outside render closures (`P2-5`, `P2-10`):
-    /// clears `has_unread_changes` in memory immediately and persists `UiCommand::MarkChangesRead`.
+    /// Executes the foreground `MarkChangesRead` gate outside render closures (`P2-05`, `P2-10`):
+    /// performs strictly read-only precondition checks and dispatches `UiCommand::MarkChangesRead`
+    /// so `bridge/dispatch.rs` remains the single writer for optimistic read-state & signals.
     pub fn maybe_mark_changes_read(&self, cx: &FeatureCtx) -> bool {
         if !cx.store.signals.right_panel_open.get_untracked()
             || cx.store.signals.right_panel_route.get_untracked()
@@ -484,7 +658,7 @@ impl WorkspaceController {
             return false;
         }
         let tid = {
-            let mut model = cx.store.model.borrow_mut();
+            let model = cx.store.model.borrow();
             if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return false;
             }
@@ -497,24 +671,8 @@ impl WorkspaceController {
             if !unread || !self.mark_changes_read_if_unseen(&tid) {
                 return false;
             }
-            let _ = model.mark_thread_changes_read(&tid);
             tid
         };
-        let next_ws = cx
-            .store
-            .signals
-            .workspace_rev
-            .get_untracked()
-            .saturating_add(1);
-        cx.store.signals.workspace_rev.set(next_ws);
-        let next_sb = cx
-            .store
-            .signals
-            .sidebar_rev
-            .get_untracked()
-            .saturating_add(1);
-        cx.store.signals.sidebar_rev.set(next_sb);
-        self.bump_local();
         cx.dispatch(UiIntent::DispatchCore(Box::new(
             UiCommand::MarkChangesRead { thread_id: tid },
         )));
@@ -688,9 +846,21 @@ impl WorkspaceController {
             return;
         };
         let (tid, dir) = scope.clone();
-        let active_anns = {
+        let (started_draft_version, check_inputs) = {
             let model = cx.store.model.borrow();
-            model.draft_annotations_for(Some(&tid)).to_vec()
+            let draft = model.draft_payload_for(Some(&tid));
+            let inputs: Vec<DiffAnnotationCheckInput> = draft
+                .annotations
+                .iter()
+                .filter_map(|ann| {
+                    let anchor = DiffAnchor::decode(ann)?;
+                    if anchor.thread != tid {
+                        return None;
+                    }
+                    Some(DiffAnnotationCheckInput::from_annotation(ann, anchor))
+                })
+                .collect();
+            (draft.version, inputs)
         };
         *self.git_refreshing_scope.borrow_mut() = Some(scope.clone());
 
@@ -700,42 +870,56 @@ impl WorkspaceController {
             let row_bg = effective_row.clone();
             let dir_bg = dir.clone();
             let verifier = self.preflight.verifier();
-            let tid_bg = tid.clone();
-            let _task = spawn(async move {
+            self.spawn_on_stable_owner(&cx.store, async move {
+                let mut guard = GitRefreshGuard::new(Rc::clone(&ctl), req_gen);
                 let res = blocking(move || {
                     let snap_res = git_snapshot(&dir_bg, row_bg.as_ref());
-                    let checks: Vec<(
-                        workbench_core::model::DraftAnnotation,
-                        DiffAnchor,
-                        DiffAnchorCheckResult,
-                    )> = active_anns
-                        .into_iter()
-                        .filter_map(|ann| {
-                            let anchor = DiffAnchor::decode(&ann)?;
-                            if anchor.thread != tid_bg {
-                                return None;
-                            }
-                            let check = verifier.verify_anchor(&anchor);
-                            Some((ann, anchor, check))
-                        })
-                        .collect();
+                    let checks: Vec<(DiffAnnotationCheckInput, DiffAnchorCheckResult)> =
+                        check_inputs
+                            .into_iter()
+                            .map(|input| {
+                                let check = verifier.verify_anchor(&input.anchor);
+                                (input, check)
+                            })
+                            .collect();
                     (snap_res, checks)
                 })
                 .await;
+                guard.disarm();
                 if ctl.git_request_gen.get() == req_gen {
                     *ctl.git_refreshing_scope.borrow_mut() = None;
                 }
-                if let Ok((snap_res, checks)) = res {
-                    if ctl.git_request_gen.get() != req_gen
-                        || ctl.current_git_scope(&cx_bg.store).as_ref() != Some(&scope)
-                    {
-                        return;
+                match res {
+                    Ok((snap_res, checks)) => {
+                        if ctl.git_request_gen.get() != req_gen
+                            || ctl.current_git_scope(&cx_bg.store).as_ref() != Some(&scope)
+                        {
+                            ctl.bump_local();
+                            return;
+                        }
+                        *ctl.git_snapshot_scope.borrow_mut() = Some(scope);
+                        *ctl.git_snapshot.borrow_mut() = Some(snap_res);
+                        ctl.preflight.bump_git_epoch();
+                        ctl.apply_diff_annotation_checks(
+                            &cx_bg,
+                            &tid,
+                            started_draft_version,
+                            checks,
+                        );
+                        ctl.bump_local();
                     }
-                    *ctl.git_snapshot_scope.borrow_mut() = Some(scope);
-                    *ctl.git_snapshot.borrow_mut() = Some(snap_res);
-                    ctl.preflight.bump_git_epoch();
-                    ctl.apply_diff_annotation_checks(&cx_bg, &tid, checks);
-                    ctl.bump_local();
+                    Err(_) => {
+                        // P1-08: ensure blocking failure releases refreshing state and surfaces
+                        // a recoverable state rather than getting stuck.
+                        if ctl.git_request_gen.get() == req_gen
+                            && ctl.current_git_scope(&cx_bg.store).as_ref() == Some(&scope)
+                        {
+                            *ctl.git_snapshot_scope.borrow_mut() = Some(scope);
+                            *ctl.git_snapshot.borrow_mut() =
+                                Some(Err("工作区 Git 刷新后台任务异常中断，请重试".to_owned()));
+                        }
+                        ctl.bump_local();
+                    }
                 }
             });
         } else {
@@ -754,34 +938,60 @@ impl WorkspaceController {
         }
     }
 
-    fn apply_diff_annotation_checks(
+    /// Reconciles completed Diff annotation checks strictly against the CURRENT live draft
+    /// (`P1-09`):
+    /// - Missing `ann.id` (deleted or cleared on enqueue) -> strictly dropped, NEVER resurrected;
+    /// - Modified anchor/quote/span (rebound by user) -> strictly dropped, NEVER overwritten;
+    /// - Still present with identical anchor (even if note was edited while checking) -> bases
+    ///   the stale-latch update on the LIVE `live_ann` (preserving latest note) and carries
+    ///   `expected_version: Some(live_draft.version)`.
+    pub(crate) fn apply_diff_annotation_checks(
         &self,
         cx: &FeatureCtx,
         tid: &str,
-        checks: Vec<(
-            workbench_core::model::DraftAnnotation,
-            DiffAnchor,
-            DiffAnchorCheckResult,
-        )>,
+        _started_draft_version: u64,
+        checks: Vec<(DiffAnnotationCheckInput, DiffAnchorCheckResult)>,
     ) -> usize {
         let mut stale_count = 0usize;
-        for (ann, mut anchor, check) in checks {
+        for (input, check) in checks {
+            let live_match = {
+                let model = cx.store.model.borrow();
+                let live_draft = model.draft_payload_for(Some(tid));
+                live_draft
+                    .annotations
+                    .iter()
+                    .find(|ann| ann.id == input.ann_id)
+                    .and_then(|live_ann| {
+                        let live_anchor = DiffAnchor::decode(live_ann)?;
+                        input
+                            .matches_live_anchor(live_ann, &live_anchor)
+                            .then(|| (live_draft.version, live_ann.clone(), live_anchor))
+                    })
+            };
+
+            let Some((live_version, mut live_ann, mut live_anchor)) = live_match else {
+                // Annotation was deleted, cleared on enqueue, or rebound to a different anchor —
+                // strictly discard the stale background writeback!
+                self.preflight.clear_annotation_state(tid, &input.ann_id);
+                continue;
+            };
+
             match check {
                 DiffAnchorCheckResult::Matched => {
-                    if !anchor.stale {
-                        self.preflight.clear_annotation_state(tid, &ann.id);
+                    if !live_anchor.stale {
+                        self.preflight.clear_annotation_state(tid, &live_ann.id);
                     }
                 }
                 DiffAnchorCheckResult::Stale { current } => {
                     stale_count += 1;
-                    self.preflight.record_observed_stale(tid, &ann.id, current);
-                    if !anchor.stale {
-                        let mut updated = ann.clone();
-                        anchor.mark_stale(&mut updated);
+                    self.preflight
+                        .record_observed_stale(tid, &live_ann.id, current);
+                    if !live_anchor.stale {
+                        live_anchor.mark_stale(&mut live_ann);
                         cx.dispatch(UiIntent::MutateDraft {
                             target_owner: Some(tid.to_owned()),
-                            expected_version: None,
-                            mutation: DraftMutation::UpsertAnnotation(updated),
+                            expected_version: Some(live_version),
+                            mutation: DraftMutation::UpsertAnnotation(live_ann),
                         });
                     }
                 }
@@ -799,13 +1009,13 @@ impl WorkspaceController {
 
     /// Re-verifies active local thread Diff annotations with a supplied verifier, latching
     /// `anchor.mark_stale` via `UiIntent::MutateDraft` and populating per-`(thread_id, ann_id)`
-    /// rebind candidates (`P1-3`, `P2-4`).
+    /// rebind candidates (`P1-3`, `P1-09`, `P2-4`).
     pub fn recheck_diff_annotations_with(
         &self,
         cx: &FeatureCtx,
         verifier: &dyn DiffAnchorVerifier,
     ) -> usize {
-        let (tid, annotations) = {
+        let (tid, started_draft_version, inputs) = {
             let model = cx.store.model.borrow();
             if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return 0;
@@ -813,21 +1023,29 @@ impl WorkspaceController {
             let Some(tid) = model.active_thread_id.clone() else {
                 return 0;
             };
-            let anns = model.draft_annotations_for(Some(&tid)).to_vec();
-            (tid, anns)
+            let draft = model.draft_payload_for(Some(&tid));
+            let inputs: Vec<DiffAnnotationCheckInput> = draft
+                .annotations
+                .iter()
+                .filter_map(|ann| {
+                    let anchor = DiffAnchor::decode(ann)?;
+                    if anchor.thread != tid {
+                        return None;
+                    }
+                    Some(DiffAnnotationCheckInput::from_annotation(ann, anchor))
+                })
+                .collect();
+            (tid, draft.version, inputs)
         };
-        let checks: Vec<_> = annotations
+        let checks: Vec<_> = inputs
             .into_iter()
-            .filter_map(|ann| {
-                let anchor = DiffAnchor::decode(&ann)?;
-                if anchor.thread != tid {
-                    return None;
-                }
-                let check = verifier.verify_anchor(&anchor);
-                Some((ann, anchor, check))
+            .map(|input| {
+                let check = verifier.verify_anchor(&input.anchor);
+                (input, check)
             })
             .collect();
-        let stale_count = self.apply_diff_annotation_checks(cx, &tid, checks);
+        let stale_count =
+            self.apply_diff_annotation_checks(cx, &tid, started_draft_version, checks);
         if stale_count > 0 {
             self.bump_local();
         }
@@ -913,15 +1131,38 @@ impl WorkspaceController {
 
     // ---- Library Inspector Pagination & Async HTML Snapshot ----
 
-    pub fn begin_library_history_load(&self, thread_id: &str, before_seq: i64) -> bool {
+    pub fn begin_library_history_load_for(
+        &self,
+        target: LibraryTargetKey,
+        before_seq: i64,
+        generation: u64,
+    ) -> bool {
         let mut slot = self.library_history_loading.borrow_mut();
         if slot.is_some() {
             return false;
         }
-        *slot = Some((thread_id.to_owned(), before_seq));
+        *slot = Some(LibraryHistoryLoadingState {
+            target,
+            before_seq,
+            generation,
+        });
         drop(slot);
         self.bump_local();
         true
+    }
+
+    pub fn bind_library_history_loading_generation(
+        &self,
+        target: &LibraryTargetKey,
+        before_seq: i64,
+        generation: u64,
+    ) {
+        if let Some(ref mut st) = *self.library_history_loading.borrow_mut()
+            && &st.target == target
+            && st.before_seq == before_seq
+        {
+            st.generation = generation;
+        }
     }
 
     pub fn clear_library_history_loading(&self) {
@@ -934,9 +1175,28 @@ impl WorkspaceController {
         self.library_history_loading.borrow().is_some()
     }
 
-    pub fn ingest_inspector_page(&self, page: TranscriptPage) {
-        *self.library_history_loading.borrow_mut() = None;
-        let mut pages = self.inspector_pages.borrow_mut();
+    pub fn is_library_history_loading_for(&self, target: &LibraryTargetKey) -> bool {
+        self.library_history_loading
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| &st.target == target)
+    }
+
+    pub fn ingest_inspector_page_for(&self, target: LibraryTargetKey, page: TranscriptPage) {
+        if target.is_remote {
+            return;
+        }
+        {
+            let mut loading = self.library_history_loading.borrow_mut();
+            if loading
+                .as_ref()
+                .is_some_and(|st| st.target == target || st.target.thread_id == page.thread_id)
+            {
+                *loading = None;
+            }
+        }
+        let mut map = self.inspector_pages.borrow_mut();
+        let pages = map.entry(target).or_default();
         if let Some(existing) = pages
             .iter_mut()
             .find(|p| p.thread_id == page.thread_id && p.earliest_seq == page.earliest_seq)
@@ -946,25 +1206,57 @@ impl WorkspaceController {
             pages.push(page);
             pages.sort_by_key(|p| p.earliest_seq.unwrap_or(i64::MAX));
         }
-        drop(pages);
+        drop(map);
         self.bump_local();
     }
 
+    pub fn inspector_pages_for(&self, target: &LibraryTargetKey) -> Vec<TranscriptPage> {
+        if target.is_remote {
+            return Vec::new();
+        }
+        self.inspector_pages
+            .borrow()
+            .get(target)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn inspector_pages_snapshot(&self) -> Vec<TranscriptPage> {
-        self.inspector_pages.borrow().clone()
+        self.inspector_pages
+            .borrow()
+            .iter()
+            .filter(|(k, _)| !k.is_remote)
+            .flat_map(|(_, pages)| pages.iter().cloned())
+            .collect()
+    }
+
+    pub fn earliest_inspector_seq_for(&self, target: &LibraryTargetKey) -> Option<i64> {
+        if target.is_remote {
+            return None;
+        }
+        self.inspector_pages
+            .borrow()
+            .get(target)?
+            .iter()
+            .filter(|p| p.thread_id == target.thread_id)
+            .filter_map(|p| p.earliest_seq)
+            .min()
     }
 
     pub fn earliest_inspector_seq(&self, thread_id: &str) -> Option<i64> {
         self.inspector_pages
             .borrow()
             .iter()
-            .filter(|p| p.thread_id == thread_id)
+            .filter(|(k, _)| !k.is_remote && k.thread_id == thread_id)
+            .flat_map(|(_, pages)| pages.iter())
             .filter_map(|p| p.earliest_seq)
             .min()
     }
 
-    /// Validates the target HTML path against workspace / trusted artifact boundaries (`P1-8`/`P2-7`)
-    /// and asynchronously loads its bounded skeleton + PNG snapshot off the UI thread.
+    /// Validates HTML preview input syntax on the UI thread (zero filesystem I/O, `P2-07`), then
+    /// runs canonicalization, trusted-root boundary checks, fingerprint lookup, bounded skeleton
+    /// parsing, and PNG snapshot capture asynchronously off the UI thread under the stable Owner
+    /// (`P1-08`, `P1-10`).
     pub fn open_html_detail(
         &self,
         cx: &FeatureCtx,
@@ -974,120 +1266,73 @@ impl WorkspaceController {
         display_path: String,
         resolved_path: Option<PathBuf>,
     ) -> bool {
-        let canon = match validate_html_preview_path(
+        let active_target = active_library_target_key(&cx.store.model.borrow());
+        if active_target.as_ref().is_some_and(|t| t.is_remote) {
+            show_workspace_toast(
+                &cx.store,
+                ToastTone::Info,
+                "远端会话暂不支持本地 HTML 快照预览",
+            );
+            return false;
+        }
+        if let Err(err) = precheck_html_preview_input_syntax(
             workspace_root.as_deref(),
             &display_path,
             resolved_path.as_deref(),
         ) {
-            Ok(p) => p,
-            Err(err) => {
-                show_workspace_toast(&cx.store, ToastTone::Error, err);
-                return false;
-            }
-        };
-        let cached_snap = file_cache_fingerprint(&canon).and_then(|(ms, mn, len)| {
-            self.html_snapshot_cache
-                .borrow()
-                .get(&(canon.clone(), ms, mn, len))
-                .cloned()
-        });
+            show_workspace_toast(&cx.store, ToastTone::Error, err);
+            return false;
+        }
+
         let next_gen = self.html_detail_gen.get().saturating_add(1);
         self.html_detail_gen.set(next_gen);
-        let active_tid = cx
-            .store
-            .model
-            .borrow()
-            .active_display_thread()
-            .map(|t| t.id.clone());
-        *self.html_detail_thread_scope.borrow_mut() = active_tid;
-        *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
-            key,
-            display_name: display_name.clone(),
-            resolved_path: Some(canon.clone()),
-            loading: true,
-            skeleton: None,
-            snapshot_path: cached_snap.clone(),
-            error: None,
-            generation: next_gen,
-        });
-        self.bump_local();
-        self.launch_html_detail_load(cx, canon, display_name, next_gen, cached_snap);
-        true
-    }
 
-    pub fn retry_html_snapshot(&self, cx: &FeatureCtx) {
-        let Some(state) = self.html_detail_state.borrow().clone() else {
-            return;
-        };
-        let Some(canon) = state.resolved_path.clone() else {
-            return;
-        };
-        let next_gen = self.html_detail_gen.get().saturating_add(1);
-        self.html_detail_gen.set(next_gen);
-        *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
-            loading: true,
-            error: None,
-            generation: next_gen,
-            ..state.clone()
-        });
-        self.bump_local();
-        self.launch_html_detail_load(cx, canon, state.display_name, next_gen, None);
-    }
-
-    fn launch_html_detail_load(
-        &self,
-        cx: &FeatureCtx,
-        canon: PathBuf,
-        display_name: String,
-        detail_gen: u64,
-        cached_snap: Option<PathBuf>,
-    ) {
         if nsh_core::element::try_os().is_some() {
-            let ctl = controller_for_store(&cx.store);
-            let canon_bg = canon.clone();
-            let name_bg = display_name;
-            let cached_bg = cached_snap;
-            let _task = spawn(async move {
-                let res = blocking(move || {
-                    let skel = read_html_skeleton_bounded(&canon_bg, &name_bg);
-                    let snap_res = match cached_bg {
-                        Some(p) => Ok(p),
-                        None => load_or_capture_html_snapshot_blocking(&canon_bg),
-                    };
-                    let fp = file_cache_fingerprint(&canon_bg);
-                    (canon_bg, skel, snap_res, fp)
-                })
-                .await;
-                if let Ok((canon_done, skel, snap_res, fp)) = res {
-                    if ctl.html_detail_gen.get() != detail_gen {
-                        return;
-                    }
-                    let (snap_opt, err_opt) = match snap_res {
-                        Ok(png_path) => {
-                            if let Some((ms, mn, len)) = fp {
-                                ctl.html_snapshot_cache
-                                    .borrow_mut()
-                                    .insert((canon_done, ms, mn, len), png_path.clone());
-                            }
-                            (Some(png_path), None)
-                        }
-                        Err(err) => {
-                            // Never cache failure permanently (`P1-8`).
-                            (None, Some(err))
-                        }
-                    };
-                    if let Some(ref mut st) = *ctl.html_detail_state.borrow_mut()
-                        && st.generation == detail_gen
-                    {
-                        st.loading = false;
-                        st.skeleton = skel;
-                        st.snapshot_path = snap_opt;
-                        st.error = err_opt;
-                    }
-                    ctl.bump_local();
-                }
+            *self.html_detail_target_scope.borrow_mut() = active_target.clone();
+            *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
+                key,
+                display_name: display_name.clone(),
+                workspace_root: workspace_root.clone(),
+                display_path: display_path.clone(),
+                raw_resolved_path: resolved_path.clone(),
+                resolved_path: None,
+                loading: true,
+                skeleton: None,
+                snapshot_path: None,
+                error: None,
+                generation: next_gen,
             });
+            self.bump_local();
+            self.launch_html_detail_load(
+                cx,
+                active_target,
+                workspace_root,
+                display_path,
+                resolved_path,
+                display_name,
+                next_gen,
+                true,
+            );
+            true
         } else {
+            // Headless synchronous test path (no NSH OS runtime).
+            let (canon, fp) = match resolve_html_preview_with_fingerprint_blocking(
+                workspace_root.as_deref(),
+                &display_path,
+                resolved_path.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    show_workspace_toast(&cx.store, ToastTone::Error, err);
+                    return false;
+                }
+            };
+            let cached_snap = fp.and_then(|(ms, mn, len)| {
+                self.html_snapshot_cache
+                    .borrow()
+                    .get(&(canon.clone(), ms, mn, len))
+                    .cloned()
+            });
             let skel = read_html_skeleton_bounded(&canon, &display_name);
             let (snap_opt, err_opt) = match cached_snap {
                 Some(p) => (Some(p), None),
@@ -1096,22 +1341,201 @@ impl WorkspaceController {
                     Some("当前环境未运行无头快照进程，已展示有界 HTML 结构骨架".to_owned()),
                 ),
             };
-            if let Some(ref mut st) = *self.html_detail_state.borrow_mut()
-                && st.generation == detail_gen
-            {
-                st.loading = false;
-                st.skeleton = skel;
-                st.snapshot_path = snap_opt;
-                st.error = err_opt;
-            }
+            *self.html_detail_target_scope.borrow_mut() = active_target;
+            *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
+                key,
+                display_name,
+                workspace_root,
+                display_path,
+                raw_resolved_path: resolved_path,
+                resolved_path: Some(canon),
+                loading: false,
+                skeleton: skel,
+                snapshot_path: snap_opt,
+                error: err_opt,
+                generation: next_gen,
+            });
             self.bump_local();
+            true
+        }
+    }
+
+    pub fn retry_html_snapshot(&self, cx: &FeatureCtx) {
+        let Some(state) = self.html_detail_state.borrow().clone() else {
+            return;
+        };
+        let active_target = active_library_target_key(&cx.store.model.borrow());
+        if active_target.as_ref().is_some_and(|t| t.is_remote) {
+            self.close_html_detail();
+            return;
+        }
+        let next_gen = self.html_detail_gen.get().saturating_add(1);
+        self.html_detail_gen.set(next_gen);
+        *self.html_detail_target_scope.borrow_mut() = active_target.clone();
+        *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
+            loading: true,
+            error: None,
+            generation: next_gen,
+            ..state.clone()
+        });
+        self.bump_local();
+        self.launch_html_detail_load(
+            cx,
+            active_target,
+            state.workspace_root,
+            state.display_path,
+            state.raw_resolved_path.or(state.resolved_path),
+            state.display_name,
+            next_gen,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_html_detail_load(
+        &self,
+        cx: &FeatureCtx,
+        expected_target: Option<LibraryTargetKey>,
+        workspace_root: Option<String>,
+        display_path: String,
+        raw_resolved_path: Option<PathBuf>,
+        display_name: String,
+        detail_gen: u64,
+        allow_memory_cache: bool,
+    ) {
+        if nsh_core::element::try_os().is_some() {
+            let ctl = controller_for_store(&cx.store);
+            let cx_bg = cx.clone();
+            let cache_snapshot = if allow_memory_cache {
+                self.html_snapshot_cache.borrow().clone()
+            } else {
+                BTreeMap::new()
+            };
+            self.spawn_on_stable_owner(&cx.store, async move {
+                let mut guard = HtmlDetailLoadGuard::new(Rc::clone(&ctl), detail_gen);
+                let res = blocking(move || {
+                    let (canon, fp) = resolve_html_preview_with_fingerprint_blocking(
+                        workspace_root.as_deref(),
+                        &display_path,
+                        raw_resolved_path.as_deref(),
+                    )?;
+                    let skel = read_html_skeleton_bounded(&canon, &display_name);
+                    let cached_snap = fp.and_then(|(ms, mn, len)| {
+                        cache_snapshot.get(&(canon.clone(), ms, mn, len)).cloned()
+                    });
+                    let snap_res = match cached_snap {
+                        Some(p) => Ok(p),
+                        None => load_or_capture_html_snapshot_blocking(&canon),
+                    };
+                    Ok::<_, String>((canon, skel, snap_res, fp))
+                })
+                .await;
+                guard.disarm();
+                if ctl.html_detail_gen.get() != detail_gen {
+                    return;
+                }
+                let live_target = active_library_target_key(&cx_bg.store.model.borrow());
+                if live_target != expected_target
+                    || *ctl.html_detail_target_scope.borrow() != expected_target
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok((canon_done, skel, snap_res, fp))) => {
+                        let (snap_opt, err_opt) = match snap_res {
+                            Ok(png_path) => {
+                                if let Some((ms, mn, len)) = fp {
+                                    ctl.html_snapshot_cache.borrow_mut().insert(
+                                        (canon_done.clone(), ms, mn, len),
+                                        png_path.clone(),
+                                    );
+                                }
+                                (Some(png_path), None)
+                            }
+                            Err(err) => {
+                                // Never cache failure permanently (`P1-8`).
+                                (None, Some(err))
+                            }
+                        };
+                        if let Some(ref mut st) = *ctl.html_detail_state.borrow_mut()
+                            && st.generation == detail_gen
+                        {
+                            st.resolved_path = Some(canon_done);
+                            st.loading = false;
+                            st.skeleton = skel;
+                            st.snapshot_path = snap_opt;
+                            st.error = err_opt;
+                        }
+                        ctl.bump_local();
+                    }
+                    Ok(Err(validation_err)) => {
+                        *ctl.html_detail_state.borrow_mut() = None;
+                        *ctl.html_detail_target_scope.borrow_mut() = None;
+                        show_workspace_toast(&cx_bg.store, ToastTone::Error, validation_err);
+                        ctl.bump_local();
+                    }
+                    Err(_) => {
+                        if let Some(ref mut st) = *ctl.html_detail_state.borrow_mut()
+                            && st.generation == detail_gen
+                        {
+                            st.loading = false;
+                            st.error = Some("后台 HTML 预览任务异常中断，请点击重试".to_owned());
+                        }
+                        ctl.bump_local();
+                    }
+                }
+            });
+        } else {
+            let res = resolve_html_preview_with_fingerprint_blocking(
+                workspace_root.as_deref(),
+                &display_path,
+                raw_resolved_path.as_deref(),
+            );
+            match res {
+                Ok((canon, fp)) => {
+                    let cached_snap = if allow_memory_cache {
+                        fp.and_then(|(ms, mn, len)| {
+                            self.html_snapshot_cache
+                                .borrow()
+                                .get(&(canon.clone(), ms, mn, len))
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    let skel = read_html_skeleton_bounded(&canon, &display_name);
+                    let (snap_opt, err_opt) = match cached_snap {
+                        Some(p) => (Some(p), None),
+                        None => (
+                            None,
+                            Some("当前环境未运行无头快照进程，已展示有界 HTML 结构骨架".to_owned()),
+                        ),
+                    };
+                    if let Some(ref mut st) = *self.html_detail_state.borrow_mut()
+                        && st.generation == detail_gen
+                    {
+                        st.resolved_path = Some(canon);
+                        st.loading = false;
+                        st.skeleton = skel;
+                        st.snapshot_path = snap_opt;
+                        st.error = err_opt;
+                    }
+                    self.bump_local();
+                }
+                Err(err) => {
+                    *self.html_detail_state.borrow_mut() = None;
+                    *self.html_detail_target_scope.borrow_mut() = None;
+                    show_workspace_toast(&cx.store, ToastTone::Error, err);
+                    self.bump_local();
+                }
+            }
         }
     }
 
     pub fn close_html_detail(&self) {
         self.html_detail_gen
             .set(self.html_detail_gen.get().saturating_add(1));
-        *self.html_detail_thread_scope.borrow_mut() = None;
+        *self.html_detail_target_scope.borrow_mut() = None;
         if self.html_detail_state.borrow_mut().take().is_some() {
             self.bump_local();
         }
@@ -1352,16 +1776,137 @@ impl WorkspaceController {
     }
 }
 
+/// Executes any workspace command action (used by `PaletteCommandRegistry::register_with_handler`
+/// and `IntentHandlerRegistry` for `workspace-211:*`, `workspace/*`, and `palette/*`, `P1-12`).
+pub fn execute_workspace_command(
+    cx: &FeatureCtx,
+    ctl: &WorkspaceController,
+    action: &str,
+    payload: Option<String>,
+) -> bool {
+    let normalized = action.strip_prefix("workspace-211:").unwrap_or(action);
+    match normalized {
+        "open_review_pending" => {
+            ctl.remember_review_sub(ReviewSubTab::Pending);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Pending,
+            )));
+            true
+        }
+        "open_review_diff" => {
+            ctl.remember_review_sub(ReviewSubTab::Diff);
+            ctl.diff_section_mode.set(DiffSectionMode::ConfirmedChanges);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Diff,
+            )));
+            true
+        }
+        "open_review_git" => {
+            ctl.remember_review_sub(ReviewSubTab::Diff);
+            ctl.set_diff_section_mode(DiffSectionMode::WorktreeGit, cx);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Diff,
+            )));
+            true
+        }
+        "open_files_library" => {
+            ctl.remember_files_sub(FilesSubTab::Library);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
+                FilesSubTab::Library,
+            )));
+            true
+        }
+        "open_files_tree" => {
+            ctl.remember_files_sub(FilesSubTab::WorkspaceTree);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
+                FilesSubTab::WorkspaceTree,
+            )));
+            true
+        }
+        "open_session_context" => {
+            ctl.remember_session_sub(SessionSubTab::Context);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
+                SessionSubTab::Context,
+            )));
+            true
+        }
+        "open_session_background" => {
+            ctl.remember_session_sub(SessionSubTab::Background);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
+                SessionSubTab::Background,
+            )));
+            true
+        }
+        "toggle_right_panel" => {
+            if cx.store.signals.right_panel_open.get_untracked() {
+                cx.dispatch(UiIntent::CloseRightPanel);
+            } else {
+                let route = cx.store.signals.right_panel_route.get_untracked();
+                cx.dispatch(UiIntent::OpenRightRoute(route));
+            }
+            true
+        }
+        "preview_artifact" | "open_file_preview" => {
+            if let Some(raw_path) = payload.filter(|p| !p.trim().is_empty()) {
+                ctl.remember_files_sub(FilesSubTab::WorkspaceTree);
+                let remote_scope = {
+                    let model = cx.store.model.borrow();
+                    if model.is_remote_composer_target() {
+                        model
+                            .active_remote_thread
+                            .as_ref()
+                            .map(|r| (r.host_id.clone(), r.shared_workspace_id.clone()))
+                            .or_else(|| {
+                                model
+                                    .remote_new_thread_draft
+                                    .as_ref()
+                                    .map(|d| (d.host_id.clone(), d.shared_workspace_id.clone()))
+                            })
+                    } else {
+                        None
+                    }
+                };
+                if let Some((host_id, sw_id)) = remote_scope {
+                    ctl.open_remote_file(cx, host_id, sw_id, raw_path);
+                } else {
+                    ctl.open_local_file_preview(cx, raw_path);
+                }
+                cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
+                    FilesSubTab::WorkspaceTree,
+                )));
+                true
+            } else {
+                false
+            }
+        }
+        "focus_change_path" => {
+            *ctl.focus_change_path.borrow_mut() = payload;
+            ctl.remember_review_sub(ReviewSubTab::Diff);
+            ctl.diff_section_mode.set(DiffSectionMode::ConfirmedChanges);
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Diff,
+            )));
+            true
+        }
+        "refresh_git" => {
+            ctl.refresh_git(cx, None);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// One-time root installation hook for WO-211 (`install_all` in `features/mod.rs`).
 ///
 /// Wires:
 /// 1. `ShellFocusRegion::RightPanel` real F6 focus consumer (returns `false` when unmounted);
 /// 2. `PREFLIGHT_SLOT_DIFF_ANNOTATIONS` independent Diff preflight reviewer (works even when the
 ///    right inspector panel is closed, and never disturbs `PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`);
-/// 3. `register_intent_handler("workspace-211", ...)` for workspace custom & route intents;
+/// 3. `register_intent_handler("workspace-211", ...)` for workspace custom, Watch approval
+///    4-tuple (`P1-06`), palette fallback (`P1-12`), & route intents;
 /// 4. `register_event_observer("workspace-211", ...)` for remote workspace dir/file/changes,
-///    peer revocation/removal, `LibraryInspector` pages, and draft invalidation;
-/// 5. `palette_commands` right-panel commands.
+///    peer revocation/removal, `LibraryInspector` isolated pages (`P2-03`), and draft invalidation;
+/// 5. `palette_commands.register_with_handler` executable right-panel commands (`P1-12`).
 pub fn install(cx: &FeatureCtx) {
     let ctl = controller_for_store(&cx.store);
 
@@ -1388,102 +1933,43 @@ pub fn install(cx: &FeatureCtx) {
         let ctl_intent = Rc::clone(&ctl);
         let cx_intent = cx.clone();
         cx.register_intent_handler("workspace-211", move |ui, intent| match intent {
+            // P1-06: consume Watch / cross-domain 4-tuple approval inspection (canonical
+            // `workspace / inspect_approval` JSON payload AND legacy `cards / inspect_approval`
+            // pipe-delimited fallback).
             UiIntent::Custom {
                 domain,
                 action,
                 payload,
-            } if *domain == "workspace-211" || *domain == "workspace" => match action.as_str() {
-                "open_review_pending" => {
-                    ctl_intent.remember_review_sub(ReviewSubTab::Pending);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
-                        ReviewSubTab::Pending,
-                    )));
+            } if (*domain == ACTION_DOMAIN_WORKSPACE || *domain == "cards")
+                && action == ACTION_INSPECT_APPROVAL =>
+            {
+                if let Some(raw) = payload.as_deref()
+                    && let Some(decoded) = decode_inspect_approval_payload(raw)
+                {
+                    let _ = ctl_intent.inspect_approval_by_quad(&cx_intent, decoded);
+                    true
+                } else {
+                    ctl_intent.clear_selected_pending();
+                    show_workspace_toast(
+                        &cx_intent.store,
+                        ToastTone::Warning,
+                        "该审批已处理或已失效",
+                    );
                     true
                 }
-                "open_review_diff" => {
-                    ctl_intent.remember_review_sub(ReviewSubTab::Diff);
-                    ctl_intent
-                        .diff_section_mode
-                        .set(DiffSectionMode::ConfirmedChanges);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
-                        ReviewSubTab::Diff,
-                    )));
-                    true
-                }
-                "open_review_git" => {
-                    ctl_intent.remember_review_sub(ReviewSubTab::Diff);
-                    ctl_intent.set_diff_section_mode(DiffSectionMode::WorktreeGit, &cx_intent);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
-                        ReviewSubTab::Diff,
-                    )));
-                    true
-                }
-                "open_files_library" => {
-                    ctl_intent.remember_files_sub(FilesSubTab::Library);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
-                        FilesSubTab::Library,
-                    )));
-                    true
-                }
-                "open_files_tree" => {
-                    ctl_intent.remember_files_sub(FilesSubTab::WorkspaceTree);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
-                        FilesSubTab::WorkspaceTree,
-                    )));
-                    true
-                }
-                "open_session_context" => {
-                    ctl_intent.remember_session_sub(SessionSubTab::Context);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
-                        SessionSubTab::Context,
-                    )));
-                    true
-                }
-                "open_session_background" => {
-                    ctl_intent.remember_session_sub(SessionSubTab::Background);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
-                        SessionSubTab::Background,
-                    )));
-                    true
-                }
-                "toggle_right_panel" => {
-                    if ui.signals.right_panel_open.get_untracked() {
-                        cx_intent.dispatch(UiIntent::CloseRightPanel);
-                    } else {
-                        let route = ui.signals.right_panel_route.get_untracked();
-                        cx_intent.dispatch(UiIntent::OpenRightRoute(route));
-                    }
-                    true
-                }
-                "preview_artifact" => {
-                    if let Some(raw_path) = payload.clone() {
-                        ctl_intent.remember_files_sub(FilesSubTab::WorkspaceTree);
-                        ctl_intent.open_local_file_preview(&cx_intent, raw_path);
-                        cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
-                            FilesSubTab::WorkspaceTree,
-                        )));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                "focus_change_path" => {
-                    *ctl_intent.focus_change_path.borrow_mut() = payload.clone();
-                    ctl_intent.remember_review_sub(ReviewSubTab::Diff);
-                    ctl_intent
-                        .diff_section_mode
-                        .set(DiffSectionMode::ConfirmedChanges);
-                    cx_intent.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
-                        ReviewSubTab::Diff,
-                    )));
-                    true
-                }
-                "refresh_git" => {
-                    ctl_intent.refresh_git(&cx_intent, None);
-                    true
-                }
-                _ => false,
-            },
+            }
+            // P1-12: support `workspace-211`, `workspace`, and `palette` domain fallback for
+            // `workspace-211:*` commands.
+            UiIntent::Custom {
+                domain,
+                action,
+                payload,
+            } if *domain == "workspace-211"
+                || *domain == ACTION_DOMAIN_WORKSPACE
+                || (*domain == "palette" && action.starts_with("workspace-211:")) =>
+            {
+                execute_workspace_command(&cx_intent, &ctl_intent, action, payload.clone())
+            }
             UiIntent::OpenRightRoute(route) => {
                 match *route {
                     RightPanelRoute::Review(sub) => ctl_intent.remember_review_sub(sub),
@@ -1608,23 +2094,31 @@ pub fn install(cx: &FeatureCtx) {
                     ctl_obs.bump_local();
                 }
             }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                ..
+            } => {
+                let mut cmp = ctl_obs.pending_compare.borrow_mut();
+                let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
+                    !r.key.remote
+                        && r.key.thread == updated_thread.id
+                        && r.key.interaction == *interaction_id
+                });
+                if cleared_primary {
+                    cmp.primary = None;
+                }
+                drop(cmp);
+                if cleared_primary {
+                    ctl_obs.bump_local();
+                }
+            }
             CoreEvent::RemoteInteractionResolved {
                 host_id,
                 thread_id,
                 interaction_id,
                 ..
             } => {
-                let mut submitting = ctl_obs.pending_submitting.borrow_mut();
-                let cleared_submit = submitting.as_ref().is_some_and(|k| {
-                    k.remote
-                        && k.host == *host_id
-                        && k.thread == *thread_id
-                        && k.interaction == *interaction_id
-                });
-                if cleared_submit {
-                    *submitting = None;
-                }
-                drop(submitting);
                 let mut cmp = ctl_obs.pending_compare.borrow_mut();
                 let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
                     r.key.remote
@@ -1636,7 +2130,7 @@ pub fn install(cx: &FeatureCtx) {
                     cmp.primary = None;
                 }
                 drop(cmp);
-                if cleared_submit || cleared_primary {
+                if cleared_primary {
                     ctl_obs.bump_local();
                 }
             }
@@ -1709,22 +2203,53 @@ pub fn install(cx: &FeatureCtx) {
                 } else if operation.contains("LoadOlderTranscriptPage")
                     || operation.contains("LoadNewerTranscriptPage")
                 {
-                    ctl_obs.clear_library_history_loading();
-                } else if operation.contains("ResolveRemoteInteraction")
-                    && ctl_obs.pending_submitting.borrow_mut().take().is_some()
-                {
-                    ctl_obs.bump_local();
+                    // P2-03: Only clear Library loading when `PageConsumer::LibraryInspector`
+                    // no longer has an active/queued request in `page_coordinator` (never let a
+                    // `PageConsumer::Transcript` main-stream failure wipe Library's own loading!).
+                    let inspector_still_pending = {
+                        let coord = ui.page_coordinator.borrow();
+                        coord
+                            .older_in_flight
+                            .as_ref()
+                            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+                            || coord
+                                .older_pending_dispatch
+                                .as_ref()
+                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+                            || coord.queued_older_inspector.is_some()
+                            || coord
+                                .newer_in_flight
+                                .as_ref()
+                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+                            || coord
+                                .newer_pending_dispatch
+                                .as_ref()
+                                .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+                            || coord.queued_newer_inspector.is_some()
+                    };
+                    if !inspector_still_pending {
+                        ctl_obs.clear_library_history_loading();
+                    }
                 }
             }
             CoreEvent::OlderTranscriptPageLoaded(_) | CoreEvent::NewerTranscriptPageLoaded(_) => {
-                // Consume ONLY pages explicitly routed to `PageConsumer::LibraryInspector` by
-                // `205`'s reducer (which stores them in `ui.transient.library_inspector_page`
-                // without mutating `PageConsumer::Transcript` or `thread.transcript`).
+                // P2-03 & P1-10: Consume ONLY pages explicitly routed to
+                // `PageConsumer::LibraryInspector` by `205`'s reducer (which stores them in
+                // `ui.transient.library_inspector_page`). Main-stream `PageConsumer::Transcript`
+                // events have `library_inspector_page == None` and MUST NEVER clear Library's
+                // loading state!
                 let inspector_page = ui.transient.borrow_mut().library_inspector_page.take();
                 if let Some(page) = inspector_page {
-                    ctl_obs.ingest_inspector_page(page);
-                } else {
-                    ctl_obs.clear_library_history_loading();
+                    let target = ctl_obs
+                        .library_history_loading
+                        .borrow()
+                        .as_ref()
+                        .filter(|st| !st.target.is_remote && st.target.thread_id == page.thread_id)
+                        .map(|st| st.target.clone())
+                        .unwrap_or_else(|| {
+                            local_library_target_key_for_thread(&ui.model.borrow(), &page.thread_id)
+                        });
+                    ctl_obs.ingest_inspector_page_for(target, page);
                 }
             }
             CoreEvent::TurnChangesUpdated { thread_id, .. } => {
@@ -1822,7 +2347,13 @@ pub fn install(cx: &FeatureCtx) {
         },
     ];
     for spec in commands {
-        cx.ports.palette_commands.register(spec);
+        let cmd_id = spec.id;
+        cx.ports
+            .palette_commands
+            .register_with_handler(spec, move |exec_cx| {
+                let ctl_cmd = controller_for_store(&exec_cx.store);
+                let _ = execute_workspace_command(exec_cx, &ctl_cmd, cmd_id, None);
+            });
     }
 }
 
