@@ -2753,12 +2753,15 @@ fn converge_active_target_after_removal(
             ui.set_session_tab_active_authoritative(Some(tab_key));
             let needs_load = {
                 let mut model = ui.model.borrow_mut();
-                let _ = model.select_thread(&thread_id, None);
-                model
+                // Inspect resident status BEFORE `select_thread`, because in non-persistence mode
+                // `select_thread` flips `transcript_loaded = true` even for an empty transcript!
+                let unloaded = model
                     .threads
                     .iter()
                     .find(|t| t.id == thread_id)
-                    .is_some_and(|t| !t.transcript_loaded)
+                    .is_some_and(|t| !t.transcript_loaded);
+                let _ = model.select_thread(&thread_id, None);
+                unloaded
             };
             let next_gen = ui.next_request_generation();
             *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
