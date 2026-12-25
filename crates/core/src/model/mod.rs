@@ -3669,9 +3669,10 @@ impl WorkbenchStore {
         let Some(source) = self.threads.iter().find(|t| t.id == source_thread_id).cloned() else {
             return Err(format!("未找到原会话：{source_thread_id}"));
         };
-        let fork_seq = fork_from_item_id
-            .and_then(|id| {
-                self.active_thread_item_seqs
+        let fork_seq = match fork_from_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let found = self
+                    .active_thread_item_seqs
                     .get(id)
                     .copied()
                     .or_else(|| {
@@ -3680,12 +3681,17 @@ impl WorkbenchStore {
                             .iter()
                             .position(|it| it.id() == id)
                             .map(|idx| (idx + 1) as i64)
-                    })
-            })
-            .or_else(|| {
+                    });
+                let Some(seq) = found else {
+                    return Err(format!("分叉失败：未在源会话中找到指定消息 {id}"));
+                };
+                Some(seq)
+            }
+            None => {
                 let len = source.transcript.len();
                 (len > 0).then_some(len as i64)
-            });
+            }
+        };
 
         let mut excerpt_msgs = Vec::new();
         for (idx, item) in source.transcript.iter().enumerate() {

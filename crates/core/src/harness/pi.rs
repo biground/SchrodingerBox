@@ -604,6 +604,7 @@ pub struct PiBranchEntry {
     pub entry_type: String,
     pub role: Option<String>,
     pub visible_text: Option<String>,
+    pub thinking_text: Option<String>,
     pub tool_call_ids: Vec<String>,
     pub tool_result_call_id: Option<String>,
 }
@@ -796,6 +797,7 @@ pub fn read_pi_active_branch(session_file: &Path) -> Result<PiBranchPlan, Harnes
         let entry_type = non_empty_str_field(entry, "type").unwrap_or_default();
         let mut role = None;
         let mut visible_text = None;
+        let mut thinking_text = None;
         let mut tool_call_ids = Vec::new();
         let mut tool_result_call_id = None;
         if entry_type == "message"
@@ -807,12 +809,21 @@ pub fn read_pi_active_branch(session_file: &Path) -> Result<PiBranchPlan, Harnes
                     visible_text = extract_pi_user_message_text(msg);
                 }
                 Some("assistant") => {
-                    if let (Some(text), _) = extract_assistant_message_blocks(msg) {
+                    let (text_opt, think_opt) = extract_assistant_message_blocks(msg);
+                    if let Some(text) = text_opt {
                         let cleaned =
                             crate::model::next_prompts::sanitize_complete(&text, None).visible_text;
                         let trimmed = cleaned.trim();
                         if !trimmed.is_empty() {
                             visible_text = Some(trimmed.to_string());
+                        }
+                    }
+                    if let Some(think) = think_opt {
+                        let cleaned =
+                            crate::model::next_prompts::sanitize_complete(&think, None).visible_text;
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() {
+                            thinking_text = Some(trimmed.to_string());
                         }
                     }
                     tool_call_ids = extract_pi_assistant_tool_call_ids(msg);
@@ -829,6 +840,7 @@ pub fn read_pi_active_branch(session_file: &Path) -> Result<PiBranchPlan, Harnes
             entry_type,
             role,
             visible_text,
+            thinking_text,
             tool_call_ids,
             tool_result_call_id,
         });
@@ -945,7 +957,7 @@ pub fn clone_and_truncate_pi_session_file(
     };
 
     let kept_indices = &graph.active_branch_indices[..=target_pos];
-    let dropped_indices = &graph.active_branch_indices[(target_pos + 1)..];
+    let target_raw_idx = graph.active_branch_indices[target_pos];
 
     let mut kept_tool_result_ids = std::collections::HashSet::new();
     for &idx in kept_indices {
@@ -953,22 +965,9 @@ pub fn clone_and_truncate_pi_session_file(
         if entry.get("type").and_then(Value::as_str) == Some("message")
             && let Some(msg) = entry.get("message")
             && str_field(msg, "role").as_deref() == Some("toolResult")
-            && let Some(call_id) = str_field(msg, "toolCallId")
+            && let Some(call_id) = non_empty_str_field(msg, "toolCallId")
         {
             kept_tool_result_ids.insert(call_id);
-        }
-    }
-
-    let mut truncated_tool_call_ids = std::collections::HashSet::new();
-    for &idx in dropped_indices {
-        let entry = &graph.entries[idx];
-        if entry.get("type").and_then(Value::as_str) == Some("message")
-            && let Some(msg) = entry.get("message")
-            && str_field(msg, "role").as_deref() == Some("toolResult")
-            && let Some(call_id) = str_field(msg, "toolCallId")
-            && !kept_tool_result_ids.contains(&call_id)
-        {
-            truncated_tool_call_ids.insert(call_id);
         }
     }
 
@@ -980,16 +979,17 @@ pub fn clone_and_truncate_pi_session_file(
     for &idx in kept_indices {
         let entry = &graph.entries[idx];
         let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let entry_id = str_field(entry, "id").unwrap_or_default();
+        let entry_id = non_empty_str_field(entry, "id").unwrap_or_default();
         if entry_type == "label" {
             pending_label_ids.push(entry_id);
             continue;
         }
 
         let mut cloned = entry.clone();
-        // Strip only toolCall blocks whose toolResult was truncated away after the fork cutoff.
+        // Strip every assistant `toolCall` / `tool_use` block whose matching `toolResult` is not
+        // present in `kept_indices` (covering both calls truncated at the cutoff and orphaned /
+        // in-flight calls that never produced a `toolResult` in the source JSONL).
         if entry_type == "message"
-            && !truncated_tool_call_ids.is_empty()
             && let Some(msg) = cloned.get_mut("message").and_then(Value::as_object_mut)
             && msg.get("role").and_then(Value::as_str) == Some("assistant")
             && let Some(content) = msg.get_mut("content").and_then(Value::as_array_mut)
@@ -1003,12 +1003,15 @@ pub fn clone_and_truncate_pi_session_file(
                 if !is_tool_call {
                     return true;
                 }
-                let Some(cid) = str_field(block, "id") else {
-                    return true;
-                };
-                !truncated_tool_call_ids.contains(&cid)
+                non_empty_str_field(block, "id")
+                    .is_some_and(|cid| kept_tool_result_ids.contains(&cid))
             });
             if before_len > 0 && content.is_empty() {
+                if idx == target_raw_idx {
+                    return Err(HarnessError::new(
+                        "目标 Pi 分叉节点仅包含未配对的 toolCall，剥离后无有效消息内容，无法安全构建分叉会话",
+                    ));
+                }
                 continue;
             }
         }
@@ -1051,8 +1054,13 @@ pub fn clone_and_truncate_pi_session_file(
 
     let mut path_entry_ids: std::collections::HashSet<String> = path_without_labels
         .iter()
-        .filter_map(|e| str_field(e, "id"))
+        .filter_map(|e| non_empty_str_field(e, "id"))
         .collect();
+    if !path_entry_ids.contains(target_id) {
+        return Err(HarnessError::new(format!(
+            "裁剪后的 Pi 分叉历史缺失目标分叉节点：{target_id}"
+        )));
+    }
 
     let new_session_id = generate_pi_uuid_v4()?;
     let timestamp = format_pi_utc_iso8601_now();
@@ -6478,6 +6486,105 @@ mod tests {
             .find(|v| v.get("id").and_then(Value::as_str) == Some("cmp1"))
             .expect("compaction retained");
         assert_eq!(cmp_entry["firstKeptEntryId"], "a1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_153_r1_pi_jsonl_v3_strips_never_resolved_orphan_tool_call_and_rejects_empty_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-wo153-r1-pi-orphan-tc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let source_path = dir.join("pi-orphan-src.jsonl");
+
+        // `tc-orphan-mixed` and `tc-orphan-only` have NO `toolResult` anywhere in the file.
+        let lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-src-orphan",
+                "timestamp": "2026-12-25T00:00:00.000Z",
+                "cwd": ws_str,
+            }),
+            json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": null,
+                "timestamp": "2026-12-25T00:00:01.000Z",
+                "message": { "role": "user", "content": "排查构建" }
+            }),
+            json!({
+                "type": "message",
+                "id": "a-mixed",
+                "parentId": "u1",
+                "timestamp": "2026-12-25T00:00:02.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "先看日志" },
+                        { "type": "toolCall", "id": "tc-orphan-mixed", "name": "bash", "arguments": {} }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "a-tool-only",
+                "parentId": "a-mixed",
+                "timestamp": "2026-12-25T00:00:03.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "toolCall", "id": "tc-orphan-only", "name": "read", "arguments": {} }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "u2",
+                "parentId": "a-tool-only",
+                "timestamp": "2026-12-25T00:00:04.000Z",
+                "message": { "role": "user", "content": "后续绝不能泄漏" }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&source_path, &body).unwrap();
+
+        // 1. Truncating at `a-mixed` strips `tc-orphan-mixed` (which never had any toolResult)
+        //    while keeping the text block and dropping `a-tool-only` + `u2`.
+        let truncated = clone_and_truncate_pi_session_file(&source_path, "a-mixed", Some(&ws_str))
+            .expect("mixed entry with orphan toolCall truncates cleanly");
+        let forked_raw = std::fs::read_to_string(&truncated.session_file).unwrap();
+        assert!(forked_raw.contains("先看日志"));
+        assert!(!forked_raw.contains("tc-orphan-mixed"));
+        assert!(!forked_raw.contains("a-tool-only"));
+        assert!(!forked_raw.contains("后续绝不能泄漏"));
+
+        // 2. Truncating directly at `a-tool-only` (which becomes empty once its unpaired toolCall
+        //    is stripped) MUST fail closed instead of silently dropping the target entry.
+        let err = clone_and_truncate_pi_session_file(&source_path, "a-tool-only", Some(&ws_str))
+            .expect_err("tool-only target entry with no toolResult must fail closed");
+        assert!(err.message.contains("未配对的 toolCall"));
+
+        // Ensure no stray files were created by the failed attempt (only source + first good fork).
+        let jsonl_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .count();
+        assert_eq!(jsonl_count, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

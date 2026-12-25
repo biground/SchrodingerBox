@@ -91,6 +91,55 @@ fn codex_turns_strictly_truncated(
     true
 }
 
+fn normalize_native_user_prompt(raw: &str) -> String {
+    let stripped = strip_prediction_instruction(raw);
+    let trimmed = stripped.trim();
+    if trimmed.starts_with("[WORKTREE POLICY FORBID]")
+        && let Some((_, rest)) = trimmed.split_once("\n\n")
+    {
+        return rest.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn codex_turn_matches_target(
+    cand: &NativeTurnRecord,
+    target_user_text: Option<&str>,
+    target_assistant_text: Option<&str>,
+    allow_empty_text_positional: bool,
+) -> bool {
+    let user_ok = target_user_text.is_some_and(|txt| {
+        cand.matches_user_prompt(txt)
+            || cand
+                .user_prompt_texts
+                .iter()
+                .any(|p| normalize_native_user_prompt(p) == txt)
+    });
+    if target_user_text.is_some() && !cand.user_prompt_texts.is_empty() && !user_ok {
+        return false;
+    }
+
+    let cand_has_assistant = cand.items.iter().any(|it| match it {
+        CodexThreadItem::AgentMessage { text, .. } => !text.trim().is_empty(),
+        _ => false,
+    });
+    let assistant_ok = target_assistant_text.is_some_and(|txt| {
+        cand.items.iter().any(|it| match it {
+            CodexThreadItem::AgentMessage { text, .. } => text.trim() == txt,
+            _ => false,
+        })
+    });
+    if target_assistant_text.is_some() && cand_has_assistant && !assistant_ok {
+        return false;
+    }
+
+    if target_user_text.is_some() || target_assistant_text.is_some() {
+        user_ok || assistant_ok
+    } else {
+        allow_empty_text_positional
+    }
+}
+
 fn resolve_codex_fork_turn_index(
     source_items: &[StoredTranscriptForkRow],
     cutoff_seq: i64,
@@ -139,27 +188,29 @@ fn resolve_codex_fork_turn_index(
         }
     }
 
-    // Tier 3: user-turn ordinal validated by user/assistant text or exact turn count alignment.
-    let kept_user_turns = kept_rows
+    // Tier 3: strict exact-text user/assistant verification (fail-closed on text mismatch,
+    // substring-only similarity, or ambiguous turn-count drift).
+    let kept_user_texts: Vec<Option<&str>> = kept_rows
         .iter()
         .filter(|row| is_non_empty_user_message(&row.item))
-        .count();
+        .map(|row| match &row.item {
+            TranscriptItem::UserMessage { content, .. } => {
+                let t = content.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    let kept_user_turns = kept_user_texts.len();
     let total_user_turns = source_items
         .iter()
         .filter(|row| is_non_empty_user_message(&row.item))
         .count();
-    if kept_user_turns == 0 || kept_user_turns > native_turns.len() {
+    if kept_user_turns == 0 {
         return None;
     }
-    let cand_idx = kept_user_turns - 1;
-    let cand = &native_turns[cand_idx];
 
-    let target_user_text = target_turn_rows.iter().find_map(|row| match &row.item {
-        TranscriptItem::UserMessage { content, .. } if !content.trim().is_empty() => {
-            Some(content.trim())
-        }
-        _ => None,
-    });
+    let target_user_text = kept_user_texts.last().copied().flatten();
     let target_assistant_text =
         target_turn_rows
             .iter()
@@ -173,26 +224,46 @@ fn resolve_codex_fork_turn_index(
                 _ => None,
             });
 
-    let user_matches = target_user_text.is_some_and(|txt| {
-        cand.matches_user_prompt(txt)
-            || cand.user_prompt_texts.iter().any(|p| {
-                let stripped = strip_prediction_instruction(p);
-                let trimmed = stripped.trim();
-                trimmed == txt || trimmed.contains(txt)
-            })
-    });
-    let assistant_matches = target_assistant_text.is_some_and(|txt| {
-        cand.items.iter().any(|it| match it {
-            CodexThreadItem::AgentMessage { text, .. } => text.trim() == txt,
-            _ => false,
-        })
-    });
-
-    if user_matches || assistant_matches || native_turns.len() == total_user_turns {
-        Some(cand_idx)
-    } else {
-        None
+    if native_turns.len() == total_user_turns && kept_user_turns <= native_turns.len() {
+        let cand_idx = kept_user_turns - 1;
+        return codex_turn_matches_target(
+            &native_turns[cand_idx],
+            target_user_text,
+            target_assistant_text,
+            true,
+        )
+        .then_some(cand_idx);
     }
+
+    // Count drift (e.g. a failed dispatch left an extra UserMessage in SQLite): only accept a
+    // unique exact text match within `0..kept_user_turns` so a later turn can never be selected.
+    let upper = native_turns.len().min(kept_user_turns);
+    let matches: Vec<usize> = (0..upper)
+        .filter(|&idx| {
+            codex_turn_matches_target(
+                &native_turns[idx],
+                target_user_text,
+                target_assistant_text,
+                false,
+            )
+        })
+        .collect();
+    if matches.len() != 1 {
+        return None;
+    }
+    if target_assistant_text.is_none() {
+        let Some(u_txt) = target_user_text else {
+            return None;
+        };
+        let same_user_count = kept_user_texts
+            .iter()
+            .filter(|t| **t == Some(u_txt))
+            .count();
+        if same_user_count != 1 {
+            return None;
+        }
+    }
+    Some(matches[0])
 }
 
 fn extract_imported_pi_entry_id(item_id: &str) -> Option<&str> {
@@ -258,139 +329,182 @@ fn resolve_pi_fork_target_entry(
             });
     }
 
-    // Tier 4: align by user-turn slice and intra-turn message ordinal / visible text.
+    // Tier 4: align by user-turn slice with strict user + assistant/thinking text verification
+    // (fail-closed on count drift, text mismatch, or ambiguous duplicate prompts).
     if target_branch_idx.is_none() {
-        let branch_user_indices: Vec<usize> = plan
+        let branch_users: Vec<(usize, Option<String>)> = plan
             .active_branch
             .iter()
             .enumerate()
             .filter_map(|(idx, e)| {
-                (e.entry_type == "message" && e.role.as_deref() == Some("user")).then_some(idx)
+                (e.entry_type == "message" && e.role.as_deref() == Some("user")).then(|| {
+                    let normalized = e.visible_text.as_deref().map(normalize_native_user_prompt);
+                    (idx, normalized)
+                })
             })
             .collect();
-        let kept_user_turns = kept_rows
+        let kept_user_texts: Vec<Option<&str>> = kept_rows
+            .iter()
+            .filter(|row| is_non_empty_user_message(&row.item))
+            .map(|row| match &row.item {
+                TranscriptItem::UserMessage { content, .. } => {
+                    let t = content.trim();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            })
+            .collect();
+        let kept_user_turns = kept_user_texts.len();
+        let total_sqlite_users = source_items
             .iter()
             .filter(|row| is_non_empty_user_message(&row.item))
             .count();
-        if kept_user_turns >= 1 && kept_user_turns <= branch_user_indices.len() {
-            let turn_idx = kept_user_turns - 1;
-            let turn_start = branch_user_indices[turn_idx];
-            let turn_end = branch_user_indices
-                .get(turn_idx + 1)
-                .copied()
-                .unwrap_or(plan.active_branch.len());
 
+        if kept_user_turns >= 1 && !branch_users.is_empty() {
+            let target_user_text = kept_user_texts.last().copied().flatten();
             let last_user_pos = kept_rows
                 .iter()
                 .rposition(|row| is_non_empty_user_message(&row.item))
                 .unwrap_or(0);
             let turn_kept_rows = &kept_rows[last_user_pos..];
+            let counts_aligned = total_sqlite_users == branch_users.len();
 
-            target_branch_idx = match &target_row.item {
-                TranscriptItem::UserMessage { .. } => Some(turn_start),
-                TranscriptItem::AssistantMessage { content, .. } => {
-                    let visible_assts: Vec<(usize, &str)> = (turn_start..turn_end)
-                        .filter_map(|idx| {
-                            let entry = &plan.active_branch[idx];
-                            if entry.entry_type == "message"
-                                && entry.role.as_deref() == Some("assistant")
-                                && let Some(ref text) = entry.visible_text
-                            {
-                                Some((idx, text.as_str()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let asst_ord = turn_kept_rows
-                        .iter()
-                        .filter(|row| {
-                            matches!(
-                                row.item,
-                                TranscriptItem::AssistantMessage {
-                                    is_streaming: false,
-                                    ..
-                                }
-                            )
-                        })
-                        .count();
-                    let needle = content.trim();
+            let match_in_turn = |turn_idx: usize| -> Option<usize> {
+                let (turn_start, ref branch_user_text) = branch_users[turn_idx];
+                let user_text_ok = match target_user_text {
+                    Some(expected) => branch_user_text.as_deref() == Some(expected),
+                    None => branch_user_text.is_none() && counts_aligned,
+                };
+                if !user_text_ok {
+                    return None;
+                }
+                let turn_end = branch_users
+                    .get(turn_idx + 1)
+                    .map(|(idx, _)| *idx)
+                    .unwrap_or(plan.active_branch.len());
 
-                    let ordinal_exact = asst_ord
-                        .checked_sub(1)
-                        .and_then(|pos| visible_assts.get(pos))
-                        .filter(|(_, txt)| needle.is_empty() || *txt == needle)
-                        .map(|(idx, _)| *idx);
-                    let unique_text = if !needle.is_empty() {
-                        let matches: Vec<usize> = visible_assts
-                            .iter()
-                            .filter(|(_, txt)| *txt == needle)
-                            .map(|(idx, _)| *idx)
-                            .collect();
-                        (matches.len() == 1).then_some(matches[0])
-                    } else {
-                        None
-                    };
-                    let ordinal_positional = asst_ord
-                        .checked_sub(1)
-                        .and_then(|pos| visible_assts.get(pos))
-                        .map(|(idx, _)| *idx);
-                    let clean_turn_tail =
-                        if !has_subsequent_same_turn_items(source_items, cutoff_seq) {
-                            (turn_start..turn_end).rev().find(|&idx| {
+                match &target_row.item {
+                    TranscriptItem::UserMessage { .. } => Some(turn_start),
+                    TranscriptItem::AssistantMessage { content, .. } => {
+                        let visible_assts: Vec<(usize, &str)> = (turn_start..turn_end)
+                            .filter_map(|idx| {
                                 let entry = &plan.active_branch[idx];
-                                entry.entry_type == "message"
-                                    && matches!(
-                                        entry.role.as_deref(),
-                                        Some("assistant" | "toolResult")
-                                    )
+                                if entry.entry_type == "message"
+                                    && entry.role.as_deref() == Some("assistant")
+                                    && let Some(ref text) = entry.visible_text
+                                {
+                                    Some((idx, text.as_str()))
+                                } else {
+                                    None
+                                }
                             })
+                            .collect();
+                        let asst_ord = turn_kept_rows
+                            .iter()
+                            .filter(|row| {
+                                matches!(
+                                    row.item,
+                                    TranscriptItem::AssistantMessage {
+                                        is_streaming: false,
+                                        ..
+                                    }
+                                )
+                            })
+                            .count();
+                        let needle = content.trim();
+                        if !needle.is_empty() {
+                            let ordinal_exact = asst_ord
+                                .checked_sub(1)
+                                .and_then(|pos| visible_assts.get(pos))
+                                .filter(|(_, txt)| *txt == needle)
+                                .map(|(idx, _)| *idx);
+                            let unique_text = {
+                                let matches: Vec<usize> = visible_assts
+                                    .iter()
+                                    .filter(|(_, txt)| *txt == needle)
+                                    .map(|(idx, _)| *idx)
+                                    .collect();
+                                (matches.len() == 1).then_some(matches[0])
+                            };
+                            ordinal_exact.or(unique_text)
+                        } else if counts_aligned {
+                            asst_ord
+                                .checked_sub(1)
+                                .and_then(|pos| visible_assts.get(pos))
+                                .map(|(idx, _)| *idx)
                         } else {
                             None
-                        };
-
-                    ordinal_exact
-                        .or(unique_text)
-                        .or(ordinal_positional)
-                        .or(clean_turn_tail)
-                }
-                TranscriptItem::ToolCall(tool) if tool.tool_name == "reasoning" => {
-                    let reasoning_ord = turn_kept_rows
-                        .iter()
-                        .filter(|row| {
-                            matches!(
-                                &row.item,
-                                TranscriptItem::ToolCall(t) if t.tool_name == "reasoning"
-                            )
-                        })
-                        .count();
-                    let asst_entries: Vec<usize> = (turn_start..turn_end)
-                        .filter(|&idx| {
-                            let entry = &plan.active_branch[idx];
-                            entry.entry_type == "message"
-                                && entry.role.as_deref() == Some("assistant")
-                        })
-                        .collect();
-                    reasoning_ord
-                        .checked_sub(1)
-                        .and_then(|pos| asst_entries.get(pos).copied())
-                        .or_else(|| asst_entries.last().copied())
-                }
-                _ => {
-                    if !has_subsequent_same_turn_items(source_items, cutoff_seq) {
-                        (turn_start..turn_end).rev().find(|&idx| {
-                            let entry = &plan.active_branch[idx];
-                            entry.entry_type == "message"
-                                && matches!(
-                                    entry.role.as_deref(),
-                                    Some("assistant" | "toolResult")
-                                )
-                        })
-                    } else {
-                        None
+                        }
                     }
+                    TranscriptItem::ToolCall(tool) if tool.tool_name == "reasoning" => {
+                        let detail = match &tool.payload {
+                            ToolPayload::Text { detail } => detail.trim(),
+                            _ => "",
+                        };
+                        if detail.is_empty() {
+                            return None;
+                        }
+                        let reasoning_ord = turn_kept_rows
+                            .iter()
+                            .filter(|row| {
+                                matches!(
+                                    &row.item,
+                                    TranscriptItem::ToolCall(t) if t.tool_name == "reasoning"
+                                )
+                            })
+                            .count();
+                        let thinking_assts: Vec<(usize, &str)> = (turn_start..turn_end)
+                            .filter_map(|idx| {
+                                let entry = &plan.active_branch[idx];
+                                if entry.entry_type == "message"
+                                    && entry.role.as_deref() == Some("assistant")
+                                    && let Some(ref think) = entry.thinking_text
+                                {
+                                    Some((idx, think.as_str()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        let ordinal_exact = reasoning_ord
+                            .checked_sub(1)
+                            .and_then(|pos| thinking_assts.get(pos))
+                            .filter(|(_, txt)| *txt == detail)
+                            .map(|(idx, _)| *idx);
+                        let unique_text = {
+                            let matches: Vec<usize> = thinking_assts
+                                .iter()
+                                .filter(|(_, txt)| *txt == detail)
+                                .map(|(idx, _)| *idx)
+                                .collect();
+                            (matches.len() == 1).then_some(matches[0])
+                        };
+                        ordinal_exact.or(unique_text)
+                    }
+                    _ => None,
                 }
             };
+
+            if counts_aligned && kept_user_turns <= branch_users.len() {
+                target_branch_idx = match_in_turn(kept_user_turns - 1);
+            } else {
+                // Count drift (e.g. failed dispatch left an extra UserMessage in SQLite): search
+                // only turns at ordinal `< kept_user_turns` and accept strictly a unique verified
+                // match so we can never drift onto a later Pi turn and leak subsequent messages.
+                let upper = branch_users.len().min(kept_user_turns);
+                let matches: Vec<usize> = (0..upper).filter_map(match_in_turn).collect();
+                if matches.len() == 1 {
+                    let allow = match &target_row.item {
+                        TranscriptItem::UserMessage { .. } => target_user_text.is_some_and(|u| {
+                            kept_user_texts.iter().filter(|t| **t == Some(u)).count() == 1
+                        }),
+                        _ => true,
+                    };
+                    if allow {
+                        target_branch_idx = Some(matches[0]);
+                    }
+                }
+            }
         }
     }
 
@@ -448,27 +562,25 @@ impl CoreWorker {
             .map_err(|e| format!("读取源会话元数据失败：{e}"))?
             .ok_or_else(|| format!("未找到源会话：{source_tid}"))?;
 
-        let resolved_seq = match fork_from_item_seq {
-            Some(seq) if seq > 0 => Some(seq),
-            _ => {
-                if let Some(ref item_id) = fork_from_item_id
-                    && !item_id.trim().is_empty()
-                {
-                    let trimmed_id = item_id.trim();
-                    let found = self
-                        .db
-                        .get_transcript_item_seq_by_id(source_tid, trimmed_id)
-                        .map_err(|e| format!("解析分叉消息序号失败：{e}"))?;
-                    if found.is_none() {
-                        return Err(format!("分叉失败：未在源会话中找到指定消息 {trimmed_id}"));
-                    }
-                    found
-                } else {
-                    self.db
-                        .get_latest_transcript_seq(source_tid)
-                        .map_err(|e| format!("读取源会话最新消息序号失败：{e}"))?
-                }
-            }
+        let resolved_seq = if let Some(trimmed_id) = fork_from_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let found = self
+                .db
+                .get_transcript_item_seq_by_id(source_tid, trimmed_id)
+                .map_err(|e| format!("解析分叉消息序号失败：{e}"))?;
+            let Some(found_seq) = found else {
+                return Err(format!("分叉失败：未在源会话中找到指定消息 {trimmed_id}"));
+            };
+            Some(found_seq)
+        } else if let Some(seq) = fork_from_item_seq.filter(|&s| s > 0) {
+            Some(seq)
+        } else {
+            self.db
+                .get_latest_transcript_seq(source_tid)
+                .map_err(|e| format!("读取源会话最新消息序号失败：{e}"))?
         };
 
         let source_items = self
@@ -1011,7 +1123,21 @@ impl CoreWorker {
                 let fork_res = client.fork_session(next_user_eid);
                 let _ = client.shutdown(Duration::from_secs(2));
                 if let Ok(res) = fork_res {
+                    let new_file = res
+                        .session_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let cleanup_if_distinct = |nf_opt: Option<&str>| {
+                        if let Some(nf) = nf_opt
+                            && !nf.eq_ignore_ascii_case(&source_file)
+                        {
+                            let _ = std::fs::remove_file(nf);
+                        }
+                    };
                     if res.cancelled {
+                        cleanup_if_distinct(new_file.as_deref());
                         return NativeForkAttempt::Fallback {
                             reason: "Pi 原生 fork 被扩展取消，已降级为摘录新建".to_string(),
                         };
@@ -1022,31 +1148,23 @@ impl CoreWorker {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let new_file = res
-                        .session_file
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if let (Some(sid), Some(nf)) = (new_sid, new_file)
+                    if let (Some(sid), Some(nf)) = (new_sid, new_file.as_ref())
                         && !nf.eq_ignore_ascii_case(&source_file)
-                    {
-                        if verify_pi_session_file_truncated(
-                            Path::new(&nf),
+                        && verify_pi_session_file_truncated(
+                            Path::new(nf),
                             Some(&sid),
                             cwd,
                             &target.target_entry_id,
                             &target.dropped_entry_ids,
                         )
                         .is_ok()
-                        {
-                            return NativeForkAttempt::Native {
-                                native_session_id: sid,
-                                native_session_file: Some(nf),
-                            };
-                        }
-                        let _ = std::fs::remove_file(&nf);
+                    {
+                        return NativeForkAttempt::Native {
+                            native_session_id: sid,
+                            native_session_file: Some(nf.clone()),
+                        };
                     }
+                    cleanup_if_distinct(new_file.as_deref());
                 }
             }
         }
@@ -1111,14 +1229,14 @@ impl CoreWorker {
                         .to_string(),
                 };
             };
-            let crosses_later_user_turn = source_items.iter().any(|row| {
+            let has_unanchored_substantive_items = source_items.iter().any(|row| {
                 row.item_seq > owner_seq
                     && row.item_seq <= cutoff_seq
-                    && matches!(row.item, TranscriptItem::UserMessage { .. })
+                    && is_substantive_transcript_item(&row.item)
             });
-            if crosses_later_user_turn {
+            if has_unanchored_substantive_items {
                 return NativeForkAttempt::Fallback {
-                    reason: "所选分叉节点尚未对应 agy 原生回复标识，无法按该位置精确截断，已降级为摘录新建"
+                    reason: "所选分叉节点缺少对应的 agy 原生消息标识，无法在不丢失当前节点内容的前提下精确截断，已降级为摘录新建"
                         .to_string(),
                 };
             }

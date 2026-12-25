@@ -2474,3 +2474,743 @@ fn wo_153_agy_fork_from_here_truncates_to_selected_message_id_and_blocks_missing
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_153_r1_pi_tier4_drift_never_leaks_later_turn_and_cleans_orphan_rpc_files() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo153-r1-pi-drift-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-pi");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let ws_str = workspace.to_string_lossy().to_string();
+    let db_path = dir.join("workbench.db");
+
+    // Pi JSONL has 3 turns: A/reply A, C/reply C, D/reply D (turn B failed dispatch and never hit disk).
+    let source_jsonl = dir.join("pi-drifted-src.jsonl");
+    let source_lines = [
+        serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "pi-src-drift",
+            "timestamp": "2026-12-25T00:00:00.000Z",
+            "cwd": ws_str,
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-uA",
+            "parentId": null,
+            "timestamp": "2026-12-25T00:00:01.000Z",
+            "message": { "role": "user", "content": "问题 A" }
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-aA",
+            "parentId": "e-uA",
+            "timestamp": "2026-12-25T00:00:02.000Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "回复 A" }] }
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-uC",
+            "parentId": "e-aA",
+            "timestamp": "2026-12-25T00:00:03.000Z",
+            "message": { "role": "user", "content": "问题 C" }
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-aC",
+            "parentId": "e-uC",
+            "timestamp": "2026-12-25T00:00:04.000Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "回复 C" }] }
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-uD",
+            "parentId": "e-aC",
+            "timestamp": "2026-12-25T00:00:05.000Z",
+            "message": { "role": "user", "content": "问题 D 绝不能泄漏" }
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "e-aD",
+            "parentId": "e-uD",
+            "timestamp": "2026-12-25T00:00:06.000Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "回复 D 绝不能泄漏" }] }
+        }),
+    ];
+    let source_content = source_lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&source_jsonl, &source_content).unwrap();
+
+    // mode 0: RPC fork rejects with Unknown command -> local JSONL v3 rebuild
+    // mode 1: RPC fork writes an orphan file on disk but get_state returns empty sessionId -> must delete orphan & rebuild
+    let rpc_mode = Arc::new(AtomicUsize::new(0));
+    let rpc_mode_factory = Arc::clone(&rpc_mode);
+    let orphan_rpc_file = dir.join("pi-orphan-empty-sid.jsonl");
+    let orphan_file_factory = orphan_rpc_file.clone();
+
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let mode_ref = Arc::clone(&rpc_mode_factory);
+        let orphan_path = orphan_file_factory.clone();
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let id = msg["id"].as_str().unwrap_or("").to_string();
+                let cmd = msg["type"].as_str().unwrap_or("");
+                match cmd {
+                    "fork" => {
+                        if mode_ref.load(Ordering::SeqCst) == 1 {
+                            let _ = std::fs::write(&orphan_path, "{\"orphan\":true}\n");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id,
+                                    "type": "response",
+                                    "command": "fork",
+                                    "success": true,
+                                    "data": { "text": "问题 D 绝不能泄漏", "cancelled": false }
+                                }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id,
+                                    "type": "response",
+                                    "command": "fork",
+                                    "success": false,
+                                    "error": "Unknown command: fork"
+                                }),
+                            );
+                        }
+                    }
+                    "get_state" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "sessionId": "",
+                                "sessionFile": orphan_path.to_string_lossy().to_string(),
+                                "isStreaming": false,
+                                "isCompacting": false
+                            }
+                        }),
+                    ),
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let drifted_tid: String;
+    let mismatch_tid: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let t0 = unix_epoch_ms();
+        let ws = db.open_or_create_project(&ws_str, t0).unwrap();
+
+        // Thread 1 (R-1 exact P1 repro): 4 SQLite user turns (B failed dispatch) vs 3 Pi JSONL turns (A, C, D).
+        let src = db
+            .create_thread(
+                &ws.id,
+                "Pi 计数漂移会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                Some("pi-src-drift"),
+                t0,
+            )
+            .unwrap();
+        db.update_thread_native_session_file(&src.id, Some(&source_jsonl.to_string_lossy()), t0 + 1)
+            .unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::user("msg-u1", "问题 A", "刚刚"), t0 + 2).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("pi-m1", "回复 A", "刚刚", false), t0 + 3).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::user("msg-u2", "问题 B 派发失败", "刚刚"), t0 + 4).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::user("msg-u3", "问题 C", "刚刚"), t0 + 5).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("pi-m3", "回复 C", "刚刚", false), t0 + 6).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::user("msg-u4", "问题 D 绝不能泄漏", "刚刚"), t0 + 7).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("pi-m4", "回复 D 绝不能泄漏", "刚刚", false), t0 + 8).unwrap();
+        drifted_tid = src.id;
+
+        // Thread 2: 3 SQLite user turns (same count as JSONL's 3 turns!) but assistant text at turn 3 mismatches.
+        let src2 = db
+            .create_thread(
+                &ws.id,
+                "Pi 同计数错位会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                Some("pi-src-drift"),
+                t0 + 20,
+            )
+            .unwrap();
+        db.update_thread_native_session_file(&src2.id, Some(&source_jsonl.to_string_lossy()), t0 + 21)
+            .unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::user("m2-u1", "问题 A", "刚刚"), t0 + 22).unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::assistant("m2-a1", "回复 A", "刚刚", false), t0 + 23).unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::user("m2-u2", "问题 B 派发失败", "刚刚"), t0 + 24).unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::user("m2-u3", "问题 C", "刚刚"), t0 + 25).unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::assistant("m2-a3", "未匹配文本", "刚刚", false), t0 + 26).unwrap();
+        db.append_transcript_item(&src2.id, &TranscriptItem::assistant("m2-a4", "后续条目触发截断", "刚刚", false), t0 + 27).unwrap();
+        mismatch_tid = src2.id;
+    }
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        Some(pi_factory),
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // 1. Fork from `pi-m3` ("回复 C") under count drift (with orphan RPC cleanup mode enabled):
+    //    MUST align to `e-aC` (NOT `e-aD`!), clean up orphan RPC file, and strictly drop D/reply D!
+    rpc_mode.store(1, Ordering::SeqCst);
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: drifted_tid.clone(),
+            fork_from_item_seq: None,
+            fork_from_item_id: Some("pi-m3".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    let (fork_c_tid, fork_c_sid) = loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadForked {
+                thread, fork_info, ..
+            } => {
+                assert_eq!(fork_info.fork_mode, ForkMode::Native);
+                assert_eq!(fork_info.forked_from_item_seq, Some(5));
+                break (thread.id, thread.native_session_id.expect("rebuilt sid"));
+            }
+            CoreEvent::Error { operation, message } => panic!("{operation}: {message}"),
+            _ => continue,
+        }
+    };
+    assert!(
+        !orphan_rpc_file.exists(),
+        "orphan file from incomplete RPC fork response (empty sessionId) must be removed"
+    );
+
+    // 2. Fork from failed dispatch `msg-u2` ("问题 B 派发失败", absent in Pi JSONL):
+    //    MUST fail closed to ExcerptFallback with ZERO C/D leakage!
+    rpc_mode.store(0, Ordering::SeqCst);
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: drifted_tid.clone(),
+            fork_from_item_seq: None,
+            fork_from_item_id: Some("msg-u2".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadForked {
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                ..
+            } => {
+                assert_eq!(fork_info.fork_mode, ForkMode::ExcerptFallback);
+                assert!(thread.native_session_id.is_none());
+                let draft = excerpt_draft_text.expect("excerpt draft");
+                assert!(draft.contains("问题 B 派发失败"));
+                assert!(!draft.contains("问题 C"));
+                assert!(!draft.contains("问题 D 绝不能泄漏"));
+                break;
+            }
+            CoreEvent::Error { operation, message } => panic!("{operation}: {message}"),
+            _ => continue,
+        }
+    }
+
+    // 3. Coincidental same user count (3 == 3) with mismatched user/assistant text at `m2-a3`:
+    //    MUST NOT fall back positionally to `e-aD`; degrades cleanly to ExcerptFallback!
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: mismatch_tid,
+            fork_from_item_seq: None,
+            fork_from_item_id: Some("m2-a3".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadForked {
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                ..
+            } => {
+                assert_eq!(fork_info.fork_mode, ForkMode::ExcerptFallback);
+                assert!(thread.native_session_id.is_none());
+                let draft = excerpt_draft_text.expect("excerpt draft");
+                assert!(draft.contains("未匹配文本"));
+                assert!(!draft.contains("回复 D 绝不能泄漏"));
+                break;
+            }
+            CoreEvent::Error { operation, message } => panic!("{operation}: {message}"),
+            _ => continue,
+        }
+    }
+
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let fork_c_file = db.get_thread_native_session_file(&fork_c_tid).unwrap().unwrap();
+    inspect_pi_session_file(Path::new(&fork_c_file), Some(&fork_c_sid), Some(&ws_str)).unwrap();
+    let fork_c_raw = std::fs::read_to_string(&fork_c_file).unwrap();
+    assert!(fork_c_raw.contains("回复 C"));
+    assert!(!fork_c_raw.contains("问题 D 绝不能泄漏"));
+    assert!(!fork_c_raw.contains("回复 D 绝不能泄漏"));
+    let branch = read_pi_active_branch(Path::new(&fork_c_file)).unwrap();
+    let ids: Vec<&str> = branch.active_branch.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["e-uA", "e-aA", "e-uC", "e-aC"]);
+
+    assert_eq!(std::fs::read_to_string(&source_jsonl).unwrap(), source_content);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_153_r1_codex_tier3_rejects_substring_false_match_and_validates_item_id_with_seq() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo153-r1-codex-tier3-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-codex");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let recorded_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_factory = Arc::clone(&recorded_methods);
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let methods_ref = Arc::clone(&recorded_factory);
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let id = msg.get("id").cloned();
+                if method != "initialize" && method != "initialized" && method != "model/list" {
+                    methods_ref.lock().unwrap().push(method.clone());
+                }
+                match method.as_str() {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.4",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "model/list" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "data": [{
+                                    "id": "gpt-6-luna",
+                                    "model": "gpt-6-luna",
+                                    "displayName": "GPT-6-Luna",
+                                    "isDefault": true,
+                                    "supportedReasoningEfforts": [{ "reasoningEffort": "high" }]
+                                }]
+                            }
+                        }),
+                    ),
+                    "thread/read" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": {
+                                    "id": "codex-src-substr",
+                                    "turns": [
+                                        {
+                                            "id": "turn-1",
+                                            "status": "completed",
+                                            "items": [
+                                                { "id": "native-u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] },
+                                                { "id": "native-a1", "type": "agentMessage", "text": "第一轮回复" }
+                                            ]
+                                        },
+                                        {
+                                            "id": "turn-2",
+                                            "status": "completed",
+                                            "items": [
+                                                { "id": "native-u2", "type": "userMessage", "content": [{ "type": "text", "text": "继续执行任务" }] },
+                                                { "id": "native-a2", "type": "agentMessage", "text": "绝不能泄漏的后续回复" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                    ),
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let source_tid: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let t0 = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&workspace.to_string_lossy(), t0)
+            .unwrap();
+        let src = db
+            .create_thread(
+                &ws.id,
+                "Codex 幻影消息子串防误判",
+                HarnessKind::Codex,
+                Some("gpt-6-luna"),
+                Some(ThinkingLevel::High),
+                Some("codex-src-substr"),
+                t0,
+            )
+            .unwrap();
+        // Turn 1
+        db.append_transcript_item(&src.id, &TranscriptItem::user("local-u1", "第一轮", "刚刚"), t0 + 1).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("local-a1", "第一轮回复", "刚刚", false), t0 + 2).unwrap();
+        // Phantom failed user message whose short text "继续" is a substring of real Turn 2 "继续执行任务".
+        db.append_transcript_item(&src.id, &TranscriptItem::user("local-u-phantom", "继续", "刚刚"), t0 + 3).unwrap();
+        // Real Turn 2
+        db.append_transcript_item(&src.id, &TranscriptItem::user("local-u2", "继续执行任务", "刚刚"), t0 + 4).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("local-a2", "绝不能泄漏的后续回复", "刚刚", false), t0 + 5).unwrap();
+        source_tid = src.id;
+    }
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        None,
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // 1. Fork at phantom user message `"继续"` (seq 3): Tier 3 must NOT match `"继续执行任务"` via
+    //    loose substring `.contains()`, must not call `thread/fork`, and degrades to `ExcerptFallback`.
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: source_tid.clone(),
+            fork_from_item_seq: None,
+            fork_from_item_id: Some("local-u-phantom".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadForked {
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                ..
+            } => {
+                assert_eq!(fork_info.fork_mode, ForkMode::ExcerptFallback);
+                assert!(thread.native_session_id.is_none());
+                let draft = excerpt_draft_text.expect("excerpt draft");
+                assert!(draft.contains("第一轮回复"));
+                assert!(draft.contains("继续"));
+                assert!(!draft.contains("继续执行任务"));
+                assert!(!draft.contains("绝不能泄漏的后续回复"));
+                break;
+            }
+            CoreEvent::Error { operation, message } => panic!("{operation}: {message}"),
+            _ => continue,
+        }
+    }
+    assert!(
+        !recorded_methods.lock().unwrap().iter().any(|m| m == "thread/fork"),
+        "phantom user message must never falsely match later Codex turn via substring"
+    );
+
+    // 2. Passing BOTH `fork_from_item_seq > 0` AND a nonexistent `fork_from_item_id` MUST fail
+    //    explicitly rather than bypassing item_id validation.
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: source_tid,
+            fork_from_item_seq: Some(2),
+            fork_from_item_id: Some("does-not-exist-item".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::Error { operation, message } => {
+            assert_eq!(operation, "ForkThread");
+            assert!(message.contains("does-not-exist-item"));
+        }
+        other => panic!("expected ForkThread Error for unknown item_id, got {other:?}"),
+    }
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_153_r1_agy_same_turn_unanchored_node_degrades_and_in_memory_fork_rejects_unknown_id() {
+    use std::io::{BufRead, BufReader, Write};
+    use crate::model::WorkbenchStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo153-r1-agy-unanchored-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-agy");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let seen_fork_calls = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_factory = Arc::clone(&seen_fork_calls);
+
+    let agy_factory: AgyClientFactory = Arc::new(move |_req: &AgySessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen = Arc::clone(&seen_factory);
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "agy-mock", "version": "1.6.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "fork": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/fork" => {
+                        seen.lock().unwrap().push(msg["params"].clone());
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": "agy-should-not-run",
+                                    "models": { "currentModelId": "gemini-4-neon", "availableModels": [] }
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        Ok(AgyClient::from_io(s2c_read, c2s_write))
+    });
+
+    let source_tid: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let t0 = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&workspace.to_string_lossy(), t0)
+            .unwrap();
+        let src = db
+            .create_thread(
+                &ws.id,
+                "Agy 同回合尾部无锚点会话",
+                HarnessKind::Agy,
+                Some("gemini-4-neon"),
+                None,
+                Some("agy-src-unanchored"),
+                t0,
+            )
+            .unwrap();
+        // Turn 1: u-1(1), a-1a(2, has messageId), tool-1(3, no ID), a-1b(4, no ID)
+        db.append_transcript_item(&src.id, &TranscriptItem::user("u-1", "第一轮提问", "刚刚"), t0 + 1).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("a-1a", "第一轮中间说明", "刚刚", false), t0 + 2).unwrap();
+        db.set_transcript_item_native_message_id(&src.id, "a-1a", "agy-msg-1a").unwrap();
+        db.append_transcript_item(
+            &src.id,
+            &TranscriptItem::tool_call(ToolCallRecord {
+                id: "tool-1".into(),
+                category: ToolCategory::Agent,
+                tool_name: "read".into(),
+                summary: "lib.rs".into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1),
+                duration_ms: Some(4),
+                payload: ToolPayload::Text { detail: "ok".into() },
+                expanded: false,
+            }),
+            t0 + 3,
+        )
+        .unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("a-1b", "第一轮最终结论（无原生ID）", "刚刚", false), t0 + 4).unwrap();
+        // Turn 2: u-2(5), a-2(6, has messageId)
+        db.append_transcript_item(&src.id, &TranscriptItem::user("u-2", "第二轮绝不能泄漏提问", "刚刚"), t0 + 5).unwrap();
+        db.append_transcript_item(&src.id, &TranscriptItem::assistant("a-2", "第二轮绝不能泄漏回答", "刚刚", false), t0 + 6).unwrap();
+        db.set_transcript_item_native_message_id(&src.id, "a-2", "agy-msg-2").unwrap();
+        source_tid = src.id;
+    }
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // 1. Fork from `a-1b` (seq 4, missing native_message_id while earlier `a-1a` has one):
+    //    MUST NOT silently over-truncate back to `agy-msg-1a`; degrades cleanly to ExcerptFallback
+    //    retaining `a-1b` and strictly excluding Turn 2.
+    handle
+        .try_send(UiCommand::ForkThread {
+            source_thread_id: source_tid,
+            fork_from_item_seq: None,
+            fork_from_item_id: Some("a-1b".into()),
+            remote_host_id: None,
+        })
+        .unwrap();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadForked {
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                ..
+            } => {
+                assert_eq!(fork_info.fork_mode, ForkMode::ExcerptFallback);
+                assert!(thread.native_session_id.is_none());
+                assert_eq!(fork_info.forked_from_item_seq, Some(4));
+                let draft = excerpt_draft_text.expect("excerpt draft");
+                assert!(draft.contains("第一轮最终结论（无原生ID）"));
+                assert!(!draft.contains("第二轮绝不能泄漏"));
+                break;
+            }
+            CoreEvent::Error { operation, message } => panic!("{operation}: {message}"),
+            _ => continue,
+        }
+    }
+    assert!(
+        seen_fork_calls.lock().unwrap().is_empty(),
+        "unanchored same-turn Agy cutoff must not silently over-truncate to earlier messageId"
+    );
+
+    handle.shutdown();
+
+    // 2. Offline in-memory fork (`WorkbenchStore::fork_thread_in_memory`) MUST also reject an
+    //    unknown `fork_from_item_id` instead of silently falling back to the transcript tip.
+    let mut store = WorkbenchStore::empty_state();
+    let ws_id = store.active_workspace_id.clone();
+    let src_mem = ThreadSummary {
+        id: "thr-mem-src".into(),
+        workspace_id: ws_id,
+        title: "内存会话".into(),
+        harness: HarnessKind::Codex,
+        native_session_id: None,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 100,
+        turn_metrics: TurnMetrics::empty(),
+        pending_interactions: Vec::new(),
+        transcript: vec![
+            TranscriptItem::user("mem-u1", "第一问", "刚刚"),
+            TranscriptItem::assistant("mem-a1", "第一答", "刚刚", false),
+        ],
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 2,
+        earliest_loaded_seq: Some(1),
+        latest_loaded_seq: Some(2),
+        has_older_history: false,
+        has_newer_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        permission_mode: None,
+    };
+    store.threads.push(src_mem);
+    let thread_count_before = store.threads.len();
+    let err = store
+        .fork_thread_in_memory("thr-mem-src", Some("missing-mem-item"))
+        .expect_err("unknown fork_from_item_id must fail in memory too");
+    assert!(err.contains("missing-mem-item"));
+    assert_eq!(store.threads.len(), thread_count_before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
