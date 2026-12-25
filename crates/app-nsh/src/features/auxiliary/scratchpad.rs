@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 use workbench_core::model::{
     DraftAnnotation, FilePathAttachment, ImageAttachment, MAX_IMAGES_PER_MESSAGE,

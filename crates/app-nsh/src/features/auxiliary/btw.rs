@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 use workbench_core::command::{
     BtwPromptExcerpt, BtwPromptHistoryTurn, CoreEvent, UiCommand, build_btw_explain_prompt,
@@ -52,7 +53,7 @@ const MAX_SNAPSHOT_TOTAL_BYTES: usize = 4096;
 const MAX_SNAPSHOT_TAIL_ITEMS: usize = 8;
 
 /// Canonical ownership scope identifying which main session owns a `/btw` queue or side session.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtwOwnerScope {
     /// `None` for local threads / local new-thread draft; `Some(host_id)` for remote threads.
     pub host_id: Option<String>,

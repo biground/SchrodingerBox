@@ -388,7 +388,7 @@ fn btw_cite_and_insert_after_switching_threads_writes_strictly_to_origin_target(
     dispatch_core_event_through_reducer(
         &ui,
         CoreEvent::BtwExplainFinished {
-            request_id,
+            request_id: req_id,
             thread_id: "thr-origin".to_owned(),
             ok: true,
             error: None,
