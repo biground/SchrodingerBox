@@ -1467,3 +1467,106 @@ fn default_local_tab_peer_panel_projects_remote_sessions_and_reconciles_on_peers
         clear_sidebar_state_for(&ui);
     });
 }
+
+#[test]
+fn p1_12_all_five_sidebar_palette_commands_execute_real_actions_from_palette_rows() {
+    use std::cell::Cell;
+
+    use crate::features::commands::{
+        install as install_commands,
+        palette::{PaletteRow, accept_palette_row, on_palette_query_changed},
+        state_for_store as commands_state_for_store, sync_overlay_transitions,
+    };
+
+    with_reactive_root(|| {
+        let model = WorkbenchStore::with_demo_data();
+        let (ui, cx, _cmds) = make_test_ctx(model, 1440.0, 900.0);
+        install(&cx);
+        install_commands(&cx);
+        let sb_state = sidebar_state_for(&ui);
+        let cmd_state = commands_state_for_store(&ui);
+
+        // Register a spy F6 focus consumer for Sidebar to observe `sidebar.focus_search`.
+        let focus_hits = Rc::new(Cell::new(0usize));
+        {
+            let hits = Rc::clone(&focus_hits);
+            cx.register_focus_region_consumer(ShellFocusRegion::Sidebar, move || {
+                hits.set(hits.get() + 1);
+                true
+            });
+        }
+
+        // Verify all 5 registered sidebar.* commands carry executable handlers.
+        let expected_ids = [
+            "sidebar.toggle",
+            "sidebar.focus_search",
+            "sidebar.new_thread_menu",
+            "sidebar.add_workspace",
+            "sidebar.open_peers",
+        ];
+        for id in expected_ids {
+            assert!(
+                cx.ports.palette_commands.has_handler(id),
+                "sidebar command `{id}` must register an executable handler"
+            );
+        }
+
+        let run_from_palette = |target_id: &str| {
+            cx.dispatch(UiIntent::OpenPalette {
+                initial_query: None,
+            });
+            sync_overlay_transitions(&cx, &cmd_state);
+            on_palette_query_changed(&cx, &cmd_state, ">".to_owned());
+            let row_idx = {
+                let pal = cmd_state.palette.borrow();
+                pal.rows()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, row)| match row {
+                        PaletteRow::RegisteredCommand(reg_i)
+                            if pal
+                                .registered_commands
+                                .get(*reg_i)
+                                .is_some_and(|spec| spec.id == target_id) =>
+                        {
+                            Some(idx)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("palette must list registered command `{target_id}`"))
+            };
+            accept_palette_row(&cx, &cmd_state, Some(row_idx));
+            sync_overlay_transitions(&cx, &cmd_state);
+            assert!(!ui.overlays.borrow().palette_open);
+        };
+
+        // 1. sidebar.toggle collapses sidebar from default expanded state.
+        assert!(!ui.signals.sidebar_collapsed.get_untracked());
+        run_from_palette("sidebar.toggle");
+        assert!(ui.signals.sidebar_collapsed.get_untracked());
+
+        // 2. sidebar.focus_search expands collapsed sidebar and focuses Sidebar landmark.
+        run_from_palette("sidebar.focus_search");
+        assert!(!ui.signals.sidebar_collapsed.get_untracked());
+        assert!(focus_hits.get() >= 1);
+
+        // 3. sidebar.new_thread_menu opens new-thread menu.
+        assert!(!sb_state.new_thread_menu_open.get_untracked());
+        run_from_palette("sidebar.new_thread_menu");
+        assert!(sb_state.new_thread_menu_open.get_untracked());
+
+        // 4. sidebar.add_workspace opens add-workspace menu.
+        run_from_palette("sidebar.add_workspace");
+        assert!(sb_state.add_workspace_menu_open.get_untracked());
+
+        // 5. sidebar.open_peers opens Settings -> Peers.
+        run_from_palette("sidebar.open_peers");
+        assert!(ui.signals.settings_open.get_untracked());
+        assert_eq!(
+            ui.signals.settings_section.get_untracked(),
+            SettingsSection::Peers
+        );
+
+        clear_sidebar_state_for(&ui);
+    });
+}

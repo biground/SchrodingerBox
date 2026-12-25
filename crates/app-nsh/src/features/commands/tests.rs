@@ -766,16 +766,6 @@ fn import_modal_overlay_rev_observer_and_archived_guard_integration() {
         );
         assert_eq!(state.import_sessions.borrow().sessions.len(), 2);
 
-        // Select and submit -> dispatches UiCommand::ImportLocalSessions.
-        state
-            .import_sessions
-            .borrow_mut()
-            .toggle_selection(HarnessKind::Codex, "codex-99");
-        submit_import_selected_sessions(&h.cx, &state);
-        assert!(h.sent_commands.borrow().iter().any(
-            |c| matches!(c, UiCommand::ImportLocalSessions { items, .. } if items.len() == 1)
-        ));
-
         // Rescan dispatches ScanLocalSessions when idle.
         rescan_local_sessions(&h.cx, &state);
         assert!(
@@ -785,8 +775,22 @@ fn import_modal_overlay_rev_observer_and_archived_guard_integration() {
                 .any(|c| matches!(c, UiCommand::ScanLocalSessions { .. }))
         );
 
+        // Select and submit -> dispatches UiCommand::ImportLocalSessions and enters `importing = true`
+        // upon authoritative `ImportDispatchOutcome::Accepted` (`P1-13`).
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "codex-99");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(h.sent_commands.borrow().iter().any(
+            |c| matches!(c, UiCommand::ImportLocalSessions { items, .. } if items.len() == 1)
+        ));
+        assert!(
+            state.import_sessions.borrow().importing,
+            "Accepted import dispatch must enter importing = true"
+        );
+
         // While importing == true, duplicate submit / rescan / open_imported must all be blocked.
-        state.import_sessions.borrow_mut().importing = true;
         let cmds_during_import = h.sent_commands.borrow().len();
         let intents_during_import = h.emitted_intents.borrow().len();
         rescan_local_sessions(&h.cx, &state);
@@ -1455,5 +1459,729 @@ fn p2_scroll_follow_active_import_esc_lock_focus_ports_and_standard_custom_entry
             "open_import_modal must route through ClosePalette to invalidate Palette search"
         );
         assert!(h.ui.transient.borrow().palette_search_results.is_none());
+    });
+}
+
+#[test]
+fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_target_rev() {
+    use workbench_core::model::SequencedTranscriptItem;
+    use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/p105"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.threads.push(sample_thread(
+        "thr-shared-id",
+        "ws-1",
+        "本地会话 A",
+        HarnessKind::Codex,
+    ));
+    store.active_thread_id = Some("thr-shared-id".to_owned());
+
+    with_test_harness(store, |h| {
+        let make_summary = |host: &str, tid: &str| RemoteThreadSummary {
+            host_id: host.to_owned(),
+            shared_workspace_id: "sw-1".to_owned(),
+            thread_id: tid.to_owned(),
+            title: format!("远端 {host}/{tid}"),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let make_page = |tid: &str, item_id: &str| workbench_core::model::TranscriptPage {
+            thread_id: tid.to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user(item_id, "远端提问", "10:00"),
+            }],
+            total_items: 1,
+            earliest_seq: Some(1),
+            latest_seq: Some(1),
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+
+        // 1. Local A -> Remote B (same thread_id!) via RemoteThreadOpened
+        h.ui.record_accepted_remote_open("peer-b".to_owned(), "thr-shared-id".to_owned());
+        let target_rev_0 = h.ui.signals.active_target_rev.get_untracked();
+        let rail_rev_0 = h.ui.signals.prompt_rail_rev.get_untracked();
+        let mut dirty_open = DirtyFlags::default();
+        let mut effects = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::RemoteThreadOpened {
+                host_id: "peer-b".to_owned(),
+                thread: make_summary("peer-b", "thr-shared-id"),
+                snapshot: make_page("thr-shared-id", "u-rem-1"),
+                pending_interactions: Vec::new(),
+                subscription_id: 1,
+            },
+            &mut dirty_open,
+            &mut effects,
+        );
+        assert!(
+            dirty_open.prompt_rail,
+            "RemoteThreadOpened must mark dirty.prompt_rail"
+        );
+        assert!(dirty_open.active_thread_changed);
+        h.ui.commit_dirty(&dirty_open);
+        assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_0);
+        assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_0);
+
+        // 2. Remote B resynced -> must ALSO mark dirty.prompt_rail & bump active_target_rev
+        let target_rev_1 = h.ui.signals.active_target_rev.get_untracked();
+        let rail_rev_1 = h.ui.signals.prompt_rail_rev.get_untracked();
+        let mut dirty_resync = DirtyFlags::default();
+        let mut effects2 = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::RemoteThreadResynced {
+                host_id: "peer-b".to_owned(),
+                thread_id: "thr-shared-id".to_owned(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 2,
+                    item: TranscriptItem::user("u-rem-2", "重同步提问", "10:01"),
+                }],
+                latest_seq: Some(2),
+                thread: Some(make_summary("peer-b", "thr-shared-id")),
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::Reconnected,
+            },
+            &mut dirty_resync,
+            &mut effects2,
+        );
+        assert!(
+            dirty_resync.prompt_rail,
+            "RemoteThreadResynced must mark dirty.prompt_rail"
+        );
+        h.ui.commit_dirty(&dirty_resync);
+        assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_1);
+        assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_1);
+
+        // 3. Remote B closed -> must mark dirty.prompt_rail & bump active_target_rev
+        let target_rev_2 = h.ui.signals.active_target_rev.get_untracked();
+        let rail_rev_2 = h.ui.signals.prompt_rail_rev.get_untracked();
+        let mut dirty_close = DirtyFlags::default();
+        let mut effects3 = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::RemoteThreadClosed {
+                host_id: "peer-b".to_owned(),
+                thread_id: "thr-shared-id".to_owned(),
+            },
+            &mut dirty_close,
+            &mut effects3,
+        );
+        assert!(
+            dirty_close.prompt_rail,
+            "RemoteThreadClosed must mark dirty.prompt_rail"
+        );
+        h.ui.commit_dirty(&dirty_close);
+        assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_2);
+        assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_2);
+    });
+}
+
+#[test]
+fn p1_15_btw_explain_delta_bumps_only_btw_stream_rev_while_finished_bumps_aux_rev() {
+    with_test_harness(WorkbenchStore::empty_state(), |h| {
+        let aux0 = h.ui.signals.aux_rev.get_untracked();
+        let stream0 = h.ui.signals.btw_stream_rev.get_untracked();
+
+        let mut dirty_delta = DirtyFlags::default();
+        let mut effects = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::BtwExplainDelta {
+                request_id: "btw-req-1".to_owned(),
+                thread_id: "thr-1".to_owned(),
+                delta: "流式增量片段".to_owned(),
+            },
+            &mut dirty_delta,
+            &mut effects,
+        );
+        assert!(dirty_delta.btw_stream);
+        assert!(
+            !dirty_delta.aux,
+            "BtwExplainDelta MUST NOT set dirty.aux (prevents full auxiliary/scratchpad rebuild)"
+        );
+        h.ui.commit_dirty(&dirty_delta);
+        assert_eq!(h.ui.signals.btw_stream_rev.get_untracked(), stream0 + 1);
+        assert_eq!(h.ui.signals.aux_rev.get_untracked(), aux0);
+
+        let mut dirty_fin = DirtyFlags::default();
+        let mut effects2 = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::BtwExplainFinished {
+                request_id: "btw-req-1".to_owned(),
+                thread_id: "thr-1".to_owned(),
+                ok: true,
+                error: None,
+            },
+            &mut dirty_fin,
+            &mut effects2,
+        );
+        assert!(dirty_fin.btw_stream);
+        assert!(dirty_fin.aux);
+        h.ui.commit_dirty(&dirty_fin);
+        assert_eq!(h.ui.signals.btw_stream_rev.get_untracked(), stream0 + 2);
+        assert_eq!(h.ui.signals.aux_rev.get_untracked(), aux0 + 1);
+    });
+}
+
+#[test]
+fn p1_01_and_p2_05_preflight_context_registration_and_mark_changes_read_single_writer() {
+    use workbench_core::command::CommandSendError;
+    use workbench_core::model::DraftAnnotation;
+
+    use crate::contracts::{
+        DIFF_ANNOTATION_TARGET_PREFIX, DraftSubmitSource, PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest, SendDraftPayload,
+    };
+    use crate::store::diff_annotations_fingerprint;
+
+    struct LoadingThenReadyReviewer {
+        seen_context_fp: RefCell<Option<String>>,
+        ready: Cell<bool>,
+    }
+    impl PreflightReviewPort for LoadingThenReadyReviewer {
+        fn review_before_submit(
+            &self,
+            ui: &UiStore,
+            request: &PreflightReviewRequest,
+        ) -> PreflightReviewOutcome {
+            if let Some(ctx) = ui.preflight_context(request.request_id) {
+                *self.seen_context_fp.borrow_mut() = Some(ctx.annotations_fingerprint);
+            }
+            if self.ready.get() {
+                PreflightReviewOutcome::Ready
+            } else {
+                PreflightReviewOutcome::Loading {
+                    request_id: request.request_id,
+                }
+            }
+        }
+    }
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/p101"));
+    store.active_workspace_id = "ws-1".to_owned();
+    let mut t = sample_thread("thr-q", "ws-1", "队列会话", HarnessKind::Codex);
+    t.has_unread_changes = true;
+    store.threads.push(t);
+    store.active_thread_id = Some("thr-q".to_owned());
+
+    with_test_harness(store, |h| {
+        // 1. P1-01: Queued Diff-annotated payload registers immutable PreflightRequestContext.
+        let reviewer = Rc::new(LoadingThenReadyReviewer {
+            seen_context_fp: RefCell::new(None),
+            ready: Cell::new(false),
+        });
+        h.cx.register_preflight_reviewer(
+            PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+            Rc::clone(&reviewer) as Rc<dyn PreflightReviewPort>,
+        );
+        let diff_ann = DraftAnnotation::new(
+            "da-1",
+            format!("{DIFF_ANNOTATION_TARGET_PREFIX}thr-q|src/lib.rs|1"),
+            0..10,
+            "fn main()",
+            "检查此处",
+        );
+        let expected_fp = diff_annotations_fingerprint(std::slice::from_ref(&diff_ann));
+        let payload = SendDraftPayload {
+            workspace_id: "ws-1".to_owned(),
+            thread_id: Some("thr-q".to_owned()),
+            remote_host_id: None,
+            remote_shared_workspace_id: None,
+            content: "queued msg".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            references: Vec::new(),
+            annotations: vec![diff_ann],
+            images: Vec::new(),
+            files: Vec::new(),
+            request_next_prompts: false,
+            draft_key: "thr-q".to_owned(),
+            draft_version: 7,
+            submit_source: DraftSubmitSource::Queued {
+                queue_item_id: "qi-42".to_owned(),
+            },
+        };
+        h.cx.dispatch(UiIntent::SendDraft(payload.clone()));
+        assert_eq!(
+            reviewer.seen_context_fp.borrow().as_deref(),
+            Some(expected_fp.as_str())
+        );
+        let pending_req_id =
+            h.ui.pending_preflight_review()
+                .expect("Loading outcome records pending_preflight_review")
+                .request_id;
+        let stored_ctx =
+            h.ui.preflight_context(pending_req_id)
+                .expect("Loading outcome retains PreflightRequestContext");
+        assert_eq!(stored_ctx.queue_item_id.as_deref(), Some("qi-42"));
+        assert_eq!(stored_ctx.annotations_fingerprint, expected_fp);
+
+        // Once Ready, context is cleaned up after preflight completes.
+        reviewer.ready.set(true);
+        h.cx.dispatch(UiIntent::SendDraft(payload));
+        assert!(h.ui.pending_preflight_review().is_none());
+
+        // 2. P2-05: MarkChangesRead routed via bridge/dispatch marks read on live transport,
+        //    and rolls back when disconnected.
+        let ws_rev0 = h.ui.signals.workspace_rev.get_untracked();
+        let sb_rev0 = h.ui.signals.sidebar_rev.get_untracked();
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::MarkChangesRead {
+                thread_id: "thr-q".to_owned(),
+            },
+        )));
+        assert!(!h.ui.model.borrow().threads[0].has_unread_changes);
+        assert!(h.ui.signals.workspace_rev.get_untracked() > ws_rev0);
+        assert!(h.ui.signals.sidebar_rev.get_untracked() > sb_rev0);
+
+        // Re-arm unread and simulate disconnected transport -> must roll back!
+        h.ui.model.borrow_mut().threads[0].has_unread_changes = true;
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Err(CommandSendError::Disconnected)));
+        h.cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::MarkChangesRead {
+                thread_id: "thr-q".to_owned(),
+            },
+        )));
+        assert!(
+            h.ui.model.borrow().threads[0].has_unread_changes,
+            "disconnected MarkChangesRead must roll back optimistic read flag"
+        );
+    });
+}
+
+#[test]
+fn p1_14_palette_a_b_a_single_consumption_and_sidebar_error_zero_crosstalk() {
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/p114"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.threads.push(sample_thread(
+        "thr-base",
+        "ws-1",
+        "初始会话",
+        HarnessKind::Codex,
+    ));
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+
+        // 1. First query "A" succeeds and is consumed once (`last_consumed_result_seq = 1`).
+        let base_g0 = h.ui.search_coordinator.borrow().palette_generation;
+        state.palette.borrow_mut().query = "A".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting_with_base("A".to_owned(), 0, base_g0);
+        dispatch_palette_search(&h.cx, &state, "A".to_owned(), 0);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::SearchResults(ThreadSearchPage {
+                query: "A".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: PALETTE_SEARCH_PAGE_SIZE,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-old-A",
+                    "ws-1",
+                    "旧 A 结果",
+                    HarnessKind::Codex,
+                )],
+                results: vec![ThreadSearchResult {
+                    thread_id: "thr-old-A".to_owned(),
+                    title_matched: true,
+                    title_highlights: Vec::new(),
+                    body_hit: None,
+                    body_match_count: 0,
+                }],
+            }),
+        );
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-old-A");
+        assert_eq!(state.palette.borrow().last_consumed_result_seq, 1);
+
+        // 2. User edits A -> B -> A (still in debounce / not yet dispatched).
+        let base_g1 = h.ui.search_coordinator.borrow().palette_generation;
+        state.palette.borrow_mut().query = "B".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting_with_base("B".to_owned(), 0, base_g1);
+        state.palette.borrow_mut().query = "A".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting_with_base("A".to_owned(), 0, base_g1);
+
+        // 3. Interleave Sidebar search success + overlay resync + Sidebar search error!
+        h.cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Sidebar,
+            query: "side-ok".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 50,
+        });
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::SearchResults(ThreadSearchPage {
+                query: "side-ok".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-side-hit",
+                    "ws-1",
+                    "侧栏命中",
+                    HarnessKind::Pi,
+                )],
+                results: Vec::new(),
+            }),
+        );
+        // Trigger overlay resync while old A is still sitting in `palette_search_results`.
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            state.palette.borrow().awaiting_request.is_some(),
+            "cached old A result MUST NEVER prematurely satisfy new A awaiting_request"
+        );
+
+        // Now Sidebar fails with SearchThreads error -> must land ONLY in sidebar_search_error.
+        h.cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Sidebar,
+            query: "side-bad".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 50,
+        });
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "SearchThreads".to_owned(),
+                message: "sidebar fts syntax err".to_owned(),
+            },
+        );
+        assert!(
+            h.ui.transient.borrow().sidebar_search_error.is_some(),
+            "Sidebar error must be recorded in sidebar_search_error"
+        );
+        assert!(
+            h.ui.transient.borrow().palette_search_error.is_none(),
+            "Sidebar error must NOT pollute palette_search_error"
+        );
+        assert!(state.palette.borrow().search_error.is_none());
+        assert!(state.palette.borrow().awaiting_request.is_some());
+
+        // 4. Now new A dispatches and returns distinct result -> consumed once, Sidebar error intact!
+        dispatch_palette_search(&h.cx, &state, "A".to_owned(), 0);
+        assert!(
+            h.ui.transient.borrow().sidebar_search_error.is_some(),
+            "dispatching Palette search must NOT clear sidebar_search_error"
+        );
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::SearchResults(ThreadSearchPage {
+                query: "A".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: PALETTE_SEARCH_PAGE_SIZE,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-new-A",
+                    "ws-1",
+                    "新 A 结果",
+                    HarnessKind::Agy,
+                )],
+                results: vec![ThreadSearchResult {
+                    thread_id: "thr-new-A".to_owned(),
+                    title_matched: true,
+                    title_highlights: Vec::new(),
+                    body_hit: None,
+                    body_match_count: 0,
+                }],
+            }),
+        );
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-new-A");
+        assert_eq!(state.palette.borrow().last_consumed_result_seq, 2);
+        assert!(
+            h.ui.transient.borrow().sidebar_search_error.is_some(),
+            "Palette SearchResults must NOT clear sidebar_search_error"
+        );
+    });
+}
+
+#[test]
+fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font_floor() {
+    use workbench_core::command::CommandSendError;
+    use workbench_core::model::{ActiveRemoteThreadState, TranscriptPage};
+    use workbench_core::peer::RemoteThreadSummary;
+
+    use super::import_modal::ImportOriginTarget;
+
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/p113"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.active_thread_id = None; // blank local new-thread draft
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-dc-1",
+                    "断连保护测试会话",
+                    "/repo/p113",
+                    false,
+                    None,
+                )],
+                skipped_count: 1,
+                skipped_samples: vec!["corrupt-a.jsonl".to_owned()],
+            }),
+        );
+
+        // 1. P1-13 Disconnected transport: NEVER latches importing = true; modal remains Esc-closable!
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Err(CommandSendError::Disconnected)));
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-dc-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "disconnected import must NEVER lock modal in importing = true"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_target
+                .is_none()
+        );
+        assert!(handle_import_modal_escape(&h.cx, &state));
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(!h.ui.overlays.borrow().import_sessions_open);
+
+        // 2. P1-13 Backpressure queued -> cancel exhausted -> terminal failure unlocks modal!
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-bp-1",
+                    "背压取消测试会话",
+                    "/repo/p113",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        }));
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-bp-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(
+            state.import_sessions.borrow().importing,
+            "QueuedBackpressure should enter importing = true while queued"
+        );
+        // Move queued import into exhausted_backpressure and cancel it.
+        let queued = std::mem::take(&mut *h.ui.pending_backpressure.borrow_mut());
+        assert!(!queued.is_empty());
+        h.ui.exhausted_backpressure.borrow_mut().extend(queued);
+        h.cx.dispatch(UiIntent::CancelBackpressuredCommand { index: 0 });
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(
+            !state.import_sessions.borrow().importing,
+            "cancelling backpressured import must unlock importing = false"
+        );
+        assert!(state.import_sessions.borrow().error_message.is_some());
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_target
+                .is_none()
+        );
+
+        // 3. P2-04: Blank local new-thread (`active_thread_id = None`) vs Remote thread
+        //    (`active_thread_id = None, active_remote_thread = Some(...)`) strictly isolated!
+        *h.ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .selected_keys
+                .contains(&(HarnessKind::Codex, "ext-bp-1".to_owned())),
+            "selection must stay preserved after backpressure cancel for immediate retry"
+        );
+        submit_import_selected_sessions(&h.cx, &state);
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_target
+                .as_ref()
+                .is_some_and(|o| !o.is_remote && o.local_thread_id.is_none())
+        );
+
+        // User switches to a remote thread (note: `active_thread_id` is STILL `None`!).
+        let remote_summary = RemoteThreadSummary {
+            host_id: "peer-z".to_owned(),
+            shared_workspace_id: "sw-z".to_owned(),
+            thread_id: "rem-z".to_owned(),
+            title: "远端会话 Z".to_owned(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let empty_page = TranscriptPage {
+            thread_id: "rem-z".to_owned(),
+            items: Vec::new(),
+            total_items: 0,
+            earliest_seq: None,
+            latest_seq: None,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        h.ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+            "peer-z".to_owned(),
+            "Peer Z".to_owned(),
+            remote_summary,
+            empty_page,
+            1,
+        ));
+        assert!(
+            !ImportOriginTarget {
+                is_remote: false,
+                host_id: None,
+                shared_workspace_id: None,
+                local_thread_id: None,
+                batch_seq: 1,
+            }
+            .matches_current(&h.ui.model.borrow()),
+            "blank local origin must NOT match active remote thread"
+        );
+
+        let intents_before = h.emitted_intents.borrow().len();
+        let mut imported = sample_thread("thr-imp-z", "ws-1", "导入结果", HarnessKind::Codex);
+        imported.native_session_id = Some("ext-bp-1".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/p113")],
+                imported_threads: vec![imported],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(
+            h.ui.overlays.borrow().import_sessions_open,
+            "switching from blank local to remote must block auto-close & auto-jump"
+        );
+        assert!(!h.emitted_intents.borrow()[intents_before..].iter().any(
+            |i| matches!(i, UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-imp-z")
+        ));
+
+        // 4. P1-12: PaletteRow::File dispatches `workspace / preview_artifact`.
+        h.cx.dispatch(UiIntent::CloseImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        {
+            let mut pal = state.palette.borrow_mut();
+            pal.scope = Scope::Workspaces;
+            pal.changes = vec![("src/main.rs".to_owned(), "本回合 · +2 −1".to_owned())];
+        }
+        let file_row = state
+            .palette
+            .borrow()
+            .rows()
+            .iter()
+            .position(|r| matches!(r, PaletteRow::File(0)))
+            .expect("file row must appear in Workspaces scope");
+        accept_palette_row(&h.cx, &state, Some(file_row));
+        assert!(h.emitted_intents.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::Custom {
+                domain: "workspace",
+                action,
+                payload: Some(path),
+            } if action == "preview_artifact" && path == "src/main.rs"
+        )));
+
+        // 5. P2-06: Import modal Chinese labels ("当前工作区过滤：", "样本：") must strictly use
+        //    `ui_font_px` (>= 15px), never combined into a `code_font_px` text call.
+        let import_src = include_str!("import_modal.rs");
+        assert!(
+            !import_src.contains("format!(\"当前工作区过滤："),
+            "当前工作区过滤 label must be split out of code_font_px"
+        );
+        assert!(
+            !import_src.contains("format!(\"样本："),
+            "样本 label must be split out of code_font_px"
+        );
+        assert!(import_src.contains("text(\"当前工作区过滤：\")"));
+        assert!(import_src.contains("text(\"样本：\")"));
     });
 }

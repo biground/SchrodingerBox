@@ -1043,6 +1043,12 @@ pub fn install(cx: &FeatureCtx) {
             ..
         } => {
             domain.settle_interaction(None, None, &updated_thread.id, interaction_id);
+            let _ = ui.clear_interaction_submissions_matching(
+                None,
+                None,
+                &updated_thread.id,
+                interaction_id,
+            );
         }
         CoreEvent::RemoteInteractionResolved {
             host_id,
@@ -1057,9 +1063,17 @@ pub fn install(cx: &FeatureCtx) {
                 thread_id,
                 interaction_id,
             );
+            let _ = ui.clear_interaction_submissions_matching(
+                Some(host_id.as_str()),
+                shared_ws.as_deref(),
+                thread_id,
+                interaction_id,
+            );
         }
         CoreEvent::Error { operation, message } => {
             let _ = domain.handle_core_error(ui, operation, message);
+            let (base_op, target_arg) = parse_operation_and_target(operation);
+            let _ = ui.fail_interaction_submissions_on_core_error(base_op, target_arg, message);
         }
         _ => {}
     });
@@ -1271,6 +1285,7 @@ impl CardRenderPort for NshCardRenderPort {
 
         dynamic(move || {
             let _ = domain.rev.get();
+            let _ = cx_dyn.store.signals.transient_rev.get();
             let _ = cx_dyn.store.signals.theme_mode.get();
             let theme = current_theme();
             render_interaction_card_view(&cx_dyn, &theme, &target_dyn, &card_dyn)

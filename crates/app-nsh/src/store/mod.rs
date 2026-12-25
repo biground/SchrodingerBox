@@ -28,12 +28,13 @@ use workbench_core::theme::ThemeMode;
 use workbench_core::watch::WatchdogAlertEntry;
 
 use crate::bridge::recovery::{PumpMetrics, RecoveryCommandMeta};
+use crate::contracts::ports::{ComposerDraftBridgePort, ComposerExtraSnapshot};
 use crate::contracts::{
     CompositePreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
     FocusRegionConsumerRegistry, IntentHandlerRegistry, NarrowSidebarOverlayPort, PageConsumer,
     PreflightRevalidateNotice, PreflightRevalidateRegistry, PreflightReviewOutcome,
     PreflightReviewPort, ReviewSubTab, RightPanelRoute, SearchConsumer, SessionSubTab,
-    SettingsCloseInterceptorRegistry,
+    SettingsCloseInterceptorRegistry, is_diff_annotation,
 };
 use crate::shell::esc_stack::{BlockingModalState, EscStackState};
 use crate::shell::session_tabs::SessionTabsState;
@@ -207,6 +208,20 @@ impl SearchCoordinatorState {
 
     pub fn has_pending_work(&self) -> bool {
         self.is_busy() || self.queued_sidebar.is_some() || self.queued_palette.is_some()
+    }
+
+    pub fn consumer_has_pending_work(&self, consumer: SearchConsumer) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|req| req.consumer == consumer)
+            || self
+                .pending_dispatch
+                .as_ref()
+                .is_some_and(|req| req.consumer == consumer)
+            || match consumer {
+                SearchConsumer::Sidebar => self.queued_sidebar.is_some(),
+                SearchConsumer::Palette => self.queued_palette.is_some(),
+            }
     }
 
     pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
@@ -1015,6 +1030,86 @@ pub struct SubmitDispatchReceipt {
     pub outcome: SubmitDispatchOutcome,
 }
 
+/// Immutable preflight request identity context registered for live & queued submissions (`P1-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightRequestContext {
+    pub request_id: u64,
+    pub draft_key: String,
+    pub draft_version: u64,
+    pub queue_item_id: Option<String>,
+    pub annotations_fingerprint: String,
+}
+
+/// Computes the deterministic Diff-annotation fingerprint matching `features/workspace/diff_preflight.rs` (`P1-01`).
+pub fn diff_annotations_fingerprint(annotations: &[DraftAnnotation]) -> String {
+    let mut buf = String::new();
+    for ann in annotations {
+        if !is_diff_annotation(ann) {
+            continue;
+        }
+        buf.push_str(&ann.id);
+        buf.push('\u{1f}');
+        buf.push_str(&ann.target_item_id);
+        buf.push('\u{1f}');
+        buf.push_str(&ann.source_start.to_string());
+        buf.push(':');
+        buf.push_str(&ann.source_end.to_string());
+        buf.push('\u{1f}');
+        buf.push_str(&ann.quote);
+        buf.push('\u{1e}');
+    }
+    buf
+}
+
+/// Unified interaction submission identity shared across `209` inline cards and `211` Pending (`P1-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharedInteractionKey {
+    pub host_id: Option<String>,
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub interaction_id: String,
+}
+
+/// Unified submission lock state for one [`SharedInteractionKey`] (`P1-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedSubmissionState {
+    InFlight,
+    Failed(String),
+}
+
+/// Authoritative parent-layer dispatch outcome for `UiIntent::ResolveApproval` (`P1-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDispatchOutcome {
+    Accepted,
+    QueuedBackpressure,
+    Disconnected,
+    Rejected(String),
+}
+
+/// Monotonic receipt written by `bridge::dispatch` on `UiIntent::ResolveApproval` (`P1-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalDispatchReceipt {
+    pub seq: u64,
+    pub key: SharedInteractionKey,
+    pub outcome: ApprovalDispatchOutcome,
+}
+
+/// Authoritative parent-layer dispatch outcome for `UiCommand::ImportLocalSessions` (`P1-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportDispatchOutcome {
+    Accepted,
+    QueuedBackpressure,
+    Disconnected,
+    Rejected(String),
+}
+
+/// Monotonic receipt written by `bridge::dispatch` on `UiCommand::ImportLocalSessions` (`P1-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDispatchReceipt {
+    pub seq: u64,
+    pub outcome: ImportDispatchOutcome,
+}
+
 /// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`, `F2`, `F4`)
 /// so `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
@@ -1034,8 +1129,36 @@ pub struct TransientPayloads {
     pub last_reference_excerpt: Option<ThreadReferenceExcerpt>,
     /// Isolated command-palette search results (`F4`: never pollutes `WorkbenchStore` sidebar results).
     pub palette_search_results: Option<ThreadSearchPage>,
+    /// Monotonic sequence number incremented once per freshly landed Palette search page (`P1-14`).
+    pub palette_search_result_seq: u64,
+    /// `SearchCoordinatorState::palette_generation` that produced `palette_search_results` (`P1-14`).
+    pub palette_search_result_generation: u64,
+    /// Consumer-isolated Palette search error `(palette_generation, message)` (`P1-14`).
+    pub palette_search_error: Option<(u64, String)>,
+    /// Isolated sidebar search results snapshot (`P1-14`).
+    pub sidebar_search_results: Option<ThreadSearchPage>,
+    /// Monotonic sequence number incremented once per freshly landed Sidebar search page (`P1-14`).
+    pub sidebar_search_result_seq: u64,
+    /// `SearchCoordinatorState::sidebar_generation` that produced `sidebar_search_results` (`P1-14`).
+    pub sidebar_search_result_generation: u64,
+    /// Consumer-isolated Sidebar search error `(sidebar_generation, message)` (`P1-14`).
+    pub sidebar_search_error: Option<(u64, String)>,
     /// Isolated Library Inspector transcript page (`F4`: never mutates active main transcript).
     pub library_inspector_page: Option<TranscriptPage>,
+    /// Immutable preflight request contexts keyed by `request_id` (`P1-01`).
+    pub preflight_request_contexts: HashMap<u64, PreflightRequestContext>,
+    /// Shared interaction submission lock table unifying `209` cards and `211` Pending (`P1-07`).
+    pub shared_interaction_submissions: HashMap<SharedInteractionKey, SharedSubmissionState>,
+    /// Monotonic sequence counter for `UiIntent::ResolveApproval` dispatch receipts (`P1-07`).
+    pub approval_dispatch_seq: u64,
+    /// Latest authoritative approval dispatch receipt (`P1-07`).
+    pub last_approval_dispatch_receipt: Option<ApprovalDispatchReceipt>,
+    /// Monotonic sequence counter for `UiCommand::ImportLocalSessions` dispatch receipts (`P1-13`).
+    pub import_dispatch_seq: u64,
+    /// Latest authoritative import dispatch receipt (`P1-13`).
+    pub last_import_dispatch_receipt: Option<ImportDispatchReceipt>,
+    /// Terminal disconnect/backpressure-cancel failure for an in-flight import batch `(seq, reason)` (`P1-13`).
+    pub import_terminal_failure: Option<(u64, String)>,
     /// Last typed draft mutation outcome (`F2`).
     pub last_draft_mutation: Option<DraftMutationResult>,
     /// Visible reason when preflight review or remote parameter validation blocked a send (`F2`).
@@ -1336,6 +1459,8 @@ pub struct UiStore {
     pub preflight_review: RefCell<Rc<dyn PreflightReviewPort>>,
     /// Unclipped full-window narrow-screen (`640–759 DIP`) sidebar overlay port (`Prep-C`, `206`).
     pub narrow_sidebar_overlay: RefCell<Option<Rc<dyn NarrowSidebarOverlayPort>>>,
+    /// Cross-domain composer draft extra snapshot & cleanup bridge registered by `208` (`P1-11`).
+    pub composer_draft_bridge: RefCell<Option<Rc<dyn ComposerDraftBridgePort>>>,
     pub settings_close_interceptors: Rc<SettingsCloseInterceptorRegistry>,
     pub focus_consumers: Rc<FocusRegionConsumerRegistry>,
     pub tray_tx: RefCell<Option<flume::Sender<TrayCommand>>>,
@@ -1578,6 +1703,7 @@ impl UiStore {
             preflight_revalidate: Rc::new(PreflightRevalidateRegistry::new()),
             preflight_review: RefCell::new(preflight_port),
             narrow_sidebar_overlay: RefCell::new(None),
+            composer_draft_bridge: RefCell::new(None),
             settings_close_interceptors: Rc::new(SettingsCloseInterceptorRegistry::new()),
             focus_consumers: Rc::new(FocusRegionConsumerRegistry::new()),
             tray_tx: RefCell::new(None),
@@ -1772,6 +1898,265 @@ impl UiStore {
         };
         tr.last_submit_dispatch_receipt = Some(receipt.clone());
         receipt
+    }
+
+    /// Registers `208`'s [`ComposerDraftBridgePort`] (`P1-11`).
+    pub fn set_composer_draft_bridge(&self, port: Rc<dyn ComposerDraftBridgePort>) {
+        *self.composer_draft_bridge.borrow_mut() = Some(port);
+    }
+
+    /// Reads composer-local extras for `draft_key` without holding a `RefCell` borrow across calls (`P1-11`).
+    pub fn composer_extra_snapshot(&self, draft_key: &str) -> ComposerExtraSnapshot {
+        let port = self.composer_draft_bridge.borrow().clone();
+        port.map(|p| p.snapshot_for(self, draft_key))
+            .unwrap_or_default()
+    }
+
+    /// Clears composer-local extras for `draft_key` without holding a `RefCell` borrow across calls (`P1-11`).
+    pub fn clear_composer_extras(&self, draft_key: &str) {
+        let port = self.composer_draft_bridge.borrow().clone();
+        if let Some(p) = port {
+            p.clear_extras_for(self, draft_key);
+        }
+    }
+
+    /// Registers an immutable [`PreflightRequestContext`] keyed by `ctx.request_id` (`P1-01`).
+    pub fn register_preflight_context(&self, ctx: PreflightRequestContext) {
+        let mut tr = self.transient.borrow_mut();
+        if tr.preflight_request_contexts.len() >= 128
+            && let Some(&oldest_id) = tr.preflight_request_contexts.keys().min()
+        {
+            tr.preflight_request_contexts.remove(&oldest_id);
+        }
+        tr.preflight_request_contexts.insert(ctx.request_id, ctx);
+    }
+
+    /// Looks up the registered [`PreflightRequestContext`] for `request_id` (`P1-01`).
+    pub fn preflight_context(&self, request_id: u64) -> Option<PreflightRequestContext> {
+        self.transient
+            .borrow()
+            .preflight_request_contexts
+            .get(&request_id)
+            .cloned()
+    }
+
+    /// Removes and returns the [`PreflightRequestContext`] for `request_id` (`P1-01`).
+    pub fn remove_preflight_context(&self, request_id: u64) -> Option<PreflightRequestContext> {
+        self.transient
+            .borrow_mut()
+            .preflight_request_contexts
+            .remove(&request_id)
+    }
+
+    /// Atomically acquires the shared interaction submission lock for `key` (`P1-07`).
+    /// Returns `false` if `key` is already `InFlight`; transitions `None | Failed -> InFlight` and returns `true`.
+    pub fn begin_interaction_submission(&self, key: SharedInteractionKey) -> bool {
+        let mut tr = self.transient.borrow_mut();
+        if matches!(
+            tr.shared_interaction_submissions.get(&key),
+            Some(SharedSubmissionState::InFlight)
+        ) {
+            return false;
+        }
+        tr.shared_interaction_submissions
+            .insert(key, SharedSubmissionState::InFlight);
+        true
+    }
+
+    /// Transitions `key` to `Failed(reason)` so the user can explicitly retry (`P1-07`).
+    pub fn fail_interaction_submission(&self, key: &SharedInteractionKey, reason: String) -> bool {
+        let mut tr = self.transient.borrow_mut();
+        if matches!(
+            tr.shared_interaction_submissions.get(key),
+            Some(SharedSubmissionState::InFlight)
+        ) {
+            tr.shared_interaction_submissions
+                .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `key` from the shared interaction submission lock table (`P1-07`).
+    pub fn clear_interaction_submission(&self, key: &SharedInteractionKey) -> bool {
+        self.transient
+            .borrow_mut()
+            .shared_interaction_submissions
+            .remove(key)
+            .is_some()
+    }
+
+    /// Returns `true` when `key` currently has an in-flight submission (`P1-07`).
+    pub fn is_interaction_submitting(&self, key: &SharedInteractionKey) -> bool {
+        matches!(
+            self.transient
+                .borrow()
+                .shared_interaction_submissions
+                .get(key),
+            Some(SharedSubmissionState::InFlight)
+        )
+    }
+
+    /// Returns the current [`SharedSubmissionState`] for `key`, if any (`P1-07`).
+    pub fn interaction_submission_state(
+        &self,
+        key: &SharedInteractionKey,
+    ) -> Option<SharedSubmissionState> {
+        self.transient
+            .borrow()
+            .shared_interaction_submissions
+            .get(key)
+            .cloned()
+    }
+
+    /// Records a monotonic `UiIntent::ResolveApproval` dispatch receipt (`P1-07`).
+    pub fn record_approval_dispatch_receipt(
+        &self,
+        key: SharedInteractionKey,
+        outcome: ApprovalDispatchOutcome,
+    ) -> ApprovalDispatchReceipt {
+        let mut tr = self.transient.borrow_mut();
+        tr.approval_dispatch_seq = tr.approval_dispatch_seq.saturating_add(1);
+        let receipt = ApprovalDispatchReceipt {
+            seq: tr.approval_dispatch_seq,
+            key,
+            outcome,
+        };
+        tr.last_approval_dispatch_receipt = Some(receipt.clone());
+        receipt
+    }
+
+    /// Clears all shared submission lock entries matching a resolved interaction receipt (`P1-07`).
+    pub fn clear_interaction_submissions_matching(
+        &self,
+        host_id: Option<&str>,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> usize {
+        let mut tr = self.transient.borrow_mut();
+        let base_matches: Vec<SharedInteractionKey> = tr
+            .shared_interaction_submissions
+            .keys()
+            .filter(|k| {
+                k.host_id.as_deref() == host_id
+                    && k.thread_id == thread_id
+                    && k.interaction_id == interaction_id
+            })
+            .cloned()
+            .collect();
+        let target_keys: Vec<SharedInteractionKey> = match shared_workspace_id {
+            Some(sw) => base_matches
+                .into_iter()
+                .filter(|k| k.shared_workspace_id.as_deref() == Some(sw))
+                .collect(),
+            None if host_id.is_none() => base_matches
+                .into_iter()
+                .filter(|k| k.shared_workspace_id.is_none())
+                .collect(),
+            None => {
+                let none_ws: Vec<SharedInteractionKey> = base_matches
+                    .iter()
+                    .filter(|k| k.shared_workspace_id.is_none())
+                    .cloned()
+                    .collect();
+                if !none_ws.is_empty() {
+                    none_ws
+                } else if base_matches.len() == 1 {
+                    base_matches
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        let mut removed = 0usize;
+        for key in target_keys {
+            if tr.shared_interaction_submissions.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Unlocks a uniquely-identifiable in-flight shared submission upon `CoreEvent::Error` (`P1-07`).
+    pub fn fail_interaction_submissions_on_core_error(
+        &self,
+        base_op: &str,
+        target_arg: Option<&str>,
+        message: &str,
+    ) -> usize {
+        let mut tr = self.transient.borrow_mut();
+        let candidates: Vec<SharedInteractionKey> = match base_op {
+            "ResolveApproval" | "ResolveApprovalForSession" => tr
+                .shared_interaction_submissions
+                .iter()
+                .filter(|(k, st)| {
+                    k.host_id.is_none() && matches!(st, SharedSubmissionState::InFlight)
+                })
+                .map(|(k, _)| k.clone())
+                .collect(),
+            "ResolveRemoteInteraction" => {
+                let Some((err_host, err_tid)) = target_arg
+                    .and_then(|arg| arg.split_once('/'))
+                    .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
+                else {
+                    return 0;
+                };
+                tr.shared_interaction_submissions
+                    .iter()
+                    .filter(|(k, st)| {
+                        matches!(st, SharedSubmissionState::InFlight)
+                            && k.host_id.as_deref() == Some(err_host)
+                            && k.thread_id == err_tid
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        if candidates.len() == 1 {
+            tr.shared_interaction_submissions.insert(
+                candidates[0].clone(),
+                SharedSubmissionState::Failed(message.to_owned()),
+            );
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Records a monotonic `UiCommand::ImportLocalSessions` dispatch receipt (`P1-13`).
+    pub fn record_import_dispatch_receipt(
+        &self,
+        outcome: ImportDispatchOutcome,
+    ) -> ImportDispatchReceipt {
+        let mut tr = self.transient.borrow_mut();
+        tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
+        let receipt = ImportDispatchReceipt {
+            seq: tr.import_dispatch_seq,
+            outcome,
+        };
+        tr.last_import_dispatch_receipt = Some(receipt.clone());
+        tr.import_terminal_failure = None;
+        receipt
+    }
+
+    /// Records a terminal disconnect or backpressure-cancellation failure for an import batch (`P1-13`).
+    pub fn record_import_terminal_failure(&self, seq: u64, reason: String) {
+        let mut tr = self.transient.borrow_mut();
+        let effective_seq = if seq > 0 {
+            seq
+        } else {
+            tr.import_dispatch_seq = tr.import_dispatch_seq.saturating_add(1);
+            tr.import_dispatch_seq
+        };
+        tr.import_terminal_failure = Some((effective_seq, reason));
+    }
+
+    /// Clears any recorded terminal import failure (`P1-13`).
+    pub fn clear_import_terminal_failure(&self) {
+        self.transient.borrow_mut().import_terminal_failure = None;
     }
 
     /// Sets `session_tab_active` authoritatively in `UiPreferences` and synchronizes memory
@@ -2625,6 +3010,7 @@ impl UiStore {
         *self.core_shutdown_runner.borrow_mut() = None;
         *self.tray_tx.borrow_mut() = None;
         *self.settings_window_ref.borrow_mut() = None;
+        *self.composer_draft_bridge.borrow_mut() = None;
         self.draft_save_waiters.borrow_mut().clear();
         #[cfg(test)]
         {
