@@ -41,15 +41,17 @@ pub use monitor::{
 pub use peers::{
     DraftFieldGuard, GRANT_HARNESS_ORDER, PairingCodePreview, PeerGrantDraftState, PeerGrantPreset,
     PeerShareChannel, PeersPageState, PeersSettingsTab, SELF_HOSTED_RELAY_AI_PROMPT,
-    build_mcp_dot_subscription_prompt, build_mcp_generic_client_json, capability_preset_label,
-    confirm_revoke_peer, confirm_unpair_peer, format_mcp_endpoint_url,
+    active_permissioned_invite, build_mcp_dot_subscription_prompt, build_mcp_generic_client_json,
+    capability_preset_label, confirm_revoke_peer, confirm_unpair_peer, format_mcp_endpoint_url,
     format_mcp_subscription_expiry, format_mcp_tailscale_funnel_command, format_pairing_countdown,
     format_permissioned_invite_summary_from_code, format_short_fingerprint,
-    generate_permissioned_pairing_code, mask_mcp_bearer_token, parse_pairing_code_preview,
+    generate_permissioned_pairing_code, invalidate_active_permissioned_invite,
+    is_permissioned_invite_active, mask_mcp_bearer_token, parse_pairing_code_preview,
     peer_grant_read_write_tag, refresh_peers_section_data, render_peers_page,
-    resolve_channel_pairing_transport, restore_revoked_peer, save_editing_peer_grant,
-    should_run_any_pairing_countdown, toggle_capability_bit, validate_custom_public_addr,
-    validate_mcp_bridge_port,
+    resolve_channel_pairing_transport, restore_revoked_peer, save_custom_public_addr,
+    save_editing_peer_grant, save_mcp_bridge_port, save_peer_relay_url, select_peer_share_channel,
+    should_run_any_pairing_countdown, toggle_capability_bit, toggle_remote_access_enabled,
+    validate_custom_public_addr, validate_mcp_bridge_port,
 };
 pub use qr::{QR_QUIET_ZONE_MODULES, QrCode, build_qr_canvas_painter};
 pub use usage::{
@@ -77,6 +79,8 @@ thread_local! {
 /// Per-[`UiStore`] runtime state for WO-215 (`Peers`, `Usage`, and `Monitor`).
 pub struct SettingsExtraRuntime {
     pub local_rev: Signal<u64>,
+    pub usage_requery_rev: Signal<u64>,
+    pub peer_resync_rev: Signal<u64>,
     pub monitor: RefCell<MonitorLiveCoordinator>,
     pub peers: RefCell<PeersPageState>,
     pub usage: RefCell<UsagePageState>,
@@ -86,6 +90,8 @@ impl SettingsExtraRuntime {
     fn new() -> Self {
         Self {
             local_rev: signal(0),
+            usage_requery_rev: signal(0),
+            peer_resync_rev: signal(0),
             monitor: RefCell::new(MonitorLiveCoordinator::new()),
             peers: RefCell::new(PeersPageState::default()),
             usage: RefCell::new(UsagePageState::default()),
@@ -95,6 +101,16 @@ impl SettingsExtraRuntime {
     pub fn bump_local(&self) {
         let next = self.local_rev.get_untracked().saturating_add(1);
         self.local_rev.set(next);
+    }
+
+    pub fn bump_usage_requery(&self) {
+        let next = self.usage_requery_rev.get_untracked().saturating_add(1);
+        self.usage_requery_rev.set(next);
+    }
+
+    pub fn bump_peer_resync(&self) {
+        let next = self.peer_resync_rev.get_untracked().saturating_add(1);
+        self.peer_resync_rev.set(next);
     }
 }
 
@@ -189,15 +205,18 @@ pub fn install(cx: &FeatureCtx) {
         let shutdown = cx_eff.store.signals.shutdown_closing.get();
 
         // A. Strict 5s Monitor polling lifecycle guard (`R2 §四`):
-        // Active ONLY when `settings_open && section == Monitor && live_sig && !shutdown`.
+        // Active ONLY when `settings_open && section == Monitor && live_sig && !shutdown && !automation_off`.
         // Switching section or closing Settings window IMMEDIATELY cancels & resets.
-        let allowed = !shutdown && effective_monitor_live_enabled(settings_open, section, live_sig);
+        let automation_off = *cx_eff.store.automation_disable_polling.borrow();
+        let allowed = !shutdown
+            && !automation_off
+            && effective_monitor_live_enabled(settings_open, section, live_sig);
         if !allowed {
-            let cancelled =
-                rt_eff
-                    .monitor
-                    .borrow_mut()
-                    .reconcile_lifecycle(settings_open, section, shutdown);
+            let cancelled = rt_eff.monitor.borrow_mut().reconcile_lifecycle(
+                settings_open,
+                section,
+                shutdown || automation_off,
+            );
             if !live_sig {
                 // Ensure generation advances even if toggled off externally.
                 let _ = rt_eff.monitor.borrow_mut().stop();
@@ -232,7 +251,8 @@ pub fn install(cx: &FeatureCtx) {
         }
 
         // B. Peers lifecycle: lazy refresh on entry, clear sensitive state on leave/close,
-        // and zero-idle-repaint 1s pairing countdown strictly while unexpired invite is visible.
+        // and single-task zero-idle-repaint 1s pairing countdown strictly while an active
+        // (non-cancelled, non-redeemed, unexpired) invite is visible (`P2-1`).
         if settings_open && section == SettingsSection::Peers {
             let needs_load = !rt_eff.peers.borrow().loaded_once;
             if needs_load {
@@ -249,48 +269,116 @@ pub fn install(cx: &FeatureCtx) {
                     st.legacy_v1_expanded,
                     tr.last_pairing_code.as_ref(),
                     tr.last_permissioned_pairing_code.as_ref(),
+                    tr.last_cancelled_invite.as_ref(),
+                    &tr.peer_grants,
+                    st.invalidated_invite_id.as_deref(),
                     now_ms,
                 )
             };
-            if countdown_active && try_os().is_some() {
-                let rt_tick = Rc::clone(&rt_eff);
-                let store_tick = Rc::clone(&cx_eff.store);
-                spawn(async move {
-                    loop {
-                        timer(Duration::from_secs(1)).await;
-                        let still_active = {
-                            let open = store_tick.signals.settings_open.get_untracked();
-                            let sec = store_tick.signals.settings_section.get_untracked();
-                            let st = rt_tick.peers.borrow();
-                            let tr = store_tick.transient.borrow();
-                            should_run_any_pairing_countdown(
-                                open,
-                                sec,
-                                st.legacy_v1_expanded,
-                                tr.last_pairing_code.as_ref(),
-                                tr.last_permissioned_pairing_code.as_ref(),
-                                unix_epoch_ms(),
-                            )
-                        };
-                        rt_tick.bump_local();
-                        if !still_active {
-                            break;
-                        }
+            if countdown_active {
+                let spawn_gen = {
+                    let mut st = rt_eff.peers.borrow_mut();
+                    if st.countdown_running {
+                        None
+                    } else {
+                        st.countdown_running = true;
+                        st.countdown_generation = st.countdown_generation.saturating_add(1);
+                        Some(st.countdown_generation)
                     }
-                });
+                };
+                if let Some(my_gen) = spawn_gen
+                    && try_os().is_some()
+                {
+                    let rt_tick = Rc::clone(&rt_eff);
+                    let store_tick = Rc::clone(&cx_eff.store);
+                    spawn(async move {
+                        loop {
+                            timer(Duration::from_secs(1)).await;
+                            let still_active = {
+                                let open = store_tick.signals.settings_open.get_untracked();
+                                let sec = store_tick.signals.settings_section.get_untracked();
+                                let st = rt_tick.peers.borrow();
+                                let tr = store_tick.transient.borrow();
+                                st.countdown_running
+                                    && st.countdown_generation == my_gen
+                                    && should_run_any_pairing_countdown(
+                                        open,
+                                        sec,
+                                        st.legacy_v1_expanded,
+                                        tr.last_pairing_code.as_ref(),
+                                        tr.last_permissioned_pairing_code.as_ref(),
+                                        tr.last_cancelled_invite.as_ref(),
+                                        &tr.peer_grants,
+                                        st.invalidated_invite_id.as_deref(),
+                                        unix_epoch_ms(),
+                                    )
+                            };
+                            if !still_active {
+                                let mut st = rt_tick.peers.borrow_mut();
+                                if st.countdown_generation == my_gen {
+                                    st.countdown_running = false;
+                                }
+                                break;
+                            }
+                            rt_tick.bump_local();
+                        }
+                    });
+                }
+            } else {
+                let mut st = rt_eff.peers.borrow_mut();
+                st.countdown_running = false;
+                st.countdown_generation = st.countdown_generation.saturating_add(1);
             }
         } else {
             rt_eff.peers.borrow_mut().on_leave_or_close();
         }
 
-        // C. Usage lifecycle: lazy refresh on entry, cancel active scan on leave/close.
+        // C. Usage lifecycle (`P1-3`): refresh whenever entering Usage with no scan/query in flight,
+        // and cancel background work on leave/close so re-entering always gets fresh data.
         if settings_open && section == SettingsSection::Usage {
-            let needs_load = !rt_eff.usage.borrow().loaded_once;
-            if needs_load {
+            let should_refresh = {
+                let st = rt_eff.usage.borrow();
+                !st.active_in_usage_section && !st.scanning && !st.querying
+            };
+            if should_refresh {
                 refresh_usage_page(&cx_eff, &rt_eff);
             }
         } else {
             rt_eff.usage.borrow_mut().cancel_background_work();
+        }
+    });
+
+    // 4. Reactive quota-snapshot requery effect for Usage (`P1-3`).
+    let cx_uq = cx.clone();
+    let rt_uq = Rc::clone(&runtime);
+    effect(move || {
+        let rev = rt_uq.usage_requery_rev.get();
+        if rev == 0 {
+            return;
+        }
+        let open = cx_uq.store.signals.settings_open.get_untracked();
+        let sec = cx_uq.store.signals.settings_section.get_untracked();
+        let should_requery = {
+            let mut st = rt_uq.usage.borrow_mut();
+            let pending = st.pending_quota_requery;
+            st.pending_quota_requery = false;
+            pending && open && sec == SettingsSection::Usage
+        };
+        if should_requery {
+            requery_usage_page(&cx_uq, &rt_uq);
+        }
+    });
+
+    // 5. Reactive optimistic-version-conflict resync effect for inline peer grant editing (`P2-6`).
+    let cx_pr = cx.clone();
+    let rt_pr = Rc::clone(&runtime);
+    effect(move || {
+        let rev = rt_pr.peer_resync_rev.get();
+        if rev == 0 {
+            return;
+        }
+        if rt_pr.peers.borrow().editing_grant_needs_version_resync {
+            cx_pr.dispatch(UiIntent::DispatchCore(Box::new(UiCommand::ListPeerGrants)));
         }
     });
 }
@@ -302,13 +390,16 @@ fn observe_settings_extra_core_event(
 ) {
     let mut dirty = false;
     match event {
-        CoreEvent::MemoryTelemetryUpdated(_) => {
-            runtime.monitor.borrow_mut().record_sampled_now();
-            dirty = true;
+        CoreEvent::MemoryTelemetryUpdated(telemetry) => {
+            if telemetry.app_private_ws_bytes > 0 {
+                runtime.monitor.borrow_mut().record_sampled_now();
+                dirty = true;
+            }
         }
         CoreEvent::PermissionedPairingCodeGenerated { .. } => {
             let mut st = runtime.peers.borrow_mut();
             st.permissioned_invite_invalidated = false;
+            st.invalidated_invite_id = None;
             st.qr_revealed = false;
             st.feedback = Some((
                 false,
@@ -316,19 +407,40 @@ fn observe_settings_extra_core_event(
             ));
             dirty = true;
         }
-        CoreEvent::PeerInviteCancelled { cancelled, .. } => {
+        CoreEvent::PeerInviteCancelled {
+            invite_id,
+            cancelled,
+        } => {
             let mut st = runtime.peers.borrow_mut();
+            st.invalidated_invite_id = Some(invite_id.clone());
             st.qr_revealed = false;
+            st.countdown_running = false;
+            st.countdown_generation = st.countdown_generation.saturating_add(1);
             if *cancelled {
                 st.feedback = Some((false, "已取消待配对邀请".to_owned()));
             }
             dirty = true;
         }
         CoreEvent::PeerGrantUpdated { grant } => {
+            let current_invite_id = ui
+                .transient
+                .borrow()
+                .last_permissioned_pairing_code
+                .as_ref()
+                .map(|inv| inv.invite_id.clone());
             let mut st = runtime.peers.borrow_mut();
+            if let Some(source_id) = grant.source_invite_id.as_deref()
+                && current_invite_id.as_deref() == Some(source_id)
+            {
+                st.invalidated_invite_id = Some(source_id.to_owned());
+                st.qr_revealed = false;
+                st.countdown_running = false;
+                st.countdown_generation = st.countdown_generation.saturating_add(1);
+            }
             if st.editing_grant_peer_id.as_deref() == Some(grant.peer_id.as_str()) {
                 st.editing_grant_peer_id = None;
                 st.editing_grant_error = None;
+                st.editing_grant_needs_version_resync = false;
             }
             st.feedback = Some((
                 false,
@@ -338,6 +450,25 @@ fn observe_settings_extra_core_event(
                 ),
             ));
             dirty = true;
+        }
+        CoreEvent::PeerGrantsLoaded { grants } => {
+            let mut st = runtime.peers.borrow_mut();
+            if st.editing_grant_needs_version_resync
+                && let Some(pid) = st.editing_grant_peer_id.clone()
+            {
+                let model = ui.model.borrow();
+                if let Some(latest) = grants.iter().find(|g| g.peer_id == pid) {
+                    st.editing_grant_expected_version = latest.version;
+                    st.editing_grant_draft =
+                        PeerGrantDraftState::from_grant_for_store(latest, &model);
+                } else {
+                    st.editing_grant_expected_version = 0;
+                    st.editing_grant_draft = PeerGrantDraftState::default();
+                }
+                st.editing_grant_needs_version_resync = false;
+                st.feedback = Some((false, "已同步最新权限版本，请确认后重新保存".to_owned()));
+                dirty = true;
+            }
         }
         CoreEvent::PeerGrantRevoked { peer_id } => {
             let mut st = runtime.peers.borrow_mut();
@@ -408,16 +539,29 @@ fn observe_settings_extra_core_event(
             } else if operation.contains("UpdatePeerGrant") {
                 st.editing_grant_error = Some(message.clone());
                 st.feedback = Some((true, format!("保存权限失败：{message}")));
+                let is_conflict =
+                    message.contains("version_conflict") || message.contains("版本冲突");
+                if is_conflict {
+                    st.editing_grant_needs_version_resync = true;
+                }
+                drop(st);
+                if is_conflict {
+                    runtime.bump_peer_resync();
+                }
                 dirty = true;
             } else if operation.contains("Pairing") || operation.contains("Peer") {
                 st.feedback = Some((true, format!("跨机互联错误：{message}")));
                 dirty = true;
             }
         }
-        CoreEvent::AgyQuotaUpdated { .. } | CoreEvent::CodexRateLimitsUpdated(_) => {
+        CoreEvent::AgyQuotaUpdated { .. }
+        | CoreEvent::CodexRateLimitsUpdated(_)
+        | CoreEvent::InitialStateLoaded(_) => {
             if ui.signals.settings_open.get_untracked()
                 && ui.signals.settings_section.get_untracked() == SettingsSection::Usage
             {
+                runtime.usage.borrow_mut().pending_quota_requery = true;
+                runtime.bump_usage_requery();
                 dirty = true;
             }
         }

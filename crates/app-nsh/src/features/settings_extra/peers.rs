@@ -1040,13 +1040,56 @@ pub fn format_pairing_countdown(expires_at_ms: i64, now_ms: i64) -> (String, boo
     (format!("剩 {mins:02}:{secs:02}"), false)
 }
 
+/// Checks whether a permissioned `sbpair2:` invite is still active (neither locally invalidated,
+/// nor cancelled with any `cancelled` outcome, nor already redeemed into `peer_grants`).
+pub fn is_permissioned_invite_active(
+    invite: &PermissionedPairingCodePayload,
+    last_cancelled_invite: Option<&(String, bool)>,
+    peer_grants: &[PeerPermissionGrant],
+    invalidated_invite_id: Option<&str>,
+) -> bool {
+    if invalidated_invite_id == Some(invite.invite_id.as_str()) {
+        return false;
+    }
+    if last_cancelled_invite.is_some_and(|(cancelled_id, _)| cancelled_id == &invite.invite_id) {
+        return false;
+    }
+    if peer_grants
+        .iter()
+        .any(|g| g.source_invite_id.as_deref() == Some(invite.invite_id.as_str()))
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns the currently active (non-cancelled, non-redeemed, non-invalidated) permissioned invite.
+pub fn active_permissioned_invite(
+    store: &UiStore,
+    peers: &PeersPageState,
+) -> Option<PermissionedPairingCodePayload> {
+    let tr = store.transient.borrow();
+    let inv = tr.last_permissioned_pairing_code.as_ref()?;
+    is_permissioned_invite_active(
+        inv,
+        tr.last_cancelled_invite.as_ref(),
+        &tr.peer_grants,
+        peers.invalidated_invite_id.as_deref(),
+    )
+    .then(|| inv.clone())
+}
+
 /// Pure predicate enforcing zero-idle-repaint for pairing countdowns.
+#[allow(clippy::too_many_arguments)]
 pub fn should_run_any_pairing_countdown(
     settings_open: bool,
     active_section: SettingsSection,
     legacy_expanded: bool,
     issued_legacy: Option<&IssuedPairingCode>,
     permissioned_invite: Option<&PermissionedPairingCodePayload>,
+    last_cancelled_invite: Option<&(String, bool)>,
+    peer_grants: &[PeerPermissionGrant],
+    invalidated_invite_id: Option<&str>,
     now_ms: i64,
 ) -> bool {
     if !settings_open || active_section != SettingsSection::Peers {
@@ -1054,7 +1097,14 @@ pub fn should_run_any_pairing_countdown(
     }
     let legacy_active =
         legacy_expanded && issued_legacy.is_some_and(|code| now_ms < code.payload.expires_at_ms);
-    let v2_active = permissioned_invite.is_some_and(|inv| now_ms < inv.expires_at_ms);
+    let v2_active = permissioned_invite.is_some_and(|inv| {
+        is_permissioned_invite_active(
+            inv,
+            last_cancelled_invite,
+            peer_grants,
+            invalidated_invite_id,
+        ) && now_ms < inv.expires_at_ms
+    });
     legacy_active || v2_active
 }
 
@@ -1172,11 +1222,17 @@ pub struct PeersPageState {
     pub legacy_v1_expanded: bool,
     pub pairing_grant_draft: PeerGrantDraftState,
     pub permissioned_invite_invalidated: bool,
+    /// Invite ID locally cancelled/invalidated or redeemed (hides stale QR immediately before Core echo).
+    pub invalidated_invite_id: Option<String>,
+    /// Single-task guard for the 1-second pairing countdown loop (`P2-1`).
+    pub countdown_running: bool,
+    pub countdown_generation: u64,
     pub manual_model_inputs: BTreeMap<HarnessKind, String>,
     pub editing_grant_peer_id: Option<String>,
     pub editing_grant_expected_version: i64,
     pub editing_grant_draft: PeerGrantDraftState,
     pub editing_grant_error: Option<String>,
+    pub editing_grant_needs_version_resync: bool,
     pub edit_manual_model_inputs: BTreeMap<HarnessKind, String>,
     /// Secondary confirmation target for revoking a paired peer (`SetPairedPeerRevoked`).
     pub pending_revoke_peer_id: Option<String>,
@@ -1205,11 +1261,15 @@ impl Default for PeersPageState {
             legacy_v1_expanded: false,
             pairing_grant_draft: PeerGrantDraftState::default(),
             permissioned_invite_invalidated: false,
+            invalidated_invite_id: None,
+            countdown_running: false,
+            countdown_generation: 0,
             manual_model_inputs: BTreeMap::new(),
             editing_grant_peer_id: None,
             editing_grant_expected_version: 0,
             editing_grant_draft: PeerGrantDraftState::default(),
             editing_grant_error: None,
+            editing_grant_needs_version_resync: false,
             edit_manual_model_inputs: BTreeMap::new(),
             pending_revoke_peer_id: None,
             pending_unpair_peer_id: None,
@@ -1233,6 +1293,16 @@ impl PeersPageState {
         self.pending_revoke_peer_id = None;
         self.pending_unpair_peer_id = None;
         self.qr_revealed = false;
+        self.pairing_code_input.clear();
+        self.editing_grant_peer_id = None;
+        self.editing_grant_error = None;
+        self.editing_grant_needs_version_resync = false;
+        self.pairing_grant_draft
+            .reset_read_file_bytes_for_next_pairing();
+        self.editing_grant_draft
+            .reset_read_file_bytes_for_next_pairing();
+        self.countdown_running = false;
+        self.countdown_generation = self.countdown_generation.saturating_add(1);
     }
 
     /// Consumes an `Esc` key if any secondary confirmation or inline grant editor is open.
@@ -1320,10 +1390,14 @@ impl PeersPageState {
 
 /// Refreshes local host identity, grants, paired peers, and shared workspaces from Core.
 pub fn refresh_peers_section_data(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) {
-    {
+    let should_probe_tailnet = {
         let mut peers = runtime.peers.borrow_mut();
         peers.sync_from_store(&cx.store);
         peers.loaded_once = true;
+        !peers.tailnet_probed_once && !peers.tailnet_probing
+    };
+    if should_probe_tailnet {
+        probe_tailnet_async(runtime);
     }
     cx.dispatch(UiIntent::DispatchCore(Box::new(
         UiCommand::GetLocalHostIdentity,
@@ -1339,6 +1413,272 @@ pub fn refresh_peers_section_data(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRun
             only_enabled: false,
         },
     )));
+}
+
+/// Immediately invalidates and cancels the active `sbpair2:` permissioned invite (if any),
+/// dispatching `UiCommand::CancelPeerInvite`, hiding the QR code, marking the notice, and
+/// stopping any 1s countdown loop (`P1-1`).
+pub fn invalidate_active_permissioned_invite(
+    cx: &FeatureCtx,
+    runtime: &Rc<SettingsExtraRuntime>,
+) -> bool {
+    let active = {
+        let st = runtime.peers.borrow();
+        active_permissioned_invite(&cx.store, &st)
+    };
+    let Some(inv) = active else {
+        let mut st = runtime.peers.borrow_mut();
+        st.qr_revealed = false;
+        return false;
+    };
+    {
+        let mut st = runtime.peers.borrow_mut();
+        st.invalidated_invite_id = Some(inv.invite_id.clone());
+        st.qr_revealed = false;
+        st.permissioned_invite_invalidated = true;
+        st.countdown_running = false;
+        st.countdown_generation = st.countdown_generation.saturating_add(1);
+    }
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::CancelPeerInvite {
+            invite_id: inv.invite_id,
+        },
+    )));
+    true
+}
+
+/// Toggles local remote access (`P1-2`):
+/// - Disabling cancels any active permissioned invite, hides QR, stops countdowns, and dispatches
+///   `UiPreferencePatch::RemoteAccessEnabled(false)` (which also dispatches `StopPeerServer`).
+/// - Enabling persists `RemoteAccessEnabled(true)`, resolves a direct bind address (existing
+///   `peer_server_listen_addr` or first detected Tailnet IP on port `41234`) to dispatch
+///   `UiCommand::StartPeerServer`, restores `UiCommand::SetPeerRelayUrl` when configured, and
+///   surfaces a truthful toast (including `ToastTone::Warning` when neither endpoint nor relay is
+///   available).
+pub fn toggle_remote_access_enabled(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) -> bool {
+    let currently_enabled = cx.store.preferences.get_untracked().remote_access_enabled;
+    let next_enabled = !currently_enabled;
+
+    cx.dispatch(UiIntent::UpdatePreferencePatch(
+        UiPreferencePatch::RemoteAccessEnabled(next_enabled),
+    ));
+
+    if !next_enabled {
+        let _ = invalidate_active_permissioned_invite(cx, runtime);
+        {
+            let mut st = runtime.peers.borrow_mut();
+            st.qr_revealed = false;
+            st.permissioned_invite_invalidated = false;
+            st.countdown_running = false;
+            st.countdown_generation = st.countdown_generation.saturating_add(1);
+        }
+        show_peers_toast(
+            &cx.store,
+            "peers-remote-access-toggle",
+            ToastTone::Info,
+            "已暂停本机远程访问（直连监听与中继注册已停止，既有配置保留）",
+        );
+    } else {
+        let (bind_addr, relay_url) = {
+            let model = cx.store.model.borrow();
+            let st = runtime.peers.borrow();
+            let addr: Option<SocketAddr> = model
+                .peer_server_listen_addr
+                .as_deref()
+                .and_then(|raw| raw.parse::<SocketAddr>().ok())
+                .or_else(|| {
+                    st.tailnet_ips
+                        .first()
+                        .and_then(|ip| ip.parse::<IpAddr>().ok())
+                        .map(|ip| SocketAddr::new(ip, 41234))
+                });
+            let relay = model
+                .peer_relay_url
+                .clone()
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty());
+            (addr, relay)
+        };
+
+        let mut started_direct = false;
+        if let Some(addr) = bind_addr {
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::StartPeerServer {
+                    addr,
+                    allow_loopback_for_test: false,
+                },
+            )));
+            started_direct = true;
+        }
+        let mut started_relay = false;
+        if let Some(relay_url) = relay_url {
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::SetPeerRelayUrl {
+                    relay_url: Some(relay_url),
+                },
+            )));
+            started_relay = true;
+        }
+
+        let (tone, msg) = match (started_direct, started_relay) {
+            (true, true) => (
+                ToastTone::Success,
+                "已启用本机远程访问，正在恢复直连监听与中继通路",
+            ),
+            (true, false) => (
+                ToastTone::Success,
+                "已启用本机远程访问，正在恢复 Tailnet 直连监听",
+            ),
+            (false, true) => (
+                ToastTone::Success,
+                "已启用本机远程访问，正在恢复中继通路（本机未检测到可用 Tailnet 直连地址）",
+            ),
+            (false, false) => (
+                ToastTone::Warning,
+                "已启用本机远程访问（当前未检测到可用直连监听且未配置中继，请先配置连接方式）",
+            ),
+        };
+        show_peers_toast(&cx.store, "peers-remote-access-toggle", tone, msg);
+    }
+
+    runtime.bump_local();
+    next_enabled
+}
+
+/// Switches the active share channel; clicking the already-selected channel is a strict no-op (`P2-5`).
+pub fn select_peer_share_channel(
+    cx: &FeatureCtx,
+    runtime: &Rc<SettingsExtraRuntime>,
+    channel: PeerShareChannel,
+) -> bool {
+    let current =
+        PeerShareChannel::from_key(&cx.store.preferences.get_untracked().peer_share_channel);
+    if current == channel {
+        return false;
+    }
+    cx.dispatch(UiIntent::UpdatePreferencePatch(
+        UiPreferencePatch::PeerShareChannel(channel.key().to_owned()),
+    ));
+    let invalidated = invalidate_active_permissioned_invite(cx, runtime);
+    if channel == PeerShareChannel::Tailscale {
+        probe_tailnet_async(runtime);
+    }
+    if invalidated {
+        show_peers_toast(
+            &cx.store,
+            "peers-channel-invalidated",
+            ToastTone::Info,
+            &format!(
+                "已切换连接方式为「{}」，旧配对码已作废，请重新生成",
+                channel.title()
+            ),
+        );
+    }
+    runtime.bump_local();
+    true
+}
+
+/// Saves the normalized Relay URL via `DraftFieldGuard` and invalidates any active `sbpair2:` invite.
+pub fn save_peer_relay_url(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) {
+    let normalized = runtime
+        .peers
+        .borrow()
+        .relay_url_guard
+        .draft()
+        .trim()
+        .to_owned();
+    let submitted = {
+        let mut st = runtime.peers.borrow_mut();
+        st.relay_url_guard.on_user_edit(normalized);
+        st.relay_url_guard.begin_submit()
+    };
+    let payload = (!submitted.is_empty()).then_some(submitted);
+    cx.dispatch(UiIntent::DispatchCore(Box::new(
+        UiCommand::SetPeerRelayUrl { relay_url: payload },
+    )));
+    let _ = invalidate_active_permissioned_invite(cx, runtime);
+    runtime.bump_local();
+}
+
+/// Saves or clears the custom public `host:port` address and invalidates any active `sbpair2:` invite.
+pub fn save_custom_public_addr(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) -> bool {
+    let raw = runtime.peers.borrow().custom_public_addr_draft.clone();
+    if raw.trim().is_empty() {
+        cx.dispatch(UiIntent::UpdatePreferencePatch(
+            UiPreferencePatch::CustomPublicAddr(None),
+        ));
+        let invalidated = invalidate_active_permissioned_invite(cx, runtime);
+        {
+            let mut st = runtime.peers.borrow_mut();
+            st.custom_public_addr_draft.clear();
+            st.feedback = Some((
+                false,
+                if invalidated {
+                    "已清空自定义公网地址，旧配对码已作废".to_owned()
+                } else {
+                    "已清空自定义公网地址".to_owned()
+                },
+            ));
+        }
+        runtime.bump_local();
+        return true;
+    }
+    match validate_custom_public_addr(&raw) {
+        Ok(valid) => {
+            cx.dispatch(UiIntent::UpdatePreferencePatch(
+                UiPreferencePatch::CustomPublicAddr(Some(valid.clone())),
+            ));
+            let invalidated = invalidate_active_permissioned_invite(cx, runtime);
+            {
+                let mut st = runtime.peers.borrow_mut();
+                st.custom_public_addr_draft = valid;
+                st.feedback = Some((
+                    false,
+                    if invalidated {
+                        "已保存自定义公网地址，旧配对码已作废，请重新生成".to_owned()
+                    } else {
+                        "已保存自定义公网地址".to_owned()
+                    },
+                ));
+            }
+            runtime.bump_local();
+            true
+        }
+        Err(err) => {
+            runtime.peers.borrow_mut().feedback = Some((true, err));
+            runtime.bump_local();
+            false
+        }
+    }
+}
+
+/// Validates, normalizes, and submits the MCP Gateway listen port via `DraftFieldGuard` (`P2-4`).
+pub fn save_mcp_bridge_port(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) -> bool {
+    let raw = runtime.peers.borrow().mcp_port_guard.draft().clone();
+    match validate_mcp_bridge_port(&raw) {
+        Ok(port) => {
+            let normalized = port.to_string();
+            {
+                let mut st = runtime.peers.borrow_mut();
+                st.mcp_port_guard.on_user_edit(normalized);
+                let _ = st.mcp_port_guard.begin_submit();
+            }
+            cx.dispatch(UiIntent::DispatchCore(Box::new(
+                UiCommand::ConfigureMcpBridge {
+                    enabled: None,
+                    port: Some(port),
+                    allow_user_turn_trigger: None,
+                },
+            )));
+            runtime.bump_local();
+            true
+        }
+        Err(err) => {
+            runtime.peers.borrow_mut().feedback = Some((true, err));
+            runtime.bump_local();
+            false
+        }
+    }
 }
 
 /// Executes confirmed revocation of a paired peer and clears the inline confirmation gate.
@@ -1433,6 +1773,14 @@ pub fn generate_permissioned_pairing_code(
     runtime: &Rc<SettingsExtraRuntime>,
 ) -> bool {
     let prefs = cx.store.preferences.get_untracked();
+    if !prefs.remote_access_enabled {
+        runtime.peers.borrow_mut().feedback = Some((
+            true,
+            "本机远程访问已关闭，请先开启「设备访问」后再生成配对码".to_owned(),
+        ));
+        runtime.bump_local();
+        return false;
+    }
     let channel = PeerShareChannel::from_key(&prefs.peer_share_channel);
     let custom_addr = prefs.custom_public_addr.clone();
 
@@ -1471,6 +1819,7 @@ pub fn generate_permissioned_pairing_code(
         let mut st = runtime.peers.borrow_mut();
         st.feedback = None;
         st.permissioned_invite_invalidated = false;
+        st.invalidated_invite_id = None;
         st.qr_revealed = false;
         st.pairing_grant_draft
             .reset_read_file_bytes_for_next_pairing();
@@ -1487,13 +1836,10 @@ pub fn generate_permissioned_pairing_code(
     true
 }
 
-fn copy_text_with_feedback(store: &UiStore, dedup_key: &str, content: &str, toast_msg: &str) {
-    if try_os().is_some() {
-        let _ = set_clipboard_text(content.to_owned());
-    }
+fn show_peers_toast(store: &UiStore, dedup_key: &str, tone: ToastTone, toast_msg: &str) {
     let id = store.toast.borrow_mut().show_deduped(
         dedup_key,
-        ToastTone::Info,
+        tone,
         toast_msg.to_owned(),
         TOAST_DEFAULT_DURATION,
         Instant::now(),
@@ -1501,6 +1847,13 @@ fn copy_text_with_feedback(store: &UiStore, dedup_key: &str, content: &str, toas
     store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
     let next = store.signals.toast_rev.get_untracked().saturating_add(1);
     store.signals.toast_rev.set(next);
+}
+
+fn copy_text_with_feedback(store: &UiStore, dedup_key: &str, content: &str, toast_msg: &str) {
+    if try_os().is_some() {
+        let _ = set_clipboard_text(content.to_owned());
+    }
+    show_peers_toast(store, dedup_key, ToastTone::Info, toast_msg);
 }
 
 fn probe_tailnet_async(runtime: &Rc<SettingsExtraRuntime>) {
@@ -1514,12 +1867,7 @@ fn probe_tailnet_async(runtime: &Rc<SettingsExtraRuntime>) {
     runtime.bump_local();
 
     if try_os().is_none() {
-        let ips: Vec<String> = discover_tailnet_ips()
-            .into_iter()
-            .map(|ip| ip.to_string())
-            .collect();
         let mut st = runtime.peers.borrow_mut();
-        st.tailnet_ips = ips;
         st.tailnet_probing = false;
         st.tailnet_probed_once = true;
         drop(st);
@@ -1742,6 +2090,7 @@ fn render_share_tab(
         SignalPriority::Idle
     });
     let cx_toggle = cx.clone();
+    let rt_toggle = Rc::clone(runtime);
 
     let mut main_card = view()
         .test_id("settings-peers-share-card")
@@ -1804,9 +2153,7 @@ fn render_share_tab(
                         .gap(px(8.))
                         .flex_shrink_0()
                         .on_press(move || {
-                            cx_toggle.dispatch(UiIntent::UpdatePreferencePatch(
-                                UiPreferencePatch::RemoteAccessEnabled(!enabled),
-                            ));
+                            let _ = toggle_remote_access_enabled(&cx_toggle, &rt_toggle);
                         })
                         .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(if enabled {
                             access_sig.dot
@@ -1997,25 +2344,7 @@ fn render_channel_selector_grid(
                 .flex_col()
                 .gap(px(6.))
                 .on_press(move || {
-                    cx_ch.dispatch(UiIntent::UpdatePreferencePatch(
-                        UiPreferencePatch::PeerShareChannel(ch.key().to_owned()),
-                    ));
-                    {
-                        let mut st = rt_ch.peers.borrow_mut();
-                        if cx_ch
-                            .store
-                            .transient
-                            .borrow()
-                            .last_permissioned_pairing_code
-                            .is_some()
-                        {
-                            st.permissioned_invite_invalidated = true;
-                        }
-                    }
-                    if ch == PeerShareChannel::Tailscale {
-                        probe_tailnet_async(&rt_ch);
-                    }
-                    rt_ch.bump_local();
+                    let _ = select_peer_share_channel(&cx_ch, &rt_ch, ch);
                 })
                 .child(
                     view()
@@ -2121,16 +2450,6 @@ fn render_selected_channel_detail(
             let rt_save = Rc::clone(runtime);
             let cx_sub = cx.clone();
             let rt_sub = Rc::clone(runtime);
-
-            fn save_relay(cx_s: &FeatureCtx, rt_s: &Rc<SettingsExtraRuntime>) {
-                let submitted = rt_s.peers.borrow_mut().relay_url_guard.begin_submit();
-                let trimmed = submitted.trim().to_owned();
-                let payload = (!trimmed.is_empty()).then_some(trimmed);
-                cx_s.dispatch(UiIntent::DispatchCore(Box::new(
-                    UiCommand::SetPeerRelayUrl { relay_url: payload },
-                )));
-                rt_s.bump_local();
-            }
 
             let mut panel = view()
                 .w_full()
@@ -2264,7 +2583,7 @@ fn render_selected_channel_detail(
                                     rt_edit.bump_local();
                                 })
                                 .on_submit(move |_: &str| {
-                                    save_relay(&cx_sub, &rt_sub);
+                                    save_peer_relay_url(&cx_sub, &rt_sub);
                                 }),
                         )
                         .child(with_neutral_focus(
@@ -2278,7 +2597,7 @@ fn render_selected_channel_detail(
                                 .flex()
                                 .items_center()
                                 .on_press(move || {
-                                    save_relay(&cx_save, &rt_save);
+                                    save_peer_relay_url(&cx_save, &rt_save);
                                 })
                                 .child(
                                     text(if relay_saving {
@@ -2420,32 +2739,6 @@ fn render_selected_channel_detail(
             let cx_sub = cx.clone();
             let rt_sub = Rc::clone(runtime);
 
-            fn save_custom(cx_s: &FeatureCtx, rt_s: &Rc<SettingsExtraRuntime>) {
-                let raw = rt_s.peers.borrow().custom_public_addr_draft.clone();
-                if raw.trim().is_empty() {
-                    cx_s.dispatch(UiIntent::UpdatePreferencePatch(
-                        UiPreferencePatch::CustomPublicAddr(None),
-                    ));
-                    rt_s.peers.borrow_mut().feedback =
-                        Some((false, "已清空自定义公网地址".to_owned()));
-                } else {
-                    match validate_custom_public_addr(&raw) {
-                        Ok(valid) => {
-                            cx_s.dispatch(UiIntent::UpdatePreferencePatch(
-                                UiPreferencePatch::CustomPublicAddr(Some(valid.clone())),
-                            ));
-                            let mut st = rt_s.peers.borrow_mut();
-                            st.custom_public_addr_draft = valid;
-                            st.feedback = Some((false, "已保存自定义公网地址".to_owned()));
-                        }
-                        Err(err) => {
-                            rt_s.peers.borrow_mut().feedback = Some((true, err));
-                        }
-                    }
-                }
-                rt_s.bump_local();
-            }
-
             view()
                 .w_full()
                 .p(px(12.))
@@ -2477,7 +2770,7 @@ fn render_selected_channel_detail(
                             rt_edit.bump_local();
                         })
                         .on_submit(move |_: &str| {
-                            save_custom(&cx_sub, &rt_sub);
+                            let _ = save_custom_public_addr(&cx_sub, &rt_sub);
                         }),
                 )
                 .child(with_neutral_focus(
@@ -2491,7 +2784,7 @@ fn render_selected_channel_detail(
                         .flex()
                         .items_center()
                         .on_press(move || {
-                            save_custom(&cx_save, &rt_save);
+                            let _ = save_custom_public_addr(&cx_save, &rt_save);
                         })
                         .child(
                             text("保存地址")
@@ -2518,13 +2811,8 @@ fn render_pairing_qr_core(
     mono_font: Points,
 ) -> AnyElement {
     let active_invite = {
-        let tr = cx.store.transient.borrow();
-        tr.last_permissioned_pairing_code.clone().filter(|inv| {
-            !matches!(
-                tr.last_cancelled_invite.as_ref(),
-                Some((cancelled_id, true)) if cancelled_id == &inv.invite_id
-            )
-        })
+        let st = runtime.peers.borrow();
+        active_permissioned_invite(&cx.store, &st)
     };
     let (validation, scope_dirty, qr_revealed, draft_summary) = {
         let st = runtime.peers.borrow();
@@ -2806,6 +3094,23 @@ fn render_pairing_qr_core(
                             .text_size(ui_font)
                             .text_color(theme.text_muted),
                         )
+                        .when(scope_dirty, |col| {
+                            let warn_sig = theme.signal(SignalPriority::Pending);
+                            col.child(
+                                view()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(theme.r_control)
+                                    .bg(warn_sig.bg)
+                                    .border_1()
+                                    .border_color(warn_sig.border)
+                                    .child(
+                                        text("范围或通道已变更，旧配对码已作废，请重新生成")
+                                            .text_size(ui_font)
+                                            .text_color(warn_sig.ink),
+                                    ),
+                            )
+                        })
                         .when_some(missing_hint, |col, hint| {
                             let pend = theme.signal(SignalPriority::Pending);
                             col.child(
@@ -3083,16 +3388,8 @@ fn render_progressive_scope_card(
                                 let mut st = rt_toggle.peers.borrow_mut();
                                 let next = !st.pairing_grant_draft.restricted;
                                 st.pairing_grant_draft.set_restricted(next, &model);
-                                if cx_toggle
-                                    .store
-                                    .transient
-                                    .borrow()
-                                    .last_permissioned_pairing_code
-                                    .is_some()
-                                {
-                                    st.permissioned_invite_invalidated = true;
-                                }
                             }
+                            let _ = invalidate_active_permissioned_invite(&cx_toggle, &rt_toggle);
                             rt_toggle.bump_local();
                         })
                         .child(
@@ -3221,6 +3518,7 @@ fn render_grant_scope_editor(
                 .get(&rec.project_id)
                 .cloned()
                 .unwrap_or_else(|| rec.project_id.clone());
+            let cx_ws = cx.clone();
             let rt_ws = Rc::clone(runtime);
             let click_id = ws_id.clone();
             ws_wrap = ws_wrap.child(with_neutral_focus(
@@ -3243,10 +3541,13 @@ fn render_grant_scope_editor(
                             let mut st = rt_ws.peers.borrow_mut();
                             if is_inline_edit {
                                 st.editing_grant_draft.toggle_workspace(&click_id);
+                                st.editing_grant_error = None;
                             } else {
                                 st.pairing_grant_draft.toggle_workspace(&click_id);
-                                st.permissioned_invite_invalidated = true;
                             }
+                        }
+                        if !is_inline_edit {
+                            let _ = invalidate_active_permissioned_invite(&cx_ws, &rt_ws);
                         }
                         rt_ws.bump_local();
                     })
@@ -3279,6 +3580,7 @@ fn render_grant_scope_editor(
         let h_sel = draft.selected_harnesses.contains(&harness);
         let catalog = models_by_harness.get(&harness).cloned().unwrap_or_default();
         let selected_set = draft.selected_models.get(&harness);
+        let cx_h = cx.clone();
         let rt_h = Rc::clone(runtime);
         let catalog_for_toggle = catalog.clone();
 
@@ -3306,11 +3608,14 @@ fn render_grant_scope_editor(
                             if is_inline_edit {
                                 st.editing_grant_draft
                                     .toggle_harness(harness, &catalog_for_toggle);
+                                st.editing_grant_error = None;
                             } else {
                                 st.pairing_grant_draft
                                     .toggle_harness(harness, &catalog_for_toggle);
-                                st.permissioned_invite_invalidated = true;
                             }
+                        }
+                        if !is_inline_edit {
+                            let _ = invalidate_active_permissioned_invite(&cx_h, &rt_h);
                         }
                         rt_h.bump_local();
                     })
@@ -3356,6 +3661,7 @@ fn render_grant_scope_editor(
             };
             for (m_idx, mid) in model_ids.into_iter().enumerate() {
                 let checked = selected_set.is_some_and(|s| s.contains(&mid));
+                let cx_m = cx.clone();
                 let rt_m = Rc::clone(runtime);
                 let click_mid = mid.clone();
                 m_wrap = m_wrap.child(with_neutral_focus(
@@ -3375,10 +3681,13 @@ fn render_grant_scope_editor(
                                 let mut st = rt_m.peers.borrow_mut();
                                 if is_inline_edit {
                                     st.editing_grant_draft.toggle_model(harness, &click_mid);
+                                    st.editing_grant_error = None;
                                 } else {
                                     st.pairing_grant_draft.toggle_model(harness, &click_mid);
-                                    st.permissioned_invite_invalidated = true;
                                 }
+                            }
+                            if !is_inline_edit {
+                                let _ = invalidate_active_permissioned_invite(&cx_m, &rt_m);
                             }
                             rt_m.bump_local();
                         })
@@ -3398,7 +3707,134 @@ fn render_grant_scope_editor(
                     theme,
                 ));
             }
-            h_box = h_box.child(m_wrap);
+            let manual_val = {
+                let st = runtime.peers.borrow();
+                if is_inline_edit {
+                    st.edit_manual_model_inputs
+                        .get(&harness)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    st.manual_model_inputs
+                        .get(&harness)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            };
+            let rt_man_chg = Rc::clone(runtime);
+            let cx_man_add = cx.clone();
+            let rt_man_add = Rc::clone(runtime);
+            let cx_man_sub = cx.clone();
+            let rt_man_sub = Rc::clone(runtime);
+
+            fn commit_manual_model(
+                cx_s: &FeatureCtx,
+                rt_s: &Rc<SettingsExtraRuntime>,
+                harness: HarnessKind,
+                is_inline_edit: bool,
+            ) {
+                let outcome = {
+                    let mut st = rt_s.peers.borrow_mut();
+                    let raw = if is_inline_edit {
+                        st.edit_manual_model_inputs
+                            .get(&harness)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        st.manual_model_inputs
+                            .get(&harness)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    let res = if is_inline_edit {
+                        st.editing_grant_draft.add_manual_model(harness, &raw)
+                    } else {
+                        st.pairing_grant_draft.add_manual_model(harness, &raw)
+                    };
+                    match res {
+                        Ok(()) => {
+                            if is_inline_edit {
+                                st.edit_manual_model_inputs.remove(&harness);
+                                st.editing_grant_error = None;
+                            } else {
+                                st.manual_model_inputs.remove(&harness);
+                            }
+                            Ok(())
+                        }
+                        Err(err) => {
+                            if is_inline_edit {
+                                st.editing_grant_error = Some(err);
+                            } else {
+                                st.feedback = Some((true, err));
+                            }
+                            Err(())
+                        }
+                    }
+                };
+                if outcome.is_ok() && !is_inline_edit {
+                    let _ = invalidate_active_permissioned_invite(cx_s, rt_s);
+                }
+                rt_s.bump_local();
+            }
+
+            let manual_row = view()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    input()
+                        .test_id(&format!(
+                            "{id_prefix}-manual-model-input-{}",
+                            harness.code()
+                        ))
+                        .flex_1()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .font_family(mono_stack.clone())
+                        .text_size(mono_font)
+                        .text_color(theme.text)
+                        .placeholder("手动添加模型 ID（回车确认）")
+                        .placeholder_color(theme.text_faint)
+                        .value(manual_val)
+                        .on_change(move |next: &str| {
+                            let mut st = rt_man_chg.peers.borrow_mut();
+                            if is_inline_edit {
+                                st.edit_manual_model_inputs.insert(harness, next.to_owned());
+                            } else {
+                                st.manual_model_inputs.insert(harness, next.to_owned());
+                            }
+                            drop(st);
+                            rt_man_chg.bump_local();
+                        })
+                        .on_submit(move |_: &str| {
+                            commit_manual_model(&cx_man_sub, &rt_man_sub, harness, is_inline_edit);
+                        }),
+                )
+                .child(with_neutral_focus(
+                    view()
+                        .test_id(&format!("{id_prefix}-manual-model-add-{}", harness.code()))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .on_press(move || {
+                            commit_manual_model(&cx_man_add, &rt_man_add, harness, is_inline_edit);
+                        })
+                        .child(text("添加模型").text_size(ui_font).text_color(theme.text)),
+                    theme,
+                ));
+            h_box = h_box.child(m_wrap).child(manual_row);
         }
 
         engines_col = engines_col.child(h_box);
@@ -3409,6 +3845,7 @@ fn render_grant_scope_editor(
     let mut presets_row = view().flex().flex_row().flex_wrap().gap(px(6.));
     for (p_idx, preset) in PeerGrantPreset::ALL.into_iter().enumerate() {
         let is_sel = active_preset == Some(preset);
+        let cx_p = cx.clone();
         let rt_p = Rc::clone(runtime);
         presets_row = presets_row.child(with_neutral_focus(
             view()
@@ -3431,10 +3868,13 @@ fn render_grant_scope_editor(
                         let mut st = rt_p.peers.borrow_mut();
                         if is_inline_edit {
                             st.editing_grant_draft.apply_preset(preset);
+                            st.editing_grant_error = None;
                         } else {
                             st.pairing_grant_draft.apply_preset(preset);
-                            st.permissioned_invite_invalidated = true;
                         }
+                    }
+                    if !is_inline_edit {
+                        let _ = invalidate_active_permissioned_invite(&cx_p, &rt_p);
                     }
                     rt_p.bump_local();
                 })
@@ -3452,6 +3892,7 @@ fn render_grant_scope_editor(
         let mut items_wrap = view().flex().flex_row().flex_wrap().gap(px(6.));
         for (c_idx, &(cap, label)) in items.iter().enumerate() {
             let enabled = draft.capabilities.has(cap);
+            let cx_c = cx.clone();
             let rt_c = Rc::clone(runtime);
             items_wrap = items_wrap.child(with_neutral_focus(
                 view()
@@ -3470,10 +3911,13 @@ fn render_grant_scope_editor(
                             let mut st = rt_c.peers.borrow_mut();
                             if is_inline_edit {
                                 st.editing_grant_draft.toggle_capability(cap);
+                                st.editing_grant_error = None;
                             } else {
                                 st.pairing_grant_draft.toggle_capability(cap);
-                                st.permissioned_invite_invalidated = true;
                             }
+                        }
+                        if !is_inline_edit {
+                            let _ = invalidate_active_permissioned_invite(&cx_c, &rt_c);
                         }
                         rt_c.bump_local();
                     })
@@ -4822,6 +5266,7 @@ fn render_paired_peers_card(
                                         let mut st = rt_t.peers.borrow_mut();
                                         let next = !st.editing_grant_draft.restricted;
                                         st.editing_grant_draft.set_restricted(next, &model);
+                                        st.editing_grant_error = None;
                                     }
                                     rt_t.bump_local();
                                 })
@@ -5275,27 +5720,7 @@ fn render_mcp_gateway_tab(
                                 .flex()
                                 .items_center()
                                 .on_press(move || {
-                                    let raw = rt_port.peers.borrow().mcp_port_guard.draft().clone();
-                                    match validate_mcp_bridge_port(&raw) {
-                                        Ok(port) => {
-                                            let _ = rt_port
-                                                .peers
-                                                .borrow_mut()
-                                                .mcp_port_guard
-                                                .begin_submit();
-                                            cx_port.dispatch(UiIntent::DispatchCore(Box::new(
-                                                UiCommand::ConfigureMcpBridge {
-                                                    enabled: None,
-                                                    port: Some(port),
-                                                    allow_user_turn_trigger: None,
-                                                },
-                                            )));
-                                        }
-                                        Err(err) => {
-                                            rt_port.peers.borrow_mut().feedback = Some((true, err));
-                                        }
-                                    }
-                                    rt_port.bump_local();
+                                    let _ = save_mcp_bridge_port(&cx_port, &rt_port);
                                 })
                                 .child(
                                     text("保存端口")
@@ -5504,7 +5929,11 @@ fn render_mcp_gateway_tab(
                                 .flex()
                                 .items_center()
                                 .on_press(move || {
-                                    rt_rot_ok.peers.borrow_mut().pending_rotate_mcp_token = false;
+                                    {
+                                        let mut st = rt_rot_ok.peers.borrow_mut();
+                                        st.pending_rotate_mcp_token = false;
+                                        st.mcp_token_revealed = false;
+                                    }
                                     cx_rot_ok.dispatch(UiIntent::DispatchCore(Box::new(
                                         UiCommand::RotateMcpBridgeToken,
                                     )));

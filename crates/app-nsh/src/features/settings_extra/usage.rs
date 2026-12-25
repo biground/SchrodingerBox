@@ -748,7 +748,12 @@ pub struct UsagePageState {
     pub scan_error: Option<String>,
     pub query_error: Option<String>,
     pub notice: Option<String>,
-    pub loaded_once: bool,
+    /// Tracks whether the Usage page is currently entered (reset on leave/close so re-entering refreshes).
+    pub active_in_usage_section: bool,
+    /// Set by `CoreEvent` observer on `AgyQuotaUpdated` / `CodexRateLimitsUpdated` / `InitialStateLoaded`.
+    pub pending_quota_requery: bool,
+    /// Monotonic counter incremented every time `requery_usage_page` runs (including quota-driven requeries).
+    pub quota_requery_count: u64,
 }
 
 impl UsagePageState {
@@ -759,6 +764,8 @@ impl UsagePageState {
         self.querying = false;
         self.query_gen = self.query_gen.saturating_add(1);
         self.progress = None;
+        self.active_in_usage_section = false;
+        self.pending_quota_requery = false;
     }
 
     pub fn select_row(&mut self, tab: UsageTab, key: &str) {
@@ -777,7 +784,8 @@ pub fn refresh_usage_page(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) {
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut st = runtime.usage.borrow_mut();
-        st.loaded_once = true;
+        st.active_in_usage_section = true;
+        st.pending_quota_requery = false;
         st.scan_error = None;
         st.progress = None;
         st.scanning = true;
@@ -848,6 +856,8 @@ pub fn requery_usage_page(cx: &FeatureCtx, runtime: &Rc<SettingsExtraRuntime>) {
     let (selection, query_gen) = {
         let mut st = runtime.usage.borrow_mut();
         st.query_gen = st.query_gen.saturating_add(1);
+        st.quota_requery_count = st.quota_requery_count.saturating_add(1);
+        st.pending_quota_requery = false;
         st.query_error = None;
         st.querying = true;
         (st.selection.clone(), st.query_gen)
@@ -1903,6 +1913,11 @@ fn render_quota_bucket_group(
             .as_ref()
             .map(|e| e.short_label.clone())
             .unwrap_or_else(|| "反推待采样".to_owned());
+        let detail_hint = item
+            .estimate
+            .as_ref()
+            .map(|e| e.tooltip_text.clone())
+            .unwrap_or_else(|| "当前窗口已用不足 1% 或本地费用低于 $0.01，暂无法反推".to_owned());
         let spent_text = if item.spent_usd >= 0.01 {
             format!("本窗口本地已耗 ${:.2}", item.spent_usd)
         } else {
@@ -1974,6 +1989,11 @@ fn render_quota_bucket_group(
                                     theme.text_faint
                                 }),
                         ),
+                )
+                .child(
+                    text(SharedString::from(detail_hint))
+                        .text_size(ui_font)
+                        .text_color(theme.text_faint),
                 ),
         );
     }

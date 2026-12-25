@@ -14,17 +14,19 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
-use workbench_core::command::{SendDisposition, UiCommand};
+use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
 use workbench_core::layout::WindowChromeMode;
+use workbench_core::mcp_bridge::McpBridgeStatusSnapshot;
 use workbench_core::model::{
-    AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, QuotaBucket,
-    QuotaPeriodKind, WorkbenchStore,
+    AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind,
+    InitialStoreSnapshot, QuotaBucket, QuotaPeriodKind, ThreadSearchPage, WorkbenchStore,
 };
 use workbench_core::peer::{
     HostIdentity, PAIRING_V2_PREFIX, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary,
@@ -37,13 +39,18 @@ use workbench_core::usage_analytics::{
 };
 
 use crate::bridge::dispatch::handle_intent;
-use crate::contracts::{FeatureCtx, SettingsExtraSection, UiIntent, WindowScope};
+use crate::contracts::{
+    FeatureCtx, SettingsExtraSection, UiIntent, UiPreferencePatch, WindowScope,
+};
 use crate::features::build_feature_ports;
-use crate::features::composer::{QuotaWindowUsageSample, estimate_quota};
+use crate::features::composer::{
+    QuotaWindowUsageSample, build_agy_quota_backcalc_specs, build_codex_quota_backcalc_specs,
+    estimate_quota,
+};
 use crate::platform_open::LocalDateTime;
 use crate::shell::should_poll_topbar_memory;
-use crate::store::UiStore;
-use crate::theme::UiPreferences;
+use crate::store::{PermissionedPairingCodePayload, UiStore};
+use crate::theme::{ToastTone, UiPreferences};
 use crate::window::SettingsSection;
 
 use super::monitor::{
@@ -53,10 +60,14 @@ use super::monitor::{
 };
 use super::peers::{
     DraftFieldGuard, PairingCodePreview, PeerGrantDraftState, PeerGrantPreset, PeerShareChannel,
-    PeersPageState, build_mcp_dot_subscription_prompt, build_mcp_generic_client_json,
-    confirm_revoke_peer, confirm_unpair_peer, format_mcp_endpoint_url,
-    format_mcp_tailscale_funnel_command, mask_mcp_bearer_token, parse_pairing_code_preview,
-    resolve_channel_pairing_transport, restore_revoked_peer, validate_custom_public_addr,
+    PeersPageState, active_permissioned_invite, build_mcp_dot_subscription_prompt,
+    build_mcp_generic_client_json, confirm_revoke_peer, confirm_unpair_peer,
+    format_mcp_endpoint_url, format_mcp_tailscale_funnel_command,
+    generate_permissioned_pairing_code, invalidate_active_permissioned_invite,
+    is_permissioned_invite_active, mask_mcp_bearer_token, parse_pairing_code_preview,
+    resolve_channel_pairing_transport, restore_revoked_peer, save_custom_public_addr,
+    save_mcp_bridge_port, save_peer_relay_url, select_peer_share_channel,
+    should_run_any_pairing_countdown, toggle_remote_access_enabled, validate_custom_public_addr,
     validate_mcp_bridge_port,
 };
 use super::qr::{QrCode, build_qr_canvas_painter};
@@ -83,14 +94,20 @@ impl Drop for TestHarness {
 
 impl TestHarness {
     fn run(model: WorkbenchStore, f: impl FnOnce(&Self)) {
+        Self::run_with_prefs(model, UiPreferences::default(), f);
+    }
+
+    fn run_with_prefs(model: WorkbenchStore, prefs: UiPreferences, f: impl FnOnce(&Self)) {
         let rt = Runtime::default();
         let _entered = rt.enter();
-        let mut store_opt: Option<Rc<UiStore>> = None;
+        let sent_commands = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+        let sent_for_root = Rc::clone(&sent_commands);
+        let mut cx_opt: Option<FeatureCtx> = None;
         let (owner, ()) = create_root(|| {
             let store = Rc::new(UiStore::new(
                 model,
                 None,
-                UiPreferences::default(),
+                prefs,
                 ThemeMode::Dark,
                 WindowChromeMode::Native,
                 1440.0,
@@ -100,33 +117,65 @@ impl TestHarness {
                 false,
                 false,
             ));
-            store_opt = Some(store);
-        });
-        let store = store_opt.expect("test UiStore created");
-        let sent_commands = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
-        let sent_clone = Rc::clone(&sent_commands);
-        *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd: UiCommand| {
-            sent_clone.borrow_mut().push(cmd);
-            Ok(SendDisposition::Queued)
-        }));
+            let sent_clone = Rc::clone(&sent_for_root);
+            *store.command_sink.borrow_mut() = Some(Rc::new(move |cmd: UiCommand| {
+                sent_clone.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
 
-        let ports = Rc::new(build_feature_ports(
-            Rc::clone(&store.event_observers),
-            Rc::clone(&store.intent_handlers),
-            Rc::clone(&*store.preflight_review.borrow()),
-            Rc::clone(&store.settings_close_interceptors),
-            Rc::clone(&store.focus_consumers),
-        ));
-        let store_emit = Rc::clone(&store);
-        let cx = FeatureCtx {
-            store,
-            emit: Rc::new(move |intent: UiIntent| {
-                handle_intent(&store_emit, intent);
-            }),
-            ports,
-            window_scope: WindowScope::Settings,
-        };
-        install(&cx);
+            let ports = Rc::new(build_feature_ports(
+                Rc::clone(&store.event_observers),
+                Rc::clone(&store.intent_handlers),
+                Rc::clone(&*store.preflight_review.borrow()),
+                Rc::clone(&store.settings_close_interceptors),
+                Rc::clone(&store.focus_consumers),
+            ));
+            let store_emit = Rc::clone(&store);
+            let cx = FeatureCtx {
+                store,
+                emit: Rc::new(move |intent: UiIntent| match intent {
+                    UiIntent::UpdatePreferencePatch(patch) => {
+                        let mut next_prefs = store_emit.preferences.get_untracked();
+                        let mut stop_peer = false;
+                        match patch {
+                            UiPreferencePatch::RemoteAccessEnabled(enabled) => {
+                                next_prefs.remote_access_enabled = enabled;
+                                stop_peer = !enabled;
+                            }
+                            UiPreferencePatch::PeerShareChannel(ch) => {
+                                next_prefs.peer_share_channel = ch;
+                            }
+                            UiPreferencePatch::CustomPublicAddr(addr) => {
+                                next_prefs.custom_public_addr = addr;
+                            }
+                            other => {
+                                handle_intent(&store_emit, UiIntent::UpdatePreferencePatch(other));
+                                return;
+                            }
+                        }
+                        store_emit.preferences.set(next_prefs);
+                        let rev = store_emit
+                            .signals
+                            .peers_rev
+                            .get_untracked()
+                            .saturating_add(1);
+                        store_emit.signals.peers_rev.set(rev);
+                        if stop_peer {
+                            handle_intent(
+                                &store_emit,
+                                UiIntent::DispatchCore(Box::new(UiCommand::StopPeerServer)),
+                            );
+                        }
+                    }
+                    other => handle_intent(&store_emit, other),
+                }),
+                ports,
+                window_scope: WindowScope::Settings,
+            };
+            install(&cx);
+            cx_opt = Some(cx);
+        });
+        let cx = cx_opt.expect("test FeatureCtx created");
         let harness = Self {
             owner,
             cx,
@@ -137,6 +186,47 @@ impl TestHarness {
 
     fn take_commands(&self) -> Vec<UiCommand> {
         std::mem::take(&mut *self.sent_commands.borrow_mut())
+    }
+}
+
+fn empty_initial_snapshot() -> InitialStoreSnapshot {
+    InitialStoreSnapshot {
+        projects: Vec::new(),
+        threads_page: ThreadSearchPage {
+            query: String::new(),
+            inbox_only: false,
+            threads: Vec::new(),
+            results: Vec::new(),
+            total_matches: 0,
+            page: 0,
+            page_size: 20,
+            has_more: false,
+        },
+        drafts: BTreeMap::new(),
+        draft_payloads: BTreeMap::new(),
+        native_session_files: BTreeMap::new(),
+        thread_worktrees: BTreeMap::new(),
+        thread_forks: BTreeMap::new(),
+        background_host_mode: false,
+        long_session_policy: Default::default(),
+        long_session_enabled_threads: Vec::new(),
+        local_host_identity: None,
+        paired_peers: Vec::new(),
+        shared_workspaces: Vec::new(),
+        peer_relay_url: None,
+        mcp_bridge: Default::default(),
+        agy_workspace_commands: BTreeMap::new(),
+        slash_templates: Vec::new(),
+        harness_defaults: BTreeMap::new(),
+    }
+}
+
+fn sample_invite(invite_id: &str, expires_at_ms: i64) -> PermissionedPairingCodePayload {
+    PermissionedPairingCodePayload {
+        invite_id: invite_id.to_owned(),
+        code: format!("sbpair2:sample-{invite_id}"),
+        expires_at_ms,
+        grant_digest: "deadbeef".repeat(8),
     }
 }
 
@@ -611,6 +701,25 @@ fn usage_reuses_composer_estimate_quota_for_5h_and_weekly_windows() {
 
     // 0% used must honestly stay `None` ("反推待采样").
     assert!(summary.weekly_rows[1].estimate.is_none());
+
+    // Cross-assert `usage` backcalc cache keys match `features::composer::build_*_quota_backcalc_specs` (`P2-8`).
+    let codex_specs = build_codex_quota_backcalc_specs(&codex, 1_700_000_000_000);
+    assert!(
+        codex_specs
+            .iter()
+            .any(|s| s.cache_key == codex_quota_backcalc_key("primary"))
+    );
+    assert!(
+        codex_specs
+            .iter()
+            .any(|s| s.cache_key == codex_quota_backcalc_key("secondary"))
+    );
+    let agy_specs = build_agy_quota_backcalc_specs(&agy, 1_700_000_000_000);
+    assert!(
+        agy_specs
+            .iter()
+            .any(|s| s.cache_key == agy_quota_backcalc_key(&agy_bucket_5h))
+    );
 }
 
 #[test]
@@ -887,7 +996,414 @@ fn monitor_5s_polling_lifecycle_and_immediate_reset_on_switch_or_close() {
 }
 
 // =========================================================================
-// 5. Static Hygiene Audits (`>= 15px` UI floor & zero unwrap/expect/panic/todo)
+// 5. Round-1 Review Regressions (P1-1, P1-2, P1-3, P2-1, P2-3, P2-4, P2-5, P2-6)
+// =========================================================================
+
+#[test]
+fn p1_1_active_invite_invalidated_on_changes_and_hidden_when_cancelled_or_redeemed() {
+    let mut prefs = UiPreferences::default();
+    prefs.remote_access_enabled = true;
+    prefs.peer_share_channel = PeerShareChannel::SelfHostedRelay.key().to_owned();
+
+    TestHarness::run_with_prefs(store_with_shared_workspaces(), prefs, |h| {
+        let store = &h.cx.store;
+        let rt = runtime_for_store(store);
+        let far_future = 4_102_444_800_000_i64; // 2100-01-01
+
+        // Seed active invite `inv-1` and reveal QR.
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-1", far_future));
+        rt.peers.borrow_mut().qr_revealed = true;
+        assert!(active_permissioned_invite(store, &rt.peers.borrow()).is_some());
+
+        // P2-5: Clicking the already-selected channel is a strict no-op.
+        assert!(!select_peer_share_channel(
+            &h.cx,
+            &rt,
+            PeerShareChannel::SelfHostedRelay
+        ));
+        assert!(h.take_commands().is_empty());
+        assert!(rt.peers.borrow().qr_revealed);
+        assert!(!rt.peers.borrow().permissioned_invite_invalidated);
+
+        // P1-1: Switching to a different channel cancels the active invite & hides QR immediately.
+        assert!(select_peer_share_channel(&h.cx, &rt, PeerShareChannel::Lan));
+        assert!(h.take_commands().contains(&UiCommand::CancelPeerInvite {
+            invite_id: "inv-1".to_owned(),
+        }));
+        assert!(!rt.peers.borrow().qr_revealed);
+        assert!(rt.peers.borrow().permissioned_invite_invalidated);
+        assert!(active_permissioned_invite(store, &rt.peers.borrow()).is_none());
+
+        // Re-issue `inv-2` via CoreEvent observer; verify `save_peer_relay_url` trims before
+        // `begin_submit()` (P2-4) AND invalidates `inv-2` (P1-1).
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-2", far_future));
+        store.event_observers.notify(
+            store,
+            &CoreEvent::PermissionedPairingCodeGenerated {
+                invite_id: "inv-2".to_owned(),
+                code: "sbpair2:sample-inv-2".to_owned(),
+                expires_at_ms: far_future,
+                grant_digest: "deadbeef".repeat(8),
+            },
+        );
+        rt.peers.borrow_mut().qr_revealed = true;
+        rt.peers
+            .borrow_mut()
+            .relay_url_guard
+            .on_user_edit("  wss://relay.example.com  ".to_owned());
+        save_peer_relay_url(&h.cx, &rt);
+        let cmds = h.take_commands();
+        assert!(cmds.contains(&UiCommand::SetPeerRelayUrl {
+            relay_url: Some("wss://relay.example.com".to_owned()),
+        }));
+        assert!(cmds.contains(&UiCommand::CancelPeerInvite {
+            invite_id: "inv-2".to_owned(),
+        }));
+        assert!(!rt.peers.borrow().qr_revealed);
+        // Server echo with normalized URL MUST clear `pending_submit` and `dirty` (P2-4).
+        store.event_observers.notify(
+            store,
+            &CoreEvent::PeerRelayConfigUpdated {
+                relay_url: Some("wss://relay.example.com".to_owned()),
+            },
+        );
+        assert!(!rt.peers.borrow().relay_url_guard.has_pending_submit());
+        assert!(!rt.peers.borrow().relay_url_guard.is_dirty());
+
+        // Re-issue `inv-3`; verify `save_custom_public_addr` cancels it on save and on clear.
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-3", far_future));
+        rt.peers.borrow_mut().invalidated_invite_id = None;
+        rt.peers.borrow_mut().custom_public_addr_draft = "my.host.com:47821".to_owned();
+        assert!(save_custom_public_addr(&h.cx, &rt));
+        assert!(h.take_commands().contains(&UiCommand::CancelPeerInvite {
+            invite_id: "inv-3".to_owned(),
+        }));
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-3b", far_future));
+        rt.peers.borrow_mut().invalidated_invite_id = None;
+        rt.peers.borrow_mut().custom_public_addr_draft.clear();
+        assert!(save_custom_public_addr(&h.cx, &rt));
+        assert!(h.take_commands().contains(&UiCommand::CancelPeerInvite {
+            invite_id: "inv-3b".to_owned(),
+        }));
+
+        // P1-1: `last_cancelled_invite` with `cancelled == false` MUST still hide invite & stop countdown.
+        let inv4 = sample_invite("inv-4", far_future);
+        store.transient.borrow_mut().last_permissioned_pairing_code = Some(inv4.clone());
+        store.transient.borrow_mut().last_cancelled_invite = Some(("inv-4".to_owned(), false));
+        rt.peers.borrow_mut().invalidated_invite_id = None;
+        assert!(!is_permissioned_invite_active(
+            &inv4,
+            Some(&("inv-4".to_owned(), false)),
+            &[],
+            None
+        ));
+        assert!(active_permissioned_invite(store, &rt.peers.borrow()).is_none());
+        assert!(!should_run_any_pairing_countdown(
+            true,
+            SettingsSection::Peers,
+            false,
+            None,
+            Some(&inv4),
+            Some(&("inv-4".to_owned(), false)),
+            &[],
+            None,
+            1_700_000_000_000,
+        ));
+
+        // P1-1: Redeemed invite matched via `peer_grants.source_invite_id` MUST hide invite & QR & stop countdown.
+        let inv5 = sample_invite("inv-5", far_future);
+        store.transient.borrow_mut().last_permissioned_pairing_code = Some(inv5.clone());
+        store.transient.borrow_mut().last_cancelled_invite = None;
+        rt.peers.borrow_mut().invalidated_invite_id = None;
+        rt.peers.borrow_mut().qr_revealed = true;
+        let redeemed_grant = PeerPermissionGrant {
+            peer_id: "peer-redeemed".to_owned(),
+            grant_id: "g-redeemed".to_owned(),
+            bound_fp: "b".repeat(64),
+            version: 1,
+            source_invite_id: Some("inv-5".to_owned()),
+            allowed_workspace_ids: vec!["sws-alpha".to_owned()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: BTreeMap::new(),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 1_700_000_002_000,
+        };
+        store
+            .transient
+            .borrow_mut()
+            .peer_grants
+            .push(redeemed_grant.clone());
+        store.event_observers.notify(
+            store,
+            &CoreEvent::PeerGrantUpdated {
+                grant: redeemed_grant.clone(),
+            },
+        );
+        assert!(!rt.peers.borrow().qr_revealed);
+        assert!(active_permissioned_invite(store, &rt.peers.borrow()).is_none());
+        assert!(!should_run_any_pairing_countdown(
+            true,
+            SettingsSection::Peers,
+            false,
+            None,
+            Some(&inv5),
+            None,
+            &[redeemed_grant],
+            None,
+            1_700_000_000_000,
+        ));
+    });
+}
+
+#[test]
+fn p1_2_remote_access_toggle_starts_peer_server_restores_relay_and_guards_generation() {
+    let mut model = store_with_shared_workspaces();
+    model.peer_server_listen_addr = Some("100.64.10.25:41234".to_owned());
+    model.peer_relay_url = Some("wss://relay.example.com".to_owned());
+
+    let mut prefs = UiPreferences::default();
+    prefs.remote_access_enabled = true;
+
+    TestHarness::run_with_prefs(model, prefs, |h| {
+        let store = &h.cx.store;
+        let rt = runtime_for_store(store);
+        let far_future = 4_102_444_800_000_i64;
+
+        // Seed active invite & revealed QR, then disable Remote Access.
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-ra", far_future));
+        rt.peers.borrow_mut().qr_revealed = true;
+
+        assert!(!toggle_remote_access_enabled(&h.cx, &rt));
+        let disable_cmds = h.take_commands();
+        assert!(disable_cmds.contains(&UiCommand::StopPeerServer));
+        assert!(disable_cmds.contains(&UiCommand::CancelPeerInvite {
+            invite_id: "inv-ra".to_owned(),
+        }));
+        assert!(!rt.peers.borrow().qr_revealed);
+
+        // P2-5: Generating pairing code while disabled MUST be rejected defensively.
+        assert!(!generate_permissioned_pairing_code(&h.cx, &rt));
+        assert!(h.take_commands().is_empty());
+
+        // Re-enable Remote Access: MUST dispatch StartPeerServer + SetPeerRelayUrl.
+        assert!(toggle_remote_access_enabled(&h.cx, &rt));
+        let enable_cmds = h.take_commands();
+        let expected_addr: SocketAddr = "100.64.10.25:41234".parse().expect("valid SocketAddr");
+        assert!(enable_cmds.contains(&UiCommand::StartPeerServer {
+            addr: expected_addr,
+            allow_loopback_for_test: false,
+        }));
+        assert!(enable_cmds.contains(&UiCommand::SetPeerRelayUrl {
+            relay_url: Some("wss://relay.example.com".to_owned()),
+        }));
+
+        // Fallback to detected Tailnet IP `:41234` when `peer_server_listen_addr` is absent.
+        assert!(!toggle_remote_access_enabled(&h.cx, &rt));
+        let _ = h.take_commands();
+        {
+            let mut m = store.model.borrow_mut();
+            m.peer_server_listen_addr = None;
+            m.peer_relay_url = None;
+        }
+        rt.peers.borrow_mut().tailnet_ips = vec!["100.88.1.2".to_owned()];
+        assert!(toggle_remote_access_enabled(&h.cx, &rt));
+        let tailnet_cmds = h.take_commands();
+        let expected_tailnet: SocketAddr = "100.88.1.2:41234".parse().expect("valid Tailnet addr");
+        assert!(tailnet_cmds.contains(&UiCommand::StartPeerServer {
+            addr: expected_tailnet,
+            allow_loopback_for_test: false,
+        }));
+
+        // Neither listen addr nor Tailnet IP nor Relay: warns truthfully via ToastTone::Warning.
+        assert!(!toggle_remote_access_enabled(&h.cx, &rt));
+        let _ = h.take_commands();
+        rt.peers.borrow_mut().tailnet_ips.clear();
+        assert!(toggle_remote_access_enabled(&h.cx, &rt));
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            store.toast.borrow().current().map(|t| t.tone),
+            Some(ToastTone::Warning)
+        );
+    });
+}
+
+#[test]
+fn p1_3_usage_quota_snapshot_updates_requery_and_reentry_refreshes() {
+    TestHarness::run(store_with_shared_workspaces(), |h| {
+        let store = &h.cx.store;
+        let rt = runtime_for_store(store);
+
+        // Entering Usage runs initial refresh & requery.
+        batch(|| {
+            store.signals.settings_open.set(true);
+            store.signals.settings_section.set(SettingsSection::Usage);
+        });
+        assert!(rt.usage.borrow().active_in_usage_section);
+        let c0 = rt.usage.borrow().quota_requery_count;
+        assert!(c0 >= 1);
+
+        // `AgyQuotaUpdated` while on Usage triggers `requery_usage_page`.
+        store.event_observers.notify(
+            store,
+            &CoreEvent::AgyQuotaUpdated {
+                quota: None,
+                refreshing: false,
+                error: None,
+            },
+        );
+        let c1 = rt.usage.borrow().quota_requery_count;
+        assert_eq!(c1, c0 + 1);
+
+        // `CodexRateLimitsUpdated` while on Usage triggers `requery_usage_page`.
+        store
+            .event_observers
+            .notify(store, &CoreEvent::CodexRateLimitsUpdated(None));
+        let c2 = rt.usage.borrow().quota_requery_count;
+        assert_eq!(c2, c1 + 1);
+
+        // `InitialStateLoaded` (snapshot replace) while on Usage triggers `requery_usage_page`.
+        store.event_observers.notify(
+            store,
+            &CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+        );
+        let c3 = rt.usage.borrow().quota_requery_count;
+        assert_eq!(c3, c2 + 1);
+
+        // Leaving Usage cancels work & resets `active_in_usage_section`; quota updates outside Usage do NOT requery.
+        store.signals.settings_section.set(SettingsSection::Peers);
+        assert!(!rt.usage.borrow().active_in_usage_section);
+        store
+            .event_observers
+            .notify(store, &CoreEvent::CodexRateLimitsUpdated(None));
+        assert_eq!(rt.usage.borrow().quota_requery_count, c3);
+
+        // Re-entering Usage MUST auto-refresh again (no permanent `loaded_once` lock-out).
+        store.signals.settings_section.set(SettingsSection::Usage);
+        assert!(rt.usage.borrow().active_in_usage_section);
+        assert!(rt.usage.borrow().quota_requery_count > c3);
+    });
+}
+
+#[test]
+fn p2_1_p2_3_p2_4_p2_6_countdown_guard_leave_cleanup_mcp_port_and_version_resync() {
+    TestHarness::run(store_with_shared_workspaces(), |h| {
+        let store = &h.cx.store;
+        let rt = runtime_for_store(store);
+        let far_future = 4_102_444_800_000_i64;
+
+        // P2-1: Single-task pairing countdown guard prevents duplicate spawns across `transient_rev` updates.
+        store.transient.borrow_mut().last_permissioned_pairing_code =
+            Some(sample_invite("inv-cd", far_future));
+        batch(|| {
+            store.signals.settings_open.set(true);
+            store.signals.settings_section.set(SettingsSection::Peers);
+        });
+        assert!(rt.peers.borrow().countdown_running);
+        let gen1 = rt.peers.borrow().countdown_generation;
+        for _ in 0..5 {
+            let next = store
+                .signals
+                .transient_rev
+                .get_untracked()
+                .saturating_add(1);
+            store.signals.transient_rev.set(next);
+        }
+        assert!(rt.peers.borrow().countdown_running);
+        assert_eq!(rt.peers.borrow().countdown_generation, gen1);
+
+        // Cancelling the invite stops the countdown & advances generation immediately.
+        assert!(invalidate_active_permissioned_invite(&h.cx, &rt));
+        assert!(!rt.peers.borrow().countdown_running);
+        assert!(rt.peers.borrow().countdown_generation > gen1);
+
+        // P2-4: Whitespace-padded MCP port normalizes before `begin_submit()` so server echo clears dirty/pending.
+        rt.peers
+            .borrow_mut()
+            .mcp_port_guard
+            .on_user_edit("  41236  ".to_owned());
+        assert!(save_mcp_bridge_port(&h.cx, &rt));
+        assert_eq!(rt.peers.borrow().mcp_port_guard.draft(), "41236");
+        assert!(h.take_commands().contains(&UiCommand::ConfigureMcpBridge {
+            enabled: None,
+            port: Some(41236),
+            allow_user_turn_trigger: None,
+        }));
+        let mut status = McpBridgeStatusSnapshot::default();
+        status.port = 41236;
+        store
+            .event_observers
+            .notify(store, &CoreEvent::McpBridgeStatusUpdated(status));
+        assert!(!rt.peers.borrow().mcp_port_guard.has_pending_submit());
+        assert!(!rt.peers.borrow().mcp_port_guard.is_dirty());
+
+        // P2-6: Optimistic version conflict on `UpdatePeerGrant` triggers `ListPeerGrants` & resyncs draft/version.
+        {
+            let mut st = rt.peers.borrow_mut();
+            st.editing_grant_peer_id = Some("peer-conflict".to_owned());
+            st.editing_grant_expected_version = 1;
+        }
+        store.event_observers.notify(
+            store,
+            &CoreEvent::Error {
+                operation: "UpdatePeerGrant".to_owned(),
+                message: "version_conflict: expected 1 got 3".to_owned(),
+            },
+        );
+        assert!(rt.peers.borrow().editing_grant_needs_version_resync);
+        assert!(h.take_commands().contains(&UiCommand::ListPeerGrants));
+        let fresh_grant = PeerPermissionGrant {
+            peer_id: "peer-conflict".to_owned(),
+            grant_id: "g-c".to_owned(),
+            bound_fp: "c".repeat(64),
+            version: 3,
+            source_invite_id: None,
+            allowed_workspace_ids: vec!["sws-alpha".to_owned()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: BTreeMap::new(),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 1_700_000_010_000,
+        };
+        store.event_observers.notify(
+            store,
+            &CoreEvent::PeerGrantsLoaded {
+                grants: vec![fresh_grant],
+            },
+        );
+        assert_eq!(rt.peers.borrow().editing_grant_expected_version, 3);
+        assert!(!rt.peers.borrow().editing_grant_needs_version_resync);
+
+        // P2-3: Leaving/closing Peers clears pasted code, closes grant editor, and resets `allow_read_file_bytes`.
+        {
+            let mut st = rt.peers.borrow_mut();
+            st.pairing_code_input = "sbpair2:secret-payload".to_owned();
+            st.editing_grant_peer_id = Some("peer-conflict".to_owned());
+            st.editing_grant_error = Some("stale err".to_owned());
+            st.pairing_grant_draft.capabilities.allow_read_file_bytes = true;
+            st.mcp_token_revealed = true;
+            st.qr_revealed = true;
+            st.on_leave_or_close();
+        }
+        let st = rt.peers.borrow();
+        assert!(st.pairing_code_input.is_empty());
+        assert!(st.editing_grant_peer_id.is_none());
+        assert!(st.editing_grant_error.is_none());
+        assert!(!st.pairing_grant_draft.capabilities.allow_read_file_bytes);
+        assert!(!st.mcp_token_revealed);
+        assert!(!st.qr_revealed);
+    });
+}
+
+// =========================================================================
+// 6. Static Hygiene Audits (`>= 15px` UI floor & zero unwrap/expect/panic/todo)
 // =========================================================================
 
 const PRODUCTION_FILES: [(&str, &str); 5] = [
@@ -898,12 +1414,41 @@ const PRODUCTION_FILES: [(&str, &str); 5] = [
     ("monitor.rs", include_str!("monitor.rs")),
 ];
 
+/// Extracts production lines from a source file without truncating files that merely declare
+/// an external `#[cfg(test)] mod tests;` near the top (`P2-7`).
+fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == "#[cfg(test)]" {
+            let next_trimmed = lines.get(i + 1).map(|l| l.trim()).unwrap_or("");
+            if next_trimmed.starts_with("mod ") && next_trimmed.ends_with(';') {
+                // External test module declaration (`#[cfg(test)] mod tests;`): skip only these 2 lines!
+                i += 2;
+                continue;
+            }
+            if next_trimmed.starts_with("mod ") && next_trimmed.contains('{') {
+                // Inline `#[cfg(test)] mod ... { ... }` block: stop scanning here.
+                break;
+            }
+        }
+        out.push((i + 1, lines[i]));
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn static_font_floor_zero_sub_15px_ui_and_zero_sub_13px_mono() {
+    let mut mod_rs_scanned_lines = 0usize;
     for (file, src) in PRODUCTION_FILES {
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        for (idx, line) in prod.lines().enumerate() {
-            let line_no = idx + 1;
+        let prod_lines = extract_production_lines(src);
+        if file == "mod.rs" {
+            mod_rs_scanned_lines = prod_lines.len();
+        }
+        for (line_no, line) in prod_lines {
             if let Some(pos) = line.find(".text_size(px(") {
                 let rest = &line[pos + ".text_size(px(".len()..];
                 if let Some(end) = rest.find(')') {
@@ -931,18 +1476,26 @@ fn static_font_floor_zero_sub_15px_ui_and_zero_sub_13px_mono() {
             }
         }
     }
+    // P2-7 guard: ensure `mod.rs` was NOT truncated at `#[cfg(test)] mod tests;`.
+    assert!(
+        mod_rs_scanned_lines > 200,
+        "mod.rs static font audit only scanned {mod_rs_scanned_lines} lines — truncation regression!"
+    );
 }
 
 #[test]
 fn static_zero_unwrap_expect_panic_todo_in_production_code() {
+    let mut mod_rs_scanned_lines = 0usize;
     for (file, src) in PRODUCTION_FILES {
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        for (idx, line) in prod.lines().enumerate() {
+        let prod_lines = extract_production_lines(src);
+        if file == "mod.rs" {
+            mod_rs_scanned_lines = prod_lines.len();
+        }
+        for (line_no, line) in prod_lines {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
                 continue;
             }
-            let line_no = idx + 1;
             for forbidden in [".unwrap()", ".expect(", "panic!(", "todo!("] {
                 assert!(
                     !trimmed.contains(forbidden),
@@ -951,4 +1504,8 @@ fn static_zero_unwrap_expect_panic_todo_in_production_code() {
             }
         }
     }
+    assert!(
+        mod_rs_scanned_lines > 200,
+        "mod.rs static panic audit only scanned {mod_rs_scanned_lines} lines — truncation regression!"
+    );
 }
