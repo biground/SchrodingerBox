@@ -1,0 +1,2509 @@
+//! Main transcript stream controller, single-mount virtualized list host, F6 focus consumer,
+//! unfocused selection actions, disconnect banner, running footer, and Watchdog / Watch deck
+//! orchestration (`WO-207`, `R2 §四`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::mem::Discriminant;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use nsh_base::TextViewAnnotations;
+use nsh_core::prelude::*;
+use workbench_core::command::{CoreEvent, UiCommand};
+use workbench_core::lifecycle::DisconnectBannerState;
+use workbench_core::model::{DraftAnnotation, ThreadSummary, TranscriptItem, WorkbenchStore};
+use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::peer::remote_view::RemoteResyncReason;
+use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
+
+use crate::contracts::{
+    DraftMutation, FeatureCtx, LightboxOpenRequest, RevealAnnotationRequest, RightPanelRoute,
+    SessionSubTab, UiIntent, UnfocusedSelectionAction,
+};
+use crate::shell::shortcuts::ShellFocusRegion;
+use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
+use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
+
+use super::coords::{OuterTranscriptSelection, RevealHandle};
+use super::empty_state::render_empty_state;
+use super::pagination::{
+    PaginationState, begin_reveal_request, cancel_and_release_reveal,
+    dispatch_load_newer_for_active_thread, dispatch_load_older_for_active_thread,
+    maybe_reload_needed_active_page, should_auto_load_earlier_on_scroll,
+    should_auto_load_newer_on_scroll, sign_visible_transcript_latency,
+};
+use super::row::{
+    DisplayListPatch, InlineEditSession, RowCallbacks, RowHostMeta, TranscriptDisplayProjection,
+    build_transcript_display_projection, can_show_user_message_edit_button,
+    compute_display_list_patch, copy_text_safe, estimate_intra_row_offset_for_display_row,
+    format_running_footer_text, make_row_key, migrate_expanded_tool_groups_for_prepend,
+    migrate_expanded_turn_processes_for_prepend, render_display_row_host,
+    resolve_running_footer_state, snapshot_volatile_thread_meta, submit_inline_edit_intent,
+    tool_group_state_key, turn_process_state_key,
+};
+use super::watch_notice::{
+    append_live_branches, current_wake_item_id, effective_entries_collapsed, render_live_watch_deck,
+};
+use super::watchdog::{
+    FloatingTailBubble, WATCHDOG_RECOVERED_NOTICE_TTL, WatchdogRecoveredNotice,
+    detect_watchdog_recovered_notice, render_watchdog_inline_timeline,
+    resolve_floating_tail_bubble,
+};
+
+thread_local! {
+    static CONTROLLERS: RefCell<HashMap<usize, Weak<TranscriptController>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn store_key(ui: &UiStore) -> usize {
+    ui as *const UiStore as usize
+}
+
+fn lookup_controller(ui: &UiStore) -> Option<Rc<TranscriptController>> {
+    let key = store_key(ui);
+    CONTROLLERS.with(|map| {
+        let mut guard = map.borrow_mut();
+        if let Some(weak) = guard.get(&key) {
+            if let Some(strong) = weak.upgrade() {
+                return Some(strong);
+            }
+            guard.remove(&key);
+        }
+        None
+    })
+}
+
+fn register_controller(ui: &UiStore, ctrl: &Rc<TranscriptController>) {
+    let key = store_key(ui);
+    CONTROLLERS.with(|map| {
+        map.borrow_mut().insert(key, Rc::downgrade(ctrl));
+    });
+}
+
+fn unregister_controller(key: usize) {
+    CONTROLLERS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+}
+
+/// Centralized per-`UiStore` controller owned by WO-207 (`features/transcript`).
+///
+/// Strictly isolates transcript-local signals (`projection_rev`, `watchdog_rev`, `banner_rev`,
+/// `running_footer_rev`, `pagination_rev`, `edit_rev`, `expand_rev`) so unrelated `sidebar_rev`
+/// or `workspace_rev` bumps NEVER disturb reading scroll, selection, or focus.
+pub struct TranscriptController {
+    pub list_ref: RefCell<Option<ElementRef>>,
+    pub container_ref: RefCell<Option<ElementRef>>,
+    pub mounted_active: Cell<bool>,
+    pub pagination: RefCell<PaginationState>,
+    pub outer_selection: RefCell<OuterTranscriptSelection>,
+    pub active_reveal: Rc<RefCell<Option<RevealHandle>>>,
+    pub reveal_cancelled: Signal<bool>,
+    pub last_seen_reveal_req_id: Cell<u64>,
+    pub reveal_mount_trigger_count: Cell<u64>,
+    pub structural_patch_count: Cell<u64>,
+    pub edit_session: Rc<RefCell<Option<InlineEditSession>>>,
+    pub expanded_tool_groups: Rc<RefCell<BTreeSet<String>>>,
+    pub expanded_turn_processes: Rc<RefCell<BTreeSet<String>>>,
+    pub expanded_user_messages: Rc<RefCell<BTreeSet<String>>>,
+    pub toggled_watch_entries: Rc<RefCell<BTreeSet<String>>>,
+    pub expanded_watch_raw: Rc<RefCell<BTreeSet<String>>>,
+    pub expanded_watchdog_alerts: RefCell<HashSet<String>>,
+    pub ignored_watchdog_alerts: RefCell<HashSet<(String, Discriminant<WatchdogEntryPhase>)>>,
+    pub prev_watchdog_alerts: RefCell<Vec<WatchdogAlertEntry>>,
+    pub watchdog_recovered_notice: RefCell<Option<WatchdogRecoveredNotice>>,
+    pub watchdog_notice_timer: RefCell<Option<Spawned<()>>>,
+    pub copied_reset_timer: RefCell<Option<Spawned<()>>>,
+    pub mounted_annotations: RefCell<HashMap<RowKey, TextViewAnnotations>>,
+    pub last_projection: RefCell<TranscriptDisplayProjection>,
+    pub last_active_origin_thread: RefCell<Option<(Origin, String)>>,
+    pub copied_key: Signal<Option<String>>,
+    pub projection_rev: Signal<u64>,
+    pub thread_meta_rev: Signal<u64>,
+    pub watchdog_rev: Signal<u64>,
+    pub banner_rev: Signal<u64>,
+    pub running_footer_rev: Signal<u64>,
+    pub pagination_rev: Signal<u64>,
+    pub edit_rev: Signal<u64>,
+    pub expand_rev: Signal<u64>,
+}
+
+impl TranscriptController {
+    pub fn new_in_owner(app_owner: Owner) -> Self {
+        app_owner.run(|| Self {
+            list_ref: RefCell::new(None),
+            container_ref: RefCell::new(None),
+            mounted_active: Cell::new(false),
+            pagination: RefCell::new(PaginationState::default()),
+            outer_selection: RefCell::new(OuterTranscriptSelection::default()),
+            active_reveal: Rc::new(RefCell::new(None)),
+            reveal_cancelled: signal(false),
+            last_seen_reveal_req_id: Cell::new(0),
+            reveal_mount_trigger_count: Cell::new(0),
+            structural_patch_count: Cell::new(0),
+            edit_session: Rc::new(RefCell::new(None)),
+            expanded_tool_groups: Rc::new(RefCell::new(BTreeSet::new())),
+            expanded_turn_processes: Rc::new(RefCell::new(BTreeSet::new())),
+            expanded_user_messages: Rc::new(RefCell::new(BTreeSet::new())),
+            toggled_watch_entries: Rc::new(RefCell::new(BTreeSet::new())),
+            expanded_watch_raw: Rc::new(RefCell::new(BTreeSet::new())),
+            expanded_watchdog_alerts: RefCell::new(HashSet::new()),
+            ignored_watchdog_alerts: RefCell::new(HashSet::new()),
+            prev_watchdog_alerts: RefCell::new(Vec::new()),
+            watchdog_recovered_notice: RefCell::new(None),
+            watchdog_notice_timer: RefCell::new(None),
+            copied_reset_timer: RefCell::new(None),
+            mounted_annotations: RefCell::new(HashMap::new()),
+            last_projection: RefCell::new(TranscriptDisplayProjection::default()),
+            last_active_origin_thread: RefCell::new(None),
+            copied_key: signal(None),
+            projection_rev: signal(0),
+            thread_meta_rev: signal(0),
+            watchdog_rev: signal(0),
+            banner_rev: signal(0),
+            running_footer_rev: signal(0),
+            pagination_rev: signal(0),
+            edit_rev: signal(0),
+            expand_rev: signal(0),
+        })
+    }
+
+    fn bump(sig: Signal<u64>) {
+        if let Some(cur) = untracked(|| sig.try_get()) {
+            sig.set(cur.saturating_add(1));
+        }
+    }
+
+    pub fn focus_transcript(&self, ui: &UiStore) -> bool {
+        if ui.signals.active_thread.get_untracked().is_empty_state() {
+            return false;
+        }
+        if let Some(el) = *self.list_ref.borrow() {
+            if try_os().is_some() {
+                el.focus();
+            }
+            return true;
+        }
+        if let Some(el) = *self.container_ref.borrow() {
+            if try_os().is_some() {
+                el.focus();
+            }
+            return true;
+        }
+        self.mounted_active.get()
+    }
+
+    fn can_edit_local_user_message(ui: &UiStore, thread_id: &str, item_id: &str) -> bool {
+        let volatile = snapshot_volatile_thread_meta(ui, &Origin::Local, thread_id);
+        let model = ui.model.borrow();
+        if model.active_remote_thread.is_some() || model.is_viewing_archived_thread() {
+            return false;
+        }
+        let Some(thread) = model.threads.iter().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let Some(TranscriptItem::UserMessage { content, .. }) =
+            thread.transcript.iter().find(|it| it.id() == item_id)
+        else {
+            return false;
+        };
+        can_show_user_message_edit_button(
+            thread_id,
+            volatile.harness,
+            volatile.is_remote,
+            volatile.is_archived,
+            volatile.is_idle,
+            content,
+        )
+    }
+
+    pub fn begin_inline_edit(
+        &self,
+        ui: &UiStore,
+        thread_id: String,
+        item_id: String,
+        original_content: String,
+    ) -> bool {
+        // Re-validate full edit guard live against `UiStore::model` (`P1-2`): refuse edits on
+        // running, archived, remote, non-Agy, optimistic, or watch-wake messages.
+        if !Self::can_edit_local_user_message(ui, &thread_id, &item_id) {
+            return false;
+        }
+        let session = ui.app_owner.run(|| InlineEditSession {
+            thread_id,
+            item_id,
+            draft_text: signal(original_content.clone()),
+            original_content,
+            submitting: signal(false),
+        });
+        *self.edit_session.borrow_mut() = Some(session);
+        ui.overlays.borrow_mut().editing_user_message = true;
+        let mut dirty = DirtyFlags::default();
+        dirty.overlay = true;
+        ui.commit_dirty(&dirty);
+        Self::bump(self.edit_rev);
+        true
+    }
+
+    pub fn cancel_inline_edit(&self, ui: &UiStore) -> bool {
+        let had_edit = self.edit_session.borrow_mut().take().is_some();
+        let was_flag = {
+            let mut overlays = ui.overlays.borrow_mut();
+            let prev = overlays.editing_user_message;
+            overlays.editing_user_message = false;
+            prev
+        };
+        if had_edit || was_flag {
+            let mut dirty = DirtyFlags::default();
+            dirty.overlay = true;
+            ui.commit_dirty(&dirty);
+            Self::bump(self.edit_rev);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn submit_inline_edit(&self, cx: &FeatureCtx) -> bool {
+        let session = self.edit_session.borrow().clone();
+        let Some(session) = session else {
+            return false;
+        };
+        // Re-validate full edit guard at submit time (`P1-2`): if the thread started running,
+        // became archived, or switched to remote while the edit box was open, cancel cleanly
+        // without dispatching an illegal `SubmitRollbackEdit`.
+        if !Self::can_edit_local_user_message(&cx.store, &session.thread_id, &session.item_id) {
+            let _ = self.cancel_inline_edit(&cx.store);
+            return false;
+        }
+        if submit_inline_edit_intent(cx, &session) {
+            let _ = self.cancel_inline_edit(&cx.store);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_outer_selection(&self, ui: &UiStore, next: OuterTranscriptSelection) {
+        let has_sel = !next.is_empty();
+        *self.outer_selection.borrow_mut() = next;
+        let changed = {
+            let mut overlays = ui.overlays.borrow_mut();
+            let prev = overlays.has_clearable_selection;
+            overlays.has_clearable_selection = has_sel;
+            prev != has_sel
+        };
+        if changed {
+            let mut dirty = DirtyFlags::default();
+            dirty.overlay = true;
+            ui.commit_dirty(&dirty);
+        }
+    }
+
+    pub fn clear_outer_selection(&self, ui: &UiStore) {
+        *self.outer_selection.borrow_mut() = OuterTranscriptSelection::default();
+        if let Some(el) = *self.list_ref.borrow()
+            && try_os().is_some()
+        {
+            el.clear_selection();
+        }
+        let changed = {
+            let mut overlays = ui.overlays.borrow_mut();
+            let prev = overlays.has_clearable_selection;
+            overlays.has_clearable_selection = false;
+            prev
+        };
+        if changed {
+            let mut dirty = DirtyFlags::default();
+            dirty.overlay = true;
+            ui.commit_dirty(&dirty);
+        }
+    }
+
+    pub fn handle_selection_action(
+        &self,
+        cx: &FeatureCtx,
+        action: UnfocusedSelectionAction,
+    ) -> bool {
+        let sel = self.outer_selection.borrow().clone();
+        if sel.is_empty() {
+            return false;
+        }
+        let selected_text = sel.text.trim().to_owned();
+        match action {
+            UnfocusedSelectionAction::Copy => {
+                copy_text_safe(&selected_text);
+                let id = cx
+                    .store
+                    .toast
+                    .borrow_mut()
+                    .show(ToastTone::Success, "已复制选中内容");
+                cx.store.signals.toast_action.set(None);
+                cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                let mut dirty = DirtyFlags::default();
+                dirty.toast = true;
+                cx.store.commit_dirty(&dirty);
+                true
+            }
+            UnfocusedSelectionAction::Quote => {
+                if let Some(row_key) = sel.row_key.as_ref() {
+                    let ann = DraftAnnotation::new(
+                        format!("quote-{}", cx.store.next_reveal_request_id()),
+                        row_key.item.clone(),
+                        0..selected_text.len(),
+                        selected_text,
+                        String::new(),
+                    );
+                    cx.dispatch(UiIntent::MutateDraft {
+                        target_owner: None,
+                        expected_version: None,
+                        mutation: DraftMutation::UpsertAnnotation(ann),
+                    });
+                } else {
+                    let quoted = format!("> {}\n\n", selected_text.replace('\n', "\n> "));
+                    let next_text = {
+                        let model = cx.store.model.borrow();
+                        let owner = model.active_composer_draft_key();
+                        let mut existing = model.draft_payload_for(owner.as_deref()).text;
+                        if !existing.is_empty() && !existing.ends_with('\n') {
+                            existing.push('\n');
+                        }
+                        existing.push_str(&quoted);
+                        existing
+                    };
+                    cx.dispatch(UiIntent::MutateDraft {
+                        target_owner: None,
+                        expected_version: None,
+                        mutation: DraftMutation::SetText(next_text),
+                    });
+                }
+                true
+            }
+            UnfocusedSelectionAction::Annotate => {
+                {
+                    let mut overlays = cx.store.overlays.borrow_mut();
+                    overlays.annotation_popover_open = true;
+                }
+                let mut dirty = DirtyFlags::default();
+                dirty.overlay = true;
+                cx.store.commit_dirty(&dirty);
+                let payload = sel
+                    .row_key
+                    .as_ref()
+                    .map(|rk| format!("{}|{}", rk.item, selected_text))
+                    .or(Some(selected_text));
+                cx.dispatch(UiIntent::Custom {
+                    domain: "message_extras",
+                    action: "open_annotation_popover".to_owned(),
+                    payload,
+                });
+                true
+            }
+            UnfocusedSelectionAction::SendToBtw => {
+                cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Session(
+                    SessionSubTab::Btw,
+                )));
+                cx.dispatch(UiIntent::Custom {
+                    domain: "auxiliary",
+                    action: "send_selection_to_btw".to_owned(),
+                    payload: Some(selected_text),
+                });
+                true
+            }
+        }
+    }
+
+    pub fn cancel_active_reveal(&self, ui: &UiStore) {
+        let mut slot = self.active_reveal.borrow_mut();
+        if let Some(ref handle) = *slot
+            && let Some(ann) = self.mounted_annotations.borrow().get(&handle.row_key)
+        {
+            ann.cancel_reveal();
+        }
+        cancel_and_release_reveal(ui, &mut slot);
+    }
+
+    /// Single idempotent reveal start entry shared by the intent handler and reactive Effect 2
+    /// (`P1-6`): deduplicates by `request_id` so the same reveal request is NEVER started twice.
+    pub fn start_reveal_request_once(
+        &self,
+        cx: &FeatureCtx,
+        req: &RevealAnnotationRequest,
+    ) -> bool {
+        if req.request_id != 0 && self.last_seen_reveal_req_id.get() == req.request_id {
+            return false;
+        }
+        self.start_reveal_request(cx, req)
+    }
+
+    pub fn start_reveal_request(&self, cx: &FeatureCtx, req: &RevealAnnotationRequest) -> bool {
+        if req.request_id != 0 {
+            self.last_seen_reveal_req_id.set(req.request_id);
+        }
+        // Release any previous reveal protection before arming the new target.
+        self.cancel_active_reveal(&cx.store);
+
+        let (handle, is_resident) = {
+            let mut pag = self.pagination.borrow_mut();
+            begin_reveal_request(cx, &mut pag, req, self.reveal_cancelled)
+        };
+        let target_row_key = handle.row_key.clone();
+        *self.active_reveal.borrow_mut() = Some(handle);
+        Self::bump(self.pagination_rev);
+
+        if is_resident {
+            self.scroll_to_resident_item(cx, &target_row_key);
+        }
+        is_resident
+    }
+
+    /// Re-evaluates a pending `active_reveal` after `ThreadSelected`, `ThreadTailPageLoaded`,
+    /// `OlderTranscriptPageLoaded`, `RemoteThreadOpened`, or `RemoteThreadResynced` (`P1-6`).
+    ///
+    /// - If the target thread is now active and the item is resident -> expands enclosing groups
+    ///   and scrolls to the item (with intra-row offset).
+    /// - If the target thread is now active but the item is still in older history -> dispatches
+    ///   older history page load under `PageConsumer::Transcript`.
+    pub fn resume_pending_reveal_if_matching(&self, cx: &FeatureCtx) -> bool {
+        let Some(handle) = self
+            .active_reveal
+            .borrow()
+            .as_ref()
+            .filter(|r| !r.is_cancelled())
+            .cloned()
+        else {
+            return false;
+        };
+
+        let active_pair = {
+            let model = cx.store.model.borrow();
+            if let Some(r) = model.active_remote_thread.as_ref() {
+                Some((
+                    Origin::Remote {
+                        host: r.host_id.clone(),
+                    },
+                    r.summary.thread_id.clone(),
+                ))
+            } else {
+                model
+                    .active_thread_id
+                    .as_ref()
+                    .map(|tid| (Origin::Local, tid.clone()))
+            }
+        };
+        if active_pair != Some((handle.row_key.origin.clone(), handle.row_key.thread.clone())) {
+            return false;
+        }
+
+        let (is_resident, has_older) = {
+            let model = cx.store.model.borrow();
+            match lookup_thread_ref(&model, &handle.row_key.origin, &handle.row_key.thread) {
+                Some(t) => (
+                    t.find_transcript_item_index(&handle.row_key.item).is_some(),
+                    t.has_more_history(),
+                ),
+                None => (false, false),
+            }
+        };
+
+        if is_resident {
+            return self.scroll_to_resident_item(cx, &handle.row_key);
+        }
+
+        if has_older {
+            let mut pag = self.pagination.borrow_mut();
+            if dispatch_load_older_for_active_thread(cx, &mut pag).is_some() {
+                Self::bump(self.pagination_rev);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_to_resident_item(&self, cx: &FeatureCtx, target_key: &RowKey) -> bool {
+        let Some((display_ix, turn_key, group_key, intra_offset)) = ({
+            let model = cx.store.model.borrow();
+            let thread = lookup_thread_ref(&model, &target_key.origin, &target_key.thread)
+                .or_else(|| model.active_display_thread());
+            thread.and_then(|t| {
+                if t.id != target_key.thread {
+                    return None;
+                }
+                let raw_ix = t.find_transcript_item_index(&target_key.item)?;
+                let proj = build_transcript_display_projection(&t.transcript);
+                let (disp_ix, tk, gk) = proj.enclosing_groups_for_transcript_index(raw_ix)?;
+                let offset = estimate_intra_row_offset_for_display_row(&proj, disp_ix, raw_ix);
+                Some((disp_ix, tk, gk, offset))
+            })
+        }) else {
+            return false;
+        };
+
+        let mut expanded_any = false;
+        if let Some(tk) = turn_key {
+            let key = turn_process_state_key(&target_key.thread, &tk);
+            if self.expanded_turn_processes.borrow_mut().insert(key) {
+                expanded_any = true;
+            }
+        }
+        if let Some(gk) = group_key {
+            let key = tool_group_state_key(&target_key.thread, &gk);
+            if self.expanded_tool_groups.borrow_mut().insert(key) {
+                expanded_any = true;
+            }
+        }
+        if expanded_any {
+            Self::bump(self.expand_rev);
+        }
+
+        if let Some(el) = *self.list_ref.borrow()
+            && try_os().is_some()
+        {
+            el.scroll_to_index(display_ix as u32, percentage(0.25), px(intra_offset), true);
+        }
+
+        if let Some(ann) = self.mounted_annotations.borrow().get(target_key)
+            && let Some(req_id) = self.active_reveal.borrow().as_ref().map(|r| r.request_id)
+        {
+            self.reveal_mount_trigger_count
+                .set(self.reveal_mount_trigger_count.get().saturating_add(1));
+            if try_os().is_some() {
+                ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+            }
+        }
+
+        true
+    }
+
+    pub fn release_all_protections_for_thread(&self, ui: &UiStore, origin: &Origin, thread: &str) {
+        let should_cancel_reveal = self
+            .active_reveal
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| &r.row_key.origin == origin && r.row_key.thread == thread);
+        if should_cancel_reveal {
+            self.cancel_active_reveal(ui);
+        }
+        let matching_keys: Vec<RowKey> = self
+            .mounted_annotations
+            .borrow()
+            .keys()
+            .filter(|k| &k.origin == origin && k.thread == thread)
+            .cloned()
+            .collect();
+        let mut rows = ui.rows.borrow_mut();
+        for key in matching_keys {
+            rows.unprotect_row(&key);
+        }
+    }
+
+    pub fn jump_to_bottom(&self, cx: &FeatureCtx) {
+        self.cancel_active_reveal(&cx.store);
+
+        let reload_remote = cx
+            .store
+            .model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.thread.has_newer_history)
+            .map(|r| {
+                (
+                    r.host_id.clone(),
+                    r.shared_workspace_id.clone(),
+                    r.summary.thread_id.clone(),
+                )
+            });
+        if let Some((host_id, shared_workspace_id, thread_id)) = reload_remote {
+            self.pagination.borrow_mut().reset_for_thread_switch();
+            cx.dispatch(UiIntent::SelectThread {
+                host_id: Some(host_id),
+                shared_workspace_id: Some(shared_workspace_id),
+                thread_id,
+                target_seq: None,
+            });
+            Self::bump(self.pagination_rev);
+            return;
+        }
+
+        let reload_local = {
+            let model = cx.store.model.borrow();
+            model
+                .active_thread()
+                .filter(|t| {
+                    t.has_newer_history
+                        && !workbench_core::model::WorkbenchStore::is_optimistic_thread_id(&t.id)
+                })
+                .map(|t| t.id.clone())
+        };
+        if let Some(thread_id) = reload_local {
+            self.pagination.borrow_mut().reset_for_thread_switch();
+            cx.dispatch(UiIntent::SelectThread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id,
+                target_seq: None,
+            });
+            Self::bump(self.pagination_rev);
+            return;
+        }
+
+        {
+            let mut pag = self.pagination.borrow_mut();
+            pag.scroll_anchor = workbench_core::model::ScrollAnchorState::AtBottom;
+            pag.detached_updates.clear();
+            pag.viewport.is_at_bottom = true;
+        }
+        if let Some(el) = *self.list_ref.borrow()
+            && try_os().is_some()
+        {
+            el.scroll_to_end(true);
+        }
+        Self::bump(self.pagination_rev);
+    }
+
+    pub fn visible_watchdog_alerts(&self, ui: &UiStore) -> Vec<WatchdogAlertEntry> {
+        let ignored = self.ignored_watchdog_alerts.borrow();
+        let active_local_id = ui.signals.active_thread.get_untracked().local_thread_id;
+        let all = ui.watchdog_alerts.borrow();
+        all.iter()
+            .filter(|alert| {
+                let key = (
+                    alert.thread_id.clone(),
+                    std::mem::discriminant(&alert.phase),
+                );
+                if ignored.contains(&key) {
+                    return false;
+                }
+                match active_local_id.as_deref() {
+                    Some(tid) => {
+                        alert.thread_id == tid || alert.parent_thread_id.as_deref() == Some(tid)
+                    }
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn handle_core_event(&self, cx: &FeatureCtx, ui: &UiStore, event: &CoreEvent) {
+        match event {
+            CoreEvent::OlderTranscriptPageLoaded(page) => {
+                let tid = page.thread_id.clone();
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag
+                        .pending_older
+                        .as_ref()
+                        .is_some_and(|p| p.thread_key == tid)
+                    {
+                        pag.pending_older = None;
+                    }
+                    if pag
+                        .pending_until_seq
+                        .as_ref()
+                        .is_some_and(|(t, _)| t == &tid)
+                    {
+                        pag.pending_until_seq = None;
+                    }
+                }
+                // Migrate expanded tool groups & turn processes after prepend.
+                if let Some(items) = ui
+                    .model
+                    .borrow()
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| t.transcript.clone())
+                {
+                    let proj = build_transcript_display_projection(&items);
+                    migrate_expanded_tool_groups_for_prepend(
+                        &mut self.expanded_tool_groups.borrow_mut(),
+                        &tid,
+                        &items,
+                        &proj.rows,
+                    );
+                    migrate_expanded_turn_processes_for_prepend(
+                        &mut self.expanded_turn_processes.borrow_mut(),
+                        &tid,
+                        &items,
+                        &proj.rows,
+                    );
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::NewerTranscriptPageLoaded(page) => {
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.pending_newer_thread_key.as_deref() == Some(page.thread_id.as_str()) {
+                        pag.pending_newer_thread_key = None;
+                    }
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::RemoteThreadResynced {
+                host_id,
+                thread_id,
+                reason,
+                ..
+            } => {
+                // P1-3: clear remote bidirectional pagination pending markers using the exact
+                // remote draft key & `RemoteResyncReason` so consecutive remote page loads never
+                // stall permanently in "loading".
+                let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
+                let matches_key = |k: &str| k == draft_key || k == thread_id;
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    match reason {
+                        RemoteResyncReason::OlderHistoryPage { .. } => {
+                            if pag
+                                .pending_older
+                                .as_ref()
+                                .is_some_and(|p| matches_key(&p.thread_key))
+                            {
+                                pag.pending_older = None;
+                            }
+                            if pag
+                                .pending_until_seq
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches_key(t))
+                            {
+                                pag.pending_until_seq = None;
+                            }
+                        }
+                        RemoteResyncReason::NewerHistoryPage { .. } => {
+                            if pag
+                                .pending_newer_thread_key
+                                .as_deref()
+                                .is_some_and(matches_key)
+                            {
+                                pag.pending_newer_thread_key = None;
+                            }
+                        }
+                        RemoteResyncReason::Lagged { .. } | RemoteResyncReason::Reconnected => {
+                            if pag
+                                .pending_older
+                                .as_ref()
+                                .is_some_and(|p| matches_key(&p.thread_key))
+                            {
+                                pag.pending_older = None;
+                            }
+                            if pag
+                                .pending_newer_thread_key
+                                .as_deref()
+                                .is_some_and(matches_key)
+                            {
+                                pag.pending_newer_thread_key = None;
+                            }
+                            if pag
+                                .pending_until_seq
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches_key(t))
+                            {
+                                pag.pending_until_seq = None;
+                            }
+                        }
+                    }
+                }
+                if matches!(reason, RemoteResyncReason::OlderHistoryPage { .. })
+                    && let Some(items) = ui
+                        .model
+                        .borrow()
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| r.host_id == *host_id && r.summary.thread_id == *thread_id)
+                        .map(|r| r.thread.transcript.clone())
+                {
+                    let proj = build_transcript_display_projection(&items);
+                    migrate_expanded_tool_groups_for_prepend(
+                        &mut self.expanded_tool_groups.borrow_mut(),
+                        thread_id,
+                        &items,
+                        &proj.rows,
+                    );
+                    migrate_expanded_turn_processes_for_prepend(
+                        &mut self.expanded_turn_processes.borrow_mut(),
+                        thread_id,
+                        &items,
+                        &proj.rows,
+                    );
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
+                let matches_key = |k: &str| k == draft_key || k == thread_id;
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag
+                        .pending_older
+                        .as_ref()
+                        .is_some_and(|p| matches_key(&p.thread_key))
+                    {
+                        pag.pending_older = None;
+                    }
+                    if pag
+                        .pending_newer_thread_key
+                        .as_deref()
+                        .is_some_and(matches_key)
+                    {
+                        pag.pending_newer_thread_key = None;
+                    }
+                    if pag
+                        .pending_until_seq
+                        .as_ref()
+                        .is_some_and(|(t, _)| matches_key(t))
+                    {
+                        pag.pending_until_seq = None;
+                    }
+                }
+                self.release_all_protections_for_thread(
+                    ui,
+                    &Origin::Remote {
+                        host: host_id.clone(),
+                    },
+                    thread_id,
+                );
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::ThreadSelected { .. }
+            | CoreEvent::ThreadTailPageLoaded { .. }
+            | CoreEvent::RemoteThreadOpened { .. } => {
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::TranscriptItemAppended { thread_id, item }
+            | CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+                let is_active = ui
+                    .signals
+                    .active_thread
+                    .get_untracked()
+                    .local_thread_id
+                    .as_deref()
+                    == Some(thread_id.as_str());
+                if is_active {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        record_detached_item_update(&mut pag, &item.item);
+                        Self::bump(self.pagination_rev);
+                    }
+                }
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::InteractionRequested { updated_thread, .. }
+            | CoreEvent::InteractionResolved { updated_thread, .. } => {
+                let is_active = ui
+                    .signals
+                    .active_thread
+                    .get_untracked()
+                    .local_thread_id
+                    .as_deref()
+                    == Some(updated_thread.id.as_str());
+                if is_active {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        pag.detached_updates.record_tail_changed(false);
+                    }
+                }
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::RemoteInteractionResolved {
+                host_id, thread_id, ..
+            } => {
+                let active = ui.signals.active_thread.get_untracked();
+                let is_active_remote = active.remote_host_id.as_deref() == Some(host_id.as_str())
+                    && active.remote_thread_id.as_deref() == Some(thread_id.as_str());
+                if is_active_remote {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        pag.detached_updates.record_tail_changed(false);
+                    }
+                }
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::RemoteHostPendingInteractionsSynced { .. } => {
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::StreamTextDelta { thread_id, .. }
+            | CoreEvent::ReasoningDelta { thread_id, .. }
+            | CoreEvent::ToolOutputDelta { thread_id, .. } => {
+                let is_active = ui
+                    .signals
+                    .active_thread
+                    .get_untracked()
+                    .local_thread_id
+                    .as_deref()
+                    == Some(thread_id.as_str());
+                if is_active {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        // Streaming deltas on the same message NEVER inflate `new_message_count`.
+                        pag.detached_updates.record_tail_changed(false);
+                        Self::bump(self.pagination_rev);
+                    }
+                }
+            }
+            CoreEvent::RemoteThreadUpdated {
+                host_id,
+                thread_id,
+                update,
+                ..
+            } => {
+                let active = ui.signals.active_thread.get_untracked();
+                let is_active_remote = active.remote_host_id.as_deref() == Some(host_id.as_str())
+                    && active.remote_thread_id.as_deref() == Some(thread_id.as_str());
+                if is_active_remote {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        match update {
+                            RemoteThreadViewUpdate::TranscriptItemAppended { item }
+                            | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                                record_detached_item_update(&mut pag, &item.item);
+                            }
+                            RemoteThreadViewUpdate::StreamTextDelta { .. }
+                            | RemoteThreadViewUpdate::ReasoningDelta { .. }
+                            | RemoteThreadViewUpdate::ToolOutputDelta { .. } => {
+                                pag.detached_updates.record_tail_changed(false);
+                            }
+                            _ => {
+                                pag.detached_updates.record_tail_changed(true);
+                            }
+                        }
+                        Self::bump(self.pagination_rev);
+                    }
+                }
+                // P1-5 / §2.4: remote run state & interaction updates refresh footer + volatile
+                // metadata; timer ticks (`TurnMetricsUpdated`) refresh ONLY footer & pagination.
+                match update {
+                    RemoteThreadViewUpdate::ThreadStateUpdated { .. }
+                    | RemoteThreadViewUpdate::InteractionRequested { .. }
+                    | RemoteThreadViewUpdate::InteractionResolved { .. } => {
+                        Self::bump(self.running_footer_rev);
+                        Self::bump(self.pagination_rev);
+                        Self::bump(self.thread_meta_rev);
+                    }
+                    RemoteThreadViewUpdate::TurnMetricsUpdated { .. } => {
+                        Self::bump(self.running_footer_rev);
+                        Self::bump(self.pagination_rev);
+                    }
+                    RemoteThreadViewUpdate::ThreadTitleUpdated { .. } => {
+                        Self::bump(self.thread_meta_rev);
+                    }
+                    _ => {}
+                }
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::ThreadArchived {
+                archived_thread_ids,
+                ..
+            } => {
+                for tid in archived_thread_ids {
+                    self.release_all_protections_for_thread(ui, &Origin::Local, tid);
+                }
+                if self
+                    .edit_session
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| archived_thread_ids.contains(&s.thread_id))
+                {
+                    let _ = self.cancel_inline_edit(ui);
+                }
+                Self::bump(self.projection_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::ThreadUnarchived { .. }
+            | CoreEvent::ThreadConfigUpdated { .. }
+            | CoreEvent::RemoteThreadConfigUpdated { .. } => {
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::WatchdogStatusUpdated { alerts } => {
+                let now = Instant::now();
+                // Detect recovered notice using the previous ignored set BEFORE pruning it so
+                // manually-ignored alerts that disappear do not emit false recovery dividers.
+                let recovered = {
+                    let prev = self.prev_watchdog_alerts.borrow();
+                    let ignored = self.ignored_watchdog_alerts.borrow();
+                    detect_watchdog_recovered_notice(&prev, alerts, &ignored, now)
+                };
+
+                // P1-4 / P2-5: prune ignored & expanded sets strictly to still-active alerts so
+                // future recurrences of `(thread_id, phase)` are NEVER permanently muted.
+                self.ignored_watchdog_alerts
+                    .borrow_mut()
+                    .retain(|(tid, phase_disc)| {
+                        alerts.iter().any(|a| {
+                            a.thread_id == *tid && std::mem::discriminant(&a.phase) == *phase_disc
+                        })
+                    });
+                self.expanded_watchdog_alerts
+                    .borrow_mut()
+                    .retain(|tid| alerts.iter().any(|a| a.thread_id == *tid));
+
+                // Clear expired recovered notice or any recovered notice whose thread re-alerted.
+                {
+                    let mut notice_slot = self.watchdog_recovered_notice.borrow_mut();
+                    if let Some(existing) = notice_slot.as_ref()
+                        && (existing.is_expired(now)
+                            || alerts.iter().any(|a| a.thread_id == existing.thread_id))
+                    {
+                        *notice_slot = None;
+                        if let Some(prev_timer) = self.watchdog_notice_timer.borrow_mut().take() {
+                            prev_timer.cancel();
+                        }
+                    }
+                    if let Some(notice) = recovered {
+                        *notice_slot = Some(notice);
+                        if let Some(prev_timer) = self.watchdog_notice_timer.borrow_mut().take() {
+                            prev_timer.cancel();
+                        }
+                        if try_os().is_some()
+                            && let Some(ctrl_rc) = lookup_controller(ui)
+                        {
+                            let ctrl_weak = Rc::downgrade(&ctrl_rc);
+                            let handle = ui.app_owner.run(move || {
+                                set_timeout(WATCHDOG_RECOVERED_NOTICE_TTL, move || {
+                                    if let Some(c) = ctrl_weak.upgrade() {
+                                        let mut slot = c.watchdog_recovered_notice.borrow_mut();
+                                        if slot
+                                            .as_ref()
+                                            .is_some_and(|n| n.is_expired(Instant::now()))
+                                        {
+                                            *slot = None;
+                                            Self::bump(c.watchdog_rev);
+                                        }
+                                    }
+                                })
+                            });
+                            *self.watchdog_notice_timer.borrow_mut() = Some(handle);
+                        }
+                    }
+                }
+
+                *self.prev_watchdog_alerts.borrow_mut() = alerts.clone();
+                Self::bump(self.watchdog_rev);
+                Self::bump(self.pagination_rev);
+            }
+            CoreEvent::DisconnectCheckPending { .. }
+            | CoreEvent::DisconnectRetryPrompt { .. }
+            | CoreEvent::DisconnectRecoveryResolved { .. } => {
+                Self::bump(self.banner_rev);
+            }
+            CoreEvent::ThreadStateUpdated { .. } => {
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::TurnMetricsUpdated { .. } => {
+                // §2.4: periodic elapsed-second ticks refresh ONLY the running footer & floating
+                // tail bubble, never triggering unrelated visible-row metadata recomputation.
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Aligns detached-scroll accounting with GPUI (`crates/app/src/layout/events.rs:1117-1132`):
+/// only newly appended/upserted `UserMessage`/`AssistantMessage` entries increment the unread
+/// message counter; tool calls, reasoning, and interaction items mark `tail_changed` only.
+fn record_detached_item_update(pag: &mut PaginationState, item: &TranscriptItem) {
+    match item {
+        TranscriptItem::UserMessage { id, .. } | TranscriptItem::AssistantMessage { id, .. } => {
+            pag.detached_updates.record_message_appended(id);
+        }
+        _ => {
+            pag.detached_updates.record_tail_changed(false);
+        }
+    }
+}
+
+/// Ensures or retrieves the [`TranscriptController`] bound to `cx.store`.
+pub fn ensure_controller(cx: &FeatureCtx) -> Rc<TranscriptController> {
+    if let Some(existing) = lookup_controller(&cx.store) {
+        return existing;
+    }
+    let ctrl = Rc::new(TranscriptController::new_in_owner(cx.store.app_owner));
+    register_controller(&cx.store, &ctrl);
+    let key = store_key(&cx.store);
+    cx.store.app_owner.run(|| {
+        cleanup(move || unregister_controller(key));
+    });
+    ctrl
+}
+
+/// One-time root installation hook invoked from `features::install_all`.
+pub fn install_transcript_hooks(cx: &FeatureCtx) {
+    let ctrl = ensure_controller(cx);
+    provide_context(Rc::clone(&ctrl));
+
+    // 1. F6 focus region consumer (`ShellFocusRegion::Transcript`):
+    //    returns `false` in empty state or when unmounted so F6 never stalls.
+    {
+        let ctrl_f6 = Rc::clone(&ctrl);
+        let ui_f6 = Rc::clone(&cx.store);
+        cx.register_focus_region_consumer(ShellFocusRegion::Transcript, move || {
+            ctrl_f6.focus_transcript(&ui_f6)
+        });
+    }
+
+    // 2. Stage 2 intent handler (`transcript-207`) for selection actions, clear selection,
+    //    dismissing inline user-message edit, reveal annotation, and transcript custom actions.
+    {
+        let ctrl_int = Rc::clone(&ctrl);
+        let cx_int = cx.clone();
+        cx.register_intent_handler("transcript-207", move |ui, intent| match intent {
+            UiIntent::TriggerSelectionAction(action) => {
+                ctrl_int.handle_selection_action(&cx_int, *action)
+            }
+            UiIntent::ClearSelection => {
+                ctrl_int.clear_outer_selection(ui);
+                true
+            }
+            UiIntent::DismissOverlay(_) => ctrl_int.cancel_inline_edit(ui),
+            UiIntent::RevealAnnotation { .. } => {
+                if let Some(req) = ui.signals.pending_reveal_annotation.get_untracked() {
+                    let _ = ctrl_int.start_reveal_request_once(&cx_int, &req);
+                }
+                true
+            }
+            UiIntent::Custom {
+                domain: "transcript",
+                action,
+                payload,
+            } => match action.as_str() {
+                "jump_to_bottom" => {
+                    ctrl_int.jump_to_bottom(&cx_int);
+                    true
+                }
+                "cancel_inline_edit" => ctrl_int.cancel_inline_edit(ui),
+                "toggle_turn_process" => {
+                    if let Some(key) = payload.as_deref() {
+                        let mut set = ctrl_int.expanded_turn_processes.borrow_mut();
+                        if !set.remove(key) {
+                            set.insert(key.to_owned());
+                        }
+                        TranscriptController::bump(ctrl_int.expand_rev);
+                        return true;
+                    }
+                    false
+                }
+                "toggle_tool_group" => {
+                    if let Some(key) = payload.as_deref() {
+                        let mut set = ctrl_int.expanded_tool_groups.borrow_mut();
+                        if !set.remove(key) {
+                            set.insert(key.to_owned());
+                        }
+                        TranscriptController::bump(ctrl_int.expand_rev);
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+    }
+
+    // 3. Stage 2 read-only `CoreEvent` observer (`transcript-207`) so transcript state stays
+    //    perfectly reactive WITHOUT ever subscribing to `sidebar_rev` or `workspace_rev`.
+    {
+        let ctrl_obs = Rc::clone(&ctrl);
+        let cx_obs = cx.clone();
+        cx.register_event_observer("transcript-207", move |ui, event| {
+            ctrl_obs.handle_core_event(&cx_obs, ui, event);
+        });
+    }
+}
+
+/// Mounts the main transcript stream slot ONCE inside `shell/layout.rs`.
+pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
+    let ctrl = use_context::<Rc<TranscriptController>>().unwrap_or_else(|| ensure_controller(&cx));
+
+    // Effect 1: track active thread changes -> release old protections, reset pagination/edit/selection.
+    {
+        let ctrl_sw = Rc::clone(&ctrl);
+        let cx_sw = cx.clone();
+        let ui_sw = Rc::clone(&cx.store);
+        effect(move || {
+            let active = ui_sw.signals.active_thread.get();
+            let next_pair = active_origin_and_thread(&active);
+            let prev_pair = ctrl_sw.last_active_origin_thread.borrow().clone();
+            if prev_pair != next_pair {
+                if let Some((prev_origin, prev_tid)) = prev_pair {
+                    ctrl_sw.release_all_protections_for_thread(&ui_sw, &prev_origin, &prev_tid);
+                }
+                // Preserve an in-flight cross-thread reveal when switching TO its target thread
+                // (`P1-6`); cancel only when switching away to an unrelated thread.
+                let switching_to_reveal_target =
+                    ctrl_sw.active_reveal.borrow().as_ref().is_some_and(|r| {
+                        !r.is_cancelled()
+                            && next_pair.as_ref()
+                                == Some(&(r.row_key.origin.clone(), r.row_key.thread.clone()))
+                    });
+                if !switching_to_reveal_target {
+                    ctrl_sw.cancel_active_reveal(&ui_sw);
+                }
+                // Clear recovered watchdog divider on thread switch (`P1-4`).
+                *ctrl_sw.watchdog_recovered_notice.borrow_mut() = None;
+                if let Some(prev_timer) = ctrl_sw.watchdog_notice_timer.borrow_mut().take() {
+                    prev_timer.cancel();
+                }
+                let _ = ctrl_sw.cancel_inline_edit(&ui_sw);
+                ctrl_sw.clear_outer_selection(&ui_sw);
+                ctrl_sw.pagination.borrow_mut().reset_for_thread_switch();
+                *ctrl_sw.last_active_origin_thread.borrow_mut() = next_pair.clone();
+                if let Some((origin, tid)) = next_pair {
+                    let _ = ui_sw
+                        .rows
+                        .borrow_mut()
+                        .ensure_thread_keys_signal(origin, tid);
+                }
+                TranscriptController::bump(ctrl_sw.projection_rev);
+                TranscriptController::bump(ctrl_sw.thread_meta_rev);
+                TranscriptController::bump(ctrl_sw.pagination_rev);
+                TranscriptController::bump(ctrl_sw.banner_rev);
+                TranscriptController::bump(ctrl_sw.running_footer_rev);
+                TranscriptController::bump(ctrl_sw.watchdog_rev);
+                if switching_to_reveal_target {
+                    let _ = ctrl_sw.resume_pending_reveal_if_matching(&cx_sw);
+                }
+            }
+        });
+    }
+
+    // Effect 2: react to `signals.pending_reveal_annotation` updates via the single idempotent
+    // `start_reveal_request_once` entry (`P1-6`: never double-starts after the intent handler).
+    {
+        let ctrl_rev = Rc::clone(&ctrl);
+        let cx_rev = cx.clone();
+        effect(move || {
+            if let Some(req) = cx_rev.store.signals.pending_reveal_annotation.get() {
+                let _ = ctrl_rev.start_reveal_request_once(&cx_rev, &req);
+            }
+        });
+    }
+
+    // Effect 3: react to `signals.needs_page_reload_rev` for non-resident flushes (`P1-3`).
+    {
+        let cx_reload = cx.clone();
+        effect(move || {
+            let rev = cx_reload.store.signals.needs_page_reload_rev.get();
+            if rev > 0 {
+                let _ = maybe_reload_needed_active_page(&cx_reload);
+            }
+        });
+    }
+
+    // Cleanup mounted refs & protections if the transcript host is ever unmounted.
+    {
+        let ctrl_clean = Rc::clone(&ctrl);
+        let ui_clean = Rc::clone(&cx.store);
+        cleanup(move || {
+            ctrl_clean.mounted_active.set(false);
+            *ctrl_clean.list_ref.borrow_mut() = None;
+            *ctrl_clean.container_ref.borrow_mut() = None;
+            ctrl_clean.cancel_active_reveal(&ui_clean);
+            if let Some((origin, tid)) = ctrl_clean.last_active_origin_thread.borrow().clone() {
+                ctrl_clean.release_all_protections_for_thread(&ui_clean, &origin, &tid);
+            }
+        });
+    }
+
+    let ctrl_view = Rc::clone(&ctrl);
+    let cx_view = cx.clone();
+    dynamic(move || {
+        let active = cx_view.store.signals.active_thread.get();
+        let _ = cx_view.store.signals.theme_mode.get();
+        let content_width = cx_view.store.signals.main_content_width.get();
+        let theme = current_theme();
+
+        let Some((origin, thread_id)) = active_origin_and_thread(&active) else {
+            // Empty state: clear transcript list ref so F6 omits Transcript cleanly.
+            ctrl_view.mounted_active.set(false);
+            *ctrl_view.list_ref.borrow_mut() = None;
+            let wd_section = render_watchdog_host(&cx_view, &ctrl_view, None);
+            return render_empty_state(&cx_view, &theme, content_width, Some(wd_section));
+        };
+
+        render_active_transcript_view(
+            cx_view.clone(),
+            Rc::clone(&ctrl_view),
+            origin,
+            thread_id,
+            content_width,
+        )
+    })
+    .into_element()
+}
+
+fn active_origin_and_thread(active: &crate::store::ActiveThreadSignal) -> Option<(Origin, String)> {
+    if let (Some(host), Some(tid)) = (&active.remote_host_id, &active.remote_thread_id) {
+        Some((Origin::Remote { host: host.clone() }, tid.clone()))
+    } else {
+        active
+            .local_thread_id
+            .as_ref()
+            .map(|tid| (Origin::Local, tid.clone()))
+    }
+}
+
+fn render_active_transcript_view(
+    cx: FeatureCtx,
+    ctrl: Rc<TranscriptController>,
+    origin: Origin,
+    thread_id: String,
+    content_width: f32,
+) -> AnyElement {
+    let thread_keys_sig = cx
+        .store
+        .rows
+        .borrow_mut()
+        .ensure_thread_keys_signal(origin.clone(), thread_id.clone());
+
+    let live_list_ref = try_os().map(|_| element_ref());
+    let live_container_ref = try_os().map(|_| element_ref());
+    ctrl.mounted_active.set(true);
+    *ctrl.list_ref.borrow_mut() = live_list_ref;
+    *ctrl.container_ref.borrow_mut() = live_container_ref;
+
+    let origin_proj = origin.clone();
+    let tid_proj = thread_id.clone();
+    let ui_proj = Rc::clone(&cx.store);
+    let ctrl_proj = Rc::clone(&ctrl);
+
+    // Memoized display projection driven ONLY by this thread's row-key list & transcript-local
+    // `projection_rev` (NEVER `sidebar_rev`, NEVER `workspace_rev`, NEVER per-token `content_rev`!).
+    let projection = computed(move || {
+        let _keys = thread_keys_sig.get();
+        let _rev = ctrl_proj.projection_rev.get();
+        let items = snapshot_thread_items(&ui_proj, &origin_proj, &tid_proj);
+        let proj = build_transcript_display_projection(&items);
+        let patch = {
+            let prev = ctrl_proj.last_projection.borrow();
+            compute_display_list_patch(
+                &prev.rows,
+                &prev.structural_keys,
+                prev.rows.len(),
+                &proj.rows,
+                &proj.structural_keys,
+                true,
+            )
+        };
+        if !matches!(patch, DisplayListPatch::None) {
+            ctrl_proj
+                .structural_patch_count
+                .set(ctrl_proj.structural_patch_count.get().saturating_add(1));
+        }
+        *ctrl_proj.last_projection.borrow_mut() = proj.clone();
+        proj
+    });
+
+    let callbacks = build_row_callbacks(&cx, &ctrl, &thread_id);
+
+    // Independent disconnect recovery banner host.
+    let disconnect_banner_host = {
+        let cx_b = cx.clone();
+        let ctrl_b = Rc::clone(&ctrl);
+        let tid_b = thread_id.clone();
+        let is_local = origin == Origin::Local;
+        dynamic(move || {
+            let _ = ctrl_b.banner_rev.get();
+            let _ = cx_b.store.signals.theme_mode.get();
+            if !is_local {
+                return view().w_full().into_element();
+            }
+            let banner = cx_b
+                .store
+                .model
+                .borrow()
+                .disconnect_banner_for(&tid_b)
+                .cloned();
+            let Some(banner) = banner else {
+                return view().w_full().into_element();
+            };
+            let theme = current_theme();
+            render_disconnect_recovery_banner(&cx_b, &theme, &tid_b, &banner)
+        })
+    };
+
+    // Independent top "Load Earlier History" banner host.
+    let older_banner_host = {
+        let cx_o = cx.clone();
+        let ctrl_o = Rc::clone(&ctrl);
+        let origin_o = origin.clone();
+        let tid_o = thread_id.clone();
+        dynamic(move || {
+            let _ = ctrl_o.pagination_rev.get();
+            let _ = ctrl_o.projection_rev.get();
+            let _ = cx_o.store.signals.theme_mode.get();
+            let theme = current_theme();
+            let ui_font = px(theme.typo.ui_sm_size.max(15.0));
+            let hover_bg = theme.hover;
+            let (has_older, loading_key) = snapshot_history_flags(&cx_o.store, &origin_o, &tid_o);
+            if !has_older {
+                return view().w_full().into_element();
+            }
+            let is_loading = ctrl_o
+                .pagination
+                .borrow()
+                .is_loading_older_for(&loading_key);
+            let click_cx = cx_o.clone();
+            let click_ctrl = Rc::clone(&ctrl_o);
+            view()
+                .test_id("transcript-load-older-banner")
+                .w_full()
+                .pb(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    view()
+                        .test_id("btn-load-older-history")
+                        .px(px(14.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .when(!is_loading, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_press(move || {
+                                    let mut pag = click_ctrl.pagination.borrow_mut();
+                                    if dispatch_load_older_for_active_thread(&click_cx, &mut pag)
+                                        .is_some()
+                                    {
+                                        TranscriptController::bump(click_ctrl.pagination_rev);
+                                    }
+                                })
+                        })
+                        .child(
+                            text(if is_loading {
+                                "正在加载更早消息…"
+                            } else {
+                                "加载更早消息"
+                            })
+                            .text_size(ui_font)
+                            .text_color(theme.text_muted),
+                        ),
+                )
+                .into_element()
+        })
+    };
+
+    // Independent footer inside the list: running timer + watchdog timeline + newer-history button.
+    let list_footer_host = {
+        let cx_f = cx.clone();
+        let ctrl_f = Rc::clone(&ctrl);
+        let origin_f = origin.clone();
+        let tid_f = thread_id.clone();
+        dynamic(move || {
+            let _ = ctrl_f.running_footer_rev.get();
+            let _ = ctrl_f.pagination_rev.get();
+            let _ = cx_f.store.signals.theme_mode.get();
+            let theme = current_theme();
+            let ui_font = px(theme.typo.ui_sm_size.max(15.0));
+            let hover_bg = theme.hover;
+
+            let (running_footer, has_newer, loading_key) = {
+                let model = cx_f.store.model.borrow();
+                let thread = lookup_thread_ref(&model, &origin_f, &tid_f);
+                let rf = thread.and_then(resolve_running_footer_state);
+                let hn = thread.is_some_and(|t| t.has_newer_history);
+                let lk = match &origin_f {
+                    Origin::Local => tid_f.clone(),
+                    Origin::Remote { .. } => model
+                        .active_remote_thread
+                        .as_ref()
+                        .map(|r| r.draft_key())
+                        .unwrap_or_else(|| tid_f.clone()),
+                };
+                (rf, hn, lk)
+            };
+            let is_loading_newer = ctrl_f
+                .pagination
+                .borrow()
+                .is_loading_newer_for(&loading_key);
+            let click_cx = cx_f.clone();
+            let click_ctrl = Rc::clone(&ctrl_f);
+
+            let wd_el = render_watchdog_host(&cx_f, &ctrl_f, Some(tid_f.clone()));
+
+            // P1-7: render live tail watch branch deck when the current turn is NOT anchored on a
+            // watch wake notice and active child branches exist.
+            let live_watch_el = {
+                let cx_lw = cx_f.clone();
+                let ctrl_lw = Rc::clone(&ctrl_f);
+                let origin_lw = origin_f.clone();
+                let tid_lw = tid_f.clone();
+                dynamic(move || {
+                    let _ = ctrl_lw.projection_rev.get();
+                    let _ = ctrl_lw.running_footer_rev.get();
+                    let _ = ctrl_lw.expand_rev.get();
+                    let _ = cx_lw.store.signals.theme_mode.get();
+                    if origin_lw != Origin::Local {
+                        return view().w_full().into_element();
+                    }
+                    let branches = {
+                        let model = cx_lw.store.model.borrow();
+                        let is_wake_turn = lookup_thread_ref(&model, &origin_lw, &tid_lw)
+                            .and_then(|t| current_wake_item_id(&t.transcript))
+                            .is_some();
+                        if is_wake_turn {
+                            Vec::new()
+                        } else {
+                            let mut live = Vec::new();
+                            append_live_branches(&model, &tid_lw, &mut live);
+                            live
+                        }
+                    };
+                    if branches.is_empty() {
+                        return view().w_full().into_element();
+                    }
+                    let deck_key = format!("live-watch-{tid_lw}");
+                    let toggled = ctrl_lw.toggled_watch_entries.borrow().contains(&deck_key);
+                    let collapsed = effective_entries_collapsed(&branches, toggled);
+                    let toggle_ctrl = Rc::clone(&ctrl_lw);
+                    let theme_lw = current_theme();
+                    render_live_watch_deck(
+                        &cx_lw,
+                        &theme_lw,
+                        &tid_lw,
+                        &branches,
+                        collapsed,
+                        move || {
+                            let mut set = toggle_ctrl.toggled_watch_entries.borrow_mut();
+                            if !set.remove(&deck_key) {
+                                set.insert(deck_key.clone());
+                            }
+                            TranscriptController::bump(toggle_ctrl.expand_rev);
+                        },
+                    )
+                })
+            };
+
+            view()
+                .test_id("transcript-list-footer")
+                .w_full()
+                .pt(px(10.))
+                .pb(px(28.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(live_watch_el)
+                .when_some(running_footer, |col, rf| {
+                    let status_label = if rf.waiting_user {
+                        "等待你确认交互…".to_string()
+                    } else {
+                        format_running_footer_text(rf.elapsed_secs)
+                    };
+                    let dot_color = if rf.waiting_user {
+                        theme.signal_pending
+                    } else {
+                        theme.signal_running
+                    };
+                    col.child(
+                        view()
+                            .test_id("transcript-running-footer")
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(view().size(px(7.)).rounded_full().bg(dot_color))
+                            .child(
+                                text(SharedString::from(status_label))
+                                    .text_size(ui_font)
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                })
+                .child(wd_el)
+                .when(has_newer, |col| {
+                    col.child(
+                        view()
+                            .test_id("btn-load-newer-history")
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(theme.r_control)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .when(!is_loading_newer, |el| {
+                                el.cursor_pointer().hover(move |s| s.bg(hover_bg)).on_press(
+                                    move || {
+                                        let mut pag = click_ctrl.pagination.borrow_mut();
+                                        if dispatch_load_newer_for_active_thread(
+                                            &click_cx, &mut pag,
+                                        )
+                                        .is_some()
+                                        {
+                                            TranscriptController::bump(click_ctrl.pagination_rev);
+                                        }
+                                    },
+                                )
+                            })
+                            .child(
+                                text(if is_loading_newer {
+                                    "正在加载更新消息…"
+                                } else {
+                                    "加载更新消息"
+                                })
+                                .text_size(ui_font)
+                                .text_color(theme.text_muted),
+                            ),
+                    )
+                })
+                .into_element()
+        })
+    };
+
+    // Independent floating tail bubble (WatchdogAlert supersedes JumpToBottom).
+    let floating_bubble_host = {
+        let cx_fb = cx.clone();
+        let ctrl_fb = Rc::clone(&ctrl);
+        let origin_fb = origin.clone();
+        let tid_fb = thread_id.clone();
+        dynamic(move || {
+            let _ = ctrl_fb.pagination_rev.get();
+            let _ = ctrl_fb.watchdog_rev.get();
+            let _ = ctrl_fb.running_footer_rev.get();
+            let _ = cx_fb.store.signals.theme_mode.get();
+            let theme = current_theme();
+            let ui_font = px(theme.typo.ui_sm_size.max(15.0));
+
+            let is_running = {
+                let model = cx_fb.store.model.borrow();
+                lookup_thread_ref(&model, &origin_fb, &tid_fb).is_some_and(|t| t.state.is_running())
+            };
+            let (show_jump, jump_label) = {
+                let pag = ctrl_fb.pagination.borrow();
+                (
+                    pag.is_detached_from_bottom(),
+                    pag.detached_updates.format_jump_label(is_running),
+                )
+            };
+            let alerts = ctrl_fb.visible_watchdog_alerts(&cx_fb.store);
+            let bubble = resolve_floating_tail_bubble(&alerts, show_jump, &jump_label);
+            let click_cx = cx_fb.clone();
+            let click_ctrl = Rc::clone(&ctrl_fb);
+
+            match bubble {
+                FloatingTailBubble::None => view()
+                    .test_id("transcript-floating-tail-empty")
+                    .w(px(0.))
+                    .h(px(0.))
+                    .into_element(),
+                FloatingTailBubble::WatchdogAlert { tone, label, .. } => {
+                    let sig = theme.signal(tone);
+                    view()
+                        .test_id("transcript-floating-watchdog-bubble")
+                        .absolute()
+                        .bottom(px(14.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .pointer_events(PointerEvents::BoxNone)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .px(px(14.))
+                                .py(px(7.))
+                                .rounded_full()
+                                .bg(theme.floating)
+                                .border_1()
+                                .border_color(sig.border)
+                                .shadow(theme.sh_floating.clone())
+                                .cursor_pointer()
+                                .on_press(move || click_ctrl.jump_to_bottom(&click_cx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(view().size(px(8.)).rounded_full().bg(sig.dot))
+                                .child(
+                                    text(SharedString::from(label))
+                                        .text_size(ui_font)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(sig.ink),
+                                ),
+                        )
+                        .into_element()
+                }
+                FloatingTailBubble::JumpToBottom { label } => view()
+                    .test_id("transcript-floating-jump-bottom")
+                    .absolute()
+                    .bottom(px(14.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .px(px(14.))
+                            .py(px(7.))
+                            .rounded_full()
+                            .bg(theme.floating)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .shadow(theme.sh_floating.clone())
+                            .cursor_pointer()
+                            .on_press(move || click_ctrl.jump_to_bottom(&click_cx))
+                            .child(
+                                text(SharedString::from(label))
+                                    .text_size(ui_font)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text),
+                            ),
+                    )
+                    .into_element(),
+            }
+        })
+    };
+
+    // Virtualized `List` driven by `projection` (`P0-1`):
+    // - Cell content reads BOTH `at.index()` and `projection` inside `dynamic(...)` so cell
+    //   recycling, same-count `Single -> ToolGroup` merges, same-count page replacements, and
+    //   prepend index shifts ALWAYS render the live row for the current position;
+    // - `key_at` uses tracked `projection.with(...)` + structural keys (`S:`, `G:`, `T:`) so NSH
+    //   always detects structural/range diffs even when `rows.len()` is unchanged.
+    let count_memo = computed(move || projection.with(|p| p.rows.len()));
+    let cx_row = cx.clone();
+    let ctrl_row = Rc::clone(&ctrl);
+    let origin_row = origin.clone();
+    let tid_row = thread_id.clone();
+
+    let mut vlist = list(count_memo, move |at: Position| {
+        let cx_cell = cx_row.clone();
+        let ctrl_cell = Rc::clone(&ctrl_row);
+        let origin_cell = origin_row.clone();
+        let tid_cell = tid_row.clone();
+        let cbs_cell = callbacks.clone();
+        // Per-cell Memo keyed on BOTH `(row, structural_key)`:
+        // - Unchanged rows stay memo-equal across appends & 60 tok/s streaming (zero rebuilds);
+        // - Cell recycling (`at.index()`), same-count `Single -> ToolGroup`, same-count page
+        //   replacement (`S:u-1 -> S:u-9`), and prepend shifts immediately trigger re-render.
+        let row_memo = computed(move || {
+            let idx = at.index();
+            projection.with(|p| {
+                (
+                    p.rows.get(idx).cloned(),
+                    p.structural_keys.get(idx).cloned(),
+                )
+            })
+        });
+        dynamic(move || {
+            let (row_opt, _structural_key) = row_memo.get();
+            let Some(display_row) = row_opt else {
+                return view().w_full().into_element();
+            };
+            let meta = build_row_host_meta(
+                &cx_cell.store,
+                &ctrl_cell,
+                &origin_cell,
+                &tid_cell,
+                cbs_cell.clone(),
+            );
+            view()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(20.))
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(content_width))
+                        .child(render_display_row_host(cx_cell.clone(), meta, display_row)),
+                )
+                .into_element()
+        })
+    })
+    .test_id("transcript-virtual-list")
+    .key_at(move |idx| {
+        projection.with(|p| {
+            p.structural_keys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("row-{idx}"))
+        })
+    })
+    .flex_1()
+    .min_h(px(0.))
+    .w_full()
+    .row_gap(px(14.))
+    .content_padding_y(px(16.))
+    .follow_end(Some(px(48.)))
+    .initial_scroll_at_end()
+    .selectable(true)
+    .focusable(true)
+    .header(
+        view()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(20.))
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(content_width))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(disconnect_banner_host)
+                    .child(older_banner_host),
+            ),
+    )
+    .footer(
+        view()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(20.))
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(content_width))
+                    .child(list_footer_host),
+            ),
+    );
+
+    if let Some(el_ref) = live_list_ref {
+        vlist = vlist.element_ref(&el_ref);
+    }
+
+    // Bind outer selection change -> `OuterTranscriptSelection` + `signals.overlay_rev`.
+    {
+        let ctrl_sel = Rc::clone(&ctrl);
+        let ui_sel = Rc::clone(&cx.store);
+        let origin_sel = origin.clone();
+        let tid_sel = thread_id.clone();
+        vlist = vlist.on_text_selection_change(move |ev: &TextSelectionEvent| {
+            let proj = ctrl_sel.last_projection.borrow().clone();
+            let items = snapshot_thread_items(&ui_sel, &origin_sel, &tid_sel);
+            let parsed = OuterTranscriptSelection::from_selection_event(ev, |ep_key| {
+                let display_idx = ep_key
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&i| i < proj.rows.len())
+                    .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
+                    .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
+                let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
+                let item_id = items.get(raw_idx)?.id();
+                Some((make_row_key(&origin_sel, &tid_sel, item_id), display_idx))
+            });
+            ctrl_sel.update_outer_selection(&ui_sel, parsed);
+        });
+    }
+
+    // Bind scroll metrics + drag-start manual-scroll reveal cancellation.
+    {
+        let ctrl_sc = Rc::clone(&ctrl);
+        let ctrl_drag = Rc::clone(&ctrl);
+        let ui_drag = Rc::clone(&cx.store);
+        vlist = vlist
+            .on_scroll(move |ev: &ScrollEvent| {
+                let was_detached = ctrl_sc.pagination.borrow().is_detached_from_bottom();
+                {
+                    let mut pag = ctrl_sc.pagination.borrow_mut();
+                    let top_id = pag.viewport.visible_item_ids.first().cloned();
+                    pag.update_scroll_metrics(
+                        ev.offset.y.0,
+                        ev.content_size.height.0,
+                        ev.size.height.0,
+                        top_id.as_deref(),
+                    );
+                }
+                if ctrl_sc.pagination.borrow().is_detached_from_bottom() != was_detached {
+                    TranscriptController::bump(ctrl_sc.pagination_rev);
+                }
+            })
+            .on_scroll_drag_start(move |_: &Point<Points>| {
+                ctrl_drag.cancel_active_reveal(&ui_drag);
+            });
+    }
+
+    // Bind wheel -> manual-scroll reveal cancel + top/bottom boundary auto-pagination.
+    {
+        let ctrl_wh = Rc::clone(&ctrl);
+        let cx_wh = cx.clone();
+        let origin_wh = origin.clone();
+        let tid_wh = thread_id.clone();
+        vlist = vlist.on_wheel(move |ev: &WheelEvent| {
+            let delta_y = ev.delta.points(px(20.)).y.0;
+            if delta_y.abs() > 0.5 {
+                ctrl_wh.cancel_active_reveal(&cx_wh.store);
+            }
+            let (has_older, loading_key) =
+                snapshot_history_flags(&cx_wh.store, &origin_wh, &tid_wh);
+            let has_newer = {
+                let model = cx_wh.store.model.borrow();
+                lookup_thread_ref(&model, &origin_wh, &tid_wh).is_some_and(|t| t.has_newer_history)
+            };
+            let mut pag = ctrl_wh.pagination.borrow_mut();
+            if should_auto_load_earlier_on_scroll(
+                delta_y,
+                pag.viewport.is_at_top,
+                has_older,
+                pag.is_loading_older_for(&loading_key),
+            ) {
+                if dispatch_load_older_for_active_thread(&cx_wh, &mut pag).is_some() {
+                    TranscriptController::bump(ctrl_wh.pagination_rev);
+                }
+            } else if should_auto_load_newer_on_scroll(
+                delta_y,
+                pag.viewport.is_at_bottom,
+                has_newer,
+                pag.is_loading_newer_for(&loading_key),
+            ) && dispatch_load_newer_for_active_thread(&cx_wh, &mut pag).is_some()
+            {
+                TranscriptController::bump(ctrl_wh.pagination_rev);
+            }
+        });
+    }
+
+    // Bind list start/end auto-load hooks (bidirectional pagination under `PageConsumer::Transcript`).
+    {
+        let ctrl_start = Rc::clone(&ctrl);
+        let cx_start = cx.clone();
+        vlist = vlist.on_load_more_at_start(move || {
+            let mut pag = ctrl_start.pagination.borrow_mut();
+            if dispatch_load_older_for_active_thread(&cx_start, &mut pag).is_some() {
+                TranscriptController::bump(ctrl_start.pagination_rev);
+            }
+        });
+    }
+    {
+        let ctrl_end = Rc::clone(&ctrl);
+        let cx_end = cx.clone();
+        vlist = vlist.on_load_more(move || {
+            let mut pag = ctrl_end.pagination.borrow_mut();
+            if dispatch_load_newer_for_active_thread(&cx_end, &mut pag).is_some() {
+                TranscriptController::bump(ctrl_end.pagination_rev);
+            }
+        });
+    }
+
+    // Bind viewability tracking -> update visible items & strictly sign ONLY non-empty rows (`R2-07`).
+    {
+        let ctrl_vis = Rc::clone(&ctrl);
+        let ui_vis = Rc::clone(&cx.store);
+        let origin_vis = origin.clone();
+        let tid_vis = thread_id.clone();
+        vlist = vlist.on_viewable_items_change(move |report: &ViewableItems| {
+            let items = snapshot_thread_items(&ui_vis, &origin_vis, &tid_vis);
+            let visible_ids = ctrl_vis
+                .last_projection
+                .borrow()
+                .collect_visible_item_ids_with_expansion(
+                    &items,
+                    report.viewable,
+                    &tid_vis,
+                    &ctrl_vis.expanded_tool_groups.borrow(),
+                    &ctrl_vis.expanded_turn_processes.borrow(),
+                );
+            let mut pag = ctrl_vis.pagination.borrow_mut();
+            pag.viewport.visible_display_rows = report.viewable;
+            pag.viewport.visible_item_ids = visible_ids;
+            if pag.viewport.has_visible_items() {
+                let seq = ui_vis.metrics.borrow().last_applied;
+                if seq > 0 {
+                    let _ = sign_visible_transcript_latency(
+                        &ui_vis,
+                        &pag.viewport,
+                        seq,
+                        Instant::now(),
+                    );
+                    pag.last_signed_seq = seq;
+                }
+            }
+        });
+    }
+
+    let mut root = view()
+        .test_id("slot-transcript-207")
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(vlist)
+        .child(floating_bubble_host);
+
+    if let Some(el_ref) = live_container_ref {
+        root = root.element_ref(&el_ref);
+    }
+
+    root.into_element()
+}
+
+fn render_watchdog_host(
+    cx: &FeatureCtx,
+    ctrl: &Rc<TranscriptController>,
+    active_thread_id: Option<String>,
+) -> AnyElement {
+    let cx_wd = cx.clone();
+    let ctrl_wd = Rc::clone(ctrl);
+    dynamic(move || {
+        let _ = ctrl_wd.watchdog_rev.get();
+        let _ = cx_wd.store.signals.theme_mode.get();
+        let theme = current_theme();
+        let visible_alerts = ctrl_wd.visible_watchdog_alerts(&cx_wd.store);
+        let expanded = ctrl_wd.expanded_watchdog_alerts.borrow().clone();
+        let recovered = ctrl_wd.watchdog_recovered_notice.borrow().clone();
+
+        let ctrl_exp = Rc::clone(&ctrl_wd);
+        let ctrl_ign = Rc::clone(&ctrl_wd);
+        render_watchdog_inline_timeline(
+            &cx_wd,
+            &theme,
+            &visible_alerts,
+            &expanded,
+            recovered.as_ref(),
+            active_thread_id.as_deref(),
+            move |tid| {
+                let mut set = ctrl_exp.expanded_watchdog_alerts.borrow_mut();
+                if !set.remove(&tid) {
+                    set.insert(tid);
+                }
+                TranscriptController::bump(ctrl_exp.watchdog_rev);
+            },
+            move |tid, phase| {
+                ctrl_ign
+                    .ignored_watchdog_alerts
+                    .borrow_mut()
+                    .insert((tid, std::mem::discriminant(&phase)));
+                TranscriptController::bump(ctrl_ign.watchdog_rev);
+                TranscriptController::bump(ctrl_ign.pagination_rev);
+            },
+        )
+        .unwrap_or_else(|| view().w_full().into_element())
+    })
+    .into_element()
+}
+
+fn render_disconnect_recovery_banner(
+    cx: &FeatureCtx,
+    theme: &NshTheme,
+    thread_id: &str,
+    banner: &DisconnectBannerState,
+) -> AnyElement {
+    let ui_font = px(theme.typo.ui_sm_size.max(15.0));
+    let (title, reason, prompt_text, primary_label, is_retry_prompt) = match banner {
+        DisconnectBannerState::PendingCheck {
+            prompt_text,
+            reason,
+            ..
+        } => (
+            "连接已断开 · 未自动重发",
+            reason.as_str(),
+            prompt_text.as_str(),
+            "核对并恢复",
+            false,
+        ),
+        DisconnectBannerState::RetryPrompt {
+            prompt_text,
+            reason,
+        } => (
+            "原生记录未包含本次回合 · 是否重试发送？",
+            reason.as_str(),
+            prompt_text.as_str(),
+            "重试发送",
+            true,
+        ),
+    };
+
+    let preview_line = prompt_text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(prompt_text)
+        .trim();
+    let preview = super::watchdog::truncate_chars(preview_line, 68);
+    let hover_bg = theme.hover;
+    let cx_primary = cx.clone();
+    let tid_primary = thread_id.to_owned();
+    let cx_dismiss = cx.clone();
+    let tid_dismiss = thread_id.to_owned();
+
+    view()
+        .test_id("disconnect-recovery-banner")
+        .w_full()
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_2()
+        .border_color(theme.signal_error)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    text(title)
+                        .text_size(ui_font)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text),
+                )
+                .when(!preview.is_empty(), |col| {
+                    col.child(
+                        text(SharedString::from(format!("待确认提问：{preview}")))
+                            .text_size(ui_font)
+                            .text_color(theme.text_muted),
+                    )
+                })
+                .when(!reason.trim().is_empty(), |col| {
+                    col.child(
+                        text(SharedString::from(reason.to_owned()))
+                            .text_size(ui_font)
+                            .text_color(theme.text_faint),
+                    )
+                }),
+        )
+        .child(
+            view()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    view()
+                        .test_id("btn-disconnect-recovery-primary")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.ink)
+                        .cursor_pointer()
+                        .on_press(move || {
+                            let cmd = if is_retry_prompt {
+                                UiCommand::ConfirmDisconnectRetry {
+                                    thread_id: tid_primary.clone(),
+                                }
+                            } else {
+                                UiCommand::CheckDisconnectRecovery {
+                                    thread_id: tid_primary.clone(),
+                                }
+                            };
+                            cx_primary.dispatch(UiIntent::DispatchCore(Box::new(cmd)));
+                        })
+                        .child(
+                            text(primary_label)
+                                .text_size(ui_font)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink_fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .test_id("btn-disconnect-recovery-dismiss")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_press(move || {
+                            cx_dismiss.dispatch(UiIntent::DispatchCore(Box::new(
+                                UiCommand::DismissDisconnectRetry {
+                                    thread_id: tid_dismiss.clone(),
+                                },
+                            )));
+                        })
+                        .child(text("放弃").text_size(ui_font).text_color(theme.text_muted)),
+                ),
+        )
+        .into_element()
+}
+
+fn build_row_callbacks(
+    cx: &FeatureCtx,
+    ctrl: &Rc<TranscriptController>,
+    thread_id: &str,
+) -> RowCallbacks {
+    let ctrl_copy = Rc::clone(ctrl);
+    let ui_copy = Rc::clone(&cx.store);
+    let ctrl_edit = Rc::clone(ctrl);
+    let ui_edit = Rc::clone(&cx.store);
+    let ctrl_cancel = Rc::clone(ctrl);
+    let ui_cancel = Rc::clone(&cx.store);
+    let ctrl_submit = Rc::clone(ctrl);
+    let cx_submit = cx.clone();
+    let ctrl_fold = Rc::clone(ctrl);
+    let ctrl_tg = Rc::clone(ctrl);
+    let tid_tg = thread_id.to_owned();
+    let ctrl_tp = Rc::clone(ctrl);
+    let tid_tp = thread_id.to_owned();
+    let ctrl_we = Rc::clone(ctrl);
+    let ctrl_wr = Rc::clone(ctrl);
+    let cx_lb = cx.clone();
+    let ctrl_focus = Rc::clone(ctrl);
+    let ui_focus = Rc::clone(&cx.store);
+    let ctrl_reg = Rc::clone(ctrl);
+    let ctrl_unreg = Rc::clone(ctrl);
+
+    RowCallbacks {
+        on_copy_text: Rc::new(move |feedback_key: String, payload: String| {
+            copy_text_safe(&payload);
+            ctrl_copy.copied_key.set(Some(feedback_key.clone()));
+            if let Some(prev_timer) = ctrl_copy.copied_reset_timer.borrow_mut().take() {
+                prev_timer.cancel();
+            }
+            if try_os().is_some() {
+                let copied_sig = ctrl_copy.copied_key;
+                let expected = feedback_key;
+                let handle = ui_copy.app_owner.run(move || {
+                    set_timeout(Duration::from_secs(2), move || {
+                        if untracked(|| copied_sig.try_get()).flatten().as_deref()
+                            == Some(expected.as_str())
+                        {
+                            copied_sig.set(None);
+                        }
+                    })
+                });
+                *ctrl_copy.copied_reset_timer.borrow_mut() = Some(handle);
+            }
+        }),
+        on_begin_edit: Rc::new(move |tid: String, item_id: String, orig: String| {
+            let _ = ctrl_edit.begin_inline_edit(&ui_edit, tid, item_id, orig);
+        }),
+        on_cancel_edit: Rc::new(move || {
+            let _ = ctrl_cancel.cancel_inline_edit(&ui_cancel);
+        }),
+        on_submit_edit: Rc::new(move || {
+            let _ = ctrl_submit.submit_inline_edit(&cx_submit);
+        }),
+        on_toggle_user_fold: Rc::new(move |item_id: String| {
+            let mut set = ctrl_fold.expanded_user_messages.borrow_mut();
+            if !set.remove(&item_id) {
+                set.insert(item_id);
+            }
+            TranscriptController::bump(ctrl_fold.expand_rev);
+        }),
+        on_toggle_tool_group: Rc::new(move |group_key: String| {
+            let state_key = tool_group_state_key(&tid_tg, &group_key);
+            let mut set = ctrl_tg.expanded_tool_groups.borrow_mut();
+            if !set.remove(&state_key) {
+                set.insert(state_key);
+            }
+            TranscriptController::bump(ctrl_tg.expand_rev);
+        }),
+        on_toggle_turn_process: Rc::new(move |turn_key: String| {
+            let state_key = turn_process_state_key(&tid_tp, &turn_key);
+            let mut set = ctrl_tp.expanded_turn_processes.borrow_mut();
+            if !set.remove(&state_key) {
+                set.insert(state_key);
+            }
+            TranscriptController::bump(ctrl_tp.expand_rev);
+        }),
+        on_toggle_watch_entries: Rc::new(move |item_id: String| {
+            let mut set = ctrl_we.toggled_watch_entries.borrow_mut();
+            if !set.remove(&item_id) {
+                set.insert(item_id);
+            }
+            TranscriptController::bump(ctrl_we.expand_rev);
+        }),
+        on_toggle_watch_raw: Rc::new(move |item_id: String| {
+            let mut set = ctrl_wr.expanded_watch_raw.borrow_mut();
+            if !set.remove(&item_id) {
+                set.insert(item_id);
+            }
+            TranscriptController::bump(ctrl_wr.expand_rev);
+        }),
+        on_open_lightbox: Rc::new(move |req: LightboxOpenRequest| {
+            cx_lb.store.overlays.borrow_mut().lightbox_open = true;
+            let mut dirty = DirtyFlags::default();
+            dirty.overlay = true;
+            cx_lb.store.commit_dirty(&dirty);
+            cx_lb.dispatch(UiIntent::Custom {
+                domain: "message_extras",
+                action: "open_lightbox".to_owned(),
+                payload: Some(format!("{}|{}", req.row_key.item, req.source_id)),
+            });
+        }),
+        on_restore_focus: Rc::new(move || {
+            let _ = ctrl_focus.focus_transcript(&ui_focus);
+        }),
+        on_register_annotations: Rc::new(move |rk: RowKey, ann: TextViewAnnotations| {
+            ctrl_reg
+                .mounted_annotations
+                .borrow_mut()
+                .insert(rk.clone(), ann.clone());
+            // P1-6: if this newly mounted row matches an active, non-cancelled reveal request,
+            // trigger `reveal_precise` immediately upon mount so off-screen/virtualized targets
+            // complete reveal without stalling.
+            let pending_req_id = ctrl_reg
+                .active_reveal
+                .borrow()
+                .as_ref()
+                .filter(|r| !r.is_cancelled() && r.row_key == rk)
+                .map(|r| r.request_id);
+            if let Some(req_id) = pending_req_id {
+                ctrl_reg
+                    .reveal_mount_trigger_count
+                    .set(ctrl_reg.reveal_mount_trigger_count.get().saturating_add(1));
+                if try_os().is_some() {
+                    ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+                }
+            }
+        }),
+        on_unregister_annotations: Rc::new(move |rk: RowKey| {
+            ctrl_unreg.mounted_annotations.borrow_mut().remove(&rk);
+        }),
+    }
+}
+
+fn build_row_host_meta(
+    ui: &UiStore,
+    ctrl: &Rc<TranscriptController>,
+    origin: &Origin,
+    thread_id: &str,
+    callbacks: RowCallbacks,
+) -> RowHostMeta {
+    let volatile = snapshot_volatile_thread_meta(ui, origin, thread_id);
+    let shared_workspace_id = match origin {
+        Origin::Remote { host } => ui
+            .model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id)
+            .map(|r| r.shared_workspace_id.clone()),
+        Origin::Local => None,
+    };
+
+    RowHostMeta {
+        origin: origin.clone(),
+        shared_workspace_id,
+        thread_id: thread_id.to_owned(),
+        harness: volatile.harness,
+        model_label: volatile.model_label,
+        remote_host_label: volatile.remote_host_label,
+        is_remote: volatile.is_remote,
+        is_archived: volatile.is_archived,
+        is_idle: volatile.is_idle,
+        allow_fork: volatile.allow_fork,
+        thread_active: volatile.thread_active,
+        thread_meta_rev: ctrl.thread_meta_rev,
+        copied_key: ctrl.copied_key,
+        edit_session: Rc::clone(&ctrl.edit_session),
+        edit_rev: ctrl.edit_rev,
+        expand_rev: ctrl.expand_rev,
+        expanded_tool_groups: Rc::clone(&ctrl.expanded_tool_groups),
+        expanded_turn_processes: Rc::clone(&ctrl.expanded_turn_processes),
+        expanded_user_messages: Rc::clone(&ctrl.expanded_user_messages),
+        toggled_watch_entries: Rc::clone(&ctrl.toggled_watch_entries),
+        expanded_watch_raw: Rc::clone(&ctrl.expanded_watch_raw),
+        active_reveal: Rc::clone(&ctrl.active_reveal),
+        reveal_cancelled: ctrl.reveal_cancelled,
+        callbacks,
+    }
+}
+
+fn lookup_thread_ref<'a>(
+    model: &'a workbench_core::model::WorkbenchStore,
+    origin: &Origin,
+    thread_id: &str,
+) -> Option<&'a ThreadSummary> {
+    match origin {
+        Origin::Local => model
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .or_else(|| {
+                model
+                    .viewing_archived_thread
+                    .as_ref()
+                    .filter(|t| t.id == thread_id)
+            }),
+        Origin::Remote { host } => model
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id)
+            .map(|r| &r.thread),
+    }
+}
+
+fn snapshot_thread_items(
+    ui: &UiStore,
+    origin: &Origin,
+    thread_id: &str,
+) -> Vec<workbench_core::model::TranscriptItem> {
+    let model = ui.model.borrow();
+    lookup_thread_ref(&model, origin, thread_id)
+        .map(|t| t.transcript.clone())
+        .unwrap_or_default()
+}
+
+fn snapshot_history_flags(ui: &UiStore, origin: &Origin, thread_id: &str) -> (bool, String) {
+    let model = ui.model.borrow();
+    match origin {
+        Origin::Local => {
+            let has_older = lookup_thread_ref(&model, origin, thread_id)
+                .is_some_and(ThreadSummary::has_more_history);
+            (has_older, thread_id.to_owned())
+        }
+        Origin::Remote { host } => {
+            let remote = model
+                .active_remote_thread
+                .as_ref()
+                .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id);
+            let has_older = remote.is_some_and(|r| r.thread.has_more_history());
+            let key = remote
+                .map(|r| r.draft_key())
+                .unwrap_or_else(|| thread_id.to_owned());
+            (has_older, key)
+        }
+    }
+}
