@@ -28,7 +28,7 @@ use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::store::UiStore;
 use crate::theme::{MIN_DANGEROUS_HIT_SIZE, NshTheme, with_neutral_focus};
 
-use super::popovers::clamp_composer_popover_list_max_height;
+use super::popovers::{clamp_composer_popover_list_max_height, resolve_effective_thread_config};
 use super::state::ComposerRuntime;
 
 /// Kind of confirmed `/` chip attached to a composer draft (`WO-063`, `WO-009`).
@@ -410,25 +410,30 @@ pub fn accept_slash_item(cx: &FeatureCtx, runtime: &ComposerRuntime, index: Opti
                     shared_workspace_id: None,
                 });
             }
-            // P1-2: scope model/thinking overrides strictly to `draft_key` and immediately dispatch
-            // authoritative thread config updates for existing local/remote threads.
+            // P1-2 & P1-R2-1: scope model/thinking overrides strictly to `draft_key` and backfill
+            // any omitted field from the thread's current effective config before dispatching
+            // `UpdateThreadConfig` / `UpdateRemoteThreadConfig` so Core SQL never wipes the other column.
             if tpl.model.is_some() || tpl.thinking.is_some() {
+                let (current_model, current_thinking) =
+                    resolve_effective_thread_config(&cx.store, runtime, &draft_key);
+                let effective_model = tpl.model.clone().or(current_model);
+                let effective_thinking = Some(tpl.thinking.unwrap_or(current_thinking));
                 if let Some((host_id, thread_id, shared_workspace_id)) = remote_target.clone() {
                     cx.dispatch(UiIntent::DispatchCore(Box::new(
                         UiCommand::UpdateRemoteThreadConfig {
                             host_id,
                             thread_id,
                             shared_workspace_id,
-                            model_id: tpl.model.clone(),
-                            thinking_level: tpl.thinking,
+                            model_id: effective_model,
+                            thinking_level: effective_thinking,
                         },
                     )));
                 } else if let Some(thread_id) = local_tid.clone() {
                     cx.dispatch(UiIntent::DispatchCore(Box::new(
                         UiCommand::UpdateThreadConfig {
                             thread_id,
-                            model_id: tpl.model.clone(),
-                            thinking_level: tpl.thinking,
+                            model_id: effective_model,
+                            thinking_level: effective_thinking,
                         },
                     )));
                 }

@@ -377,6 +377,7 @@ impl ComposerState {
 pub struct MountedComposerSignals {
     pub local_rev: Signal<u64>,
     pub ghost_rev: Signal<u64>,
+    pub prediction_rev: Signal<u64>,
     pub queue_rev: Signal<u64>,
     pub overlay_local_rev: Signal<u64>,
 }
@@ -410,6 +411,13 @@ impl ComposerRuntime {
         if let Some(sigs) = *self.mounted_signals.borrow() {
             let next = sigs.ghost_rev.get_untracked().saturating_add(1);
             sigs.ghost_rev.set(next);
+        }
+    }
+
+    pub fn bump_prediction(&self) {
+        if let Some(sigs) = *self.mounted_signals.borrow() {
+            let next = sigs.prediction_rev.get_untracked().saturating_add(1);
+            sigs.prediction_rev.set(next);
         }
     }
 

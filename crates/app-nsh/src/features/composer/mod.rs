@@ -129,6 +129,8 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
 fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &CoreEvent) {
     let mut needs_local_bump = false;
     let mut needs_ghost_bump = false;
+    let mut needs_prediction_refresh = false;
+    let mut needs_overlay_bump = false;
     let mut needs_queue_bump = false;
 
     // 1. Feed prediction cache lifecycle (strictly non-streaming events).
@@ -144,11 +146,11 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             } => {
                 st.predictions
                     .ready(thread_id, user_item_id, *user_item_seq, candidates.clone());
-                needs_ghost_bump = true;
+                needs_prediction_refresh = true;
             }
             CoreEvent::PredictionTailPending { thread_id, pending } => {
                 st.predictions.set_tail(thread_id, *pending, Instant::now());
-                needs_ghost_bump = true;
+                needs_prediction_refresh = true;
             }
             CoreEvent::SlashTemplatesUpdated { .. } => {
                 // Keep `208` template manager & `/` menu synchronized bidirectionally with `214`.
@@ -158,11 +160,15 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             | CoreEvent::ThreadCreated { .. }
             | CoreEvent::RemoteThreadOpened { .. }
             | CoreEvent::RemoteThreadClosed { .. } => {
-                // P1-4: synchronously invalidate stale ghost plan/tracker on active thread switch.
+                // P1-4 & P2-R2-1: synchronously invalidate stale ghost plan/tracker AND close
+                // slash/mention overlays + sync `store.overlays` so Shell EscStack stays clean.
                 st.invalidate_ghost_on_owner_or_draft_change();
                 st.slash_overlay.open = false;
+                st.slash_overlay.trigger = None;
                 st.mention_overlay.open = false;
+                st.mention_overlay.trigger = None;
                 needs_ghost_bump = true;
+                needs_overlay_bump = true;
                 needs_local_bump = true;
             }
             CoreEvent::ThreadConfigUpdated { thread_id, .. } => {
@@ -215,9 +221,29 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             CoreEvent::ThreadStateUpdated { .. } | CoreEvent::RemoteThreadUpdated { .. } => {
                 needs_local_bump = true;
             }
-            CoreEvent::DraftSaved { .. } => {
-                st.invalidate_ghost_on_owner_or_draft_change();
-                needs_ghost_bump = true;
+            CoreEvent::DraftSaved {
+                draft_key,
+                version,
+                applied,
+                ..
+            } => {
+                // P1-R2-2: `DraftSaved` is the persistence ack for our own `SaveDraft`; NEVER wipe
+                // the active ghost plan or confirmed presentation receipt for matching/older versions!
+                // Only invalidate if an applied external save strictly advances beyond `plan.key.draft_rev`.
+                let active_key = ui
+                    .model
+                    .borrow()
+                    .active_composer_draft_key()
+                    .unwrap_or_default();
+                let externally_advanced = *applied
+                    && draft_key == &active_key
+                    && st.active_ghost_plan.as_ref().is_some_and(|plan| {
+                        plan.key.owner == *draft_key && *version > plan.key.draft_rev
+                    });
+                if externally_advanced {
+                    st.invalidate_ghost_on_owner_or_draft_change();
+                    needs_ghost_bump = true;
+                }
                 needs_local_bump = true;
             }
             _ => {}
@@ -230,6 +256,18 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
         needs_queue_bump = true;
     }
 
+    if needs_prediction_refresh {
+        // P2-R2-3: recompute active ghost plan immediately when prediction cache updates
+        // (mounted UI routes through the lightweight `prediction_rev` effect; headless calls directly).
+        if runtime.mounted_signals.borrow().is_some() {
+            runtime.bump_prediction();
+        } else {
+            dock::refresh_ghost_plan_for_active_draft(ui, runtime, 0);
+        }
+    }
+    if needs_overlay_bump {
+        runtime.bump_overlay_local(ui);
+    }
     if needs_local_bump {
         runtime.bump_local();
     }

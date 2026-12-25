@@ -33,9 +33,9 @@ use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, SendDisposition, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
-    ActiveRemoteThreadState, AgySlashCommand, DraftAnnotation, HarnessKind, SlashPromptTemplate,
-    ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
-    WorkbenchStore,
+    ActiveRemoteThreadState, AgySlashCommand, DraftAnnotation, HarnessKind,
+    SequencedTranscriptItem, SlashPromptTemplate, ThinkingLevel, ThreadReference, ThreadRunState,
+    ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, WorkbenchStore,
 };
 use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::ThemeMode;
@@ -2384,6 +2384,406 @@ fn stale_locked_rebind_auto_unlocks_bidirectional_menu_mutex_and_slash_chip_pres
                 .confirmed_slash_by_draft
                 .contains_key("thr-p2"),
             "Dispatched must clear confirmed slash chip"
+        );
+    });
+}
+
+#[test]
+fn update_thread_config_preserves_unmodified_field_for_model_thinking_and_single_field_templates() {
+    let mut thr = make_thread("thr-cfg", ThreadRunState::Idle);
+    thr.model_id = Some("gpt-5.3-codex".to_owned());
+    thr.thinking_level = Some(ThinkingLevel::High);
+
+    let mut model = store_with_threads(vec![thr], Some("thr-cfg"));
+    model.slash_templates = vec![
+        SlashPromptTemplate {
+            name: "modelonly".to_owned(),
+            description: "只改模型".to_owned(),
+            body: "Model only body".to_owned(),
+            harness: None,
+            model: Some("gpt-5.4-codex".to_owned()),
+            thinking: None,
+        },
+        SlashPromptTemplate {
+            name: "thinkonly".to_owned(),
+            description: "只改思考".to_owned(),
+            body: "Think only body".to_owned(),
+            harness: None,
+            model: None,
+            thinking: Some(ThinkingLevel::Low),
+        },
+    ];
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        // 1. Selecting model ONLY must backfill existing `thinking_level = Some(High)` so Core's
+        //    unconditional SQL UPDATE / `apply_thread_config_updated` never wipes `thinking_level`.
+        apply_model_selection(&h.cx, &rt, "o3".to_owned());
+        let cmds_m = h.take_commands();
+        let (sent_m, sent_t) = cmds_m
+            .into_iter()
+            .find_map(|c| match c {
+                UiCommand::UpdateThreadConfig {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == "thr-cfg" => Some((model_id, thinking_level)),
+                _ => None,
+            })
+            .expect("UpdateThreadConfig dispatched for model selection");
+        assert_eq!(sent_m.as_deref(), Some("o3"));
+        assert_eq!(sent_t, Some(ThinkingLevel::High));
+        h.cx.store.model.borrow_mut().apply_thread_config_updated(
+            "thr-cfg",
+            sent_m.clone(),
+            sent_t,
+        );
+        h.cx.store.event_observers.notify(
+            &h.cx.store,
+            &CoreEvent::ThreadConfigUpdated {
+                thread_id: "thr-cfg".to_owned(),
+                model_id: sent_m,
+                thinking_level: sent_t,
+            },
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].model_id.as_deref(),
+            Some("o3")
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].thinking_level,
+            Some(ThinkingLevel::High)
+        );
+
+        // 2. Selecting thinking ONLY must backfill existing `model_id = Some("o3")`.
+        apply_thinking_selection(&h.cx, &rt, ThinkingLevel::XHigh);
+        let cmds_t = h.take_commands();
+        let (sent_m2, sent_t2) = cmds_t
+            .into_iter()
+            .find_map(|c| match c {
+                UiCommand::UpdateThreadConfig {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == "thr-cfg" => Some((model_id, thinking_level)),
+                _ => None,
+            })
+            .expect("UpdateThreadConfig dispatched for thinking selection");
+        assert_eq!(sent_m2.as_deref(), Some("o3"));
+        assert_eq!(sent_t2, Some(ThinkingLevel::XHigh));
+        h.cx.store.model.borrow_mut().apply_thread_config_updated(
+            "thr-cfg",
+            sent_m2.clone(),
+            sent_t2,
+        );
+        h.cx.store.event_observers.notify(
+            &h.cx.store,
+            &CoreEvent::ThreadConfigUpdated {
+                thread_id: "thr-cfg".to_owned(),
+                model_id: sent_m2,
+                thinking_level: sent_t2,
+            },
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].model_id.as_deref(),
+            Some("o3")
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].thinking_level,
+            Some(ThinkingLevel::XHigh)
+        );
+
+        // 3. Single-field template (`model` only) preserves `thinking_level = Some(XHigh)`.
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-cfg"), "/modelonly".to_owned());
+        update_slash_trigger_from_draft(&h.cx.store, &rt, "/modelonly", 10);
+        let idx1 = rt
+            .state
+            .borrow()
+            .slash_overlay
+            .projection
+            .selectable_items()
+            .iter()
+            .position(|i| i.command_name() == "modelonly")
+            .expect("modelonly template");
+        assert!(accept_slash_item(&h.cx, &rt, Some(idx1)));
+        let cmds_tpl1 = h.take_commands();
+        let (tpl1_m, tpl1_t) = cmds_tpl1
+            .into_iter()
+            .find_map(|c| match c {
+                UiCommand::UpdateThreadConfig {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == "thr-cfg" => Some((model_id, thinking_level)),
+                _ => None,
+            })
+            .expect("UpdateThreadConfig dispatched for modelonly template");
+        assert_eq!(tpl1_m.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(tpl1_t, Some(ThinkingLevel::XHigh));
+        h.cx.store.model.borrow_mut().apply_thread_config_updated(
+            "thr-cfg",
+            tpl1_m.clone(),
+            tpl1_t,
+        );
+        h.cx.store.event_observers.notify(
+            &h.cx.store,
+            &CoreEvent::ThreadConfigUpdated {
+                thread_id: "thr-cfg".to_owned(),
+                model_id: tpl1_m,
+                thinking_level: tpl1_t,
+            },
+        );
+
+        // 4. Single-field template (`thinking` only) preserves `model_id = Some("gpt-5.4-codex")`.
+        h.cx.store
+            .model
+            .borrow_mut()
+            .set_draft(Some("thr-cfg"), "/thinkonly".to_owned());
+        update_slash_trigger_from_draft(&h.cx.store, &rt, "/thinkonly", 10);
+        let idx2 = rt
+            .state
+            .borrow()
+            .slash_overlay
+            .projection
+            .selectable_items()
+            .iter()
+            .position(|i| i.command_name() == "thinkonly")
+            .expect("thinkonly template");
+        assert!(accept_slash_item(&h.cx, &rt, Some(idx2)));
+        let cmds_tpl2 = h.take_commands();
+        let (tpl2_m, tpl2_t) = cmds_tpl2
+            .into_iter()
+            .find_map(|c| match c {
+                UiCommand::UpdateThreadConfig {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == "thr-cfg" => Some((model_id, thinking_level)),
+                _ => None,
+            })
+            .expect("UpdateThreadConfig dispatched for thinkonly template");
+        assert_eq!(tpl2_m.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(tpl2_t, Some(ThinkingLevel::Low));
+        h.cx.store
+            .model
+            .borrow_mut()
+            .apply_thread_config_updated("thr-cfg", tpl2_m, tpl2_t);
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].model_id.as_deref(),
+            Some("gpt-5.4-codex")
+        );
+        assert_eq!(
+            h.cx.store.model.borrow().threads[0].thinking_level,
+            Some(ThinkingLevel::Low)
+        );
+    });
+}
+
+#[test]
+fn draft_saved_preserves_presented_ghost_next_prompts_refreshes_plan_and_thread_switch_clears_store_overlays()
+ {
+    let thr_a = make_thread("thr-a", ThreadRunState::Idle);
+    let thr_b = make_thread("thr-b", ThreadRunState::Idle);
+    let mut model = store_with_threads(vec![thr_a.clone(), thr_b.clone()], Some("thr-a"));
+    model.set_draft(Some("thr-a"), "test".to_owned());
+
+    TestHarness::run(model, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+
+        let draft = "test";
+        let sel = Selection { start: 4, end: 4 };
+        let key = sample_ghost_key("thr-a", 0);
+        let plan = plan_ghost_with_measure(
+            key.clone(),
+            Bounds {
+                origin: point(px(36.), px(8.)),
+                size: size(px(2.), px(22.)),
+            },
+            Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(400.), px(80.)),
+            },
+            " completion",
+            px(22.),
+            px(0.),
+            0,
+            1,
+            |s| fallback_measure_text_width(s, 15.0),
+        )
+        .expect("ghost plan");
+
+        let pending = {
+            let mut st = rt.state.borrow_mut();
+            let mut nf = st.next_ghost_frame_id;
+            let frame =
+                begin_ghost_present_frame(&mut st.ghost_tracker, &mut nf, "workbench", &plan);
+            st.next_ghost_frame_id = nf;
+            st.active_ghost_plan = Some(plan.clone());
+            st.pending_ghost_frame = Some(frame.clone());
+            frame
+        };
+        ghost_presented_receipt(&GhostPresentReceipt {
+            key: pending.key.clone(),
+            window_id: pending.window_id.clone(),
+            frame_id: pending.frame_id,
+            invalidation_generation: pending.invalidation_generation,
+            presented_at: Instant::now(),
+        });
+
+        // P1-R2-2: Matching `CoreEvent::DraftSaved` ack MUST NOT wipe active_ghost_plan or receipt!
+        let ack_same = CoreEvent::DraftSaved {
+            draft_key: "thr-a".to_owned(),
+            version: 1,
+            saved_len: 4,
+            applied: true,
+        };
+        h.cx.store.event_observers.notify(&h.cx.store, &ack_same);
+        assert!(
+            rt.state.borrow().active_ghost_plan.is_some(),
+            "same-version DraftSaved ack must preserve active_ghost_plan"
+        );
+        assert!(
+            can_accept_ghost_tab(
+                &rt.state.borrow().ghost_tracker,
+                &plan,
+                None,
+                default_prediction_gate(),
+                "thr-a",
+                1,
+                draft,
+                sel,
+                "workbench",
+                1,
+            ),
+            "same-version DraftSaved ack must preserve confirmed ghost presentation receipt"
+        );
+
+        // Delayed older `DraftSaved` ack (version 0 < plan.draft_rev 1) must also preserve plan.
+        let ack_older = CoreEvent::DraftSaved {
+            draft_key: "thr-a".to_owned(),
+            version: 0,
+            saved_len: 3,
+            applied: true,
+        };
+        h.cx.store.event_observers.notify(&h.cx.store, &ack_older);
+        assert!(rt.state.borrow().active_ghost_plan.is_some());
+
+        // External applied save advancing strictly beyond plan.draft_rev (version 2 > 1) MUST invalidate.
+        let external_newer = CoreEvent::DraftSaved {
+            draft_key: "thr-a".to_owned(),
+            version: 2,
+            saved_len: 9,
+            applied: true,
+        };
+        h.cx.store
+            .event_observers
+            .notify(&h.cx.store, &external_newer);
+        assert!(
+            rt.state.borrow().active_ghost_plan.is_none(),
+            "external newer DraftSaved must invalidate stale ghost plan"
+        );
+        assert!(!can_accept_ghost_tab(
+            &rt.state.borrow().ghost_tracker,
+            &plan,
+            None,
+            default_prediction_gate(),
+            "thr-a",
+            1,
+            draft,
+            sel,
+            "workbench",
+            1,
+        ));
+
+        // P2-R2-3: `CoreEvent::NextPromptsReady` refreshes active_ghost_plan immediately with zero
+        // additional keystrokes when prediction is enabled and composer has valid caret/clip bounds.
+        let init_round_event = CoreEvent::ThreadSelected {
+            thread: thr_a,
+            tail_page: TranscriptPage {
+                thread_id: "thr-a".to_owned(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::user("u-1", "previous prompt", "刚刚"),
+                }],
+                earliest_seq: Some(1),
+                latest_seq: Some(1),
+                total_items: 1,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        };
+        h.cx.store
+            .event_observers
+            .notify(&h.cx.store, &init_round_event);
+        {
+            let mut prefs = h.cx.store.preferences.get_untracked();
+            prefs.prompt_prediction_enabled = true;
+            h.cx.store.preferences.set(prefs);
+            let mut st = rt.state.borrow_mut();
+            st.focused = true;
+            st.selection = Selection { start: 4, end: 4 };
+            st.caret_bounds = Bounds {
+                origin: point(px(36.), px(8.)),
+                size: size(px(2.), px(22.)),
+            };
+            st.editor_clip_bounds = Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(400.), px(80.)),
+            };
+        }
+        let next_prompts = CoreEvent::NextPromptsReady {
+            thread_id: "thr-a".to_owned(),
+            user_item_id: "u-1".to_owned(),
+            user_item_seq: 1,
+            candidates: vec!["test next step".to_owned()],
+        };
+        h.cx.store
+            .event_observers
+            .notify(&h.cx.store, &next_prompts);
+        assert!(
+            rt.state.borrow().active_ghost_plan.is_some(),
+            "NextPromptsReady must immediately populate active_ghost_plan without extra input"
+        );
+
+        // P2-R2-1: Thread switch must close slash/mention overlays AND sync `store.overlays` to false!
+        update_slash_trigger_from_draft(&h.cx.store, &rt, "/", 1);
+        assert!(rt.state.borrow().slash_overlay.open);
+        assert!(h.cx.store.overlays.borrow().slash_menu_open);
+
+        let switch_event = CoreEvent::ThreadSelected {
+            thread: thr_b,
+            tail_page: TranscriptPage {
+                thread_id: "thr-b".to_owned(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        };
+        h.cx.store
+            .event_observers
+            .notify(&h.cx.store, &switch_event);
+        assert!(!rt.state.borrow().slash_overlay.open);
+        assert!(!rt.state.borrow().mention_overlay.open);
+        assert!(
+            !h.cx.store.overlays.borrow().slash_menu_open,
+            "ThreadSelected must sync store.overlays.slash_menu_open to false"
+        );
+        assert!(
+            !h.cx.store.overlays.borrow().mention_menu_open,
+            "ThreadSelected must sync store.overlays.mention_menu_open to false"
         );
     });
 }

@@ -508,9 +508,40 @@ fn render_harness_popover_body(
     col.into_element()
 }
 
-/// Applies a user model selection strictly scoped to the active target (`P1-2`):
-/// - Existing remote thread -> dispatches `UiCommand::UpdateRemoteThreadConfig` (never global default);
-/// - Existing local thread -> dispatches `UiCommand::UpdateThreadConfig` + scoped `draft_key` override;
+/// Resolves the complete effective `(model_id, thinking_level)` for `draft_key` so
+/// `UpdateThreadConfig` / `UpdateRemoteThreadConfig` ALWAYS send both fields populated (`P1-R2-1`),
+/// preventing Core SQL's unconditional `UPDATE threads SET model_id = ?1, thinking_level = ?2`
+/// from wiping the unmodified column to `NULL`.
+pub(crate) fn resolve_effective_thread_config(
+    store: &UiStore,
+    runtime: &ComposerRuntime,
+    draft_key: &str,
+) -> (Option<String>, ThinkingLevel) {
+    let (override_model, override_thinking) = {
+        let st = runtime.state.borrow();
+        (
+            st.draft_model_overrides.get(draft_key).cloned(),
+            st.draft_thinking_overrides.get(draft_key).copied(),
+        )
+    };
+    let model = store.model.borrow();
+    let effective_model = override_model
+        .or_else(|| {
+            model
+                .active_display_thread()
+                .and_then(|t| t.model_id.clone())
+                .filter(|id| !id.trim().is_empty())
+        })
+        .or_else(|| model.active_selected_model().map(|m| m.id));
+    let effective_thinking = override_thinking
+        .or_else(|| model.active_display_thread().and_then(|t| t.thinking_level))
+        .unwrap_or_else(|| model.active_thinking_level());
+    (effective_model, effective_thinking)
+}
+
+/// Applies a user model selection strictly scoped to the active target (`P1-2`, `P1-R2-1`):
+/// - Existing remote thread -> dispatches full `UiCommand::UpdateRemoteThreadConfig` (preserving thinking);
+/// - Existing local thread -> dispatches full `UiCommand::UpdateThreadConfig` (preserving thinking);
 /// - Local blank new-thread draft -> scoped `draft_key` override + `ManualDefaultModel` preference;
 /// - Remote new-thread draft -> scoped `draft_key` override (never polluting global local default).
 pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_id: String) {
@@ -532,6 +563,7 @@ pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_i
         let is_rem_new = remote_t.is_none() && model.remote_new_thread_draft.is_some();
         (dk, h, local_t, remote_t, is_rem_new)
     };
+    let (_, effective_thinking) = resolve_effective_thread_config(&cx.store, runtime, &draft_key);
 
     if let Some((host_id, thread_id, shared_workspace_id)) = remote_target {
         runtime
@@ -545,7 +577,7 @@ pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_i
                 thread_id,
                 shared_workspace_id,
                 model_id: Some(model_id),
-                thinking_level: None,
+                thinking_level: Some(effective_thinking),
             },
         )));
     } else if let Some(thread_id) = local_tid {
@@ -558,7 +590,7 @@ pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_i
             UiCommand::UpdateThreadConfig {
                 thread_id,
                 model_id: Some(model_id),
-                thinking_level: None,
+                thinking_level: Some(effective_thinking),
             },
         )));
     } else {
@@ -580,9 +612,9 @@ pub fn apply_model_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, model_i
     runtime.bump_local();
 }
 
-/// Applies a user thinking-level selection strictly scoped to the active target (`P1-2`):
-/// - Existing remote thread -> dispatches `UiCommand::UpdateRemoteThreadConfig`;
-/// - Existing local thread -> dispatches `UiCommand::UpdateThreadConfig`;
+/// Applies a user thinking-level selection strictly scoped to the active target (`P1-2`, `P1-R2-1`):
+/// - Existing remote thread -> dispatches full `UiCommand::UpdateRemoteThreadConfig` (preserving model);
+/// - Existing local thread -> dispatches full `UiCommand::UpdateThreadConfig` (preserving model);
 /// - Local blank new-thread draft -> scoped `draft_key` override + `DefaultThinkingLevel` preference;
 /// - Remote new-thread draft -> scoped `draft_key` override.
 pub fn apply_thinking_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, level: ThinkingLevel) {
@@ -604,6 +636,7 @@ pub fn apply_thinking_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, leve
         let is_rem_new = remote_t.is_none() && model.remote_new_thread_draft.is_some();
         (dk, h, local_t, remote_t, is_rem_new)
     };
+    let (effective_model, _) = resolve_effective_thread_config(&cx.store, runtime, &draft_key);
 
     if let Some((host_id, thread_id, shared_workspace_id)) = remote_target {
         runtime
@@ -616,7 +649,7 @@ pub fn apply_thinking_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, leve
                 host_id,
                 thread_id,
                 shared_workspace_id,
-                model_id: None,
+                model_id: effective_model,
                 thinking_level: Some(level),
             },
         )));
@@ -629,7 +662,7 @@ pub fn apply_thinking_selection(cx: &FeatureCtx, runtime: &ComposerRuntime, leve
         cx.dispatch(UiIntent::DispatchCore(Box::new(
             UiCommand::UpdateThreadConfig {
                 thread_id,
-                model_id: None,
+                model_id: effective_model,
                 thinking_level: Some(level),
             },
         )));

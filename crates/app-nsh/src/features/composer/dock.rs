@@ -728,6 +728,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
     // Local fine-grained signals owned by this single mount (never rebuilt on unrelated domain rev).
     let local_rev = signal(0_u64);
     let ghost_rev = signal(0_u64);
+    let prediction_rev = signal(0_u64);
     let queue_rev = signal(0_u64);
     let overlay_local_rev = signal(0_u64);
     let stopwatch_tick = signal(0_u64);
@@ -735,6 +736,7 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
     *runtime.mounted_signals.borrow_mut() = Some(MountedComposerSignals {
         local_rev,
         ghost_rev,
+        prediction_rev,
         queue_rev,
         overlay_local_rev,
     });
@@ -767,6 +769,20 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             let active = store_win.signals.workbench_window_active.get();
             rt_win.state.borrow_mut().set_window_active(active);
             rt_win.bump_ghost();
+        });
+    }
+
+    // P2-R2-3: lightweight prediction-cache refresh effect (`NextPromptsReady` / tail updates)
+    // that recomputes the active ghost plan without waiting for an extra keystroke.
+    {
+        let store_pred = Rc::clone(&cx.store);
+        let rt_pred = Rc::clone(&runtime);
+        effect(move || {
+            let rev = prediction_rev.get();
+            if rev == 0 {
+                return;
+            }
+            refresh_ghost_plan_for_active_draft(&store_pred, &rt_pred, 0);
         });
     }
 
