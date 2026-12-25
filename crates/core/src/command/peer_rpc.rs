@@ -134,8 +134,9 @@ impl CoreWorker {
         }
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
-        self.peer_net.start_relay_registration(
+        self.peer_net.start_relay_registration_with_token(
             relay_url,
+            self.peer_relay_token.clone(),
             self.peer_relay_tls.clone(),
             self.host_identity.clone(),
             acceptor,

@@ -21,6 +21,7 @@ pub mod mtls;
 pub mod pairing;
 pub mod policy;
 pub mod relay_client;
+pub mod relay_link;
 pub mod remote_view;
 pub mod rpc;
 pub mod runtime;
@@ -69,9 +70,16 @@ pub use policy::{
     authorize_remote_request_json, dispatch_authorized_remote_request, validate_opaque_remote_id,
 };
 pub use relay_client::{
-    HEADER_TUNNEL_TOKEN, ParsedRelayUrl, RelayRegistrationHandle, RelayRegistrationState,
-    RelayTlsConfig, RelayWsTransport, WsOpaqueStream, dial_peer_via_relay, open_relay_dial_stream,
-    relay_close_codes, spawn_relay_registration_daemon, validate_relay_url,
+    HEADER_RELAY_AUTH_TOKEN, HEADER_TUNNEL_TOKEN, ParsedRelayUrl, RelayRegistrationHandle,
+    RelayRegistrationState, RelayTlsConfig, RelayWsTransport, WsOpaqueStream, dial_peer_via_relay,
+    dial_peer_via_relay_with_token, open_relay_dial_stream, open_relay_dial_stream_with_token,
+    relay_close_codes, spawn_relay_registration_daemon, spawn_relay_registration_daemon_with_token,
+    validate_relay_url,
+};
+pub use relay_link::{
+    MAX_RELAY_LINK_LEN, MAX_RELAY_TOKEN_LEN, RELAY_LINK_PREFIX, RELAY_LINK_SCHEME,
+    RelayConnectionLink, RelayLinkParseError, format_relay_connection_link,
+    parse_relay_connection_link, validate_relay_token,
 };
 pub use remote_view::{
     ActiveRemoteThreadView, RemoteHostThreadsPage, RemoteHostViewManager, RemoteResyncReason,
@@ -112,8 +120,8 @@ pub use rpc::{
 pub use runtime::{
     ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget, PeerNetworkRuntime,
     PeerRuntimeShared, RemoteViewStreamSignal, classify_endpoint_transport,
-    connect_peer_endpoints, connect_peer_with_fallback, send_watch_terminal_callback,
-    spawn_remote_thread_stream_task,
+    connect_peer_endpoints, connect_peer_with_fallback, connect_peer_with_fallback_with_token,
+    send_watch_terminal_callback, spawn_remote_thread_stream_task,
 };
 pub use service::{
     PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,

@@ -1718,6 +1718,8 @@ struct CoreWorker {
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     peer_relay_url: Option<String>,
+    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    peer_relay_token: Option<String>,
     /// Outer TLS trust config for outbound WSS Relay connections (`M7-03`).
     peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).

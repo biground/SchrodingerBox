@@ -673,6 +673,11 @@ pub enum UiCommand {
     SetPeerRelayUrl {
         relay_url: Option<String>,
     },
+    /// Atomically persists and applies both self-hosted Relay URL and optional access token (`WO-156`).
+    SetPeerRelayConfig {
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+    },
     /// On-demand paginated thread listing for an expanded remote host or search query (`M6-05`).
     LoadRemoteHostThreads {
         host_id: String,
@@ -944,6 +949,7 @@ impl UiCommand {
             Self::StartPeerServer { .. } => "StartPeerServer",
             Self::StopPeerServer => "StopPeerServer",
             Self::SetPeerRelayUrl { .. } => "SetPeerRelayUrl",
+            Self::SetPeerRelayConfig { .. } => "SetPeerRelayConfig",
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CreateRemoteThread { .. } => "CreateRemoteThread",
@@ -1309,6 +1315,11 @@ pub enum CoreEvent {
     /// Persisted local cloud Relay WSS URL updated (`M7-03`).
     PeerRelayConfigUpdated {
         relay_url: Option<String>,
+    },
+    /// Persisted local self-hosted Relay URL and optional access token updated (`WO-156`).
+    PeerRelayAuthUpdated {
+        relay_url: Option<String>,
+        relay_token: Option<String>,
     },
     /// Live local host Relay `/register` daemon status update (`M7-03`).
     PeerRelayStatusUpdated {

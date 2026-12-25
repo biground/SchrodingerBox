@@ -45,6 +45,8 @@ use super::PeerError;
 
 /// HTTP upgrade header carrying the one-time tunnel attach token (`R-028` hygiene: never in query).
 pub const HEADER_TUNNEL_TOKEN: &str = "x-workbench-tunnel-token";
+/// Optional HTTP upgrade header carrying the self-hosted relay pre-shared access token (`WO-156`).
+pub const HEADER_RELAY_AUTH_TOKEN: &str = "x-sb-relay-token";
 
 /// Maximum opaque binary payload emitted per WebSocket frame (stays comfortably below relay's
 /// default 256 KiB `max_frame_bytes` ceiling).
@@ -695,13 +697,30 @@ async fn connect_relay_ws(
     )
     .await
     .map_err(|_| PeerError::Io(format!("relay WebSocket upgrade to '{suffix_path}' timed out")))?
-    .map_err(|err| {
-        PeerError::Io(format!(
+    .map_err(|err| match &err {
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+            if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED =>
+        {
+            PeerError::TrustRejected(
+                "中继鉴权失败（HTTP 401）：请检查 Relay Token 是否与服务端一致".into(),
+            )
+        }
+        _ => PeerError::Io(format!(
             "relay WebSocket upgrade to '{suffix_path}' failed: {err}"
-        ))
+        )),
     })?;
 
     Ok(ws)
+}
+
+fn build_relay_auth_headers(auth_token: Option<&str>) -> Vec<(&'static str, String)> {
+    match auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => vec![
+            ("authorization", format!("Bearer {tok}")),
+            (HEADER_RELAY_AUTH_TOKEN, tok.to_string()),
+        ],
+        None => Vec::new(),
+    }
 }
 
 async fn await_tunnel_ready(
@@ -770,10 +789,33 @@ pub async fn open_relay_dial_stream(
     target_host_id: &str,
     tls_config: &RelayTlsConfig,
 ) -> Result<WsOpaqueStream<RelayWsTransport>, PeerError> {
+    open_relay_dial_stream_with_token(relay_url, target_host_id, tls_config, None).await
+}
+
+/// Dials a target peer through `workbench-relay`, optionally attaching the self-hosted relay
+/// pre-shared access token via HTTP upgrade headers (`WO-156`).
+pub async fn open_relay_dial_stream_with_token(
+    relay_url: &str,
+    target_host_id: &str,
+    tls_config: &RelayTlsConfig,
+    auth_token: Option<&str>,
+) -> Result<WsOpaqueStream<RelayWsTransport>, PeerError> {
     let parsed = ParsedRelayUrl::parse(relay_url)?;
     let target = super::identity::validate_host_id(target_host_id)?;
     let path = format!("/dial/{target}");
-    let mut ws = connect_relay_ws(&parsed, &path, tls_config, &[], DEFAULT_MAX_FRAME_BYTES).await?;
+    let owned_headers = build_relay_auth_headers(auth_token);
+    let header_refs: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let mut ws = connect_relay_ws(
+        &parsed,
+        &path,
+        tls_config,
+        &header_refs,
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
     let _tunnel_id = await_tunnel_ready(&mut ws, None).await?;
     Ok(WsOpaqueStream::new(ws))
 }
@@ -787,7 +829,20 @@ pub async fn dial_peer_via_relay(
     target_host_id: &str,
     tls_config: &RelayTlsConfig,
 ) -> Result<PeerRpcClient, PeerError> {
-    let stream = open_relay_dial_stream(relay_url, target_host_id, tls_config).await?;
+    dial_peer_via_relay_with_token(connector, relay_url, target_host_id, tls_config, None).await
+}
+
+/// Dials `target_host_id` through `workbench-relay` with an optional relay access token (`WO-156`).
+pub async fn dial_peer_via_relay_with_token(
+    connector: &PeerMtlsConnector,
+    relay_url: &str,
+    target_host_id: &str,
+    tls_config: &RelayTlsConfig,
+    auth_token: Option<&str>,
+) -> Result<PeerRpcClient, PeerError> {
+    let stream =
+        open_relay_dial_stream_with_token(relay_url, target_host_id, tls_config, auth_token)
+            .await?;
     PeerRpcClient::connect_over_stream(connector, target_host_id, stream).await
 }
 
@@ -863,7 +918,40 @@ pub fn spawn_relay_registration_daemon<F>(
 where
     F: Fn(RelayRegistrationState) + Send + Sync + 'static,
 {
+    spawn_relay_registration_daemon_with_token(
+        rt,
+        relay_url,
+        None,
+        tls_config,
+        identity,
+        acceptor,
+        backend,
+        on_state_change,
+    )
+}
+
+/// Spawns the host-side `workbench-relay` registration daemon with an optional pre-shared relay
+/// access token sent over HTTP upgrade headers (`Authorization: Bearer` + `x-sb-relay-token`, `WO-156`).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_relay_registration_daemon_with_token<F>(
+    rt: &tokio::runtime::Handle,
+    relay_url: String,
+    auth_token: Option<String>,
+    tls_config: RelayTlsConfig,
+    identity: HostIdentity,
+    acceptor: PeerMtlsAcceptor,
+    backend: Arc<PeerRpcBackend>,
+    on_state_change: F,
+) -> Result<RelayRegistrationHandle, PeerError>
+where
+    F: Fn(RelayRegistrationState) + Send + Sync + 'static,
+{
     let parsed = ParsedRelayUrl::parse(&relay_url)?;
+    let normalized_token = auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let canonical = parsed.canonical_url.clone();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let cb: Arc<dyn Fn(RelayRegistrationState) + Send + Sync> = Arc::new(on_state_change);
@@ -881,6 +969,7 @@ where
 
             match run_single_registration_session(
                 &parsed,
+                normalized_token.as_deref(),
                 &tls_config,
                 &identity,
                 &acceptor,
@@ -940,6 +1029,7 @@ enum SessionExit {
 #[allow(clippy::too_many_arguments)]
 async fn run_single_registration_session(
     parsed: &ParsedRelayUrl,
+    auth_token: Option<&str>,
     tls_config: &RelayTlsConfig,
     identity: &HostIdentity,
     acceptor: &PeerMtlsAcceptor,
@@ -948,7 +1038,19 @@ async fn run_single_registration_session(
     on_state_change: &Arc<dyn Fn(RelayRegistrationState) + Send + Sync>,
     canonical_url: &str,
 ) -> Result<SessionExit, PeerError> {
-    let mut ws = connect_relay_ws(parsed, "/register", tls_config, &[], DEFAULT_MAX_FRAME_BYTES).await?;
+    let owned_headers = build_relay_auth_headers(auth_token);
+    let header_refs: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let mut ws = connect_relay_ws(
+        parsed,
+        "/register",
+        tls_config,
+        &header_refs,
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
 
     // 1. Receive RegisterChallenge.
     let (srv_relay_host, challenge_b64) = recv_register_challenge(&mut ws).await?;
@@ -1026,6 +1128,7 @@ async fn run_single_registration_session(
                                 ..
                             }) => {
                                 let parsed_c = parsed.clone();
+                                let auth_token_c = auth_token.map(str::to_string);
                                 let tls_c = tls_config.clone();
                                 let acceptor_c = acceptor.clone();
                                 let backend_c = Arc::clone(backend);
@@ -1036,6 +1139,7 @@ async fn run_single_registration_session(
                                         _ = tunnel_shutdown.changed() => {}
                                         _ = attach_and_serve_relay_tunnel(
                                             parsed_c,
+                                            auth_token_c,
                                             tls_c,
                                             tunnel_id,
                                             tunnel_token,
@@ -1225,8 +1329,10 @@ async fn recv_register_ack(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attach_and_serve_relay_tunnel(
     parsed: ParsedRelayUrl,
+    auth_token: Option<String>,
     tls_config: RelayTlsConfig,
     tunnel_id: String,
     tunnel_token: String,
@@ -1237,8 +1343,13 @@ async fn attach_and_serve_relay_tunnel(
     // Strictly pass tunnel attach token via HTTP upgrade header (`x-workbench-tunnel-token`)
     // rather than URL query string so reverse proxies/access logs cannot leak the one-time token.
     let path = format!("/tunnel/{tunnel_id}");
-    let headers = [(HEADER_TUNNEL_TOKEN, tunnel_token.as_str())];
-    let Ok(mut ws) = connect_relay_ws(&parsed, &path, &tls_config, &headers, max_frame_bytes).await
+    let mut owned_headers = build_relay_auth_headers(auth_token.as_deref());
+    owned_headers.push((HEADER_TUNNEL_TOKEN, tunnel_token));
+    let header_refs: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let Ok(mut ws) = connect_relay_ws(&parsed, &path, &tls_config, &header_refs, max_frame_bytes).await
     else {
         return;
     };

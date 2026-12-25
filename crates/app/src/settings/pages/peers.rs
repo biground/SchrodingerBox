@@ -276,6 +276,65 @@ fn covers_all_expected_models(
     })
 }
 
+/// Masks a self-hosted relay access token so full secrets are never shoulder-surfed in UI summaries (`WO-156`).
+pub fn mask_relay_auth_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        "••••••••".to_string()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••••••••••{tail}")
+    }
+}
+
+/// Produces a semantic priority and Chinese connectivity summary for the self-hosted relay config area (`WO-156`).
+pub fn describe_relay_connectivity(snap: &SettingsSnapshot) -> (SignalPriority, String) {
+    let relay_url = snap.peer_relay_url.as_deref().map(str::trim).unwrap_or("");
+    let has_token = snap
+        .peer_relay_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    if relay_url.is_empty() {
+        return (
+            SignalPriority::Idle,
+            "尚未配置自建中继：可粘贴 sbrelay:// 链接一键导入，或手动填写中继 URL 后保存"
+                .to_string(),
+        );
+    }
+    if snap.peer_relay_connected {
+        let auth_note = if has_token {
+            "Token + Ed25519 双重鉴权"
+        } else {
+            "Ed25519 鉴权"
+        };
+        return (
+            SignalPriority::Success,
+            format!("连通性正常：已连接到 {relay_url}（{auth_note}）"),
+        );
+    }
+    let status = snap
+        .peer_relay_status_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Relay 连接中…");
+    if status.contains("连接中") {
+        (
+            SignalPriority::Pending,
+            format!("正在连接并验证自建中继 {relay_url}…"),
+        )
+    } else {
+        (
+            SignalPriority::Error,
+            format!("连通性异常（{relay_url}）：{status}"),
+        )
+    }
+}
+
 /// Strictly validates a custom public `host:port` (or IPv6 `[addr]:port`) address (`WO-136`).
 ///
 /// Rejects whitespace, scheme prefixes (`://`), port `0`, and malformed hostnames/IPs.
@@ -1579,13 +1638,26 @@ fn render_selected_channel_detail(
         PeerShareChannel::SelfHostedRelay => {
             let relay_url = snap.peer_relay_url.as_deref().unwrap_or("");
             let has_url = !relay_url.trim().is_empty();
+            let has_saved_token = snap
+                .peer_relay_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
             let cfg_open = window_view.is_relay_config_expanded();
+            let relay_link_input = window_view.relay_link_input();
+            let relay_link_error = window_view.relay_link_error().map(str::to_string);
             let relay_input = window_view.relay_url_input();
-            let relay_dirty = window_view.relay_url_guard().is_dirty();
-            let relay_saving = window_view.relay_url_guard().has_pending_submit();
+            let relay_token_input = window_view.relay_token_input();
+            let relay_token_draft = window_view.relay_token_guard().draft().clone();
+            let relay_token_revealed = window_view.is_relay_token_revealed();
+            let relay_dirty = window_view.relay_url_guard().is_dirty()
+                || window_view.relay_token_guard().is_dirty();
+            let relay_saving = window_view.relay_url_guard().has_pending_submit()
+                || window_view.relay_token_guard().has_pending_submit();
             let prompt_copied = copied_key == Some("settings-peer-relay-ai-prompt");
             let lock_progress = window_view
                 .peer_lock_progress(crate::theme::motion::PeerLockFeedbackState::RELAY_KEY);
+            let (conn_prio, conn_summary) = describe_relay_connectivity(snap);
+            let conn_sig = theme.signal(conn_prio);
 
             let (badge_bg, badge_border, badge_fg, badge_label) = if let Some(p) = lock_progress {
                 let sig = theme.signal(SignalPriority::Success);
@@ -1628,11 +1700,12 @@ fn render_selected_channel_detail(
                             .min_w(px(180.))
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(px(theme.typo.ui_size))
                                     .text_color(theme.text_faint)
                                     .flex_shrink_0()
                                     .child("中继地址"),
@@ -1640,7 +1713,7 @@ fn render_selected_channel_detail(
                             .child(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(px(theme.typo.ui_size))
                                     .text_color(if has_url {
                                         theme.text
                                     } else {
@@ -1650,13 +1723,36 @@ fn render_selected_channel_detail(
                                     .child(if has_url {
                                         relay_url.to_string()
                                     } else {
-                                        "尚未配置（点击右侧「配置」填写 wss:// 地址）".to_string()
+                                        "尚未配置（点击右侧「配置」导入 sbrelay:// 链接或填写 wss:// 地址）".to_string()
                                     }),
                             )
+                            .when(has_saved_token, |row| {
+                                let sig = theme.signal(SignalPriority::Success);
+                                row.child(
+                                    div()
+                                        .id("settings-relay-token-badge")
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(sig.bg)
+                                        .border_1()
+                                        .border_color(sig.border)
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(sig.ink)
+                                                .child("已配置 Token"),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("settings-relay-status-badge")
-                                    .h(px(24.))
+                                    .h(px(26.))
                                     .px(px(8.))
                                     .rounded_full()
                                     .bg(badge_bg)
@@ -1667,7 +1763,7 @@ fn render_selected_channel_detail(
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(theme.typo.caption_size))
+                                            .text_size(px(theme.typo.ui_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(badge_fg)
                                             .child(badge_label.to_string()),
@@ -1684,7 +1780,7 @@ fn render_selected_channel_detail(
                             .child(
                                 div()
                                     .id("settings-btn-copy-ai-relay-prompt")
-                                    .h(px(30.))
+                                    .h(px(34.))
                                     .px(px(10.))
                                     .rounded(theme.r_control)
                                     .bg(if prompt_copied {
@@ -1715,7 +1811,7 @@ fn render_selected_channel_detail(
                                             } else {
                                                 IconName::Sparkles.path()
                                             })
-                                            .size(px(13.))
+                                            .size(px(14.))
                                             .text_color(if prompt_copied {
                                                 theme.signal(SignalPriority::Success).ink
                                             } else {
@@ -1724,7 +1820,7 @@ fn render_selected_channel_detail(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(theme.typo.caption_size))
+                                            .text_size(px(theme.typo.ui_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(if prompt_copied {
                                                 theme.signal(SignalPriority::Success).ink
@@ -1741,7 +1837,7 @@ fn render_selected_channel_detail(
                             .child(
                                 div()
                                     .id("settings-btn-toggle-relay-cfg")
-                                    .h(px(30.))
+                                    .h(px(34.))
                                     .px(px(10.))
                                     .rounded(theme.r_control)
                                     .bg(theme.panel)
@@ -1759,7 +1855,7 @@ fn render_selected_channel_detail(
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(theme.typo.caption_size))
+                                            .text_size(px(theme.typo.ui_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child(if cfg_open { "收起配置" } else { "配置" }),
@@ -1771,7 +1867,7 @@ fn render_selected_channel_detail(
                                             } else {
                                                 IconName::ChevronRight.path()
                                             })
-                                            .size(px(12.))
+                                            .size(px(14.))
                                             .text_color(theme.text_muted),
                                     ),
                             ),
@@ -1779,14 +1875,160 @@ fn render_selected_channel_detail(
             );
 
             if cfg_open {
+                let token_control = if relay_token_revealed || relay_token_draft.is_empty() {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(relay_token_input).text_size(px(theme.typo.ui_size)))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(36.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.ui_size))
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(mask_relay_auth_token(&relay_token_draft)),
+                        )
+                        .into_any_element()
+                };
+
+                let conn_icon = match conn_prio {
+                    SignalPriority::Success => IconName::CircleCheck,
+                    SignalPriority::Error => IconName::CircleAlert,
+                    _ => IconName::Link,
+                };
+
                 panel = panel.child(
                     div()
-                        .pt(px(10.))
+                        .pt(px(12.))
                         .border_t_1()
                         .border_color(theme.line)
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
+                        .gap(px(12.))
+                        // 1) 一键粘贴导入中继链接 (`WO-156`)
+                        .child(
+                            div()
+                                .p(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Link.path())
+                                                .size(px(15.))
+                                                .text_color(theme.brand),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child("一键粘贴导入中继链接"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    Input::new(relay_link_input)
+                                                        .text_size(px(theme.typo.ui_size)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-btn-import-relay-link")
+                                                .px(px(14.))
+                                                .h(px(36.))
+                                                .rounded(theme.r_control)
+                                                .cursor_pointer()
+                                                .bg(theme.ink)
+                                                .hover(|s| s.opacity(0.9))
+                                                .active(|s| s.bg(theme.press_ink_bg()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.import_relay_link(window, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.ui_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink_fg)
+                                                        .child("一键粘贴导入"),
+                                                ),
+                                        ),
+                                )
+                                .when_some(relay_link_error, |box_el, err_msg| {
+                                    let err_sig = theme.signal(SignalPriority::Error);
+                                    box_el.child(
+                                        div()
+                                            .id("settings-relay-link-error")
+                                            .p(px(8.))
+                                            .rounded(theme.r_chip)
+                                            .bg(err_sig.bg)
+                                            .border_1()
+                                            .border_color(err_sig.border)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ShieldAlert.path())
+                                                    .size(px(15.))
+                                                    .text_color(err_sig.ink)
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(theme.typo.ui_size))
+                                                    .text_color(err_sig.ink)
+                                                    .child(err_msg),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_size))
+                                        .text_color(theme.text_faint)
+                                        .child("在 VPS 上运行 sb-relay link（或 scripts/install-relay.sh 安装结束打印的输出）即可获得 sbrelay:// 链接；留空直接点击按钮会自动读取剪贴板并导入保存。"),
+                                ),
+                        )
+                        // 2) 中继 URL 手动配置 / 导入后自动回填
                         .child(
                             div()
                                 .flex()
@@ -1795,8 +2037,8 @@ fn render_selected_channel_detail(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .w(px(84.))
-                                        .text_size(px(theme.typo.caption_size))
+                                        .w(px(96.))
+                                        .text_size(px(theme.typo.ui_size))
                                         .text_color(theme.text_muted)
                                         .flex_shrink_0()
                                         .child("中继 URL"),
@@ -1809,12 +2051,73 @@ fn render_selected_channel_detail(
                                             Input::new(relay_input)
                                                 .text_size(px(theme.typo.ui_size)),
                                         ),
+                                ),
+                        )
+                        // 3) 鉴权 Token 手动配置 / 导入后自动回填 + 保存按钮
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w(px(96.))
+                                        .text_size(px(theme.typo.ui_size))
+                                        .text_color(theme.text_muted)
+                                        .flex_shrink_0()
+                                        .child("鉴权 Token"),
                                 )
+                                .child(token_control)
+                                .when(!relay_token_draft.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .id("settings-btn-toggle-relay-token")
+                                            .h(px(36.))
+                                            .px(px(10.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line_strong)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_relay_token_revealed(cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(if relay_token_revealed {
+                                                        IconName::EyeOff.path()
+                                                    } else {
+                                                        IconName::ShieldCheck.path()
+                                                    })
+                                                    .size(px(14.))
+                                                    .text_color(theme.text_muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.ui_size))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .child(if relay_token_revealed {
+                                                        "隐藏"
+                                                    } else {
+                                                        "显示"
+                                                    }),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("settings-save-relay-url")
                                         .px(px(14.))
-                                        .h(px(32.))
+                                        .h(px(36.))
                                         .rounded(theme.r_control)
                                         .cursor_pointer()
                                         .bg(theme.ink)
@@ -1829,7 +2132,7 @@ fn render_selected_channel_detail(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(theme.typo.caption_size))
+                                                .text_size(px(theme.typo.ui_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink_fg)
                                                 .child(if relay_saving {
@@ -1842,11 +2145,40 @@ fn render_selected_channel_detail(
                                         ),
                                 ),
                         )
+                        // 4) 实时连通性反馈横幅 (`WO-156`)
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .id("settings-relay-connectivity-feedback")
+                                .p(px(10.))
+                                .rounded(theme.r_chip)
+                                .bg(conn_sig.bg)
+                                .border_1()
+                                .border_color(conn_sig.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(conn_icon.path())
+                                        .size(px(15.))
+                                        .text_color(conn_sig.ink)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme.typo.ui_size))
+                                        .text_color(conn_sig.ink)
+                                        .child(conn_summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_size))
                                 .text_color(theme.text_faint)
-                                .child("sb-relay 原生采用 Ed25519 双向鉴权，无需额外 Token；没有自己的中转服务器可点击上方「复制 AI 部署中转 Prompt」，发给 VPS 上的 AI 助手即可一键部署。"),
+                                .child("sb-relay 支持 Ed25519 注册签名与可选访问 Token（通过 Docker Compose 或 scripts/install-relay.sh 部署时自动生成）；也可点击上方「复制 AI 部署中转 Prompt」让 VPS 助手完成部署。"),
                         ),
                 );
             }
@@ -7553,5 +7885,54 @@ mod tests {
         assert!(res.changed);
         assert_eq!(res.mcp_bridge_port_update.as_deref(), Some("43000"));
         assert_eq!(snap.mcp_bridge, updated);
+    }
+
+    #[test]
+    fn wo_156_relay_link_import_token_masking_and_connectivity_feedback() {
+        // 1) Token masking never leaks full token.
+        let secret = "sbr_super_secret_relay_token_987654";
+        let masked = mask_relay_auth_token(secret);
+        assert!(masked.starts_with("••••••••••••"));
+        assert!(masked.ends_with("7654"));
+        assert!(!masked.contains(secret));
+        assert_eq!(mask_relay_auth_token("short"), "••••••••");
+        assert_eq!(mask_relay_auth_token("   "), "");
+
+        // 2) Connectivity feedback covers unconfigured, connecting, connected (with/without token), and error states.
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        let (prio_idle, msg_idle) = describe_relay_connectivity(&snap);
+        assert_eq!(prio_idle, SignalPriority::Idle);
+        assert!(msg_idle.contains("sbrelay://"));
+
+        snap.peer_relay_url = Some("wss://relay.example.com".into());
+        snap.peer_relay_token = Some(secret.into());
+        snap.peer_relay_status_message = Some("Relay 连接中…".into());
+        let (prio_pending, msg_pending) = describe_relay_connectivity(&snap);
+        assert_eq!(prio_pending, SignalPriority::Pending);
+        assert!(msg_pending.contains("relay.example.com"));
+
+        snap.peer_relay_connected = true;
+        let (prio_ok, msg_ok) = describe_relay_connectivity(&snap);
+        assert_eq!(prio_ok, SignalPriority::Success);
+        assert!(msg_ok.contains("Token + Ed25519"));
+        assert!(!msg_ok.contains(secret));
+
+        snap.peer_relay_connected = false;
+        snap.peer_relay_status_message =
+            Some("中继鉴权失败（HTTP 401）：请检查 Relay Token 是否与服务端一致".into());
+        let (prio_err, msg_err) = describe_relay_connectivity(&snap);
+        assert_eq!(prio_err, SignalPriority::Error);
+        assert!(msg_err.contains("HTTP 401"));
+
+        // 3) Parse boundaries via workbench_core::peer::parse_relay_connection_link.
+        let parsed = workbench_core::peer::parse_relay_connection_link(
+            "  \n sbrelay://relay.example.com:8443/ws?token=tok_ui_123 \r\n ",
+        )
+        .expect("valid trimmed sbrelay link");
+        assert_eq!(parsed.relay_url, "wss://relay.example.com:8443/ws");
+        assert_eq!(parsed.token, "tok_ui_123");
+        assert!(workbench_core::peer::parse_relay_connection_link("https://relay.example.com?token=x").is_err());
+        assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://relay.example.com").is_err());
+        assert!(workbench_core::peer::parse_relay_connection_link("sbrelay://?token=x").is_err());
     }
 }

@@ -1,0 +1,14 @@
+.git
+.github
+.workorders
+target
+dist
+mobile
+docs
+scripts
+third_party
+crates/app
+crates/core
+crates/cli
+*.log
+*.tmp

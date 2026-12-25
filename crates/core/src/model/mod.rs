@@ -872,6 +872,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted default cloud Relay WSS URL (`M7-03`).
     #[serde(default)]
     pub peer_relay_url: Option<String>,
+    /// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    #[serde(default)]
+    pub peer_relay_token: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands hydrated from `app_preferences` (`V3-10`).
     #[serde(default)]
     pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
@@ -2535,6 +2538,8 @@ pub struct WorkbenchStore {
     pub peer_server_listen_addr: Option<String>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     pub peer_relay_url: Option<String>,
+    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    pub peer_relay_token: Option<String>,
     /// Whether the local host is currently registered online on `peer_relay_url` (`M7-03`).
     pub peer_relay_connected: bool,
     /// Human-readable status text for the local host's Relay registration daemon (`M7-03`).
@@ -2644,6 +2649,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -2731,6 +2737,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -3439,6 +3446,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -4690,6 +4698,7 @@ impl WorkbenchStore {
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
         self.peer_relay_url = snapshot.peer_relay_url;
+        self.peer_relay_token = snapshot.peer_relay_token;
         self.mcp_bridge = snapshot.mcp_bridge;
         self.agy_workspace_commands = snapshot
             .agy_workspace_commands
@@ -5296,6 +5305,15 @@ impl WorkbenchStore {
             self.peer_relay_connected = false;
             self.peer_relay_status_message = None;
         }
+    }
+
+    pub fn set_peer_relay_config(
+        &mut self,
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+    ) {
+        self.set_peer_relay_url(relay_url);
+        self.peer_relay_token = relay_token;
     }
 
     pub fn set_peer_relay_status(
@@ -11364,6 +11382,7 @@ mod tests {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             agy_workspace_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),

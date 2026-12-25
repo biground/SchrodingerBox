@@ -2012,3 +2012,115 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
     host_b.handle.shutdown();
     rt.block_on(relay.shutdown());
 }
+
+#[test]
+fn wo_156_relay_link_cross_crate_roundtrip_and_token_registration_e2e() {
+    let token = workbench_relay::generate_random_relay_token().expect("generate random token");
+    for (url, expected_canonical) in [
+        ("wss://Relay.Example.COM:443/", "wss://relay.example.com"),
+        (
+            "wss://relay.example.com:8443/edge/",
+            "wss://relay.example.com:8443/edge",
+        ),
+        ("wss://[2001:db8::1]:8443", "wss://[2001:db8::1]:8443"),
+        ("ws://127.0.0.1:18443", "ws://127.0.0.1:18443"),
+    ] {
+        let from_relay = workbench_relay::format_relay_link(url, &token).unwrap();
+        let from_core =
+            workbench_core::peer::format_relay_connection_link(url, &token).unwrap();
+        assert_eq!(
+            from_relay, from_core,
+            "workbench-relay and workbench-core must emit byte-identical sbrelay:// links"
+        );
+
+        let parsed_by_core = workbench_core::peer::parse_relay_connection_link(&format!(
+            "  \n {from_relay} \r\n "
+        ))
+        .unwrap();
+        assert_eq!(parsed_by_core.relay_url, expected_canonical);
+        assert_eq!(parsed_by_core.token, token);
+
+        let parsed_by_relay = workbench_relay::parse_relay_link(&from_core).unwrap();
+        assert_eq!(parsed_by_relay.relay_url, expected_canonical);
+        assert_eq!(parsed_by_relay.token, token);
+    }
+
+    // Verify end-to-end SetPeerRelayConfig with a token-protected loopback relay.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let mut relay_cfg = RelayConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        "127.0.0.1",
+        RelayTlsMode::PlaintextForTest,
+    );
+    relay_cfg.auth_token = Some(token.clone());
+    let relay = rt
+        .block_on(RelayServer::spawn(relay_cfg))
+        .expect("spawn token-protected relay");
+    let relay_url = format!("ws://{}", relay.local_addr());
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo156-relay-token-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = CoreRuntimeConfig {
+        allow_loopback_peer_for_test: true,
+        ..CoreRuntimeConfig::default().with_control_pipe(false)
+    };
+    let handle = CoreRuntime::spawn_file(dir.join("host.db"), cfg);
+
+    // 1) Wrong token fails authentication (HTTP 401 -> disconnected error message).
+    handle
+        .try_send(UiCommand::SetPeerRelayConfig {
+            relay_url: Some(relay_url.clone()),
+            relay_token: Some("wrong_token_abc".into()),
+        })
+        .unwrap();
+    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerRelayAuthUpdated { .. } => Some(()),
+        _ => None,
+    });
+    let err_msg = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerRelayStatusUpdated {
+            connected: false,
+            message,
+            ..
+        } if message.contains("401") || message.contains("鉴权") => Some(message),
+        _ => None,
+    });
+    assert!(
+        err_msg.contains("401") || err_msg.contains("鉴权"),
+        "expected auth failure message, got: {err_msg}"
+    );
+
+    // 2) Importing the real sbrelay:// link succeeds and registers online.
+    let link = workbench_relay::format_relay_link(&relay_url, &token).unwrap();
+    let imported = workbench_core::peer::parse_relay_connection_link(&link).unwrap();
+    handle
+        .try_send(UiCommand::SetPeerRelayConfig {
+            relay_url: Some(imported.relay_url),
+            relay_token: Some(imported.token),
+        })
+        .unwrap();
+    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerRelayAuthUpdated {
+            relay_url: Some(_),
+            relay_token: Some(saved_tok),
+        } if saved_tok == token => Some(()),
+        _ => None,
+    });
+    let _ = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerRelayStatusUpdated {
+            connected: true, ..
+        } => Some(()),
+        _ => None,
+    });
+
+    handle.shutdown();
+    rt.block_on(relay.shutdown());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1381,6 +1381,25 @@ impl WorkbenchShell {
                 }));
                 true
             }
+            CoreEvent::PeerRelayAuthUpdated {
+                relay_url,
+                relay_token,
+            } => {
+                let text = relay_url.clone().unwrap_or_default();
+                let has_token = relay_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
+                self.store
+                    .set_peer_relay_config(relay_url.clone(), relay_token);
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
+                    Some(url) if has_token => format!("已保存 Relay 配置与鉴权 Token：{url}"),
+                    Some(url) => format!("已保存 Relay 地址：{url}"),
+                    None => "已关闭云端 Relay 穿透配置".to_string(),
+                }));
+                true
+            }
             CoreEvent::PeerRelayStatusUpdated {
                 relay_url,
                 connected,

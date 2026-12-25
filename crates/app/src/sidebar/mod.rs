@@ -13804,6 +13804,7 @@ mod tests {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             agy_workspace_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),

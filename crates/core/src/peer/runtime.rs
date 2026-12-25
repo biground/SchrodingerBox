@@ -15,8 +15,8 @@ use tokio::sync::{Semaphore, oneshot};
 use super::identity::{HostIdentity, HostIdentitySummary};
 use super::mtls::{LivePeerTrustStore, PeerMtlsAcceptor, PeerMtlsConnector};
 use super::relay_client::{
-    RelayRegistrationHandle, RelayRegistrationState, RelayTlsConfig, dial_peer_via_relay,
-    spawn_relay_registration_daemon,
+    RelayRegistrationHandle, RelayRegistrationState, RelayTlsConfig, dial_peer_via_relay_with_token,
+    spawn_relay_registration_daemon_with_token,
 };
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
@@ -390,6 +390,31 @@ impl PeerNetworkRuntime {
     where
         F: Fn(RelayRegistrationState) + Send + Sync + 'static,
     {
+        self.start_relay_registration_with_token(
+            relay_url,
+            None,
+            tls_config,
+            identity,
+            acceptor,
+            backend,
+            on_state_change,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_relay_registration_with_token<F>(
+        &self,
+        relay_url: String,
+        auth_token: Option<String>,
+        tls_config: RelayTlsConfig,
+        identity: HostIdentity,
+        acceptor: PeerMtlsAcceptor,
+        backend: Arc<PeerRpcBackend>,
+        on_state_change: F,
+    ) -> Result<String, PeerError>
+    where
+        F: Fn(RelayRegistrationState) + Send + Sync + 'static,
+    {
         let rt = self.handle();
         let prev = {
             let mut guard = self
@@ -402,9 +427,10 @@ impl PeerNetworkRuntime {
             rt.block_on(old.shutdown());
         }
 
-        let handle = spawn_relay_registration_daemon(
+        let handle = spawn_relay_registration_daemon_with_token(
             &rt,
             relay_url,
+            auth_token,
             tls_config,
             identity,
             acceptor,
@@ -464,6 +490,16 @@ pub async fn connect_peer_with_fallback(
     connector: &PeerMtlsConnector,
     target: &PeerDialTarget,
 ) -> Result<ConnectedPeerClient, PeerRpcError> {
+    connect_peer_with_fallback_with_token(connector, target, None).await
+}
+
+/// Connects to a paired remote host using direct-first with automatic Relay fallback,
+/// optionally passing a pre-shared relay access token when dialing over Relay (`WO-156`).
+pub async fn connect_peer_with_fallback_with_token(
+    connector: &PeerMtlsConnector,
+    target: &PeerDialTarget,
+    relay_auth_token: Option<&str>,
+) -> Result<ConnectedPeerClient, PeerRpcError> {
     let mut last_direct_err: Option<PeerError> = None;
 
     if !target.disable_direct {
@@ -515,8 +551,14 @@ pub async fn connect_peer_with_fallback(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let client =
-            dial_peer_via_relay(connector, relay_url, &target.host_id, &target.relay_tls).await?;
+        let client = dial_peer_via_relay_with_token(
+            connector,
+            relay_url,
+            &target.host_id,
+            &target.relay_tls,
+            relay_auth_token,
+        )
+        .await?;
         return Ok(ConnectedPeerClient {
             client,
             transport: PeerTransportKind::Relay,
