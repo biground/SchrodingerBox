@@ -5263,7 +5263,8 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
     );
     assert!(revalidate_notices.borrow().is_empty());
 
-    // Restore cursor 40 into `remote_in_flight_pages` (and drop synthetic Newer slot).
+    // Restore cursor 40 into `remote_in_flight_pages` (and drop synthetic Newer slot & old
+    // backpressure entry from `mode == 1`).
     {
         let mut coord = ui.page_coordinator.borrow_mut();
         coord.remote_pending_dispatch_pages.clear();
@@ -5274,6 +5275,7 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
         coord.remote_in_flight_pages.push_back(older_entry);
         coord.note_abandoned_remote_in_flight("peer-e03".to_owned(), "thr-e03".to_owned());
     }
+    ui.pending_backpressure.borrow_mut().clear();
     mode.set(0);
 
     // 4. Scenario B (in-flight `before_seq=40` + abandoned=1, late abandoned success
@@ -5346,8 +5348,9 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
         "E03: 208 must NOT send before the real page arrives"
     );
 
-    // 5. Real new page 20..=39 (containing `m-25` and `u-25`) arrives ->
-    //    `PageOutcomeNotice::Landed` drives 210 to revalidate ONCE and 208 dispatches ONCE!
+    // 5. Real new page 20..=39 (containing `tool-25`, `m-25`, and `u-25`) arrives ->
+    //    `PageOutcomeNotice::Landed` drives 207/210/PromptRail to settle cleanly and 208
+    //    dispatches ONCE!
     let _ = drv.process_frames(
         &ui,
         vec![SubscriberFrame::Event(SequencedEvent {
@@ -5359,6 +5362,10 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
                     SequencedTranscriptItem {
                         item_seq: 20,
                         item: TranscriptItem::assistant("r-20", "更早正文", "09:20", false),
+                    },
+                    SequencedTranscriptItem {
+                        item_seq: 24,
+                        item: TranscriptItem::assistant("tool-25", "工具定位目标", "09:24", false),
                     },
                     SequencedTranscriptItem {
                         item_seq: 25,
@@ -5387,6 +5394,7 @@ fn wo213l_e03_and_f07_real_207_208_210_pump_isolated_late_error_and_late_reply()
             .remote_in_flight_pages
             .is_empty()
     );
+    assert!(transcript_ctrl.pagination.borrow().pending_older.is_none());
     assert!(extras_ctrl.pending_preflights.borrow().is_empty());
     assert_eq!(
         revalidate_notices.borrow().len(),
