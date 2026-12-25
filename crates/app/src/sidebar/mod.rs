@@ -10134,7 +10134,7 @@ pub fn render_thread_context_menu(
                                 .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.dismiss_thread_context_menu(cx);
-                                    if this.store.active_thread_id.as_deref()
+                                    if this.store().active_thread_id.as_deref()
                                         != Some(root_tid.as_str())
                                     {
                                         this.select_thread(root_tid.clone(), None, window, cx);
@@ -10145,7 +10145,7 @@ pub fn render_thread_context_menu(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(render_engine_badge(theme, ep_harness, 14.0))
+                                .child(render_engine_badge(theme, ep_harness))
                                 .child(
                                     div()
                                         .flex_1()
@@ -16085,7 +16085,7 @@ mod tests {
         t2.harness = HarnessKind::Pi;
         t2.updated_at_ms = 2_000;
 
-        let mut c1 = make_thread("c1", Some("t1"), Some(DelegationPhase::Running));
+        let mut c1 = make_thread("c1", Some("t1"), Some(DelegationPhase::Accepted));
         c1.workspace_id = "ws-1".into();
         c1.updated_at_ms = 1_500;
 
@@ -16167,7 +16167,7 @@ mod tests {
 
         let badge = project_sidebar_handoff_chain_badge(&store, "t2").expect("badge");
         assert_eq!(badge.label, "Codex→Pi");
-        assert_eq!(badge.tooltip, "Codex → Pi");
+        assert_eq!(badge.tooltip, "第 1 段：Codex\n第 2 段：Pi · 当前活跃");
         assert_eq!(badge.episode_count, 2);
     }
 }

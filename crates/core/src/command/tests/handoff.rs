@@ -461,7 +461,7 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
     db.upsert_paired_peer(&PairedPeerRecord {
         host_id: "peer-pi-only".into(),
         display_name: "Pi Only Peer".into(),
-        cert_sha256: "deadbeef01".into(),
+        cert_sha256: "a".repeat(64),
         endpoints: Vec::new(),
         relay_url: None,
         paired_at_ms: t0,
@@ -469,6 +469,8 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
         updated_at_ms: t0,
     })
     .unwrap();
+    let mut pi_models = BTreeMap::new();
+    pi_models.insert(HarnessKind::Pi, vec!["claude-sonnet-4".into()]);
     let pi_only_grant = db
         .upsert_peer_grant_with_version(
             "peer-pi-only",
@@ -476,7 +478,7 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
             &PeerGrantDraft {
                 allowed_workspace_ids: vec![sw.shared_workspace_id.clone()],
                 allowed_harnesses: vec![HarnessKind::Pi],
-                allowed_models: BTreeMap::new(),
+                allowed_models: pi_models.clone(),
                 capabilities: PeerCapabilities::full_for_tests(),
                 expires_at_ms: None,
             },
@@ -490,6 +492,8 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
     );
 
     // Upgrading grant to allow BOTH Codex and Pi exposes the chain head cleanly (never hidden T1).
+    let mut both_models = pi_models;
+    both_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
     let both_grant = db
         .upsert_peer_grant_with_version(
             "peer-pi-only",
@@ -497,7 +501,7 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
             &PeerGrantDraft {
                 allowed_workspace_ids: vec![sw.shared_workspace_id],
                 allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi],
-                allowed_models: BTreeMap::new(),
+                allowed_models: both_models,
                 capabilities: PeerCapabilities::full_for_tests(),
                 expires_at_ms: None,
             },

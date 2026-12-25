@@ -2581,10 +2581,13 @@ impl WorkbenchShell {
                     self.predictions
                         .rekey(&previous_head_thread_id, &new_head_id);
                 }
-                if let Some(ref submit_origin) = origin {
+                if let Some((_, draft_version)) = origin
+                    .as_ref()
+                    .and_then(workbench_core::model::SubmitOrigin::user_draft_key_and_version)
+                {
                     let _ = self.store.clear_draft_if_version_matches(
                         Some(&previous_head_thread_id),
-                        submit_origin.draft_version,
+                        draft_version,
                     );
                     self.confirmed_slash_commands
                         .remove(&Some(previous_head_thread_id.clone()));

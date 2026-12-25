@@ -228,7 +228,7 @@ impl WorkbenchShell {
         if let Some(raw_idx) = target_raw_idx {
             let _ = self
                 .transcript
-                .scroll_to_transcript_item_in_thread(&thread, raw_idx);
+                .scroll_to_transcript_item_in_thread(&thread, raw_idx, true);
             cx.notify();
         }
     }

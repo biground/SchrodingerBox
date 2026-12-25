@@ -2874,7 +2874,14 @@ mod tests {
         let mut t2 = make_local_thread("t2", None, 20_000, ThreadRunState::Idle);
         t2.harness = HarnessKind::Pi;
         let c1 = make_local_thread("c1", Some("t1"), 21_000, ThreadRunState::Completed);
-        let c2 = make_local_thread("c2", Some("t2"), 22_000, ThreadRunState::Running);
+        let c2 = make_local_thread(
+            "c2",
+            Some("t2"),
+            22_000,
+            ThreadRunState::Running {
+                action_summary: "运行中".into(),
+            },
+        );
         let other = make_local_thread("other", None, 10_000, ThreadRunState::Idle);
         store.threads = vec![t2, c1, c2, other];
         store.active_thread_id = Some("t2".into());
@@ -2964,7 +2971,10 @@ mod tests {
             .expect("chain head tab");
         assert_eq!(chain_tab.harness, HarnessKind::Pi);
         assert_eq!(chain_tab.handoff_route_badge.as_deref(), Some("Codex→Pi"));
-        assert_eq!(chain_tab.handoff_tooltip.as_deref(), Some("Codex → Pi"));
+        assert_eq!(
+            chain_tab.handoff_tooltip.as_deref(),
+            Some("第 1 段：Codex\n第 2 段：Pi · 当前活跃")
+        );
         assert_eq!(chain_tab.children.len(), 2);
     }
 }

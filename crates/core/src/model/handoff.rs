@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cards::PayloadBlobMeta;
 use super::composer::ThinkingLevel;
-use super::next_prompts::{sanitize_complete, strip_prediction_instruction};
+use super::next_prompts::{clean_diagnostic, strip_prediction_instruction};
 use super::{HarnessKind, SequencedTranscriptItem};
 use crate::store::truncate_utf8_bytes;
 
@@ -965,10 +965,10 @@ pub struct PackedHandoverContext {
 
 /// Strips any residual `⟦SB1:...⟧` next-prompt prediction control tokens from harness text.
 pub fn strip_sb1_markers(raw: &str) -> String {
-    if !raw.contains('⟦') {
+    if !raw.contains('⟦') && !raw.contains("[SB1]") {
         return raw.to_string();
     }
-    sanitize_complete(&strip_prediction_instruction(raw), None).visible_text
+    clean_diagnostic(&strip_prediction_instruction(raw))
 }
 
 fn truncate_utf8_ellipsis(raw: &str, max_bytes: usize) -> String {
@@ -1668,6 +1668,9 @@ mod tests {
             episodes,
         };
         assert_eq!(snap.compact_route_label().as_deref(), Some("⇄ 3"));
-        assert_eq!(snap.route_tooltip(), "Codex → Pi → Codex");
+        assert_eq!(
+            snap.route_tooltip(),
+            "第 1 段：Codex\n第 2 段：Pi\n第 3 段：Codex · 当前活跃"
+        );
     }
 }
