@@ -197,15 +197,28 @@ pub fn reduce(
             // F1: update reactive signal ONLY; App root's sole tray effect calls `set_tray` / `set_quit_mode`.
             ui.signals.background_host_mode.set(effective_bg);
 
-            // F6 / R2-06: do NOT prune persisted off-page tabs while `PinnedThreadsHydrated` is still pending!
+            // F6 / R2-06 / P2-05: do NOT prune persisted off-page tabs while `PinnedThreadsHydrated`
+            // is still pending; when hydration is NOT pending, persist reconciled pruning back to
+            // authoritative preferences so revoked/deleted tabs never resurrect on later tab ops.
             let awaiting_hydration = *ui.pending_initial_hydration.borrow();
-            {
+            let pruned_tabs: Option<Vec<String>> = {
                 let model = ui.model.borrow();
                 let mut tabs = ui.session_tabs.borrow_mut();
                 tabs.sync_from_preferences(&authoritative_prefs);
                 if !awaiting_hydration {
-                    let _ = tabs.reconcile_with_store(&model);
+                    let has_authoritative_store = !model.threads.is_empty()
+                        || !model.archived_threads.is_empty()
+                        || !model.paired_peers.is_empty();
+                    let changed = tabs.reconcile_with_store(&model);
+                    (changed && has_authoritative_store).then(|| tabs.tabs.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(valid_tabs) = pruned_tabs {
+                let _ = retain_session_tabs_preference(|k| valid_tabs.iter().any(|v| v == k));
+                let synced = ui.sync_preferences_from_authoritative();
+                ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
             }
 
             // R2-06: immediately load the transcript body for a persisted active tab that is
@@ -1496,24 +1509,49 @@ pub fn reduce(
             let tid = thread.thread_id.clone();
             let sw_id = thread.shared_workspace_id.clone();
 
-            // R2-03: match an in-flight `CreateRemoteThread` strictly by `(host_id, shared_workspace_id)`
-            // rather than blindly accepting any `RemoteThreadOpened` from the same host!
-            let matched_pending_create = {
+            // R2-03 / P2-01: claim an in-flight `CreateRemoteThread` ONLY when `(host_id,
+            // shared_workspace_id)` matches, `tid` is NOT already known in `remote_host_states`
+            // (so an existing thread's concurrent open can never hijack creation), AND
+            // `latest_selection` still points to this exact `NewThread(selection_gen)`.
+            let already_known_remote = ui
+                .model
+                .borrow()
+                .remote_host_states
+                .get(&host_id)
+                .is_some_and(|st| st.threads.iter().any(|t| t.thread_id == tid));
+            let (matched_pending_create, released_switched_create) = {
                 let mut slot = ui.pending_thread_create.borrow_mut();
-                let matches = slot.as_ref().is_some_and(|p| {
-                    p.origin == PendingCreateOrigin::Remote
-                        && p.host_id.as_deref() == Some(host_id.as_str())
-                        && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
-                });
-                if matches { slot.take() } else { None }
+                let matches_target = !already_known_remote
+                    && slot.as_ref().is_some_and(|p| {
+                        p.origin == PendingCreateOrigin::Remote
+                            && p.host_id.as_deref() == Some(host_id.as_str())
+                            && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                    });
+                if matches_target {
+                    let still_on_new_thread = {
+                        let p = slot.as_ref().expect("checked matches_target");
+                        ui.latest_selection
+                            .borrow()
+                            .as_ref()
+                            .is_none_or(|sel| sel.is_new_thread_with_gen(p.selection_gen))
+                    };
+                    if still_on_new_thread {
+                        (slot.take(), false)
+                    } else {
+                        // User switched away to thread B while this brand-new thread was creating:
+                        // release single-flight lock without claiming focus or clearing draft.
+                        let _ = slot.take();
+                        (None, true)
+                    }
+                } else {
+                    (None, false)
+                }
             };
 
-            let accept_active = if let Some(ref pending) = matched_pending_create {
-                // Only take active focus if the user did NOT switch away to another thread B!
-                ui.latest_selection
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|sel| sel.is_new_thread_with_gen(pending.selection_gen))
+            let accept_active = if matched_pending_create.is_some() {
+                true
+            } else if released_switched_create {
+                false
             } else {
                 ui.latest_selection
                     .borrow()
@@ -1606,6 +1644,41 @@ pub fn reduce(
             update,
             ..
         } => {
+            // Prep-A / P2-04: capture remote pre-state before applying `ThreadStateUpdated` so
+            // remote running -> completed transitions emit a `ThreadTransitionRecord` just like
+            // local `ThreadStateUpdated` and `RemoteThreadStopped`.
+            let remote_state_transition = if let RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ref next_state,
+                ..
+            } = update
+            {
+                let prev_state = {
+                    let model = ui.model.borrow();
+                    model
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                        .map(|v| v.summary.state.clone())
+                        .or_else(|| {
+                            model
+                                .remote_host_states
+                                .get(&host_id)
+                                .and_then(|st| st.threads.iter().find(|t| t.thread_id == thread_id))
+                                .map(|t| t.state.clone())
+                        })
+                        .unwrap_or(workbench_core::model::ThreadRunState::Idle)
+                };
+                Some(ThreadTransitionRecord {
+                    host_id: Some(host_id.clone()),
+                    thread_id: thread_id.clone(),
+                    prev_running: prev_state.is_running(),
+                    prev_state,
+                    next_state: next_state.clone(),
+                    was_user_stop: false,
+                })
+            } else {
+                None
+            };
             let is_delta = matches!(
                 update,
                 RemoteThreadViewUpdate::StreamTextDelta { .. }
@@ -1621,6 +1694,11 @@ pub fn reduce(
                     .borrow_mut()
                     .apply_remote_thread_updated(&host_id, &thread_id, &update)
             };
+            if let Some(transition) = remote_state_transition {
+                ui.record_thread_transition(transition.clone());
+                emitted_transition = Some(transition);
+                dirty.transient = true;
+            }
             let origin = Origin::Remote {
                 host: host_id.clone(),
             };
@@ -2055,30 +2133,65 @@ pub fn reduce(
             dirty.workspace = true;
         }
         CoreEvent::Error { operation, message } => {
-            // R2-03: clear failed pending create while preserving the full draft (never auto-retry).
-            let (base_op, _) = super::recovery::parse_operation_and_target(&operation);
-            if matches!(
-                base_op,
-                "CreateRemoteThread"
-                    | "SubmitPrompt"
-                    | "SubmitAnnotatedPrompt"
-                    | "SubmitMediaPrompt"
-                    | "CreateThread"
-            ) {
-                let mut cleared = false;
-                {
-                    let mut slot = ui.pending_thread_create.borrow_mut();
-                    if slot.is_some() {
-                        *slot = None;
-                        cleared = true;
+            // R2-03 / P2-08: clear failed pending create ONLY when `operation` precisely matches
+            // the pending creation's origin & target (never let an unrelated `SubmitPrompt` error
+            // on another session clear a remote pending create!).
+            let (base_op, target_arg) = super::recovery::parse_operation_and_target(&operation);
+            let mut cleared = false;
+            {
+                let mut slot = ui.pending_thread_create.borrow_mut();
+                let matches_pending = slot.as_ref().is_some_and(|p| match p.origin {
+                    PendingCreateOrigin::Remote => {
+                        if base_op != "CreateRemoteThread" {
+                            return false;
+                        }
+                        match target_arg {
+                            None => true,
+                            Some(arg) => {
+                                let host_match = p.host_id.as_deref().is_some_and(|h| arg == h);
+                                let pair_match = p
+                                    .host_id
+                                    .as_deref()
+                                    .zip(p.shared_workspace_id.as_deref())
+                                    .is_some_and(|(h, sw)| arg == format!("{h}/{sw}"));
+                                host_match || pair_match
+                            }
+                        }
                     }
+                    PendingCreateOrigin::Local => {
+                        if !matches!(
+                            base_op,
+                            "CreateThread"
+                                | "SubmitPrompt"
+                                | "SubmitAnnotatedPrompt"
+                                | "SubmitMediaPrompt"
+                        ) {
+                            return false;
+                        }
+                        let on_local_create =
+                            ui.latest_selection.borrow().as_ref().is_some_and(|sel| {
+                                matches!(
+                                    sel,
+                                    LatestSelectionTarget::NewThread {
+                                        generation,
+                                        host_id: None,
+                                        ..
+                                    } if *generation == p.selection_gen
+                                )
+                            });
+                        on_local_create && target_arg.is_none()
+                    }
+                });
+                if matches_pending {
+                    *slot = None;
+                    cleared = true;
                 }
-                if cleared {
-                    ui.transient.borrow_mut().last_submit_rejection =
-                        Some(format!("{operation}: {message}"));
-                    dirty.composer = true;
-                    dirty.transient = true;
-                }
+            }
+            if cleared {
+                ui.transient.borrow_mut().last_submit_rejection =
+                    Some(format!("{operation}: {message}"));
+                dirty.composer = true;
+                dirty.transient = true;
             }
             // R2-04: release failed single-flight search/page slot and pump next valid queued item.
             if base_op == "SearchThreads" {

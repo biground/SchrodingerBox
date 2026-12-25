@@ -31,7 +31,8 @@ use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 use crate::window::TrayCommand;
 
 use super::dispatch::{
-    dispatch_core_command, dispatch_recovery_command, handle_intent, retry_backpressured_commands,
+    check_pending_thread_create_timeout, dispatch_core_command, dispatch_recovery_command,
+    handle_intent, release_ambiguous_pending_create_after_recovery, retry_backpressured_commands,
 };
 use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands_with_options};
 use super::recovery::{
@@ -172,6 +173,7 @@ impl PumpDriver {
         budget: Duration,
     ) -> PumpStepOutcome {
         self.flush_pending_recovery_target(ui);
+        let was_recovering = self.recovery.is_recovering();
 
         let mut dirty = DirtyFlags::default();
         let mut effects = Vec::new();
@@ -386,6 +388,14 @@ impl PumpDriver {
                 }
             }
         }
+
+        // P2-09: if a Lagged recovery cycle just completed back to Idle and an earlier
+        // `PendingThreadCreate` is still unresolved, release its single-flight lock with an
+        // ambiguous-outcome notice while keeping the draft intact (never auto-resending).
+        if was_recovering && !self.recovery.is_recovering() {
+            let _ = release_ambiguous_pending_create_after_recovery(ui);
+        }
+        let _ = check_pending_thread_create_timeout(ui, Instant::now());
 
         outcome
     }
@@ -1324,8 +1334,10 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                 // 5. Arm/cancel bounded per-stage runtime recovery timeout (`R2-05`).
                 sync_recovery_timeout_timer(&driver_loop, &recovery_timeout_loop, &ui_loop);
 
-                // 6. Retry any backpressured commands on pump turns and arm bounded timer (`P1-6`, `R2-02`).
-                if !ui_loop.pending_backpressure.borrow().is_empty() {
+                // 6. Retry any backpressured commands on pump turns and arm bounded timer (`P1-6`, `R2-02`, `P2-03`).
+                if !*ui_loop.transport_disconnected.borrow()
+                    && !ui_loop.pending_backpressure.borrow().is_empty()
+                {
                     let _ = retry_backpressured_commands(&ui_loop);
                     arm_backpressure_retry_if_needed(&retry_loop, &ui_loop);
                 }
@@ -1373,24 +1385,45 @@ fn sync_recovery_timeout_timer(
     if let Some(prev) = timeout_task.borrow_mut().take() {
         prev.cancel();
     }
-    let deadline = driver.borrow().recovery.stage_deadline();
-    let Some(deadline) = deadline else {
+    let initial_deadline = driver.borrow().recovery.stage_deadline();
+    let Some(mut deadline) = initial_deadline else {
         return;
     };
-    let wait = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
     let drv_c = Rc::clone(driver);
     let slot_c = Rc::clone(timeout_task);
     let ui_weak = Rc::downgrade(ui);
     let spawned = ui.app_owner.run(|| {
         spawn(async move {
-            timer(wait).await;
-            if let Some(ui_live) = ui_weak.upgrade()
-                && !*ui_live.shutdown_closing.borrow()
-                && let Ok(mut drv) = drv_c.try_borrow_mut()
-            {
-                let _ = drv.check_recovery_timeout(&ui_live, Instant::now());
+            loop {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                timer(wait).await;
+                let Some(ui_live) = ui_weak.upgrade() else {
+                    break;
+                };
+                if *ui_live.shutdown_closing.borrow() {
+                    break;
+                }
+                let next_deadline = if let Ok(mut drv) = drv_c.try_borrow_mut() {
+                    if drv
+                        .check_recovery_timeout(&ui_live, Instant::now())
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        // P2-10: if the timer woke slightly early (`now < deadline`) while still
+                        // recovering, reschedule for the remaining duration (min 1ms) so
+                        // `RecoveryTimeout` is never silently lost!
+                        drv.recovery.stage_deadline()
+                    }
+                } else {
+                    Some(Instant::now() + Duration::from_millis(1))
+                };
+                match next_deadline {
+                    Some(rem_deadline) => deadline = rem_deadline,
+                    None => break,
+                }
             }
             let _ = slot_c.borrow_mut().take();
         })
@@ -1402,7 +1435,14 @@ fn arm_backpressure_retry_if_needed(
     retry_task: &Rc<RefCell<Option<Spawned<()>>>>,
     ui: &Rc<UiStore>,
 ) {
-    // R2-02: stop timer spinning when all remaining entries are blocked behind waiting-manual head.
+    // R2-02 / P2-03: stop timer spinning when transport is disconnected OR all remaining entries
+    // are blocked behind a waiting-manual head.
+    if *ui.transport_disconnected.borrow() {
+        if let Some(prev) = retry_task.borrow_mut().take() {
+            prev.cancel();
+        }
+        return;
+    }
     let manual_blocked = !ui.exhausted_backpressure.borrow().is_empty();
     let has_auto_retryable = ui
         .pending_backpressure
@@ -1422,10 +1462,13 @@ fn arm_backpressure_retry_if_needed(
                 let Some(ui_live) = ui_weak.upgrade() else {
                     break;
                 };
-                if *ui_live.shutdown_closing.borrow() {
+                if *ui_live.shutdown_closing.borrow() || *ui_live.transport_disconnected.borrow() {
                     break;
                 }
                 let _ = retry_backpressured_commands(&ui_live);
+                if *ui_live.transport_disconnected.borrow() {
+                    break;
+                }
                 let still_manual_blocked = !ui_live.exhausted_backpressure.borrow().is_empty();
                 let still_auto_retryable = ui_live
                     .pending_backpressure

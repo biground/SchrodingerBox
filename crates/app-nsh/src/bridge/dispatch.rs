@@ -15,9 +15,9 @@ use workbench_core::peer::RemoteInteractionAction;
 use crate::bridge::recovery::{RecoveryCommand, RecoveryCommandMeta};
 use crate::contracts::{
     ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, DraftTarget,
-    OverlayDismissTarget, PageConsumer, PreflightReviewOutcome, PreflightReviewRequest,
-    QuestionSubmission, RevealAnnotationRequest, SearchConsumer, SendDraftPayload,
-    ToastActionIntent, UiIntent, UiPreferencePatch,
+    FilesSubTab, OverlayDismissTarget, PageConsumer, PreflightReviewOutcome,
+    PreflightReviewRequest, QuestionSubmission, RevealAnnotationRequest, RightPanelRoute,
+    SearchConsumer, SendDraftPayload, ToastActionIntent, UiIntent, UiPreferencePatch,
 };
 use crate::platform_open::{open_workspace_folder, open_workspace_terminal};
 use crate::runtime::{clear_cli_lifecycle_override, shutdown_core};
@@ -282,6 +282,7 @@ where
     let result = try_send(cmd);
     match &result {
         Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
+            *ui.transport_disconnected.borrow_mut() = false;
             if let Some(ref meta) = recovery
                 && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
             {
@@ -289,6 +290,7 @@ where
             }
         }
         Err(CommandSendError::Backpressure { command, capacity }) => {
+            *ui.transport_disconnected.borrow_mut() = false;
             let kind = command.kind_name();
             ui.pending_backpressure
                 .borrow_mut()
@@ -307,12 +309,14 @@ where
             );
             if (idempotent || !has_manual_head)
                 && !*ui.shutdown_closing.borrow()
+                && !*ui.transport_disconnected.borrow()
                 && let Some(hook) = ui.backpressure_retry_hook.borrow().clone()
             {
                 hook();
             }
         }
         Err(CommandSendError::Disconnected) => {
+            *ui.transport_disconnected.borrow_mut() = true;
             if recovery.is_some()
                 && let Some(hook) = ui.recovery_failure_hook.borrow().clone()
             {
@@ -428,6 +432,7 @@ where
         entry.attempts = entry.attempts.saturating_add(1);
         match try_send(entry.command.clone()) {
             Ok(_) => {
+                *ui.transport_disconnected.borrow_mut() = false;
                 sent += 1;
                 if let Some(ref meta) = entry.recovery
                     && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
@@ -436,6 +441,7 @@ where
                 }
             }
             Err(CommandSendError::Backpressure { command, .. }) => {
+                *ui.transport_disconnected.borrow_mut() = false;
                 entry.command = *command;
                 if entry.attempts >= max_attempts {
                     if !entry.idempotent {
@@ -463,9 +469,22 @@ where
         }
     }
 
+    // P2-12: when transport disconnected, scan ALL remaining queued entries so a recovery command
+    // queued behind an earlier non-recovery entry still reports `CoreDisconnected` immediately.
+    if disconnected {
+        *ui.transport_disconnected.borrow_mut() = true;
+        if !recovery_disconnected && remaining.iter().any(|e| e.recovery.is_some()) {
+            recovery_disconnected = true;
+        }
+    }
+
     if !remaining.is_empty() {
         let mut slot = ui.pending_backpressure.borrow_mut();
         remaining.extend(slot.drain(..));
+        if disconnected && !recovery_disconnected && remaining.iter().any(|e| e.recovery.is_some())
+        {
+            recovery_disconnected = true;
+        }
         *slot = remaining;
     }
 
@@ -868,9 +887,16 @@ pub fn begin_graceful_quit(ui: &UiStore, call_nsh_quit: bool) {
     }
 }
 
-/// Starts the async `R2-01` graceful quit workflow directly on an explicit `Rc<UiStore>`
+/// Starts the `R2-01` graceful quit workflow directly on an explicit `Rc<UiStore>`
 /// (usable both from live `render_app_root` and from headless NSH `Core` regression tests).
+///
+/// When `call_nsh_quit == false`, delegates to the full synchronous bounded `DraftSaved` +
+/// `shutdown_core()` path (`P2-11`) rather than only claiming the shutdown guard.
 pub fn begin_graceful_quit_rc(ui: &Rc<UiStore>, call_nsh_quit: bool) {
+    if !call_nsh_quit {
+        begin_graceful_quit(ui, false);
+        return;
+    }
     let already_closing = {
         let mut closing = ui.shutdown_closing.borrow_mut();
         let prev = *closing;
@@ -909,11 +935,7 @@ pub fn begin_graceful_quit_rc(ui: &Rc<UiStore>, call_nsh_quit: bool) {
         quit_emitted: false,
     };
     *ui.shutdown_report.borrow_mut() = Some(report.clone());
-    if call_nsh_quit {
-        run_graceful_quit_async(Rc::clone(ui), waiters, report, ui.core.clone());
-    } else {
-        let _ = claim_core_shutdown_once(ui);
-    }
+    run_graceful_quit_async(Rc::clone(ui), waiters, report, ui.core.clone());
 }
 
 fn run_graceful_quit_async(
@@ -1229,16 +1251,33 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 ui.notify_recovery_target(Some(thread_id.clone()), None);
             }
             if let Some(host_id) = host_id {
-                let _ = dispatch_core_command(
+                // P2-01: keep remote `OpenRemoteThread` single-flight with an active remote
+                // creation on the same `(host_id, shared_workspace_id)` so an unrelated open
+                // cannot race `CreateRemoteThread` on the same shared workspace.
+                let _ = check_pending_thread_create_timeout(ui, Instant::now());
+                if is_remote_open_blocked_by_pending_create(
                     ui,
-                    UiCommand::OpenRemoteThread {
-                        host_id: host_id.clone(),
-                        thread_id: thread_id.clone(),
-                        shared_workspace_id: shared_workspace_id.clone(),
-                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        stream_queue_capacity: None,
-                    },
-                );
+                    host_id,
+                    shared_workspace_id.as_deref(),
+                ) {
+                    let msg =
+                        "该远端共享工作区正在创建新会话，请稍候完成后再打开其他远端会话".to_owned();
+                    let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                    ui.signals.toast_action.set(None);
+                    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                    dirty.toast = true;
+                } else {
+                    let _ = dispatch_core_command(
+                        ui,
+                        UiCommand::OpenRemoteThread {
+                            host_id: host_id.clone(),
+                            thread_id: thread_id.clone(),
+                            shared_workspace_id: shared_workspace_id.clone(),
+                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            stream_queue_capacity: None,
+                        },
+                    );
+                }
             } else if let Some(seq) = target_seq {
                 let _ = dispatch_core_command(
                     ui,
@@ -1438,6 +1477,16 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             );
         }
         UiIntent::OpenRightRoute(route) => {
+            // P2-07: switching the right panel away from Library invalidates in-flight
+            // `LibraryInspector` page requests so stale inspector pages cannot backfill later.
+            let prev_route = ui.signals.right_panel_route.get_untracked();
+            if matches!(prev_route, RightPanelRoute::Files(FilesSubTab::Library))
+                && !matches!(route, RightPanelRoute::Files(FilesSubTab::Library))
+            {
+                ui.page_coordinator
+                    .borrow_mut()
+                    .invalidate_consumer(PageConsumer::LibraryInspector);
+            }
             // F7 / Prep-C: preserve explicit user intent across all breakpoints (680 <-> 760 <-> 1280).
             let vw = ui.signals.viewport_width.get_untracked();
             let vh = ui.signals.viewport_height.get_untracked();
@@ -1456,6 +1505,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.workspace = true;
         }
         UiIntent::CloseRightPanel => {
+            ui.page_coordinator
+                .borrow_mut()
+                .invalidate_consumer(PageConsumer::LibraryInspector);
             let vw = ui.signals.viewport_width.get_untracked();
             let vh = ui.signals.viewport_height.get_untracked();
             let visible = {
@@ -1472,6 +1524,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 // overlay drawer for `206` (and close overlapping right drawer when opening).
                 let next_open = !ui.signals.narrow_sidebar_drawer_open.get_untracked();
                 if next_open {
+                    ui.page_coordinator
+                        .borrow_mut()
+                        .invalidate_consumer(PageConsumer::LibraryInspector);
                     let vh = ui.signals.viewport_height.get_untracked();
                     let right_vis = {
                         let mut layout = ui.layout.borrow_mut();
@@ -1560,6 +1615,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
         }
         UiIntent::DismissOverlay(target) => {
             if matches!(target, OverlayDismissTarget::ResponsiveDrawer) {
+                ui.page_coordinator
+                    .borrow_mut()
+                    .invalidate_consumer(PageConsumer::LibraryInspector);
                 let vw = ui.signals.viewport_width.get_untracked();
                 let vh = ui.signals.viewport_height.get_untracked();
                 let visible = {
@@ -1786,8 +1844,14 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let prev_watchdog = ui.preferences.get_untracked().watchdog_config();
             let next_prefs = (**prefs).clone();
             let next_watchdog = next_prefs.watchdog_config();
+            // P2-14: preserve authoritative `session_tabs` and `session_tab_active` so an older
+            // Settings `UiPreferences` snapshot can never roll back concurrently opened/closed tabs.
             update_ui_preferences(|slot| {
+                let keep_tabs = slot.session_tabs.clone();
+                let keep_active = slot.session_tab_active.clone();
                 *slot = next_prefs.clone();
+                slot.session_tabs = keep_tabs;
+                slot.session_tab_active = keep_active;
             });
             let synced = ui.sync_preferences_from_authoritative();
             ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
@@ -1921,8 +1985,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
         }
         UiIntent::DispatchCore(cmd) => match &**cmd {
-            // R2-04: route `LoadTranscriptUntilSeq` through the same single-flight Older page
-            // coordinator because Core replies with `OlderTranscriptPageLoaded`.
+            // R2-04 / P2-07: route ALL transcript pagination commands (including raw DispatchCore
+            // `LoadOlderTranscriptPage`, `LoadNewerTranscriptPage`, and `LoadTranscriptUntilSeq`)
+            // through `PageCoordinatorState` so nothing can bypass single-flight consumer isolation.
             UiCommand::LoadTranscriptUntilSeq {
                 thread_id,
                 target_seq,
@@ -1938,6 +2003,59 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     DEFAULT_TRANSCRIPT_PAGE_SIZE,
                     Some(*target_seq),
                 );
+            }
+            UiCommand::LoadOlderTranscriptPage {
+                thread_id,
+                before_seq,
+                limit,
+            } => {
+                enqueue_or_dispatch_page(
+                    ui,
+                    PageConsumer::Transcript,
+                    None,
+                    thread_id.clone(),
+                    PageDirection::Older,
+                    *before_seq,
+                    *limit,
+                    None,
+                );
+            }
+            UiCommand::LoadNewerTranscriptPage {
+                thread_id,
+                after_seq,
+                limit,
+            } => {
+                enqueue_or_dispatch_page(
+                    ui,
+                    PageConsumer::Transcript,
+                    None,
+                    thread_id.clone(),
+                    PageDirection::Newer,
+                    *after_seq,
+                    *limit,
+                    None,
+                );
+            }
+            UiCommand::OpenRemoteThread {
+                host_id,
+                shared_workspace_id,
+                ..
+            } => {
+                let _ = check_pending_thread_create_timeout(ui, Instant::now());
+                if is_remote_open_blocked_by_pending_create(
+                    ui,
+                    host_id,
+                    shared_workspace_id.as_deref(),
+                ) {
+                    let msg =
+                        "该远端共享工作区正在创建新会话，请稍候完成后再打开其他远端会话".to_owned();
+                    let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                    ui.signals.toast_action.set(None);
+                    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                    dirty.toast = true;
+                } else {
+                    let _ = dispatch_core_command(ui, (**cmd).clone());
+                }
             }
             _ => {
                 let _ = dispatch_core_command(ui, (**cmd).clone());
@@ -2029,10 +2147,14 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             draft_key: payload.draft_key.clone(),
             draft_version: payload.draft_version,
             is_queued_submit: payload.submit_source.is_queued(),
+            created_at: Instant::now(),
         })
     } else {
         None
     };
+
+    // P2-09: release any timed-out pending creation before evaluating single-flight lock.
+    let _ = check_pending_thread_create_timeout(ui, Instant::now());
 
     // R2-03: serialize remote creation single-flight per target so two concurrent creates can
     // never ambiguously claim an unrelated `RemoteThreadOpened`.
@@ -2078,6 +2200,71 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             dirty.transient = true;
         }
     }
+}
+
+fn is_remote_open_blocked_by_pending_create(
+    ui: &UiStore,
+    host_id: &str,
+    shared_workspace_id: Option<&str>,
+) -> bool {
+    ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+        p.origin == PendingCreateOrigin::Remote
+            && p.host_id.as_deref() == Some(host_id)
+            && match shared_workspace_id {
+                Some(sw) => p.shared_workspace_id.as_deref() == Some(sw),
+                None => true,
+            }
+    })
+}
+
+/// Checks whether an unresolved [`PendingThreadCreate`] has exceeded
+/// [`crate::store::PENDING_THREAD_CREATE_TIMEOUT`]; if so, releases the single-flight lock,
+/// preserves the user's draft (never auto-resending), and records an ambiguous-outcome notice (`P2-09`).
+pub fn check_pending_thread_create_timeout(ui: &UiStore, now: Instant) -> bool {
+    let timed_out = {
+        let mut slot = ui.pending_thread_create.borrow_mut();
+        if slot.as_ref().is_some_and(|p| p.is_timed_out(now)) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if timed_out.is_none() {
+        return false;
+    }
+    let reason =
+        "新建会话结果不明确（等待超时），原草稿已完整保留且未自动重发，请确认后重试".to_owned();
+    ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
+    let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
+    ui.signals.toast_action.set(None);
+    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    let mut dirty = DirtyFlags::default();
+    dirty.composer = true;
+    dirty.toast = true;
+    dirty.transient = true;
+    ui.commit_dirty(&dirty);
+    true
+}
+
+/// Releases an unresolved [`PendingThreadCreate`] after `Lagged` recovery completes without
+/// delivering its creation reply, marking the outcome ambiguous while preserving the draft (`P2-09`).
+pub(crate) fn release_ambiguous_pending_create_after_recovery(ui: &UiStore) -> bool {
+    let stale = ui.pending_thread_create.borrow_mut().take();
+    if stale.is_none() {
+        return false;
+    }
+    let reason =
+        "同步恢复完成但未收到新建会话回包（结果不明确），原草稿已完整保留且未自动重发".to_owned();
+    ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
+    let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
+    ui.signals.toast_action.set(None);
+    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    let mut dirty = DirtyFlags::default();
+    dirty.composer = true;
+    dirty.toast = true;
+    dirty.transient = true;
+    ui.commit_dirty(&dirty);
+    true
 }
 
 fn enqueue_or_dispatch_search(

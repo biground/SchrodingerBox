@@ -19,9 +19,9 @@ pub use dispatch::{
     GRACEFUL_EXIT_CORE_JOIN_WAIT_MS, GRACEFUL_EXIT_DRAFT_WAIT_MS,
     MAX_IDEMPOTENT_BACKPRESSURE_RETRIES, MAX_MUTATING_BACKPRESSURE_RETRIES, apply_draft_mutation,
     apply_draft_mutation_target, begin_forced_app_quit_fallback, begin_graceful_quit,
-    begin_graceful_quit_rc, dispatch_core_command, dispatch_recovery_command,
-    flush_all_dirty_drafts, flush_all_dirty_drafts_detailed, handle_intent, is_idempotent_command,
-    retry_backpressured_commands, retry_exhausted_commands,
+    begin_graceful_quit_rc, check_pending_thread_create_timeout, dispatch_core_command,
+    dispatch_recovery_command, flush_all_dirty_drafts, flush_all_dirty_drafts_detailed,
+    handle_intent, is_idempotent_command, retry_backpressured_commands, retry_exhausted_commands,
 };
 pub use ingress::{
     CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands,
@@ -2514,7 +2514,7 @@ mod tests {
         use crate::window::sync_quit_mode_for_lifecycle;
         use nsh_core::element::ParentElement;
         use nsh_core::element::desktop::{on_quit_request, window as app_window};
-        use nsh_core::prelude::{batch, provide_context, spawn, text, view};
+        use nsh_core::prelude::{provide_context, spawn, text, view};
         use workbench_core::process::LifecycleMode;
 
         let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-r201")));
@@ -2568,14 +2568,8 @@ mod tests {
             .id("workbench")
             .open(wb_open)
             .on_open_change(move |change| {
-                if !change.open {
-                    batch(|| {
-                        ui_wb_close.signals.workbench_open.set(false);
-                        ui_wb_close.signals.workbench_window_active.set(false);
-                        ui_wb_close.signals.settings_open.set(false);
-                    });
-                    begin_graceful_quit(&ui_wb_close, true);
-                }
+                // P2-13: invoke the EXACT production close wiring from `shell/mod.rs`!
+                crate::shell::handle_workbench_window_open_change(&ui_wb_close, change.open);
             })
             .content(|| text("workbench"));
 
@@ -4542,8 +4536,8 @@ mod tests {
                 None,
                 false,
                 false,
-            );
-            *ui_new.start_in_new_thread_mode.borrow_mut() = true;
+            )
+            .with_start_in_new_thread_mode(true);
             let mut driver_new = PumpDriver::new();
             let out_new = driver_new.process_frames(
                 &ui_new,
@@ -5168,6 +5162,590 @@ mod tests {
             assert!(tracker.confirm_presented(mk_receipt("workbench", 12)));
             tracker.invalidate_on_window_blur();
             assert!(!tracker.is_presented(&key));
+        }
+
+        owner.dispose();
+    }
+
+    #[test]
+    fn r_205c_p2_boundary_regression_suite() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {});
+
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
+
+        // P2-01 + P2-08 + P2-09: Remote pending create blocks concurrent OpenRemoteThread on same
+        // (host, shared_workspace), rejects hijacking by already-known thread, ignores unrelated
+        // SubmitPrompt errors, and releases on timeout / post-recovery without auto-resending.
+        {
+            let mut model = make_active_thread_store("thr-local");
+            model
+                .remote_host_states
+                .entry("peer-p2".to_owned())
+                .or_default()
+                .threads
+                .push(make_remote_summary("peer-p2", "sw-p2", "rem-existing"));
+            let ui = make_test_ui_store(model);
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some("peer-p2".to_owned()),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                },
+            );
+            let rkey = WorkbenchStore::remote_new_thread_draft_key("peer-p2", "sw-p2");
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(0),
+                    mutation: DraftMutation::SetText("重要远端新稿".to_owned()),
+                },
+            );
+            sent.borrow_mut().clear();
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(SendDraftPayload {
+                    workspace_id: String::new(),
+                    thread_id: None,
+                    remote_host_id: Some("peer-p2".to_owned()),
+                    remote_shared_workspace_id: Some("sw-p2".to_owned()),
+                    content: "重要远端新稿".to_owned(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    request_next_prompts: false,
+                    draft_key: rkey.clone(),
+                    draft_version: 1,
+                    submit_source: DraftSubmitSource::Direct,
+                }),
+            );
+            assert_eq!(sent.borrow().len(), 1);
+            assert!(ui.pending_thread_create.borrow().is_some());
+
+            // P2-01a: Concurrent DispatchCore(OpenRemoteThread) on same (peer-p2, sw-p2) blocked!
+            sent.borrow_mut().clear();
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::OpenRemoteThread {
+                    host_id: "peer-p2".to_owned(),
+                    thread_id: "rem-existing".to_owned(),
+                    shared_workspace_id: Some("sw-p2".to_owned()),
+                    tail_limit: 50,
+                    stream_queue_capacity: None,
+                })),
+            );
+            assert!(
+                sent.borrow().is_empty(),
+                "OpenRemoteThread on same (host, sw) must respect remote create single-flight"
+            );
+
+            // P2-01b: Late RemoteThreadOpened for already-known `rem-existing` must NOT hijack pending create or clear draft!
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: "peer-p2".to_owned(),
+                        thread: make_remote_summary("peer-p2", "sw-p2", "rem-existing"),
+                        snapshot: make_remote_snapshot("rem-existing", "m-ex"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 99,
+                    },
+                })],
+                0,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_some(),
+                "already-known remote thread must never consume pending_thread_create"
+            );
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "重要远端新稿"
+            );
+
+            // P2-08: Unrelated local `SubmitPrompt` error must NOT clear remote pending_thread_create!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::Error {
+                        operation: "SubmitPrompt".to_owned(),
+                        message: "unrelated local error".to_owned(),
+                    },
+                })],
+                5,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_some(),
+                "unrelated SubmitPrompt error must never clear remote pending create"
+            );
+
+            // P2-09: Timeout releases single-flight lock while preserving draft (no auto-resend).
+            let future = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future));
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "重要远端新稿"
+            );
+            assert!(ui.transient.borrow().last_submit_rejection.is_some());
+
+            // P2-09b: Completing Lagged recovery releases unresolved pending create as ambiguous.
+            *ui.pending_thread_create.borrow_mut() = Some(crate::store::PendingThreadCreate {
+                origin: crate::store::PendingCreateOrigin::Remote,
+                selection_gen: 99,
+                host_id: Some("peer-p2".to_owned()),
+                shared_workspace_id: Some("sw-p2".to_owned()),
+                workspace_id: String::new(),
+                draft_key: rkey.clone(),
+                draft_version: 1,
+                is_queued_submit: false,
+                created_at: Instant::now(),
+            });
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 3 }],
+                10,
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                15,
+            );
+            assert!(
+                ui.pending_thread_create.borrow().is_none(),
+                "post-Lagged recovery completion must clear unresolved pending create"
+            );
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "重要远端新稿"
+            );
+        }
+
+        // P2-02 + P2-10: finish_recovery() clears stale drain counters so subsequent valid
+        // snapshots are never swallowed; early timeout check preserves deadline until expiry.
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-p202"));
+            let mut driver = PumpDriver::new();
+            let _ =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 0);
+            driver
+                .recovery
+                .record_command_accepted(&RecoveryCommandMeta {
+                    generation: 1,
+                    phase: RecoveryPhase::InitialSnapshot,
+                    target: RecoveryTarget::InitialSnapshot,
+                });
+            let _ =
+                driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 2 }], 5);
+            // P2-10: early wake before deadline keeps stage_deadline intact.
+            assert!(driver.check_recovery_timeout(&ui, Instant::now()).is_none());
+            assert!(driver.recovery.stage_deadline().is_some());
+            // Expire gen-2 via timeout -> finish_recovery() MUST clear stale_initial_to_drain!
+            let expired = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+            assert!(driver.check_recovery_timeout(&ui, expired).is_some());
+            assert_eq!(driver.recovery.stage, RecoveryStage::Idle);
+
+            // Gen-3 Lagged -> its SOLE InitialStateLoaded MUST NOT be swallowed as stale!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 5 }],
+                10,
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 20,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                15,
+            );
+            assert!(
+                !matches!(
+                    driver.recovery.stage,
+                    RecoveryStage::AwaitingInitialState { .. }
+                ),
+                "stale counters cleared on finish_recovery must not swallow gen-3 snapshot"
+            );
+        }
+
+        // P2-03 + P2-12: Disconnected sets transport_disconnected, halts retry re-arming, and
+        // immediately reports CoreDisconnected for a recovery entry behind a non-recovery entry!
+        {
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            let retry_hooks = Rc::new(Cell::new(0usize));
+            let r_c = Rc::clone(&retry_hooks);
+            *ui.backpressure_retry_hook.borrow_mut() =
+                Some(Rc::new(move || r_c.set(r_c.get() + 1)));
+            let rec_failures = Rc::new(RefCell::new(Vec::<String>::new()));
+            let f_c = Rc::clone(&rec_failures);
+            *ui.recovery_failure_hook.borrow_mut() = Some(Rc::new(move |op, _| {
+                f_c.borrow_mut().push(op.to_owned());
+            }));
+
+            // Queue [non-recovery SearchThreads, recovery SelectThread].
+            ui.pending_backpressure
+                .borrow_mut()
+                .push(BackpressuredCommand {
+                    command: UiCommand::SearchThreads {
+                        query: "x".to_owned(),
+                        inbox_only: false,
+                        page: 0,
+                        page_size: 20,
+                    },
+                    idempotent: true,
+                    attempts: 0,
+                    waiting_manual: false,
+                    recovery: None,
+                });
+            ui.pending_backpressure
+                .borrow_mut()
+                .push(BackpressuredCommand {
+                    command: UiCommand::SelectThread {
+                        thread_id: "thr-rec".to_owned(),
+                        tail_limit: 50,
+                    },
+                    idempotent: true,
+                    attempts: 0,
+                    waiting_manual: false,
+                    recovery: Some(RecoveryCommandMeta {
+                        generation: 1,
+                        phase: RecoveryPhase::ActiveThreadReload,
+                        target: RecoveryTarget::LocalThread("thr-rec".to_owned()),
+                    }),
+                });
+            assert_eq!(
+                retry_backpressured_with(&ui, |_| Err(CommandSendError::Disconnected)),
+                0
+            );
+            assert!(*ui.transport_disconnected.borrow());
+            assert_eq!(retry_hooks.get(), 0, "Disconnected must stop retry hook");
+            assert_eq!(
+                rec_failures.borrow().as_slice(),
+                &["CoreDisconnected"],
+                "recovery item behind non-recovery item must immediately report CoreDisconnected"
+            );
+            // Successful send clears transport_disconnected!
+            assert_eq!(
+                retry_backpressured_with(&ui, |_| Ok(SendDisposition::Queued)),
+                2
+            );
+            assert!(!*ui.transport_disconnected.borrow());
+        }
+
+        // P2-04 + P2-15: RemoteThreadUpdated(ThreadStateUpdated) emits ThreadTransitionRecord,
+        // and thread_transitions queue is bounded to MAX_QUEUED_THREAD_TRANSITIONS.
+        {
+            let ui = make_test_ui_store(WorkbenchStore::empty_state());
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 1,
+                        event: CoreEvent::RemoteThreadOpened {
+                            host_id: "peer-tr".to_owned(),
+                            thread: make_remote_summary("peer-tr", "sw-tr", "rem-tr-1"),
+                            snapshot: make_remote_snapshot("rem-tr-1", "m-tr"),
+                            pending_interactions: Vec::new(),
+                            subscription_id: 5,
+                        },
+                    }),
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 2,
+                        event: CoreEvent::RemoteThreadUpdated {
+                            host_id: "peer-tr".to_owned(),
+                            thread_id: "rem-tr-1".to_owned(),
+                            update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                                state: ThreadRunState::Completed,
+                                turn_metrics: TurnMetrics::empty(),
+                            },
+                            latest_seq: Some(1),
+                        },
+                    }),
+                ],
+                0,
+            );
+            let drained = ui.drain_thread_transitions();
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].host_id.as_deref(), Some("peer-tr"));
+            assert_eq!(drained[0].thread_id, "rem-tr-1");
+            assert!(drained[0].prev_running && !drained[0].next_state.is_running());
+
+            for i in 0..(crate::store::MAX_QUEUED_THREAD_TRANSITIONS + 20) {
+                ui.record_thread_transition(ThreadTransitionRecord {
+                    host_id: None,
+                    thread_id: format!("thr-{i}"),
+                    prev_running: true,
+                    prev_state: ThreadRunState::Running {
+                        action_summary: String::new(),
+                    },
+                    next_state: ThreadRunState::Completed,
+                    was_user_stop: false,
+                });
+            }
+            let capped = ui.drain_thread_transitions();
+            assert_eq!(capped.len(), crate::store::MAX_QUEUED_THREAD_TRANSITIONS);
+            assert_eq!(capped.last().map(|r| r.thread_id.as_str()), Some("thr-275"));
+        }
+
+        // P2-05 + P2-14: Non-hydration InitialStateLoaded persists pruned revoked remote tabs,
+        // and UpdatePreferences preserves authoritative session_tabs / session_tab_active!
+        {
+            let mut prefs = UiPreferences::default();
+            prefs.open_session_tab("remote:peer-revoked:r-1".to_owned(), None);
+            prefs.set_session_tab_active(Some("remote:peer-revoked:r-1".to_owned()));
+            crate::theme::preferences::reset_test_ui_preferences(prefs.clone());
+
+            let ui = UiStore::new(
+                WorkbenchStore::empty_for_persistence(),
+                None,
+                prefs,
+                ThemeMode::Dark,
+                WindowChromeMode::Native,
+                1440.0,
+                900.0,
+                false,
+                None,
+                false,
+                false,
+            );
+            assert!(!*ui.pending_initial_hydration.borrow());
+
+            let mut snap = empty_initial_snapshot();
+            snap.paired_peers.push(PairedPeerRecord {
+                host_id: "peer-revoked".to_owned(),
+                display_name: "Revoked".to_owned(),
+                cert_sha256: "fp".to_owned(),
+                endpoints: Vec::new(),
+                relay_url: None,
+                paired_at_ms: 1,
+                revoked: true,
+                updated_at_ms: 2,
+            });
+            let mut driver = PumpDriver::new();
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::InitialStateLoaded(snap),
+                })],
+                0,
+            );
+            assert!(
+                !current_ui_preferences()
+                    .session_tabs
+                    .contains(&"remote:peer-revoked:r-1".to_owned()),
+                "non-hydration InitialStateLoaded must persist pruned revoked remote tabs"
+            );
+
+            // P2-14: Opening a new tab then receiving an older UpdatePreferences snapshot must NOT roll back tabs!
+            assert!(ui.open_and_activate_session_tab("local:keep-me".to_owned()));
+            let mut stale_prefs = UiPreferences::default();
+            stale_prefs.humorous_process_copy = false;
+            handle_intent(&ui, UiIntent::UpdatePreferences(Box::new(stale_prefs)));
+            assert!(!current_ui_preferences().humorous_process_copy);
+            assert!(
+                current_ui_preferences()
+                    .session_tabs
+                    .contains(&"local:keep-me".to_owned()),
+                "UpdatePreferences must preserve authoritative session_tabs"
+            );
+            assert_eq!(
+                current_ui_preferences().session_tab_active.as_deref(),
+                Some("local:keep-me")
+            );
+        }
+
+        // P2-07: DispatchCore(LoadOlderTranscriptPage) is serialized by PageCoordinatorState, and
+        // closing right drawer invalidates in-flight LibraryInspector pagination!
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-p207"));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            let s_c = Rc::clone(&sent);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                s_c.borrow_mut().push(cmd);
+                Ok(SendDisposition::Queued)
+            }));
+            handle_intent(
+                &ui,
+                UiIntent::LoadOlderTranscript {
+                    consumer: PageConsumer::LibraryInspector,
+                    thread_id: "thr-p207".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadOlderTranscriptPage {
+                    thread_id: "thr-p207".to_owned(),
+                    before_seq: 80,
+                    limit: 20,
+                })),
+            );
+            assert_eq!(
+                sent.borrow().len(),
+                1,
+                "DispatchCore(LoadOlderTranscriptPage) must never bypass single-flight PageCoordinatorState"
+            );
+            // Closing right panel invalidates LibraryInspector so its late reply is dropped!
+            handle_intent(&ui, UiIntent::CloseRightPanel);
+            let mut driver = PumpDriver::new();
+            let out = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-p207".to_owned(),
+                        items: vec![SequencedTranscriptItem {
+                            item_seq: 40,
+                            item: TranscriptItem::assistant(
+                                "stale-insp",
+                                "旧检查器",
+                                "刚刚",
+                                false,
+                            ),
+                        }],
+                        total_items: 50,
+                        earliest_seq: Some(40),
+                        latest_seq: Some(40),
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                0,
+            );
+            assert!(
+                ui.transient.borrow().library_inspector_page.is_none(),
+                "closing right drawer must invalidate in-flight LibraryInspector page"
+            );
+            assert!(
+                out.commands.iter().any(|c| matches!(
+                    c,
+                    UiCommand::LoadOlderTranscriptPage { before_seq: 80, .. }
+                ))
+            );
+        }
+
+        // P2-11: begin_graceful_quit_rc(&ui, false) runs core_shutdown_runner (not just claim)!
+        {
+            let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-rc")));
+            let shutdowns = Rc::new(Cell::new(0usize));
+            let s_c = Rc::clone(&shutdowns);
+            *ui.core_shutdown_runner.borrow_mut() = Some(Rc::new(move || {
+                s_c.set(s_c.get() + 1);
+                true
+            }));
+            begin_graceful_quit_rc(&ui, false);
+            assert_eq!(shutdowns.get(), 1);
+            let rep = ui.shutdown_report.borrow().clone().expect("report");
+            assert!(rep.core_shutdown_invoked);
+            assert!(!rep.quit_emitted);
+        }
+
+        // P2-16: CompositePreflightReviewPort filters annotations strictly by slot category!
+        {
+            struct CountingReviewer {
+                calls: Rc<Cell<usize>>,
+                last_len: Rc<Cell<usize>>,
+            }
+            impl PreflightReviewPort for CountingReviewer {
+                fn review_before_submit(
+                    &self,
+                    _ui: &UiStore,
+                    request: &PreflightReviewRequest,
+                ) -> PreflightReviewOutcome {
+                    self.calls.set(self.calls.get() + 1);
+                    self.last_len.set(request.annotations.len());
+                    PreflightReviewOutcome::Ready
+                }
+            }
+            let ui = Rc::new(make_test_ui_store(make_active_thread_store("thr-p216")));
+            let msg_calls = Rc::new(Cell::new(0usize));
+            let msg_len = Rc::new(Cell::new(0usize));
+            let diff_calls = Rc::new(Cell::new(0usize));
+            let diff_len = Rc::new(Cell::new(0usize));
+            ui.composite_preflight_review.register(
+                PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+                Rc::new(CountingReviewer {
+                    calls: Rc::clone(&msg_calls),
+                    last_len: Rc::clone(&msg_len),
+                }),
+            );
+            ui.composite_preflight_review.register(
+                PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+                Rc::new(CountingReviewer {
+                    calls: Rc::clone(&diff_calls),
+                    last_len: Rc::clone(&diff_len),
+                }),
+            );
+
+            let msg_ann = DraftAnnotation::new("m1", "msg-1", 0..2, "q", "n");
+            let diff_ann = DraftAnnotation::new(
+                "d1",
+                format!("{DIFF_ANNOTATION_TARGET_PREFIX}src/a.rs"),
+                0..2,
+                "q",
+                "n",
+            );
+            // Message-only request -> calls ONLY 210, skips 211!
+            let req_msg = PreflightReviewRequest {
+                request_id: 1,
+                draft_key: "thr-p216".to_owned(),
+                draft_version: 1,
+                host_id: None,
+                thread_id: Some("thr-p216".to_owned()),
+                annotations: vec![msg_ann.clone()],
+            };
+            assert_eq!(
+                ui.composite_preflight_review
+                    .review_before_submit(&ui, &req_msg),
+                PreflightReviewOutcome::Ready
+            );
+            assert_eq!(msg_calls.get(), 1);
+            assert_eq!(diff_calls.get(), 0);
+
+            // Mixed request -> each slot receives ONLY its own annotation subset (len == 1)!
+            let req_mixed = PreflightReviewRequest {
+                request_id: 2,
+                draft_key: "thr-p216".to_owned(),
+                draft_version: 1,
+                host_id: None,
+                thread_id: Some("thr-p216".to_owned()),
+                annotations: vec![msg_ann, diff_ann],
+            };
+            assert_eq!(
+                ui.composite_preflight_review
+                    .review_before_submit(&ui, &req_mixed),
+                PreflightReviewOutcome::Ready
+            );
+            assert_eq!(msg_calls.get(), 2);
+            assert_eq!(msg_len.get(), 1);
+            assert_eq!(diff_calls.get(), 1);
+            assert_eq!(diff_len.get(), 1);
         }
 
         owner.dispose();

@@ -343,8 +343,42 @@ impl PreflightReviewPort for CompositePreflightReviewPort {
         }
 
         let mut merged = PreflightReviewOutcome::Ready;
-        for (_, reviewer) in snapshot {
-            let outcome = reviewer.review_before_submit(ui, request);
+        for (slot, reviewer) in snapshot {
+            let outcome = match slot {
+                PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS => {
+                    let msg_anns: Vec<DraftAnnotation> = request
+                        .annotations
+                        .iter()
+                        .filter(|a| !is_diff_annotation(a))
+                        .cloned()
+                        .collect();
+                    if msg_anns.is_empty() {
+                        continue;
+                    }
+                    let scoped = PreflightReviewRequest {
+                        annotations: msg_anns,
+                        ..request.clone()
+                    };
+                    reviewer.review_before_submit(ui, &scoped)
+                }
+                PREFLIGHT_SLOT_DIFF_ANNOTATIONS => {
+                    let diff_anns: Vec<DraftAnnotation> = request
+                        .annotations
+                        .iter()
+                        .filter(|a| is_diff_annotation(a))
+                        .cloned()
+                        .collect();
+                    if diff_anns.is_empty() {
+                        continue;
+                    }
+                    let scoped = PreflightReviewRequest {
+                        annotations: diff_anns,
+                        ..request.clone()
+                    };
+                    reviewer.review_before_submit(ui, &scoped)
+                }
+                _ => reviewer.review_before_submit(ui, request),
+            };
             merged = merge_preflight_outcomes(merged, outcome);
         }
         merged

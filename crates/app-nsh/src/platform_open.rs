@@ -700,7 +700,7 @@ pub struct LocalDateTime {
 }
 
 /// Returns the current host local date and time `(year, month, day, hour, minute, second)`
-/// with zero extra crate dependencies (`F8`).
+/// using Win32 `GetLocalTime` on Windows and `libc::localtime_r` on Unix (`F8`, `Prep-D`).
 pub fn local_now_ymd_hms() -> LocalDateTime {
     #[cfg(windows)]
     {

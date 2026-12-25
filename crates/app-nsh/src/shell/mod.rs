@@ -195,6 +195,37 @@ pub fn should_poll_topbar_memory(ui: &UiStore) -> bool {
         && !ui.signals.monitor_live_enabled.get_untracked()
 }
 
+/// Shared production `workbench` window `on_open_change` close handler (`R2-01`, `P2-13`).
+///
+/// Used directly by both [`render_app_root`] and the real-root `R2-01` regression tests so
+/// closing behavior in `BackgroundHost` (flush dirty drafts + hide to tray) vs `DesktopCoupled`
+/// / explicit exit (controlled graceful quit) stays under a single verified implementation.
+pub(crate) fn handle_workbench_window_open_change(ui: &UiStore, open: bool) {
+    if open {
+        return;
+    }
+    let bg = ui.signals.background_host_mode.get_untracked();
+    let explicit_exit = *ui.explicit_exit_requested.borrow();
+    if bg && !explicit_exit {
+        // F3: flush dirty drafts on hide-to-tray while keeping pump & Core alive.
+        let _ = flush_all_dirty_drafts(ui);
+        // F1: update signals ONLY — App root's tray effect updates tray under root owner.
+        batch(|| {
+            ui.signals.workbench_open.set(false);
+            ui.signals.workbench_window_active.set(false);
+            ui.signals.main_window_hidden.set(true);
+            ui.signals.settings_open.set(false);
+        });
+    } else {
+        batch(|| {
+            ui.signals.workbench_open.set(false);
+            ui.signals.workbench_window_active.set(false);
+            ui.signals.settings_open.set(false);
+        });
+        begin_graceful_quit(ui, true);
+    }
+}
+
 /// Renders the root NSH desktop shell declaring both visible top-level windows
 /// (`workbench` and non-modal `settings`) sharing one [`UiStore`] and one [`CoreIngress`].
 pub fn render_app_root() -> AnyElement {
@@ -390,27 +421,8 @@ pub fn render_app_root() -> AnyElement {
             move |change| {
                 if !change.open {
                     *win_slot.borrow_mut() = None;
-                    let bg = ui_close.signals.background_host_mode.get_untracked();
-                    let explicit_exit = *ui_close.explicit_exit_requested.borrow();
-                    if bg && !explicit_exit {
-                        // F3: flush dirty drafts on hide-to-tray while keeping pump & Core alive.
-                        let _ = flush_all_dirty_drafts(&ui_close);
-                        // F1: update signals ONLY — App root's tray effect updates tray under root owner.
-                        batch(|| {
-                            ui_close.signals.workbench_open.set(false);
-                            ui_close.signals.workbench_window_active.set(false);
-                            ui_close.signals.main_window_hidden.set(true);
-                            ui_close.signals.settings_open.set(false);
-                        });
-                    } else {
-                        batch(|| {
-                            ui_close.signals.workbench_open.set(false);
-                            ui_close.signals.workbench_window_active.set(false);
-                            ui_close.signals.settings_open.set(false);
-                        });
-                        begin_graceful_quit(&ui_close, true);
-                    }
                 }
+                handle_workbench_window_open_change(&ui_close, change.open);
             }
         })
         .content(move || {

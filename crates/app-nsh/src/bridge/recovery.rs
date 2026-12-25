@@ -417,6 +417,10 @@ impl RecoveryCoordinator {
     /// (`R2-05`). Stale responses from earlier recovery generations or superseded targets are
     /// drained here without mutating `WorkbenchStore` or advancing the active recovery stage.
     pub fn classify_incoming_event(&mut self, event: &CoreEvent) -> RecoveryEventDisposition {
+        // P2-02: never swallow normal responses outside an active recovery cycle.
+        if !self.is_recovering() {
+            return RecoveryEventDisposition::Accept;
+        }
         match event {
             CoreEvent::InitialStateLoaded(_) => {
                 if self.stale_initial_to_drain > 0 {
@@ -816,6 +820,12 @@ impl RecoveryCoordinator {
         self.pending_remote_thread = None;
         self.current_stage_command_accepted = false;
         self.stage_deadline = None;
+        // P2-02: always clear stale drain counters on recovery completion/failure so an
+        // unreturned earlier response can never swallow a subsequent valid snapshot or open.
+        self.stale_initial_to_drain = 0;
+        self.stale_hydrate_to_drain = 0;
+        self.stale_local_to_drain.clear();
+        self.stale_remote_to_drain.clear();
     }
 }
 

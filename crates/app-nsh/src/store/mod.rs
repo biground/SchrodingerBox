@@ -321,6 +321,13 @@ impl PageCoordinatorState {
     }
 }
 
+/// Maximum per-event thread transitions buffered before dropping oldest entries (`Prep-A`, `P2-15`).
+pub const MAX_QUEUED_THREAD_TRANSITIONS: usize = 256;
+
+/// Upper bound before an unresolved in-flight thread creation is treated as ambiguous and
+/// releases its single-flight lock while keeping the user's draft intact (`R2-03`, `P2-09`).
+pub const PENDING_THREAD_CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Origin of an in-flight first-message thread creation (`R2-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingCreateOrigin {
@@ -328,7 +335,7 @@ pub enum PendingCreateOrigin {
     Remote,
 }
 
-/// Registered identity for an in-flight local or remote thread creation (`R2-03`).
+/// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingThreadCreate {
     pub origin: PendingCreateOrigin,
@@ -339,6 +346,14 @@ pub struct PendingThreadCreate {
     pub draft_key: String,
     pub draft_version: u64,
     pub is_queued_submit: bool,
+    pub created_at: std::time::Instant,
+}
+
+impl PendingThreadCreate {
+    /// Returns `true` when this pending creation has exceeded [`PENDING_THREAD_CREATE_TIMEOUT`].
+    pub fn is_timed_out(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= PENDING_THREAD_CREATE_TIMEOUT
+    }
 }
 
 /// Structured observable diagnostic report produced by every graceful exit run (`R2-01`).
@@ -661,9 +676,16 @@ pub struct UiStore {
         RefCell<Option<(Option<String>, Option<(String, String, Option<String>)>)>>,
     /// True while persisted pinned/tab local IDs are still awaiting `PinnedThreadsHydrated` (`F6`, `R2-06`).
     pub pending_initial_hydration: RefCell<bool>,
+    /// Set when the Core command channel reports `CommandSendError::Disconnected`; halts automatic
+    /// backpressure retry timer spinning while preserving pending writes until reconnect (`P2-03`).
+    pub transport_disconnected: RefCell<bool>,
     /// Monotonic guard generation incremented every recovery cycle scheduling hydration (`R2-06`).
     pub hydration_guard_gen: RefCell<u64>,
-    /// True when launched explicitly in blank new-thread mode (suppresses startup active-tab load, `R2-06`).
+    /// True when launched explicitly in blank new-thread mode (suppresses startup active-tab load,
+    /// `R2-06`, `P2-06`).
+    ///
+    /// Note: `LaunchConfig` currently has no `--new-thread` CLI flag; wire any future startup flag
+    /// through [`UiStore::with_start_in_new_thread_mode`] / [`UiStore::set_start_in_new_thread_mode`].
     pub start_in_new_thread_mode: RefCell<bool>,
     /// True once startup active-tab transcript auto-load has been evaluated (`R2-06`).
     pub startup_active_tab_loaded: RefCell<bool>,
@@ -872,6 +894,7 @@ impl UiStore {
             settings_window_ref: RefCell::new(None),
             pending_backpressure: RefCell::new(Vec::new()),
             exhausted_backpressure: RefCell::new(Vec::new()),
+            transport_disconnected: RefCell::new(false),
             codex_rate_limits: RefCell::new(None),
             watchdog_alerts: RefCell::new(Vec::new()),
             btw_streams: RefCell::new(BTreeMap::new()),
@@ -926,6 +949,17 @@ impl UiStore {
             #[cfg(test)]
             command_sink: RefCell::new(None),
         }
+    }
+
+    /// Explicit startup builder configuring blank new-thread boot mode (`R2-06`, `P2-06`).
+    pub fn with_start_in_new_thread_mode(self, enabled: bool) -> Self {
+        *self.start_in_new_thread_mode.borrow_mut() = enabled;
+        self
+    }
+
+    /// Updates blank new-thread boot mode before initial snapshot processing (`R2-06`, `P2-06`).
+    pub fn set_start_in_new_thread_mode(&self, enabled: bool) {
+        *self.start_in_new_thread_mode.borrow_mut() = enabled;
     }
 
     /// Generates the next monotonic request ID for [`crate::contracts::RevealAnnotationRequest`]
@@ -1092,10 +1126,14 @@ impl UiStore {
     }
 
     /// Records one per-event thread run-state transition without overwriting earlier transitions
-    /// in the same batch (`Prep-A`).
+    /// in the same batch, bounded to [`MAX_QUEUED_THREAD_TRANSITIONS`] (`Prep-A`, `P2-15`).
     pub fn record_thread_transition(&self, record: ThreadTransitionRecord) {
         let mut tr = self.transient.borrow_mut();
         tr.last_thread_transition = Some(record.clone());
+        if tr.thread_transitions.len() >= MAX_QUEUED_THREAD_TRANSITIONS {
+            let excess = tr.thread_transitions.len() + 1 - MAX_QUEUED_THREAD_TRANSITIONS;
+            tr.thread_transitions.drain(..excess);
+        }
         tr.thread_transitions.push(record);
     }
 
