@@ -896,8 +896,10 @@ fn render_table_lightbox(
         })
         .child(
             view()
-                .min_w_full()
-                .w(px(state.table.fullscreen_preferred_width_px + 32.0))
+                .min_w(px(panel_w))
+                .w(px(
+                    (state.table.fullscreen_preferred_width_px + 32.0).max(panel_w)
+                ))
                 .p(px(16.))
                 .text_size(prose_font)
                 .text_color(theme.text)
