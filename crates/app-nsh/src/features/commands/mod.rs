@@ -255,7 +255,10 @@ pub(crate) fn consume_import_uncertain_outcome(
         imp.sync_already_imported_from_model(&model);
     }
     show_local_toast(ui, ToastTone::Warning, reason);
-    let can_rescan = !*ui.transport_disconnected.borrow() && ui.has_live_transport();
+    // D12: never trigger a futile read-only scan after the event subscription channel has closed.
+    let can_rescan = !*ui.transport_disconnected.borrow()
+        && !*ui.event_channel_closed.borrow()
+        && ui.has_live_transport();
     if can_rescan {
         state.import_sessions.borrow_mut().scanning = true;
         emit(UiIntent::DispatchCore(Box::new(
@@ -494,14 +497,20 @@ pub fn install(cx: &FeatureCtx) {
             }
             CoreEvent::LocalSessionsImported(outcome) => {
                 let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
-                let (origin_target, origin_tid) = {
+                let (was_importing, origin_target, origin_tid) = {
                     let mut imp = state.import_sessions.borrow_mut();
                     (
+                        imp.importing,
                         imp.import_origin_target.take(),
                         imp.import_origin_thread_id.take(),
                     )
                 };
-                let user_stayed_on_origin = {
+                // C07: if the modal was already unlocked via `OutcomeUncertain` (`!was_importing`),
+                // a late `LocalSessionsImported` updates summaries idempotently WITHOUT auto-closing
+                // or auto-jumping focus.
+                let user_stayed_on_origin = if !was_importing {
+                    false
+                } else {
                     let model = ui.model.borrow();
                     if let Some(origin) = origin_target {
                         origin.matches_current(&model)

@@ -12,7 +12,7 @@
 //!   ONLY a snapshot matching the current target may lift active-thread isolation (`F4`).
 //! - Snapshot errors, disconnections, or timeouts exit isolation cleanly with a visible error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
@@ -303,6 +303,12 @@ pub struct RecoveryCoordinator {
     stage_deadline: Option<Instant>,
     /// Configurable per-stage timeout duration (defaults to [`RECOVERY_STAGE_TIMEOUT`]).
     stage_timeout: Duration,
+    /// Protected FIFO permit queue for Core-accepted `Idle` `HydratePinnedThreads` interaction
+    /// reconciliation reads (`C04`). Cleared on `Lagged` / disconnect; unsolicited replies remain
+    /// blocked by `block_unsolicited_idle_hydrate`.
+    solicited_idle_hydrate_tickets: VecDeque<u64>,
+    /// Ticket carried by the most recently accepted solicited `Idle` `PinnedThreadsHydrated` (`C04`).
+    last_accepted_hydrate_reconcile_ticket: Option<u64>,
     /// Timestamp when the active recovery cycle began (`R2-P2-04`).
     recovery_started_at: Option<Instant>,
     /// Start timestamp of the most recently completed recovery cycle (`R2-P2-04`).
@@ -335,6 +341,8 @@ impl Default for RecoveryCoordinator {
             stale_remote_to_drain: BTreeMap::new(),
             stage_deadline: None,
             stage_timeout: RECOVERY_STAGE_TIMEOUT,
+            solicited_idle_hydrate_tickets: VecDeque::new(),
+            last_accepted_hydrate_reconcile_ticket: None,
             recovery_started_at: None,
             last_finished_recovery_started_at: None,
         }
@@ -530,6 +538,23 @@ impl RecoveryCoordinator {
         self.block_unsolicited_idle_hydrate = false;
     }
 
+    /// Registers one protected `Idle` `PinnedThreadsHydrated` permit for `ticket` strictly after
+    /// Core accepts the solicited `HydratePinnedThreads` command (`C04`).
+    pub fn arm_accepted_idle_hydrate_ticket(&mut self, ticket: u64) {
+        self.solicited_idle_hydrate_tickets.push_back(ticket);
+    }
+
+    /// Consumes the ticket of the most recently accepted solicited `Idle` `PinnedThreadsHydrated` (`C04`).
+    pub fn take_last_accepted_hydrate_reconcile_ticket(&mut self) -> Option<u64> {
+        self.last_accepted_hydrate_reconcile_ticket.take()
+    }
+
+    /// Clears all pending solicited `Idle` hydration permits (e.g. on `Lagged` or disconnect, `C04`).
+    pub fn clear_solicited_idle_hydrate_tickets(&mut self) {
+        self.solicited_idle_hydrate_tickets.clear();
+        self.last_accepted_hydrate_reconcile_ticket = None;
+    }
+
     fn note_superseded_in_flight(&mut self) {
         let accepted_count = match self.stage_command_state {
             StageCommandState::Accepted { count } => count,
@@ -718,7 +743,10 @@ impl RecoveryCoordinator {
                     }
                 }
                 CoreEvent::PinnedThreadsHydrated { .. } => {
-                    if self.block_unsolicited_idle_hydrate {
+                    if let Some(ticket) = self.solicited_idle_hydrate_tickets.pop_front() {
+                        self.last_accepted_hydrate_reconcile_ticket = Some(ticket);
+                        RecoveryEventDisposition::Accept
+                    } else if self.block_unsolicited_idle_hydrate {
                         RecoveryEventDisposition::DropStale
                     } else {
                         self.block_unsolicited_idle_hydrate = true;
@@ -1081,6 +1109,7 @@ impl RecoveryCoordinator {
         self.block_unsolicited_idle_local_reload = None;
         self.idle_extra_local_reload_to_drain = None;
         self.block_unsolicited_idle_remote_reload = None;
+        self.clear_solicited_idle_hydrate_tickets();
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
@@ -1341,6 +1370,9 @@ impl RecoveryCoordinator {
             _ => None,
         };
         self.finish_recovery();
+        if base_op == "CoreDisconnected" {
+            self.clear_solicited_idle_hydrate_tickets();
+        }
         self.block_unsolicited_idle_local_reload = abandoned_local;
         self.block_unsolicited_idle_remote_reload = abandoned_remote;
         Some(err)

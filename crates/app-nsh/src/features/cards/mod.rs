@@ -726,16 +726,12 @@ impl CardDomainStore {
         changed
     }
 
-    /// Handles `CoreEvent::Error { operation, message }` (`B03`):
-    /// - For `SubmissionKind::Approval` (`ResolveApproval*` and approval-kind
-    ///   `ResolveRemoteInteraction`): NEVER independently guesses candidates or mutates
-    ///   `ui.shared_interaction_submissions` (sole attribution lives in `bridge::reducer`);
-    ///   strictly mirrors `SharedSubmissionState::Failed(msg)` written by parent reducer.
-    /// - For `SubmissionKind::Question` (`ResolveQuestion*`, `CancelQuestion`, and question-kind
-    ///   `ResolveRemoteInteraction`): retains fail-closed single-candidate unlock without touching
-    ///   approval locks in `ui.shared_interaction_submissions`.
+    /// Handles `CoreEvent::Error { operation, message }` (`B03`, `C05`):
+    /// Strictly mirrors `SharedSubmissionState::Failed(msg)` written by the authoritative parent
+    /// `bridge::reducer` for BOTH `SubmissionKind::Approval` AND `SubmissionKind::Question`,
+    /// NEVER independently guessing candidates or unlocking queued/ambiguous submissions.
     pub fn handle_core_error(&self, ui: &UiStore, operation: &str, message: &str) -> usize {
-        let (base_op, target_arg) = parse_operation_and_target(operation);
+        let (base_op, _target_arg) = parse_operation_and_target(operation);
         let mut unlocked = 0usize;
         {
             let mut map = self.submissions.borrow_mut();
@@ -754,27 +750,9 @@ impl CardDomainStore {
                     }
                 }
                 "ResolveQuestion" | "ResolveMultiQuestion" | "CancelQuestion" => {
-                    let candidates: Vec<InteractionSubmissionKey> = map
-                        .iter()
-                        .filter(|(k, rec)| {
-                            k.host_id.is_none()
-                                && rec.kind == SubmissionKind::Question
-                                && matches!(rec.status, SubmissionStatus::Submitting)
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    if candidates.len() == 1
-                        && let Some(rec) = map.get_mut(&candidates[0])
-                    {
-                        rec.status = SubmissionStatus::Failed(message.to_owned());
-                        unlocked = 1;
-                    }
-                }
-                "ResolveRemoteInteraction" => {
-                    // 1. Approvals: strictly mirror parent reducer attribution without guessing.
                     for (k, rec) in map.iter_mut() {
-                        if k.host_id.is_some()
-                            && rec.kind == SubmissionKind::Approval
+                        if k.host_id.is_none()
+                            && rec.kind == SubmissionKind::Question
                             && matches!(rec.status, SubmissionStatus::Submitting)
                             && let Some(SharedSubmissionState::Failed(reason)) =
                                 ui.interaction_submission_state(&k.to_shared_key())
@@ -783,26 +761,15 @@ impl CardDomainStore {
                             unlocked += 1;
                         }
                     }
-                    // 2. Questions: fail-closed single-candidate unlock scoped by `(host, thread)`
-                    //    without touching approval locks in `ui.shared_interaction_submissions`.
-                    if let Some((err_host, err_tid)) = target_arg
-                        .and_then(|arg| arg.split_once('/'))
-                        .filter(|(h, t)| !h.trim().is_empty() && !t.trim().is_empty())
-                    {
-                        let q_candidates: Vec<InteractionSubmissionKey> = map
-                            .iter()
-                            .filter(|(k, rec)| {
-                                rec.kind == SubmissionKind::Question
-                                    && matches!(rec.status, SubmissionStatus::Submitting)
-                                    && k.host_id.as_deref() == Some(err_host)
-                                    && k.thread_id == err_tid
-                            })
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        if q_candidates.len() == 1
-                            && let Some(rec) = map.get_mut(&q_candidates[0])
+                }
+                "ResolveRemoteInteraction" => {
+                    for (k, rec) in map.iter_mut() {
+                        if k.host_id.is_some()
+                            && matches!(rec.status, SubmissionStatus::Submitting)
+                            && let Some(SharedSubmissionState::Failed(reason)) =
+                                ui.interaction_submission_state(&k.to_shared_key())
                         {
-                            rec.status = SubmissionStatus::Failed(message.to_owned());
+                            rec.status = SubmissionStatus::Failed(reason);
                             unlocked += 1;
                         }
                     }
