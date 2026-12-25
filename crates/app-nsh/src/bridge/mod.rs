@@ -15073,7 +15073,7 @@ mod tests {
                 1 => {
                     let tab_key = format!("remote:{host}:{u_id}");
                     assert!(ui.open_and_activate_session_tab(tab_key.clone()));
-                    handle_intent(&ui, UiIntent::SwitchSessionTab { key: tab_key });
+                    handle_intent(&ui, UiIntent::SwitchSessionTab { tab_key });
                 }
                 _ => {
                     let rcmd = RecoveryCommand {
