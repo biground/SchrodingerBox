@@ -1403,8 +1403,18 @@ fn estimate_quota_and_backcalc_edge_cases_and_local_reset_formatting() {
         minute: 0,
         second: 0,
     };
-    let formatted = format_local_reset_with_today(1_775_989_800, 1_775_989_800 - 3600, Some(today));
+    let target_same_day = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 12,
+        hour: 10,
+        minute: 30,
+        second: 0,
+    };
+    let formatted =
+        format_local_reset_with_today(target_same_day, today, 1_775_989_800, 1_775_989_800 - 3600);
     assert!(formatted.contains("重置"));
+    assert!(formatted.contains("10:30"));
 }
 
 // =========================================================================
