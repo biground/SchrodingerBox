@@ -1570,6 +1570,8 @@ where
     let mut exhausted_reads: Vec<ReadTrackMeta> = Vec::new();
     let mut disconnected_reads: Vec<ReadTrackMeta> = Vec::new();
     let mut exhausted_remote_pages: Vec<(ActivePageRequest, Option<String>)> = Vec::new();
+    let mut isolated_remote_pages: Vec<(ActivePageRequest, Option<String>)> = Vec::new();
+    let mut accepted_approval_or_import = false;
 
     for mut entry in queued {
         // B03: before attempting to deliver any queued approval command, verify that its original
@@ -1610,10 +1612,25 @@ where
                 continue;
             }
         }
-        // B01/B02: drop fenced remote page retries while read-isolated.
-        if matches!(entry.command, UiCommand::LoadRemoteTranscriptPage { .. })
+        // B01/B02/P1-1: atomically remove and fail fenced remote page retries while read-isolated
+        // so `remote_pending_dispatch_pages` never leaks orphans or poisons same-cursor dedup!
+        if let UiCommand::LoadRemoteTranscriptPage {
+            host_id,
+            thread_id,
+            before_seq,
+            after_seq,
+            ..
+        } = &entry.command
             && ui.page_coordinator.borrow().is_read_isolated()
         {
+            let (dir, cursor) = remote_page_direction_and_cursor(*before_seq, *after_seq);
+            if let Some(pair) = ui
+                .page_coordinator
+                .borrow_mut()
+                .take_remote_pending(host_id, thread_id, dir, cursor)
+            {
+                isolated_remote_pages.push(pair);
+            }
             continue;
         }
         // R2-06: drop invalidated ordinary navigation commands before retrying so revoked,
@@ -1693,11 +1710,13 @@ where
                     && let Some(token) = ui.take_queued_approval_attempt(&key)
                 {
                     ui.mark_interaction_attempt_accepted(key, token);
+                    accepted_approval_or_import = true;
                 }
                 if matches!(entry.command, UiCommand::ImportLocalSessions { .. })
                     && let Some(batch_seq) = ui.pop_pending_import_batch()
                 {
                     ui.mark_import_batch_accepted(batch_seq);
+                    accepted_approval_or_import = true;
                 }
                 if let UiCommand::LoadRemoteTranscriptPage {
                     host_id,
@@ -1855,12 +1874,26 @@ where
             promoted_reads.push(next);
         }
     }
+    if !isolated_remote_pages.is_empty() {
+        notify_failed_pages(
+            ui,
+            isolated_remote_pages,
+            "事件流恢复隔离中，远端分页请求已取消",
+        );
+    }
     if !exhausted_remote_pages.is_empty() {
         notify_failed_pages(
             ui,
             exhausted_remote_pages,
             "远端分页请求重试次数耗尽，未送达",
         );
+    }
+    if accepted_approval_or_import {
+        let mut dirty = DirtyFlags::default();
+        dirty.workspace = true;
+        dirty.overlay = true;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
     }
     if !promoted_reads.is_empty() {
         let mut slot = ui.pending_backpressure.borrow_mut();
@@ -4925,7 +4958,7 @@ fn enqueue_or_dispatch_remote_page(
             } else if coord.is_read_isolated() {
                 (
                     false,
-                    Some((req, "事件流正在恢复中，已取消远端分页请求")),
+                    Some((req, "事件流恢复隔离中，远端分页请求已拒绝，请稍后重试")),
                     false,
                 )
             } else if !has_live_command_transport(ui) {

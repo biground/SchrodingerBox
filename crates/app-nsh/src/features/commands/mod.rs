@@ -243,6 +243,7 @@ pub(crate) fn consume_import_uncertain_outcome(
     if !should_apply {
         return false;
     }
+    ui.transient.borrow_mut().import_uncertain_outcome = None;
     {
         let model = ui.model.borrow();
         let mut imp = state.import_sessions.borrow_mut();

@@ -3955,6 +3955,7 @@ fn reconcile_transcript_pagination_on_window_replace(
 
     let mut cancelled_bp: Vec<ReadTrackMeta> = Vec::new();
     let mut to_dispatch: Vec<(UiCommand, ReadTrackMeta)> = Vec::new();
+    let mut dropped_pages: Vec<crate::store::ActivePageRequest> = Vec::new();
 
     {
         let mut coord = ui.page_coordinator.borrow_mut();
@@ -3983,7 +3984,7 @@ fn reconcile_transcript_pagination_on_window_replace(
             for queued in coord.extra_queued_older_transcript.iter_mut() {
                 queued.generation = new_gen;
             }
-            let old_req = if older_pending_mismatch {
+            let (old_req, old_from_pending) = if older_pending_mismatch {
                 let taken = coord
                     .older_pending_dispatch
                     .take()
@@ -3993,10 +3994,11 @@ fn reconcile_transcript_pagination_on_window_replace(
                     direction: PageDirection::Older,
                     generation: taken.generation,
                 });
-                Some(taken)
+                (Some(taken), true)
             } else {
-                coord.older_in_flight.clone()
+                (coord.older_in_flight.clone(), false)
             };
+            let mut drop_older_head = false;
             if let Some(ref mut queued) = coord.queued_older_transcript {
                 if queued.thread_id == tid {
                     if let Some(e) = new_earliest
@@ -4006,21 +4008,30 @@ fn reconcile_transcript_pagination_on_window_replace(
                         queued.cursor_seq = e;
                         queued.generation = new_gen;
                     } else {
-                        coord.queued_older_transcript =
-                            coord.extra_queued_older_transcript.pop_front();
+                        drop_older_head = true;
                     }
                 } else {
                     queued.generation = new_gen;
                 }
-            } else if coord.queued_older_transcript.is_none()
-                && let Some(mut req) = old_req
-                && let Some(e) = new_earliest
-                && has_older
-                && req.until_seq.is_none_or(|target| e > target)
-            {
-                req.cursor_seq = e;
-                req.generation = new_gen;
-                coord.queued_older_transcript = Some(req);
+            }
+            if drop_older_head {
+                if let Some(dropped) = coord.queued_older_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
+            }
+            if let Some(mut req) = old_req {
+                if coord.queued_older_transcript.is_none()
+                    && let Some(e) = new_earliest
+                    && has_older
+                    && req.until_seq.is_none_or(|target| e > target)
+                {
+                    req.cursor_seq = e;
+                    req.generation = new_gen;
+                    coord.queued_older_transcript = Some(req);
+                } else if old_from_pending {
+                    dropped_pages.push(req);
+                }
             }
             if !coord.is_read_isolated()
                 && coord.older_in_flight.is_none()
@@ -4041,7 +4052,10 @@ fn reconcile_transcript_pagination_on_window_replace(
             && let Some(e) = new_earliest
         {
             if queued.until_seq.is_some_and(|target| e <= target) {
-                coord.queued_older_transcript = None;
+                if let Some(dropped) = coord.queued_older_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
             } else {
                 queued.cursor_seq = e;
             }
@@ -4064,7 +4078,7 @@ fn reconcile_transcript_pagination_on_window_replace(
             for queued in coord.extra_queued_newer_transcript.iter_mut() {
                 queued.generation = new_gen;
             }
-            let old_req = if newer_pending_mismatch {
+            let (old_req, old_from_pending) = if newer_pending_mismatch {
                 let taken = coord
                     .newer_pending_dispatch
                     .take()
@@ -4074,10 +4088,11 @@ fn reconcile_transcript_pagination_on_window_replace(
                     direction: PageDirection::Newer,
                     generation: taken.generation,
                 });
-                Some(taken)
+                (Some(taken), true)
             } else {
-                coord.newer_in_flight.clone()
+                (coord.newer_in_flight.clone(), false)
             };
+            let mut drop_newer_head = false;
             if let Some(ref mut queued) = coord.queued_newer_transcript {
                 if queued.thread_id == tid {
                     if let Some(l) = new_latest
@@ -4086,20 +4101,29 @@ fn reconcile_transcript_pagination_on_window_replace(
                         queued.cursor_seq = l;
                         queued.generation = new_gen;
                     } else {
-                        coord.queued_newer_transcript =
-                            coord.extra_queued_newer_transcript.pop_front();
+                        drop_newer_head = true;
                     }
                 } else {
                     queued.generation = new_gen;
                 }
-            } else if coord.queued_newer_transcript.is_none()
-                && let Some(mut req) = old_req
-                && let Some(l) = new_latest
-                && has_newer
-            {
-                req.cursor_seq = l;
-                req.generation = new_gen;
-                coord.queued_newer_transcript = Some(req);
+            }
+            if drop_newer_head {
+                if let Some(dropped) = coord.queued_newer_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
+            }
+            if let Some(mut req) = old_req {
+                if coord.queued_newer_transcript.is_none()
+                    && let Some(l) = new_latest
+                    && has_newer
+                {
+                    req.cursor_seq = l;
+                    req.generation = new_gen;
+                    coord.queued_newer_transcript = Some(req);
+                } else if old_from_pending {
+                    dropped_pages.push(req);
+                }
             }
             if !coord.is_read_isolated()
                 && coord.newer_in_flight.is_none()
@@ -4120,7 +4144,10 @@ fn reconcile_transcript_pagination_on_window_replace(
             && let Some(l) = new_latest
         {
             if !has_newer && l >= queued.cursor_seq {
-                coord.queued_newer_transcript = None;
+                if let Some(dropped) = coord.queued_newer_transcript.take() {
+                    dropped_pages.push(dropped);
+                }
+                coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
             } else {
                 queued.cursor_seq = l;
             }
@@ -4141,6 +4168,13 @@ fn reconcile_transcript_pagination_on_window_replace(
                 .as_ref()
                 .is_none_or(|meta| !cancelled_bp.contains(meta))
         });
+    }
+    for dropped in dropped_pages {
+        effects.push(EffectRequest::EmitPageOutcome(failed_page_outcome(
+            &dropped,
+            None,
+            "会话窗口已刷新，待派发分页请求已结束",
+        )));
     }
     for (cmd, meta) in to_dispatch {
         effects.push(EffectRequest::DispatchTrackedRead {

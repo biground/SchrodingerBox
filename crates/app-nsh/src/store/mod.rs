@@ -2990,19 +2990,24 @@ impl UiStore {
         .0
     }
 
-    /// Returns `true` when `batch_seq` is still waiting unaccepted in `pending_backpressure` (`B04`).
+    /// Returns `true` when `batch_seq` is still waiting unaccepted in `pending_backpressure` (`B04`, `P2-5`).
     pub fn is_import_batch_queued_unaccepted(&self, batch_seq: u64) -> bool {
-        let in_pending_batches = self
+        let Some(ordinal) = self
             .transient
             .borrow()
             .pending_import_batches
-            .contains(&batch_seq);
-        in_pending_batches
-            && self
-                .pending_backpressure
-                .borrow()
-                .iter()
-                .any(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+            .iter()
+            .position(|&s| s == batch_seq)
+        else {
+            return false;
+        };
+        let bp_import_count = self
+            .pending_backpressure
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e.command, UiCommand::ImportLocalSessions { .. }))
+            .count();
+        ordinal < bp_import_count
     }
 
     /// Returns `true` when any earlier mutating write command is waiting for manual retry/cancel (`B04`).

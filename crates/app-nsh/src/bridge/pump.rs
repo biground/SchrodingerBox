@@ -1414,6 +1414,14 @@ fn reset_in_flight_reads_on_lagged(
     {
         let mut coord = ui.page_coordinator.borrow_mut();
         let coord = &mut *coord;
+        // P2-3: capture pre-bump min_valid_gen floors so unaccepted `pending_dispatch` requests
+        // that were valid before this Lagged event can be re-queued under the bumped generation
+        // instead of being prematurely failed!
+        let prev_min_transcript_older = coord.transcript_older_min_valid_gen;
+        let prev_min_inspector_older = coord.inspector_older_min_valid_gen;
+        let prev_min_transcript_newer = coord.transcript_newer_min_valid_gen;
+        let prev_min_inspector_newer = coord.inspector_newer_min_valid_gen;
+
         coord.lagged_fence_until_initial_snapshot = true;
         coord.deferred_until_active_reload_thread = None;
         if let Some(lost) = coord.older_in_flight.take() {
@@ -1464,8 +1472,13 @@ fn reset_in_flight_reads_on_lagged(
             coord.fence_notice_active = true;
             lost_pages.push((lost, None));
         }
-        if !coord.remote_in_flight_pages.is_empty() {
+        // P1-1: drain BOTH `remote_in_flight_pages` AND `remote_pending_dispatch_pages` so no
+        // orphan remote page entry can survive Lagged or poison same-cursor deduplication!
+        if !coord.remote_in_flight_pages.is_empty()
+            || !coord.remote_pending_dispatch_pages.is_empty()
+        {
             lost_pages.extend(coord.remote_in_flight_pages.drain(..));
+            lost_pages.extend(coord.remote_pending_dispatch_pages.drain(..));
             coord.last_error =
                 Some("事件通道 Lagged 溢出，已暂停读后继直至恢复快照确认".to_owned());
             coord.fence_notice_active = true;
@@ -1476,24 +1489,20 @@ fn reset_in_flight_reads_on_lagged(
                 direction: PageDirection::Older,
                 generation: pending.generation,
             });
-            if coord.is_generation_valid(pending.consumer, PageDirection::Older, pending.generation)
+            let prev_min = match pending.consumer {
+                crate::contracts::PageConsumer::Transcript => prev_min_transcript_older,
+                crate::contracts::PageConsumer::LibraryInspector => prev_min_inspector_older,
+            };
+            let current_gen = coord.current_generation(pending.consumer, PageDirection::Older);
+            if pending.generation > 0
+                && pending.generation >= prev_min
+                && pending.generation <= current_gen
             {
-                let (head, extra) = match pending.consumer {
-                    crate::contracts::PageConsumer::Transcript => (
-                        &mut coord.queued_older_transcript,
-                        &mut coord.extra_queued_older_transcript,
-                    ),
-                    crate::contracts::PageConsumer::LibraryInspector => (
-                        &mut coord.queued_older_inspector,
-                        &mut coord.extra_queued_older_inspector,
-                    ),
-                };
-                if let Some(existing) = head.replace(pending) {
-                    extra.push_front(existing);
+                pending.generation = current_gen;
+                if let Some(replaced) = coord.push_queued_request(pending) {
+                    lost_pages.push((replaced, None));
                 }
             } else {
-                pending.generation =
-                    coord.current_generation(pending.consumer, PageDirection::Older);
                 lost_pages.push((pending, None));
             }
         }
@@ -1503,24 +1512,20 @@ fn reset_in_flight_reads_on_lagged(
                 direction: PageDirection::Newer,
                 generation: pending.generation,
             });
-            if coord.is_generation_valid(pending.consumer, PageDirection::Newer, pending.generation)
+            let prev_min = match pending.consumer {
+                crate::contracts::PageConsumer::Transcript => prev_min_transcript_newer,
+                crate::contracts::PageConsumer::LibraryInspector => prev_min_inspector_newer,
+            };
+            let current_gen = coord.current_generation(pending.consumer, PageDirection::Newer);
+            if pending.generation > 0
+                && pending.generation >= prev_min
+                && pending.generation <= current_gen
             {
-                let (head, extra) = match pending.consumer {
-                    crate::contracts::PageConsumer::Transcript => (
-                        &mut coord.queued_newer_transcript,
-                        &mut coord.extra_queued_newer_transcript,
-                    ),
-                    crate::contracts::PageConsumer::LibraryInspector => (
-                        &mut coord.queued_newer_inspector,
-                        &mut coord.extra_queued_newer_inspector,
-                    ),
-                };
-                if let Some(existing) = head.replace(pending) {
-                    extra.push_front(existing);
+                pending.generation = current_gen;
+                if let Some(replaced) = coord.push_queued_request(pending) {
+                    lost_pages.push((replaced, None));
                 }
             } else {
-                pending.generation =
-                    coord.current_generation(pending.consumer, PageDirection::Newer);
                 lost_pages.push((pending, None));
             }
         }
@@ -1535,21 +1540,31 @@ fn reset_in_flight_reads_on_lagged(
         )));
     }
 
-    if !cancelled_reads.is_empty() {
-        ui.pending_backpressure.borrow_mut().retain(|entry| {
-            entry
+    ui.pending_backpressure.borrow_mut().retain(|entry| {
+        !matches!(entry.command, UiCommand::LoadRemoteTranscriptPage { .. })
+            && entry
                 .read_track
                 .as_ref()
                 .is_none_or(|meta| !cancelled_reads.contains(meta))
-        });
-    }
+    });
 
-    // R2-04 P2-1: prune any tracked read commands emitted earlier in this same batch (both in
-    // `effects` from reducer events and in `outcome.commands` from snapshot fence promotion, e.g.
-    // `[InitialStateLoaded, Lagged]` or `[SearchResultsLoaded, Lagged]`), keeping
-    // `command_read_metas` 1:1 aligned so zero read commands can escape under the newly-armed fence!
-    effects.retain(|eff| !matches!(eff, EffectRequest::DispatchTrackedRead { .. }));
-    if outcome.command_read_metas.iter().any(Option::is_some) {
+    // R2-04 P2-1 + P1-1: prune any tracked read or remote page commands emitted earlier in this
+    // same batch (both in `effects` and in `outcome.commands`), keeping `command_read_metas` 1:1
+    // aligned so zero read/remote-page commands can escape under the newly-armed fence!
+    effects.retain(|eff| {
+        !matches!(eff, EffectRequest::DispatchTrackedRead { .. })
+            && !matches!(
+                eff,
+                EffectRequest::DispatchCommand(cmd)
+                    if matches!(**cmd, UiCommand::LoadRemoteTranscriptPage { .. })
+            )
+    });
+    if outcome.command_read_metas.iter().any(Option::is_some)
+        || outcome
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, UiCommand::LoadRemoteTranscriptPage { .. }))
+    {
         let mut kept_cmds = Vec::with_capacity(outcome.commands.len());
         let mut kept_metas = Vec::with_capacity(outcome.command_read_metas.len());
         for (idx, cmd) in outcome.commands.drain(..).enumerate() {
@@ -1557,7 +1572,7 @@ fn reset_in_flight_reads_on_lagged(
                 .command_read_metas
                 .get_mut(idx)
                 .and_then(Option::take);
-            if meta.is_none() {
+            if meta.is_none() && !matches!(cmd, UiCommand::LoadRemoteTranscriptPage { .. }) {
                 kept_cmds.push(cmd);
                 kept_metas.push(None);
             }
@@ -1619,22 +1634,31 @@ fn release_lagged_read_fence_and_promote(
     }
 
     let pending_local_reload = recovery.pending_local_reload_thread().map(str::to_owned);
-    let next_pages = {
+    let (next_pages, satisfied_dropped) = {
         let mut coord = ui.page_coordinator.borrow_mut();
         if !coord.is_read_isolated() {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
             coord.unconfirmed_live_channel_lag = false;
             coord.deferred_until_active_reload_thread = pending_local_reload;
             coord.fence_notice_active = false;
             coord.last_error = None;
-            if coord.deferred_until_active_reload_thread.is_none() {
-                refresh_queued_transcript_cursors_from_model(ui, &mut coord, None);
-            }
-            promote_available_pages_locked(ui, &mut coord)
+            let dropped = if coord.deferred_until_active_reload_thread.is_none() {
+                refresh_queued_transcript_cursors_from_model(ui, &mut coord, None)
+            } else {
+                Vec::new()
+            };
+            (promote_available_pages_locked(ui, &mut coord), dropped)
         }
     };
+    if !satisfied_dropped.is_empty() {
+        notify_failed_pages(
+            ui,
+            satisfied_dropped.into_iter().map(|r| (r, None)).collect(),
+            "会话最新窗口已覆盖该分页目标，待派发请求已结束",
+        );
+    }
     for next in next_pages {
         let meta = ReadTrackMeta::Page {
             consumer: next.consumer,
@@ -1646,16 +1670,17 @@ fn release_lagged_read_fence_and_promote(
 }
 
 /// Refreshes queued `PageConsumer::Transcript` cursors against the latest authoritative tail page
-/// resident in `ui.model` once an active thread reload completes (`R2-04`), dropping requests
-/// already satisfied by the newly landed tail page (e.g. `UntilSeq` with `earliest <= target_seq`
-/// or `Newer` when `!has_newer_history && latest >= cursor_seq`).
+/// resident in `ui.model` once an active thread reload completes (`R2-04`, `P2-1`, `P2-2`),
+/// dropping requests already satisfied by the newly landed tail page while promoting any
+/// `extra_queued_*` successor and returning dropped requests for terminal notification.
 fn refresh_queued_transcript_cursors_from_model(
     ui: &UiStore,
     coord: &mut crate::store::PageCoordinatorState,
     only_thread_id: Option<&str>,
-) {
+) -> Vec<crate::store::ActivePageRequest> {
     let model = ui.model.borrow();
-    if let Some(ref mut req) = coord.queued_older_transcript
+    let mut dropped = Vec::new();
+    let drop_older = if let Some(ref mut req) = coord.queued_older_transcript
         && only_thread_id.is_none_or(|tid| req.thread_id == tid)
         && let Some(thr) = model.threads.iter().find(|t| t.id == req.thread_id)
         && let Some(earliest) = thr.earliest_loaded_seq
@@ -1663,22 +1688,42 @@ fn refresh_queued_transcript_cursors_from_model(
         if let Some(target_seq) = req.until_seq
             && earliest <= target_seq
         {
-            coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
+            true
         } else {
             req.cursor_seq = earliest;
+            false
         }
+    } else {
+        false
+    };
+    if drop_older {
+        if let Some(req) = coord.queued_older_transcript.take() {
+            dropped.push(req);
+        }
+        coord.queued_older_transcript = coord.extra_queued_older_transcript.pop_front();
     }
-    if let Some(ref mut req) = coord.queued_newer_transcript
+
+    let drop_newer = if let Some(ref mut req) = coord.queued_newer_transcript
         && only_thread_id.is_none_or(|tid| req.thread_id == tid)
         && let Some(thr) = model.threads.iter().find(|t| t.id == req.thread_id)
         && let Some(latest) = thr.latest_loaded_seq
     {
         if !thr.has_newer_history && latest >= req.cursor_seq {
-            coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
+            true
         } else {
             req.cursor_seq = latest;
+            false
         }
+    } else {
+        false
+    };
+    if drop_newer {
+        if let Some(req) = coord.queued_newer_transcript.take() {
+            dropped.push(req);
+        }
+        coord.queued_newer_transcript = coord.extra_queued_newer_transcript.pop_front();
     }
+    dropped
 }
 
 fn promote_available_pages_locked(
@@ -1718,7 +1763,7 @@ fn sync_deferred_page_reload_and_promote(
     outcome: &mut PumpStepOutcome,
 ) {
     let next_deferred = recovery.pending_local_reload_thread().map(str::to_owned);
-    let next_pages = {
+    let (next_pages, satisfied_dropped) = {
         let mut coord = ui.page_coordinator.borrow_mut();
         if coord.is_read_isolated() {
             return;
@@ -1728,11 +1773,20 @@ fn sync_deferred_page_reload_and_promote(
             return;
         }
         coord.deferred_until_active_reload_thread = next_deferred;
-        if let Some(ref prev_tid) = prev_deferred {
-            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid));
-        }
-        promote_available_pages_locked(ui, &mut coord)
+        let dropped = if let Some(ref prev_tid) = prev_deferred {
+            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid))
+        } else {
+            Vec::new()
+        };
+        (promote_available_pages_locked(ui, &mut coord), dropped)
     };
+    if !satisfied_dropped.is_empty() {
+        notify_failed_pages(
+            ui,
+            satisfied_dropped.into_iter().map(|r| (r, None)).collect(),
+            "会话最新窗口已覆盖该分页目标，待派发请求已结束",
+        );
+    }
     for next in next_pages {
         let meta = ReadTrackMeta::Page {
             consumer: next.consumer,
@@ -1748,7 +1802,7 @@ fn sync_deferred_page_reload_and_promote(
 /// dispatches any newly unfrozen page requests directly (`R2-04`).
 fn sync_deferred_page_reload_outside_batch(ui: &UiStore, recovery: &RecoveryCoordinator) {
     let next_deferred = recovery.pending_local_reload_thread().map(str::to_owned);
-    let next_pages = {
+    let (next_pages, satisfied_dropped) = {
         let mut coord = ui.page_coordinator.borrow_mut();
         if coord.is_read_isolated() {
             return;
@@ -1758,11 +1812,20 @@ fn sync_deferred_page_reload_outside_batch(ui: &UiStore, recovery: &RecoveryCoor
             return;
         }
         coord.deferred_until_active_reload_thread = next_deferred;
-        if let Some(ref prev_tid) = prev_deferred {
-            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid));
-        }
-        promote_available_pages_locked(ui, &mut coord)
+        let dropped = if let Some(ref prev_tid) = prev_deferred {
+            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid))
+        } else {
+            Vec::new()
+        };
+        (promote_available_pages_locked(ui, &mut coord), dropped)
     };
+    if !satisfied_dropped.is_empty() {
+        notify_failed_pages(
+            ui,
+            satisfied_dropped.into_iter().map(|r| (r, None)).collect(),
+            "会话最新窗口已覆盖该分页目标，待派发请求已结束",
+        );
+    }
     for next in next_pages {
         let meta = ReadTrackMeta::Page {
             consumer: next.consumer,
@@ -3466,6 +3529,460 @@ mod wave2b_r2_tests {
             // Removing absent ID is a no-op.
             assert!(ui.remove_preflight_context(2).is_none());
             assert_eq!(*cancelled_ids.borrow(), vec![1, 2]);
+        });
+        owner.dispose();
+    }
+
+    #[test]
+    fn p1_1_remote_page_backpressure_then_lagged_fails_cleanly_and_allows_retry_same_cursor() {
+        use std::collections::BTreeMap;
+        use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
+        use workbench_core::peer::PairedPeerRecord;
+
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {
+            let mut model = WorkbenchStore::empty_state();
+            let remote_summary = RemoteThreadSummary {
+                host_id: "peer-p11".to_owned(),
+                shared_workspace_id: "sw-p11".to_owned(),
+                thread_id: "thr-p11".to_owned(),
+                title: "远端分页 P1-1".to_owned(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".to_owned(),
+                updated_at_ms: 1,
+                total_transcript_items: 100,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+            };
+            let initial_page = TranscriptPage {
+                thread_id: "thr-p11".to_owned(),
+                items: make_seq_items("p11", 50..=59),
+                total_items: 100,
+                earliest_seq: Some(50),
+                latest_seq: Some(59),
+                has_more: true,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            };
+            model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+                "peer-p11".to_owned(),
+                "Peer P11".to_owned(),
+                remote_summary,
+                initial_page,
+                1,
+            ));
+
+            let ui = make_ui(model);
+            // Mode: 1 = Backpressure, 0 = Ok(Queued)
+            let mode = Rc::new(Cell::new(1u8));
+            let sent = Rc::new(RefCell::new(Vec::<UiCommand>::new()));
+            {
+                let m_c = Rc::clone(&mode);
+                let s_c = Rc::clone(&sent);
+                *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                    if m_c.get() == 0 {
+                        s_c.borrow_mut().push(cmd);
+                        Ok(SendDisposition::Queued)
+                    } else {
+                        Err(CommandSendError::Backpressure {
+                            command: Box::new(cmd),
+                            capacity: 1,
+                        })
+                    }
+                }));
+            }
+
+            let notices = Rc::new(RefCell::new(Vec::<PageOutcomeNotice>::new()));
+            let n_c = Rc::clone(&notices);
+            ui.page_outcomes
+                .subscribe(move |_, notice| n_c.borrow_mut().push(notice.clone()));
+
+            // 1. Remote page hits Backpressure -> queued in both `remote_pending_dispatch_pages`
+            //    and `pending_backpressure`.
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: "peer-p11".to_owned(),
+                    shared_workspace_id: Some("sw-p11".to_owned()),
+                    thread_id: "thr-p11".to_owned(),
+                    before_seq: Some(50),
+                    after_seq: None,
+                    limit: 10,
+                })),
+            );
+            assert_eq!(
+                ui.page_coordinator
+                    .borrow()
+                    .remote_pending_dispatch_pages
+                    .len(),
+                1
+            );
+            assert_eq!(ui.pending_backpressure.borrow().len(), 1);
+            assert!(notices.borrow().is_empty());
+
+            // 2. Lagged arrives -> MUST drain `remote_pending_dispatch_pages` AND prune
+            //    `pending_backpressure` AND emit strictly 1 Failed notice!
+            let mut drv = PumpDriver::new();
+            let lag_out =
+                drv.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 1);
+            assert_eq!(notices.borrow().len(), 1);
+            assert_eq!(notices.borrow()[0].host_id.as_deref(), Some("peer-p11"));
+            assert_eq!(notices.borrow()[0].thread_id, "thr-p11");
+            assert_eq!(notices.borrow()[0].cursor_seq, 50);
+            assert!(matches!(
+                notices.borrow()[0].outcome,
+                PageOutcomeKind::Failed { .. }
+            ));
+            assert!(
+                ui.page_coordinator
+                    .borrow()
+                    .remote_pending_dispatch_pages
+                    .is_empty(),
+                "Lagged must drain remote_pending_dispatch_pages with zero orphan entries"
+            );
+            assert!(
+                ui.pending_backpressure.borrow().is_empty(),
+                "Lagged must prune LoadRemoteTranscriptPage from pending_backpressure"
+            );
+            assert!(!ui.page_coordinator.borrow().has_pending_work());
+
+            // 3. Direct retry_backpressured_commands while still read-isolated must also atomically
+            //    fail & drain any remote pending entry if present (defensive guard).
+            {
+                let mut pc = ui.page_coordinator.borrow_mut();
+                pc.remote_pending_dispatch_pages.push_back((
+                    crate::store::ActivePageRequest {
+                        consumer: PageConsumer::Transcript,
+                        host_id: Some("peer-p11".to_owned()),
+                        thread_id: "thr-p11".to_owned(),
+                        direction: PageDirection::Older,
+                        cursor_seq: 45,
+                        limit: 10,
+                        until_seq: None,
+                        generation: 99,
+                    },
+                    Some("sw-p11".to_owned()),
+                ));
+            }
+            ui.pending_backpressure
+                .borrow_mut()
+                .push(crate::store::BackpressuredCommand::new(
+                    UiCommand::LoadRemoteTranscriptPage {
+                        host_id: "peer-p11".to_owned(),
+                        shared_workspace_id: Some("sw-p11".to_owned()),
+                        thread_id: "thr-p11".to_owned(),
+                        before_seq: Some(45),
+                        after_seq: None,
+                        limit: 10,
+                    },
+                    true,
+                ));
+            assert_eq!(retry_backpressured_commands(&ui), 0);
+            assert_eq!(notices.borrow().len(), 2);
+            assert_eq!(notices.borrow()[1].cursor_seq, 45);
+            assert!(matches!(
+                notices.borrow()[1].outcome,
+                PageOutcomeKind::Failed { .. }
+            ));
+            assert!(
+                ui.page_coordinator
+                    .borrow()
+                    .remote_pending_dispatch_pages
+                    .is_empty()
+            );
+
+            // 4. Lift Lagged fence via confirmed InitialStateLoaded, restore transport -> retrying
+            //    the EXACT SAME cursor (before_seq = 50) MUST dispatch & Land cleanly!
+            for rcmd in &lag_out.post_ack_commands {
+                drv.recovery.record_command_accepted(&rcmd.meta());
+            }
+            let snap = InitialStoreSnapshot {
+                projects: Vec::new(),
+                threads_page: ThreadSearchPage {
+                    query: String::new(),
+                    inbox_only: false,
+                    threads: Vec::new(),
+                    results: Vec::new(),
+                    total_matches: 0,
+                    page: 0,
+                    page_size: 20,
+                    has_more: false,
+                },
+                drafts: BTreeMap::new(),
+                draft_payloads: BTreeMap::new(),
+                native_session_files: BTreeMap::new(),
+                thread_worktrees: BTreeMap::new(),
+                thread_forks: BTreeMap::new(),
+                background_host_mode: false,
+                long_session_policy: Default::default(),
+                long_session_enabled_threads: Vec::new(),
+                local_host_identity: None,
+                paired_peers: vec![PairedPeerRecord {
+                    host_id: "peer-p11".to_owned(),
+                    display_name: "Peer P11".to_owned(),
+                    cert_sha256: "fp".to_owned(),
+                    endpoints: Vec::new(),
+                    relay_url: None,
+                    paired_at_ms: 1,
+                    revoked: false,
+                    updated_at_ms: 1,
+                }],
+                shared_workspaces: Vec::new(),
+                peer_relay_url: None,
+                mcp_bridge: Default::default(),
+                agy_workspace_commands: BTreeMap::new(),
+                slash_templates: Vec::new(),
+                harness_defaults: BTreeMap::new(),
+            };
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 10,
+                    event: CoreEvent::InitialStateLoaded(snap),
+                })],
+                2,
+            );
+            assert!(!ui.page_coordinator.borrow().is_read_isolated());
+
+            mode.set(0);
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: "peer-p11".to_owned(),
+                    shared_workspace_id: Some("sw-p11".to_owned()),
+                    thread_id: "thr-p11".to_owned(),
+                    before_seq: Some(50),
+                    after_seq: None,
+                    limit: 10,
+                })),
+            );
+            assert_eq!(
+                sent.borrow()
+                    .iter()
+                    .filter(|c| matches!(
+                        c,
+                        UiCommand::LoadRemoteTranscriptPage {
+                            before_seq: Some(50),
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "same cursor retry after Lagged recovery must NOT be poisoned by is_exact_page_active"
+            );
+
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 11,
+                    event: CoreEvent::RemoteThreadResynced {
+                        host_id: "peer-p11".to_owned(),
+                        thread_id: "thr-p11".to_owned(),
+                        items: make_seq_items("p11", 40..=49),
+                        latest_seq: Some(59),
+                        thread: None,
+                        pending_interactions: Vec::new(),
+                        reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+                    },
+                })],
+                3,
+            );
+            assert_eq!(notices.borrow().len(), 3);
+            assert!(matches!(
+                notices.borrow()[2].outcome,
+                PageOutcomeKind::Landed {
+                    items_count: 10,
+                    has_more: true,
+                    ..
+                }
+            ));
+            assert!(!ui.page_coordinator.borrow().has_pending_work());
+        });
+        owner.dispose();
+    }
+
+    #[test]
+    fn p2_1_p2_2_window_replace_satisfies_queued_b_emits_outcome_and_promotes_extra_queued_c() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (owner, ()) = create_root(|| {
+            let mut model = WorkbenchStore::empty_state();
+            model
+                .threads
+                .push(make_local_thread_with_window("thr-a", 50, 59));
+            model
+                .threads
+                .push(make_local_thread_with_window("thr-b", 50, 59));
+            model
+                .threads
+                .push(make_local_thread_with_window("thr-c", 50, 59));
+            model.active_thread_id = Some("thr-b".to_owned());
+
+            let ui = make_ui(model);
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+
+            let notices = Rc::new(RefCell::new(Vec::<PageOutcomeNotice>::new()));
+            let n_c = Rc::clone(&notices);
+            ui.page_outcomes
+                .subscribe(move |_, notice| n_c.borrow_mut().push(notice.clone()));
+
+            // A in-flight, B queued head with `until_seq = 35`, C in `extra_queued_older_transcript`.
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadOlderTranscriptPage {
+                    thread_id: "thr-a".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                })),
+            );
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id: "thr-b".to_owned(),
+                    target_seq: 35,
+                    before_seq: 50,
+                })),
+            );
+            handle_intent(
+                &ui,
+                UiIntent::DispatchCore(Box::new(UiCommand::LoadOlderTranscriptPage {
+                    thread_id: "thr-c".to_owned(),
+                    before_seq: 50,
+                    limit: 10,
+                })),
+            );
+            assert_eq!(
+                ui.page_coordinator
+                    .borrow()
+                    .queued_older_transcript
+                    .as_ref()
+                    .map(|r| r.thread_id.as_str()),
+                Some("thr-b")
+            );
+            assert_eq!(
+                ui.page_coordinator
+                    .borrow()
+                    .extra_queued_older_transcript
+                    .len(),
+                1
+            );
+
+            // Thread B receives a fresh tail window `30..=59` that ALREADY satisfies `until_seq = 35`:
+            // B MUST emit a terminal notice and C MUST immediately shift from `extra_queued` to head!
+            let mut drv = PumpDriver::new();
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::ThreadTailPageLoaded {
+                        thread: make_local_thread_with_window("thr-b", 30, 59),
+                        tail_page: TranscriptPage {
+                            thread_id: "thr-b".to_owned(),
+                            items: make_seq_items("thr-b", 30..=59),
+                            total_items: 100,
+                            earliest_seq: Some(30),
+                            latest_seq: Some(59),
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                    },
+                })],
+                1,
+            );
+            assert_eq!(notices.borrow().len(), 1);
+            assert_eq!(notices.borrow()[0].thread_id, "thr-b");
+            assert!(matches!(
+                notices.borrow()[0].outcome,
+                PageOutcomeKind::Failed { .. }
+            ));
+            assert_eq!(
+                ui.page_coordinator
+                    .borrow()
+                    .queued_older_transcript
+                    .as_ref()
+                    .map(|r| r.thread_id.as_str()),
+                Some("thr-c"),
+                "extra_queued thread C must immediately promote to head slot when B is satisfied"
+            );
+            assert!(
+                ui.page_coordinator
+                    .borrow()
+                    .extra_queued_older_transcript
+                    .is_empty()
+            );
+
+            // A completes -> A lands AND promotes C!
+            let out_a = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-a".to_owned(),
+                        items: make_seq_items("thr-a", 40..=49),
+                        total_items: 100,
+                        earliest_seq: Some(40),
+                        latest_seq: Some(49),
+                        has_more: true,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                2,
+            );
+            assert_eq!(notices.borrow().len(), 2);
+            assert_eq!(notices.borrow()[1].thread_id, "thr-a");
+            assert!(matches!(
+                notices.borrow()[1].outcome,
+                PageOutcomeKind::Landed {
+                    applied_count: 10,
+                    ..
+                }
+            ));
+            assert_eq!(out_a.commands.len(), 1);
+            assert!(matches!(
+                &out_a.commands[0],
+                UiCommand::LoadOlderTranscriptPage { thread_id, before_seq: 50, .. }
+                if thread_id == "thr-c"
+            ));
+            let meta_c = out_a.command_read_metas[0].clone().expect("meta C");
+            assert!(dispatch_tracked_read_command(&ui, out_a.commands[0].clone(), meta_c).is_ok());
+
+            // C completes -> C receives its single Landed outcome and coordinator finishes clean!
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                        thread_id: "thr-c".to_owned(),
+                        items: make_seq_items("thr-c", 40..=49),
+                        total_items: 100,
+                        earliest_seq: Some(40),
+                        latest_seq: Some(49),
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    }),
+                })],
+                3,
+            );
+            assert_eq!(notices.borrow().len(), 3);
+            assert_eq!(notices.borrow()[2].thread_id, "thr-c");
+            assert!(matches!(
+                notices.borrow()[2].outcome,
+                PageOutcomeKind::Landed {
+                    applied_count: 10,
+                    has_more: false,
+                    ..
+                }
+            ));
+            assert!(!ui.page_coordinator.borrow().has_pending_work());
         });
         owner.dispose();
     }
