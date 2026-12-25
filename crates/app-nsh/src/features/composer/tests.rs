@@ -5177,8 +5177,8 @@ fn wo213e_p2_01_need_page_never_dispatches_duplicate_load_older_and_terminal_out
         assert!(
             !cmds
                 .iter()
-                .any(|c| matches!(c, UiCommand::LoadOlderTranscript { .. })),
-            "208 composer/preflight must NOT fire duplicate LoadOlderTranscript on NeedPage"
+                .any(|c| matches!(c, UiCommand::LoadOlderTranscriptPage { .. })),
+            "208 composer/preflight must NOT fire duplicate LoadOlderTranscriptPage on NeedPage"
         );
         assert!(h.cx.store.preflight_context(req_id).is_some());
 

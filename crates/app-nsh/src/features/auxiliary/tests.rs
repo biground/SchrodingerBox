@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
-use nsh_core::prelude::{Owner, effect};
+use nsh_core::prelude::effect;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
