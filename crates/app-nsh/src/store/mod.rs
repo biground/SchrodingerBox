@@ -1947,7 +1947,6 @@ impl UiStore {
         };
         if consumed {
             self.sync_in_flight_remote_open_key(&key);
-            self.maybe_reset_remote_stream_mirror_uncertain();
         }
         consumed
     }
@@ -2072,6 +2071,10 @@ impl UiStore {
             .all(VecDeque::is_empty);
         if self.accepted_remote_opens.borrow().is_empty()
             && self.opened_unclosed_streams.borrow().is_empty()
+            && self.backpressured_remote_opens.borrow().is_empty()
+            && self.pending_effect_remote_opens.borrow().is_empty()
+            && self.uncertain_opened_streams.borrow().is_empty()
+            && self.evicted_remote_open_keys.borrow().is_empty()
             && no_pending_remote_create
             && no_unresolved
         {

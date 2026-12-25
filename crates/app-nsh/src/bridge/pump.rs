@@ -326,6 +326,7 @@ impl PumpDriver {
         }
         let prefs_snapshot = ui.preferences.get_untracked();
         let _ = ui.arm_hydration_guard(&prefs_snapshot);
+        ui.mark_remote_stream_mirror_uncertain();
         let (active_local, active_local_seq, active_remote) = active_reload_targets(ui);
         let mut metrics = ui.metrics.borrow_mut();
         Some(self.recovery.begin_resync(
@@ -495,8 +496,10 @@ impl PumpDriver {
                         }
                         SeqCheck::Accepted => {}
                         SeqCheck::AcceptedWithGap { .. } => {
-                            // Forward gap without explicit Lagged: flush prefix and start recovery
-                            // WITHOUT calling `ack_resync()` (`WO-200 §6.3`).
+                            // Forward gap without explicit Lagged: flush prefix, mark remote stream
+                            // mirror uncertain regardless of current recovery state (`R-205h R3 P1`),
+                            // and start recovery WITHOUT calling `ack_resync()` (`WO-200 §6.3`).
+                            ui.mark_remote_stream_mirror_uncertain();
                             self.flush_all_streams_with_kind(
                                 ui,
                                 LatencyFlushKind::Boundary,

@@ -1980,6 +1980,7 @@ pub fn reduce(
             let was_accepted_open = ui.consume_accepted_remote_open(&host_id, &tid);
             let was_evicted_open = ui.is_evicted_remote_open(&host_id, &tid);
             ui.record_opened_remote_stream(host_id.clone(), tid.clone());
+            ui.maybe_reset_remote_stream_mirror_uncertain();
             let explicitly_selected_remote = ui
                 .latest_selection
                 .borrow()
@@ -2920,21 +2921,23 @@ pub fn reduce(
                 && let Some((h, t)) = arg.split_once('/')
             {
                 let _ = ui.consume_accepted_remote_open(h, t);
+                ui.maybe_reset_remote_stream_mirror_uncertain();
             } else if base_op == "RemoteThreadStream"
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
             {
                 // R2-03 / R-205h P1 & R2: a `RemoteThreadStream` error emitted AFTER
                 // `RemoteThreadOpened` (or when an `Opened` frame may have been lost via recovery
-                // `DropStale` / `DropAmbiguousAndRefetch` / `Lagged`) must NEVER consume a
-                // subsequent accepted `OpenRemoteThread` token (`U2`); only certain pre-open stream
-                // failures decrement `accepted_remote_opens`.
+                // `DropStale` / `DropAmbiguousAndRefetch` / `Lagged` / forward `AcceptedWithGap`)
+                // must NEVER consume a subsequent accepted `OpenRemoteThread` token (`U2`); only
+                // certain pre-open stream failures decrement `accepted_remote_opens`.
                 if !ui.consume_opened_remote_stream(h, t)
                     && !ui.consume_uncertain_opened_stream(h, t)
                     && !ui.remote_stream_mirror_uncertain.get()
                 {
                     let _ = ui.consume_accepted_remote_open(h, t);
                 }
+                ui.maybe_reset_remote_stream_mirror_uncertain();
             }
             let mut cleared = false;
             {

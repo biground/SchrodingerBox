@@ -17981,6 +17981,192 @@ mod tests {
             );
         }
 
+        // 9. R-205h R3 P1 & P2-1: forward sequence gap (`SeqCheck::AcceptedWithGap`, NO explicit
+        //    `SubscriberFrame::Lagged`) marks `remote_stream_mirror_uncertain`, protecting
+        //    accepted open tokens from a lost tokenless creation stream's `RemoteThreadStream`
+        //    error; AND `maybe_reset_remote_stream_mirror_uncertain` does NOT reset prematurely
+        //    while `backpressured_remote_opens` is non-empty!
+        {
+            update_ui_preferences(|p| *p = UiPreferences::default());
+            let ui_gap = Rc::new(make_test_ui_store(make_active_thread_store("thr-r7-gap")));
+            *ui_gap.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let driver = Rc::new(RefCell::new(PumpDriver::new()));
+            super::pump::install_driver_recovery_hooks(&driver, &ui_gap, None);
+
+            let host = "peer-gap";
+            let sw = "sw-gap";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+            let u_id = "rem-gap-u";
+
+            // Establish seq=1 baseline without Lagged, then submit X.
+            let _ = driver.borrow_mut().process_frames(
+                &ui_gap,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                1,
+            );
+            assert!(!ui_gap.remote_stream_mirror_uncertain.get());
+            handle_intent(
+                &ui_gap,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let v1_0 = ui_gap.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_gap,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v1_0),
+                    mutation: DraftMutation::SetText("gap-x-v1".to_owned()),
+                },
+            );
+            let v1 = ui_gap.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_gap,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "gap-x-v1", v1)),
+            );
+            std::thread::sleep(Duration::from_millis(2));
+
+            // Forward seq jump 1 -> 5 (NO `SubscriberFrame::Lagged`!): missing seq 2..4 could
+            // contain a tokenless `RemoteThreadOpened(host, u_id)` -> MUST mark mirror uncertain!
+            let gap_out = driver.borrow_mut().process_frames(
+                &ui_gap,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 5,
+                    event: CoreEvent::CodexConfigWarning {
+                        message: "forward-gap-event".to_owned(),
+                    },
+                })],
+                2,
+            );
+            assert!(
+                ui_gap.remote_stream_mirror_uncertain.get(),
+                "R-205h R3 P1: forward SeqCheck::AcceptedWithGap must mark remote_stream_mirror_uncertain"
+            );
+            assert_eq!(gap_out.recovery_commands.len(), 1);
+            assert!(
+                dispatch_recovery_command(&ui_gap, gap_out.recovery_commands[0].clone()).is_ok()
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui_gap,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 6,
+                    event: CoreEvent::InitialStateLoaded(initial_snapshot_with_peers(&[host])),
+                })],
+                3,
+            );
+            assert!(ui_gap.finish_expired_pending_create_verification());
+
+            // Accept `SelectThread(host, u_id)` -> old stream emits `RemoteThreadStream` error ->
+            // accepted MUST remain 1 -> switch to NewThread -> `Opened(u_id)` keeps X unresolved
+            // and keeps `Y(v2)` tainted!
+            handle_intent(
+                &ui_gap,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: u_id.to_owned(),
+                    target_seq: None,
+                },
+            );
+            let pair = (host.to_owned(), u_id.to_owned());
+            assert_eq!(
+                ui_gap.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1)
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui_gap,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 7,
+                    event: CoreEvent::Error {
+                        operation: format!("RemoteThreadStream({host}/{u_id})"),
+                        message: "gap-lost opened stream error".to_owned(),
+                    },
+                })],
+                4,
+            );
+            assert_eq!(
+                ui_gap.accepted_remote_opens.borrow().get(&pair).copied(),
+                Some(1),
+                "R-205h R3 P1: stream error after AcceptedWithGap must NOT consume accepted token"
+            );
+            handle_intent(
+                &ui_gap,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let _ = driver.borrow_mut().process_frames(
+                &ui_gap,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 8,
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, u_id),
+                        snapshot: make_remote_snapshot(u_id, "m-gap-u"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 920,
+                    },
+                })],
+                5,
+            );
+            assert!(ui_gap.accepted_remote_opens.borrow().get(&pair).is_none());
+            assert_eq!(
+                ui_gap
+                    .unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            let v2_0 = ui_gap.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_gap,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v2_0),
+                    mutation: DraftMutation::SetText("gap-y-v2".to_owned()),
+                },
+            );
+            let v2 = ui_gap.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui_gap,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "gap-y-v2", v2)),
+            );
+            assert!(
+                ui_gap
+                    .pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted() && p.tainted_at_creation),
+                "R-205h R3 P1: Y(v2) must remain tainted_at_creation after AcceptedWithGap"
+            );
+
+            // P2-1: `maybe_reset_remote_stream_mirror_uncertain` must NOT reset while
+            // `backpressured_remote_opens` is non-empty!
+            let ui_reset = make_test_ui_store(WorkbenchStore::empty_state());
+            ui_reset.mark_remote_stream_mirror_uncertain();
+            ui_reset
+                .record_backpressured_remote_open("peer-bp-r".to_owned(), "rem-bp-r".to_owned());
+            ui_reset.maybe_reset_remote_stream_mirror_uncertain();
+            assert!(
+                ui_reset.remote_stream_mirror_uncertain.get(),
+                "R-205h R3 P2-1: must not reset remote_stream_mirror_uncertain while backpressured_remote_opens is non-empty"
+            );
+            ui_reset.release_backpressured_remote_open("peer-bp-r", "rem-bp-r");
+            ui_reset.maybe_reset_remote_stream_mirror_uncertain();
+            assert!(!ui_reset.remote_stream_mirror_uncertain.get());
+        }
+
         owner.dispose();
     }
 
