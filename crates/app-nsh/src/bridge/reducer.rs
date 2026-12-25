@@ -226,6 +226,14 @@ pub fn reduce(
                 ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
             }
 
+            // R2-03: if an expired remote creation is awaiting verification or queued in
+            // `unresolved_expired_remote_creates` and this authoritative snapshot reveals a newly
+            // created remote thread on the same `(H, W)`, auto-reconcile & drain WITHOUT clearing
+            // any current draft or focus.
+            if maybe_reconcile_expired_remote_create_from_model(ui) {
+                dirty.transient = true;
+            }
+
             // R2-06: immediately load the transcript body for a persisted active tab that is
             // already resident in page 0 (or remote peer), without blocking on `PinnedThreadsHydrated`;
             // genuinely off-page local active tabs leave `startup_active_tab_loaded == false` and
@@ -294,54 +302,54 @@ pub fn reduce(
         }
         CoreEvent::ThreadCreated { thread, tail_page } => {
             let tid = thread.id.clone();
-            let pending = {
+            let (pending, reconciled_expired) = {
                 let mut slot = ui.pending_thread_create.borrow_mut();
                 if slot
                     .as_ref()
                     .is_some_and(|p| p.origin == PendingCreateOrigin::Local && p.is_accepted())
                 {
-                    slot.take()
+                    (slot.take(), false)
+                } else if slot.as_ref().is_some_and(|p| {
+                    p.origin == PendingCreateOrigin::Local && p.is_expired_awaiting_verification()
+                }) {
+                    let _ = slot.take();
+                    (None, true)
                 } else {
-                    None
+                    (None, false)
                 }
             };
-            let switched_away = match ui.latest_selection.borrow().as_ref() {
-                Some(LatestSelectionTarget::Thread {
-                    host_id, thread_id, ..
-                }) => !(host_id.is_none() && thread_id == &tid),
-                Some(LatestSelectionTarget::NewThread {
-                    generation,
-                    host_id,
-                    ..
-                }) => {
-                    host_id.is_some()
-                        || pending
-                            .as_ref()
-                            .is_some_and(|p| *generation > p.selection_gen)
-                }
-                None => false,
-            };
-
-            if switched_away {
-                // R2-03: user already navigated to another thread B while creation was in flight;
-                // update sidebar list in background without stealing active view!
+            if reconciled_expired {
+                // R2-03: late local creation during `ExpiredAwaitingVerification` only updates
+                // background sidebar summary — never clears current draft or steals focus.
                 let mut model = ui.model.borrow_mut();
-                if let Some(ref p) = pending
-                    && !p.is_queued_submit
-                {
-                    let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
-                    if model.clear_draft_if_version_matches(owner, p.draft_version) {
-                        ui.record_draft_saved(&p.draft_key, p.draft_version, true);
-                    }
-                }
                 model.threads.retain(|t| t.id != tid);
                 model.threads.insert(0, thread);
+                ui.transient.borrow_mut().last_submit_rejection = None;
                 dirty.sidebar = true;
                 dirty.composer = true;
+                dirty.transient = true;
             } else {
-                {
+                let switched_away = match ui.latest_selection.borrow().as_ref() {
+                    Some(LatestSelectionTarget::Thread {
+                        host_id, thread_id, ..
+                    }) => !(host_id.is_none() && thread_id == &tid),
+                    Some(LatestSelectionTarget::NewThread {
+                        generation,
+                        host_id,
+                        ..
+                    }) => {
+                        host_id.is_some()
+                            || pending
+                                .as_ref()
+                                .is_some_and(|p| *generation > p.selection_gen)
+                    }
+                    None => false,
+                };
+
+                if switched_away {
+                    // R2-03: user already navigated to another thread B while creation was in flight;
+                    // update sidebar list in background without stealing active view!
                     let mut model = ui.model.borrow_mut();
-                    model.apply_thread_tail_page(thread, tail_page, None);
                     if let Some(ref p) = pending
                         && !p.is_queued_submit
                     {
@@ -350,31 +358,48 @@ pub fn reduce(
                             ui.record_draft_saved(&p.draft_key, p.draft_version, true);
                         }
                     }
+                    model.threads.retain(|t| t.id != tid);
+                    model.threads.insert(0, thread);
+                    dirty.sidebar = true;
+                    dirty.composer = true;
+                } else {
+                    {
+                        let mut model = ui.model.borrow_mut();
+                        model.apply_thread_tail_page(thread, tail_page, None);
+                        if let Some(ref p) = pending
+                            && !p.is_queued_submit
+                        {
+                            let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                            if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                                ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                            }
+                        }
+                    }
+                    // R2-03: transition `latest_selection` from `NewThread` -> concrete local `Thread`.
+                    let next_gen = ui.next_request_generation();
+                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                        host_id: None,
+                        shared_workspace_id: None,
+                        thread_id: tid.clone(),
+                        generation: next_gen,
+                    });
+                    ui.notify_recovery_target(Some(tid.clone()), None);
+                    let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
+                    let pref_key = local_thread_pref_key(&tid);
+                    let _ = clear_thread_unread_preference(&pref_key);
+                    if !ui.open_and_activate_session_tab(pref_key) {
+                        ui.set_session_tab_active_authoritative(None);
+                    }
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
+                    dirty.mark_refresh_mounted_thread(Origin::Local, tid);
+                    dirty.evict_non_resident_rows = true;
+                    dirty.sidebar = true;
+                    dirty.session_tabs = true;
+                    dirty.composer = true;
+                    dirty.workspace = true;
+                    dirty.prompt_rail = true;
+                    dirty.active_thread_changed = true;
                 }
-                // R2-03: transition `latest_selection` from `NewThread` -> concrete local `Thread`.
-                let next_gen = ui.next_request_generation();
-                *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
-                    host_id: None,
-                    shared_workspace_id: None,
-                    thread_id: tid.clone(),
-                    generation: next_gen,
-                });
-                ui.notify_recovery_target(Some(tid.clone()), None);
-                let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
-                let pref_key = local_thread_pref_key(&tid);
-                let _ = clear_thread_unread_preference(&pref_key);
-                if !ui.open_and_activate_session_tab(pref_key) {
-                    ui.set_session_tab_active_authoritative(None);
-                }
-                dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
-                dirty.mark_refresh_mounted_thread(Origin::Local, tid);
-                dirty.evict_non_resident_rows = true;
-                dirty.sidebar = true;
-                dirty.session_tabs = true;
-                dirty.composer = true;
-                dirty.workspace = true;
-                dirty.prompt_rail = true;
-                dirty.active_thread_changed = true;
             }
         }
         CoreEvent::ThreadSelected {
@@ -481,6 +506,15 @@ pub fn reduce(
             }
         }
         CoreEvent::SearchResults(page) => {
+            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving `SearchResults`
+            // is 100% from before `LoadInitialState` — drop immediately without touching any slot.
+            if ui
+                .search_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+            {
+                return;
+            }
             // F4 / R2-04: verify consumer ownership, active generation, and `(query, inbox, page,
             // page_size)` BEFORE mutating `WorkbenchStore`; Palette results NEVER touch sidebar!
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
@@ -572,6 +606,15 @@ pub fn reduce(
             }
         }
         CoreEvent::OlderTranscriptPageLoaded(page) => {
+            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving older/until-seq
+            // page (including overlapping cursors or empty pages) is 100% pre-Lagged — drop!
+            if ui
+                .page_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+            {
+                return;
+            }
             let tid = page.thread_id.clone();
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
@@ -666,6 +709,15 @@ pub fn reduce(
             }
         }
         CoreEvent::NewerTranscriptPageLoaded(page) => {
+            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving newer page
+            // (including reverse-overlapping cursors or empty pages) is 100% pre-Lagged — drop!
+            if ui
+                .page_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+            {
+                return;
+            }
             let tid = page.thread_id.clone();
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
@@ -859,24 +911,44 @@ pub fn reduce(
                 let origin_key_ver = origin.user_draft_key_and_version();
                 let is_queued_origin = origin_key_ver
                     .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX));
-                let pending = if created_new_thread {
+                let (pending, reconciled_expired) = if created_new_thread {
                     let mut slot = ui.pending_thread_create.borrow_mut();
-                    let matches_local_pending = slot.as_ref().is_some_and(|p| {
+                    let matches_accepted = slot.as_ref().is_some_and(|p| {
                         p.origin == PendingCreateOrigin::Local
                             && p.is_accepted()
                             && origin_key_ver.is_some_and(|(dk, ver)| {
                                 p.origin_draft_key == dk && p.draft_version == ver
                             })
                     });
-                    if matches_local_pending {
-                        slot.take()
+                    if matches_accepted {
+                        (slot.take(), false)
                     } else {
-                        None
+                        let matches_expired = slot.as_ref().is_some_and(|p| {
+                            p.origin == PendingCreateOrigin::Local
+                                && p.is_expired_awaiting_verification()
+                                && origin_key_ver.is_some_and(|(dk, ver)| {
+                                    p.origin_draft_key == dk && p.draft_version == ver
+                                })
+                        });
+                        if matches_expired {
+                            let _ = slot.take();
+                            (None, true)
+                        } else {
+                            (None, false)
+                        }
                     }
                 } else {
-                    None
+                    (None, false)
                 };
+
+                // R2-03: a local `PromptSubmitted { created_new_thread: true }` WITHOUT a matching
+                // `AcceptedAwaitingReply` local pending create (including `None`,
+                // `ExpiredAwaitingVerification`, or key/version mismatch — even while viewing
+                // blank local `NewThread`) MUST strictly take the background summary path:
+                // NEVER activate/steal focus, NEVER clear current draft, NEVER evict active thread!
+                let unmatched_local_create = created_new_thread && pending.is_none();
                 let switched_away_on_create = created_new_thread
+                    && !unmatched_local_create
                     && match ui.latest_selection.borrow().as_ref() {
                         Some(LatestSelectionTarget::Thread {
                             host_id, thread_id, ..
@@ -901,7 +973,25 @@ pub fn reduce(
                         }
                     };
 
-                if switched_away_on_create {
+                if unmatched_local_create {
+                    let mut model = ui.model.borrow_mut();
+                    let background_origin = SubmitOrigin::Delegation {
+                        request_id: String::new(),
+                        parent_thread_id: String::new(),
+                    };
+                    let _ = model.apply_prompt_submitted(
+                        thread,
+                        user_item,
+                        created_new_thread,
+                        &background_origin,
+                    );
+                    if reconciled_expired {
+                        ui.transient.borrow_mut().last_submit_rejection = None;
+                        dirty.composer = true;
+                        dirty.transient = true;
+                    }
+                    dirty.sidebar = true;
+                } else if switched_away_on_create {
                     // R2-03: user switched to another session B while first local prompt was
                     // creating thread A. NEVER call the active-evicting User path on `model`
                     // (which would evict B's transcript, active_thread_item_seqs, filter, and
@@ -1785,6 +1875,13 @@ pub fn reduce(
         }
         CoreEvent::RemoteHostThreadsLoaded(page) => {
             ui.model.borrow_mut().apply_remote_host_threads_loaded(page);
+            // R2-03 / R3 P2-1: auto-reconcile `ExpiredAwaitingVerification` and queued unresolved
+            // entries when this authoritative remote host thread list reveals a non-preexisting,
+            // not-yet-reconciled thread on `(H, W)` (never clears v2 draft or changes selection).
+            if maybe_reconcile_expired_remote_create_from_model(ui) {
+                dirty.composer = true;
+                dirty.transient = true;
+            }
             dirty.sidebar = true;
             dirty.peers = true;
         }
@@ -1803,57 +1900,29 @@ pub fn reduce(
                 .borrow_mut()
                 .remove(&(host_id.clone(), tid.clone()));
 
-            // R2-03 / R2-P2-01 / R2-P2-02 / R2-P2-05: claim an in-flight `CreateRemoteThread`
-            // ONLY when `(host_id, shared_workspace_id)` matches AND `tid` was NOT in the
-            // creation-time snapshot `preexisting_remote_thread_ids` (so pre-existing / in-flight
-            // opens never hijack creation, while a genuinely new thread `T` that appeared in
-            // `RemoteHostThreadsLoaded` after creation started is still claimed!).
-            // If the user switched away to thread B while `T` was creating, release the lock
-            // and keep `released_switched_create` so version-matching draft cleanup still runs
-            // without stealing focus or rebinding B's stream.
-            let (matched_pending_create, released_switched_create) = {
+            // R2-03 (ExpiredAwaitingVerification reconciliation): a late `RemoteThreadOpened`
+            // arriving on `(H, W)` for a non-preexisting thread while the slot is in
+            // `ExpiredAwaitingVerification` cannot prove ownership (no draft_key/version/cmd_id
+            // in Core protocol) -> reconcile and end `ExpiredAwaitingVerification`, update
+            // sidebar summary ONLY, NEVER clear any draft (v2) or steal active view/selection!
+            let reconciled_expired = {
                 let mut slot = ui.pending_thread_create.borrow_mut();
-                let matches_target = slot.as_ref().is_some_and(|p| {
+                let matches_expired = slot.as_ref().is_some_and(|p| {
                     p.origin == PendingCreateOrigin::Remote
-                        && p.is_accepted()
+                        && p.is_expired_awaiting_verification()
                         && p.host_id.as_deref() == Some(host_id.as_str())
-                        && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                        && p.shared_workspace_id.as_deref().unwrap_or("") == sw_id.as_str()
                         && !p.preexisting_remote_thread_ids.contains(&tid)
                 });
-                if matches_target {
-                    let still_on_new_thread = {
-                        let p = slot.as_ref().expect("checked matches_target");
-                        ui.latest_selection
-                            .borrow()
-                            .as_ref()
-                            .is_none_or(|sel| sel.is_new_thread_with_gen(p.selection_gen))
-                    };
-                    if still_on_new_thread {
-                        (slot.take(), None)
-                    } else {
-                        (None, slot.take())
-                    }
+                if matches_expired {
+                    let _ = slot.take();
+                    true
                 } else {
-                    (None, None)
+                    false
                 }
             };
-
-            let accept_active = if matched_pending_create.is_some() {
-                true
-            } else if released_switched_create.is_some() {
-                false
-            } else {
-                ui.latest_selection
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|sel| sel.matches_remote(&host_id, &tid))
-            };
-
-            if !accept_active {
-                // Stale remote open OR remote create completed after user switched to thread B:
-                // update sidebar summary only, clear original draft only if version matches
-                // (preserving `b7908a7` semantics for `released_switched_create`), NEVER steal
-                // active view or rebind remote stream!
+            if reconciled_expired {
+                ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
                 let mut model = ui.model.borrow_mut();
                 let entry = model.remote_host_states.entry(host_id.clone()).or_default();
                 if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
@@ -1861,75 +1930,302 @@ pub fn reduce(
                 } else {
                     entry.threads.insert(0, thread);
                 }
-                if let Some(ref p) = released_switched_create
-                    && !p.is_queued_submit
-                {
-                    let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
-                    if model.clear_draft_if_version_matches(owner, p.draft_version) {
-                        ui.record_draft_saved(&p.draft_key, p.draft_version, true);
-                    }
-                }
+                ui.transient.borrow_mut().last_submit_rejection = None;
                 dirty.sidebar = true;
-            } else {
-                let origin = Origin::Remote {
-                    host: host_id.clone(),
-                };
-                {
-                    let mut model = ui.model.borrow_mut();
-                    model.apply_remote_thread_opened_with_pending(
-                        host_id.clone(),
-                        thread,
-                        snapshot,
-                        pending_interactions,
-                        subscription_id,
-                    );
-                    if let Some(ref p) = matched_pending_create
-                        && !p.is_queued_submit
-                    {
-                        let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
-                        if model.clear_draft_if_version_matches(owner, p.draft_version) {
-                            ui.record_draft_saved(&p.draft_key, p.draft_version, true);
-                        }
-                    }
-                }
-                if matched_pending_create.is_some() {
-                    // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
-                    let next_gen = ui.next_request_generation();
-                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
-                        host_id: Some(host_id.clone()),
-                        shared_workspace_id: (!sw_id.is_empty()).then_some(sw_id.clone()),
-                        thread_id: tid.clone(),
-                        generation: next_gen,
-                    });
-                    ui.notify_recovery_target(
-                        None,
-                        Some((
-                            host_id.clone(),
-                            tid.clone(),
-                            (!sw_id.is_empty()).then_some(sw_id),
-                        )),
-                    );
-                }
-                let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
-                let pref_key = remote_thread_pref_key(&host_id, &tid);
-                let _ = clear_thread_unread_preference(&pref_key);
-                // F6 / R2-06: single authoritative open + activate mutation; when 64-cap rejects
-                // the 65th tab, honestly set `session_tab_active` to `None`.
-                if !ui.open_and_activate_session_tab(pref_key) {
-                    ui.set_session_tab_active_authoritative(None);
-                }
-                effects.push(EffectRequest::RebindRemoteStreamScope {
-                    host_id: host_id.clone(),
-                    thread_id: tid.clone(),
-                });
-                dirty.mark_thread_list_rebuild(origin.clone(), tid.clone());
-                dirty.mark_refresh_mounted_thread(origin, tid);
-                dirty.evict_non_resident_rows = true;
-                dirty.sidebar = true;
-                dirty.session_tabs = true;
                 dirty.composer = true;
-                dirty.workspace = true;
-                dirty.active_thread_changed = true;
+                dirty.transient = true;
+            } else {
+                // R2-03 / R3-1 (exact conservation law for tainted & unresolved remote creates):
+                // 1. If `explicitly_selected_remote`, NEVER `pop_front()` from
+                //    `unresolved_expired_remote_creates` — open the explicitly selected thread
+                //    normally while preserving all queued unresolved protections.
+                // 2. If `!explicitly_selected_remote && is_preexisting_for_active_pending`, `tid`
+                //    already existed before active creation `Y` was submitted (so it provably
+                //    cannot be `Y`'s result): pop at most one matching unresolved entry without
+                //    touching `Y`.
+                // 3. Otherwise (`!explicitly_selected_remote && !is_preexisting_for_active_pending`):
+                //    - When an active `AcceptedAwaitingReply` remote creation `Y` exists on the
+                //      same `(H, W)` AND (`Y` is tainted or `unresolved[(H, W)]` is non-empty),
+                //      there are `k + 1` in-flight creations on `(H, W)`. Record `tid` in
+                //      `Y.observed_tainted_remote_ids`, `reconciled_expired_remote_ids`, and every
+                //      queued unresolved entry's `preexisting_remote_thread_ids` (absorbing `tid`
+                //      so it can never double-match). Pop 1 unresolved entry ONLY when this newly
+                //      observed, not-yet-reconciled arrival brings `Y.observed_tainted_remote_ids.len() >= 2`
+                //      (reserving 1 arrival for `Y` itself so `m == 1` NEVER prematurely empties
+                //      `unresolved` for a still-missing earlier `X`), and strictly suppress claim!
+                //    - When no active `AcceptedAwaitingReply` creation owns `(H, W)`, a non-preexisting,
+                //      not-yet-reconciled `tid` pops 1 unresolved entry, records `reconciled`, and
+                //      writes sidebar summary ONLY.
+                let explicitly_selected_remote = ui
+                    .latest_selection
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sel| sel.matches_remote(&host_id, &tid));
+                let is_preexisting_for_active_pending = ui
+                    .pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.preexisting_remote_thread_ids.contains(&tid));
+                let active_pending_same_remote_target =
+                    ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                        p.origin == PendingCreateOrigin::Remote
+                            && p.is_accepted()
+                            && p.host_id.as_deref() == Some(host_id.as_str())
+                            && p.shared_workspace_id.as_deref().unwrap_or("") == sw_id.as_str()
+                    });
+
+                let suppress_tainted_claim = if explicitly_selected_remote {
+                    false
+                } else if is_preexisting_for_active_pending {
+                    let already_reconciled =
+                        ui.is_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                    let popped_pre_y = {
+                        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                        let key = (host_id.clone(), sw_id.clone());
+                        let front_matches =
+                            !already_reconciled
+                                && unresolved.get(&key).and_then(|q| q.front()).is_some_and(
+                                    |entry| !entry.preexisting_remote_thread_ids.contains(&tid),
+                                );
+                        if front_matches {
+                            if let Some(q) = unresolved.get_mut(&key) {
+                                let _ = q.pop_front();
+                                if q.is_empty() {
+                                    unresolved.remove(&key);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if popped_pre_y {
+                        ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                    }
+                    false
+                } else if active_pending_same_remote_target {
+                    let key = (host_id.clone(), sw_id.clone());
+                    let has_unresolved_for_key = ui
+                        .unresolved_expired_remote_creates
+                        .borrow()
+                        .get(&key)
+                        .is_some_and(|q| !q.is_empty());
+                    let active_pending_is_tainted =
+                        ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                            p.tainted_at_creation || !p.observed_tainted_remote_ids.is_empty()
+                        });
+                    if active_pending_is_tainted || has_unresolved_for_key {
+                        let already_reconciled =
+                            ui.is_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                        let (newly_observed, observed_count) = {
+                            let mut slot = ui.pending_thread_create.borrow_mut();
+                            if let Some(ref mut pending) = *slot
+                                && pending.origin == PendingCreateOrigin::Remote
+                                && pending.is_accepted()
+                                && pending.host_id.as_deref() == Some(host_id.as_str())
+                                && pending.shared_workspace_id.as_deref().unwrap_or("")
+                                    == sw_id.as_str()
+                            {
+                                let inserted = if already_reconciled {
+                                    false
+                                } else {
+                                    pending.observed_tainted_remote_ids.insert(tid.clone())
+                                };
+                                (inserted, pending.observed_tainted_remote_ids.len())
+                            } else {
+                                (false, 0)
+                            }
+                        };
+                        ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                        {
+                            let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                            if let Some(q) = unresolved.get_mut(&key) {
+                                for entry in q.iter_mut() {
+                                    entry.preexisting_remote_thread_ids.insert(tid.clone());
+                                }
+                                if newly_observed && !already_reconciled && observed_count >= 2 {
+                                    let _ = q.pop_front();
+                                    if q.is_empty() {
+                                        unresolved.remove(&key);
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let already_reconciled =
+                        ui.is_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                    let popped_unresolved = {
+                        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                        let key = (host_id.clone(), sw_id.clone());
+                        let front_matches =
+                            !already_reconciled
+                                && unresolved.get(&key).and_then(|q| q.front()).is_some_and(
+                                    |entry| !entry.preexisting_remote_thread_ids.contains(&tid),
+                                );
+                        if front_matches {
+                            if let Some(q) = unresolved.get_mut(&key) {
+                                let _ = q.pop_front();
+                                if q.is_empty() {
+                                    unresolved.remove(&key);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if popped_unresolved {
+                        ui.record_reconciled_expired_remote_id(&host_id, &sw_id, &tid);
+                    }
+                    popped_unresolved
+                };
+
+                if suppress_tainted_claim {
+                    let mut model = ui.model.borrow_mut();
+                    let entry = model.remote_host_states.entry(host_id.clone()).or_default();
+                    if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
+                        *existing = thread;
+                    } else {
+                        entry.threads.insert(0, thread);
+                    }
+                    dirty.sidebar = true;
+                } else {
+                    // R2-03 / R2-P2-01 / R2-P2-02 / R2-P2-05: claim an in-flight `CreateRemoteThread`
+                    // ONLY when `(host_id, shared_workspace_id)` matches, `!p.tainted_at_creation`,
+                    // `p.observed_tainted_remote_ids.is_empty()`, AND `tid` was NOT in the
+                    // creation-time snapshot `preexisting_remote_thread_ids`.
+                    let (matched_pending_create, released_switched_create) = {
+                        let mut slot = ui.pending_thread_create.borrow_mut();
+                        let matches_target = slot.as_ref().is_some_and(|p| {
+                            p.origin == PendingCreateOrigin::Remote
+                                && p.is_accepted()
+                                && !p.tainted_at_creation
+                                && p.observed_tainted_remote_ids.is_empty()
+                                && p.host_id.as_deref() == Some(host_id.as_str())
+                                && p.shared_workspace_id.as_deref().unwrap_or("") == sw_id.as_str()
+                                && !p.preexisting_remote_thread_ids.contains(&tid)
+                        });
+                        if matches_target {
+                            let still_on_new_thread = {
+                                let p = slot.as_ref().expect("checked matches_target");
+                                ui.latest_selection
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|sel| sel.is_new_thread_with_gen(p.selection_gen))
+                            };
+                            if still_on_new_thread {
+                                (slot.take(), None)
+                            } else {
+                                (None, slot.take())
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    };
+
+                    let accept_active = if matched_pending_create.is_some() {
+                        true
+                    } else if released_switched_create.is_some() {
+                        false
+                    } else {
+                        ui.latest_selection
+                            .borrow()
+                            .as_ref()
+                            .is_none_or(|sel| sel.matches_remote(&host_id, &tid))
+                    };
+
+                    if !accept_active {
+                        // Stale remote open OR remote create completed after user switched to thread B:
+                        // update sidebar summary only, clear original draft only if version matches
+                        // (preserving `b7908a7` semantics for `released_switched_create`), NEVER steal
+                        // active view or rebind remote stream!
+                        let mut model = ui.model.borrow_mut();
+                        let entry = model.remote_host_states.entry(host_id.clone()).or_default();
+                        if let Some(existing) =
+                            entry.threads.iter_mut().find(|t| t.thread_id == tid)
+                        {
+                            *existing = thread;
+                        } else {
+                            entry.threads.insert(0, thread);
+                        }
+                        if let Some(ref p) = released_switched_create
+                            && !p.is_queued_submit
+                        {
+                            let owner = (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                            if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                                ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                            }
+                        }
+                        dirty.sidebar = true;
+                    } else {
+                        let origin = Origin::Remote {
+                            host: host_id.clone(),
+                        };
+                        {
+                            let mut model = ui.model.borrow_mut();
+                            model.apply_remote_thread_opened_with_pending(
+                                host_id.clone(),
+                                thread,
+                                snapshot,
+                                pending_interactions,
+                                subscription_id,
+                            );
+                            if let Some(ref p) = matched_pending_create
+                                && !p.is_queued_submit
+                            {
+                                let owner =
+                                    (!p.draft_key.is_empty()).then_some(p.draft_key.as_str());
+                                if model.clear_draft_if_version_matches(owner, p.draft_version) {
+                                    ui.record_draft_saved(&p.draft_key, p.draft_version, true);
+                                }
+                            }
+                        }
+                        if matched_pending_create.is_some() {
+                            // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
+                            let next_gen = ui.next_request_generation();
+                            *ui.latest_selection.borrow_mut() =
+                                Some(LatestSelectionTarget::Thread {
+                                    host_id: Some(host_id.clone()),
+                                    shared_workspace_id: (!sw_id.is_empty())
+                                        .then_some(sw_id.clone()),
+                                    thread_id: tid.clone(),
+                                    generation: next_gen,
+                                });
+                            ui.notify_recovery_target(
+                                None,
+                                Some((
+                                    host_id.clone(),
+                                    tid.clone(),
+                                    (!sw_id.is_empty()).then_some(sw_id),
+                                )),
+                            );
+                        }
+                        let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
+                        let pref_key = remote_thread_pref_key(&host_id, &tid);
+                        let _ = clear_thread_unread_preference(&pref_key);
+                        // F6 / R2-06: single authoritative open + activate mutation; when 64-cap rejects
+                        // the 65th tab, honestly set `session_tab_active` to `None`.
+                        if !ui.open_and_activate_session_tab(pref_key) {
+                            ui.set_session_tab_active_authoritative(None);
+                        }
+                        effects.push(EffectRequest::RebindRemoteStreamScope {
+                            host_id: host_id.clone(),
+                            thread_id: tid.clone(),
+                        });
+                        dirty.mark_thread_list_rebuild(origin.clone(), tid.clone());
+                        dirty.mark_refresh_mounted_thread(origin, tid);
+                        dirty.evict_non_resident_rows = true;
+                        dirty.sidebar = true;
+                        dirty.session_tabs = true;
+                        dirty.composer = true;
+                        dirty.workspace = true;
+                        dirty.active_thread_changed = true;
+                    }
+                }
             }
         }
         CoreEvent::RemoteThreadUpdated {
@@ -2324,9 +2620,22 @@ pub fn reduce(
             for tid in &archived_thread_ids {
                 dirty.mark_dispose_thread(Origin::Local, tid.clone());
             }
-            ui.model
-                .borrow_mut()
-                .apply_threads_archived(&archived_thread_ids, archived_threads);
+            {
+                let mut model = ui.model.borrow_mut();
+                // R2-06: when `affected_active` is true, clear `active_thread_id` before calling
+                // Core's `apply_threads_archived` so its legacy `updated_at_ms` fallback never
+                // selects a different thread and prematurely evicts the real session-tab
+                // successor's resident transcript before `converge_active_target_after_removal`!
+                if affected_active
+                    && model
+                        .active_thread_id
+                        .as_deref()
+                        .is_some_and(|id| archived_set.contains(id))
+                {
+                    model.active_thread_id = None;
+                }
+                model.apply_threads_archived(&archived_thread_ids, archived_threads);
+            }
             // R2-06: synchronously remove archived thread tabs and converge active tab, model,
             // `latest_selection`, recovery target, and preferences onto ONE single successor!
             let _ = ui.remove_session_tabs_authoritative(&tab_keys);
@@ -2477,6 +2786,26 @@ pub fn reduce(
             // the pending creation's origin & target (never let an unrelated `SubmitPrompt` error
             // on another session clear a remote pending create!).
             let (base_op, target_arg) = super::recovery::parse_operation_and_target(&operation);
+            // R2-04: while post-Lagged FIFO snapshot fence is active, drop stale pre-Lagged read
+            // errors completely without touching coordinator slots or showing misleading toasts.
+            if base_op == "SearchThreads"
+                && ui
+                    .search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            {
+                return;
+            }
+            if matches!(
+                base_op,
+                "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" | "LoadNewerTranscriptPage"
+            ) && ui
+                .page_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+            {
+                return;
+            }
             if base_op == "OpenRemoteThread"
                 && let Some(arg) = target_arg
                 && let Some((h, t)) = arg.split_once('/')
@@ -2489,7 +2818,7 @@ pub fn reduce(
             {
                 let mut slot = ui.pending_thread_create.borrow_mut();
                 let matches_pending = slot.as_ref().is_some_and(|p| {
-                    if !p.is_accepted() {
+                    if !p.is_accepted() && !p.is_expired_awaiting_verification() {
                         return false;
                     }
                     match p.origin {
@@ -2531,12 +2860,62 @@ pub fn reduce(
                                         } if *generation == p.selection_gen
                                     )
                                 });
-                            on_local_create && target_arg.is_none()
+                            target_arg.is_none()
+                                && (on_local_create || p.is_expired_awaiting_verification())
                         }
                     }
                 });
                 if matches_pending {
                     *slot = None;
+                    cleared = true;
+                }
+            }
+            // R2-03 (P1-1a / P2-2): if this `CreateRemoteThread` error did NOT match the active
+            // `pending_thread_create` slot (whether the slot is empty or occupied by a different
+            // `(H2, W2)` or local creation), pop one matching entry from
+            // `unresolved_expired_remote_creates` (excluding the active slot's own `(H2, W2)`).
+            if !cleared && base_op == "CreateRemoteThread" {
+                let active_slot_remote_key: Option<(String, String)> = {
+                    let slot = ui.pending_thread_create.borrow();
+                    slot.as_ref().and_then(|p| {
+                        if p.origin == PendingCreateOrigin::Remote {
+                            p.host_id.as_ref().map(|h| {
+                                (h.clone(), p.shared_workspace_id.clone().unwrap_or_default())
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                let is_excluded = |k: &(String, String)| active_slot_remote_key.as_ref() == Some(k);
+                let matched_key = match target_arg {
+                    Some(arg) => unresolved
+                        .keys()
+                        .find(|k| !is_excluded(*k) && arg == format!("{}/{}", k.0, k.1).as_str())
+                        .or_else(|| {
+                            unresolved
+                                .keys()
+                                .find(|k| !is_excluded(*k) && arg == k.0.as_str())
+                        })
+                        .cloned(),
+                    None => {
+                        let mut candidates = unresolved.keys().filter(|k| !is_excluded(*k));
+                        let first = candidates.next().cloned();
+                        if candidates.next().is_none() {
+                            first
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(key) = matched_key
+                    && let Some(queue) = unresolved.get_mut(&key)
+                {
+                    let _ = queue.pop_front();
+                    if queue.is_empty() {
+                        unresolved.remove(&key);
+                    }
                     cleared = true;
                 }
             }
@@ -2552,6 +2931,7 @@ pub fn reduce(
                 let next_search = {
                     let mut coord = ui.search_coordinator.borrow_mut();
                     coord.in_flight = None;
+                    coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
                     let next = if !coord.is_busy() {
                         coord.take_next_queued()
@@ -2588,6 +2968,7 @@ pub fn reduce(
                 let next_page = {
                     let mut coord = ui.page_coordinator.borrow_mut();
                     coord.older_in_flight = None;
+                    coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
                     let next = if coord.older_in_flight.is_none()
                         && coord.older_pending_dispatch.is_none()
@@ -2624,6 +3005,7 @@ pub fn reduce(
                 let next_page = {
                     let mut coord = ui.page_coordinator.borrow_mut();
                     coord.newer_in_flight = None;
+                    coord.fence_notice_active = false;
                     coord.last_error = Some(format!("{operation}: {message}"));
                     let next = if coord.newer_in_flight.is_none()
                         && coord.newer_pending_dispatch.is_none()
@@ -2682,6 +3064,106 @@ fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
         .borrow()
         .iter()
         .any(|e| e.read_track.as_ref() == Some(meta))
+}
+
+/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation AND safely drains matching
+/// entries in `unresolved_expired_remote_creates` once an authoritative `RemoteHostThreadsLoaded`
+/// or `InitialStateLoaded` snapshot reveals newly created remote thread(s) on `(host_id,
+/// shared_workspace_id)` not present in `preexisting_remote_thread_ids` or
+/// `reconciled_expired_remote_ids` (`R2-03`).
+///
+/// Safety guards:
+/// - Refuses to drain `unresolved_expired_remote_creates[(H, W)]` while an active
+///   `QueuedUnaccepted` / `AcceptedAwaitingReply` remote creation exists on the same `(H, W)`,
+///   preventing an in-flight `Y`'s own newly listed thread from prematurely popping `X`.
+/// - Records every matched `(H, W, thread_id)` in `reconciled_expired_remote_ids` so a thread
+///   already consumed for an earlier expired `X1` can never pop a second queued `X2`.
+/// - Never touches current drafts or active selection.
+fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
+    let mut reconciled = false;
+
+    // R3 P2-4: intentionally skip thread IDs already present in `reconciled_expired_remote_ids`
+    // (conservative safeguard: a thread already consumed by an earlier reconciliation/suppression
+    // must never prematurely clear an unrelated `ExpiredAwaitingVerification` slot, even if that
+    // defers clearance until a fresh unconsumed reply/snapshot or manual `finish`).
+    let matched_slot_triple: Option<(String, String, String)> = {
+        let slot = ui.pending_thread_create.borrow();
+        if let Some(p) = slot.as_ref()
+            && p.origin == PendingCreateOrigin::Remote
+            && p.is_expired_awaiting_verification()
+            && let Some(hid) = p.host_id.as_deref()
+        {
+            let sw_id = p.shared_workspace_id.as_deref().unwrap_or("");
+            let model = ui.model.borrow();
+            model.remote_host_states.get(hid).and_then(|st| {
+                st.threads
+                    .iter()
+                    .find(|t| {
+                        t.shared_workspace_id == sw_id
+                            && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
+                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
+                    })
+                    .map(|t| (hid.to_owned(), sw_id.to_owned(), t.thread_id.clone()))
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((hid, sw_id, tid)) = matched_slot_triple {
+        *ui.pending_thread_create.borrow_mut() = None;
+        ui.transient.borrow_mut().last_submit_rejection = None;
+        ui.record_reconciled_expired_remote_id(&hid, &sw_id, &tid);
+        reconciled = true;
+    }
+
+    let active_pending_remote_key: Option<(String, String)> = {
+        let slot = ui.pending_thread_create.borrow();
+        slot.as_ref().and_then(|p| {
+            if p.origin == PendingCreateOrigin::Remote && !p.is_expired_awaiting_verification() {
+                p.host_id
+                    .as_ref()
+                    .map(|h| (h.clone(), p.shared_workspace_id.clone().unwrap_or_default()))
+            } else {
+                None
+            }
+        })
+    };
+
+    {
+        let model = ui.model.borrow();
+        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+        let keys: Vec<(String, String)> = unresolved.keys().cloned().collect();
+        for key in keys {
+            if active_pending_remote_key.as_ref() == Some(&key) {
+                continue;
+            }
+            let (ref hid, ref sw_id) = key;
+            let Some(st) = model.remote_host_states.get(hid) else {
+                continue;
+            };
+            if let Some(queue) = unresolved.get_mut(&key) {
+                while let Some(front) = queue.front() {
+                    let newly_seen = st.threads.iter().find(|t| {
+                        t.shared_workspace_id == *sw_id
+                            && !front.preexisting_remote_thread_ids.contains(&t.thread_id)
+                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
+                    });
+                    if let Some(t) = newly_seen {
+                        ui.record_reconciled_expired_remote_id(hid, sw_id, &t.thread_id);
+                        let _ = queue.pop_front();
+                        reconciled = true;
+                    } else {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    unresolved.remove(&key);
+                }
+            }
+        }
+    }
+
+    reconciled
 }
 
 #[derive(Debug, Clone)]

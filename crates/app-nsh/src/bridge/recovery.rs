@@ -12,6 +12,7 @@
 //!   ONLY a snapshot matching the current target may lift active-thread isolation (`F4`).
 //! - Snapshot errors, disconnections, or timeouts exit isolation cleanly with a visible error.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use workbench_core::command::{CoreEvent, EventSeqGuard, UiCommand};
@@ -258,10 +259,19 @@ pub struct RecoveryCoordinator {
     /// Blocks unsolicited/late `PinnedThreadsHydrated` arriving in `Idle` after cold-start or a
     /// finished/failed/timed-out recovery cycle (`R2-05`).
     block_unsolicited_idle_hydrate: bool,
-    /// Superseded local `SelectThread` responses still in flight from earlier generations/targets.
-    stale_local_to_drain: Vec<String>,
-    /// Superseded remote `OpenRemoteThread` responses still in flight from earlier generations/targets.
-    stale_remote_to_drain: Vec<(String, String)>,
+    /// Blocks an unsolicited late `ThreadSelected` from a failed/timed-out active reload in `Idle`
+    /// until the user explicitly selects a target or a new recovery begins (`R2-05`).
+    block_unsolicited_idle_local_reload: Option<String>,
+    /// Blocks an unsolicited late `RemoteThreadOpened` from a failed/timed-out active reload in
+    /// `Idle` until the user explicitly selects a target or a new recovery begins (`R2-05`).
+    block_unsolicited_idle_remote_reload: Option<(String, String)>,
+    /// Superseded local `SelectThread` response counts per `thread_id` still potentially in flight
+    /// from earlier generations/targets (capped at [`MAX_STALE_DRAIN_PER_STAGE`], `R2-05`).
+    stale_local_to_drain: BTreeMap<String, usize>,
+    /// Superseded remote `OpenRemoteThread` response counts per `(host_id, thread_id)` still
+    /// potentially in flight from earlier generations/targets (capped at [`MAX_STALE_DRAIN_PER_STAGE`],
+    /// NEVER cleared by local `InitialStateLoaded` because remote RPC is asynchronous, `R2-05`).
+    stale_remote_to_drain: BTreeMap<(String, String), usize>,
     /// Bounded per-stage timeout deadline (`R2-05`).
     stage_deadline: Option<Instant>,
     /// Configurable per-stage timeout duration (defaults to [`RECOVERY_STAGE_TIMEOUT`]).
@@ -290,8 +300,10 @@ impl Default for RecoveryCoordinator {
             confirm_refetch_count: 0,
             block_unsolicited_idle_initial: false,
             block_unsolicited_idle_hydrate: false,
-            stale_local_to_drain: Vec::new(),
-            stale_remote_to_drain: Vec::new(),
+            block_unsolicited_idle_local_reload: None,
+            block_unsolicited_idle_remote_reload: None,
+            stale_local_to_drain: BTreeMap::new(),
+            stale_remote_to_drain: BTreeMap::new(),
             stage_deadline: None,
             stage_timeout: RECOVERY_STAGE_TIMEOUT,
             recovery_started_at: None,
@@ -454,25 +466,35 @@ impl RecoveryCoordinator {
                 target_remote,
                 ..
             } => {
-                for _ in 0..accepted_count {
-                    if let Some(tid) = target_local_thread {
-                        self.stale_local_to_drain.push(tid.clone());
-                    }
-                    if let Some((h, t, _)) = target_remote {
-                        self.stale_remote_to_drain.push((h.clone(), t.clone()));
-                    }
+                if let Some(tid) = target_local_thread {
+                    let entry = self.stale_local_to_drain.entry(tid.clone()).or_insert(0);
+                    *entry = entry
+                        .saturating_add(accepted_count)
+                        .min(MAX_STALE_DRAIN_PER_STAGE);
+                }
+                if let Some((h, t, _)) = target_remote {
+                    let entry = self
+                        .stale_remote_to_drain
+                        .entry((h.clone(), t.clone()))
+                        .or_insert(0);
+                    *entry = entry
+                        .saturating_add(accepted_count)
+                        .min(MAX_STALE_DRAIN_PER_STAGE);
                 }
             }
         }
     }
 
     /// Immediately updates the recovery reload target when the user switches sessions (or enters
-    /// blank `NewThread`) mid-recovery (`F4`, `R2-05`).
+    /// blank `NewThread`) mid-recovery (`F4`, `R2-05`, `R2-06`).
     pub fn update_user_target(
         &mut self,
         local_thread: Option<String>,
         remote_thread: Option<(String, String, Option<String>)>,
     ) {
+        // Explicit target change supersedes any prior abandoned Idle active-reload block.
+        self.block_unsolicited_idle_local_reload = None;
+        self.block_unsolicited_idle_remote_reload = None;
         if !self.is_recovering() {
             return;
         }
@@ -494,7 +516,7 @@ impl RecoveryCoordinator {
             ..
         } = &mut self.stage
         {
-            // R2-05: navigating to blank `NewThread` `(None, None)` cancels stale thread reload.
+            // R2-05 / R2-06: navigating to blank `NewThread` `(None, None)` cancels stale thread reload.
             if local_thread.is_none() && remote_thread.is_none() {
                 self.finish_recovery();
                 return;
@@ -503,6 +525,57 @@ impl RecoveryCoordinator {
             *target_remote = remote_thread;
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
         }
+    }
+
+    /// Completes `AwaitingActiveThreadReload` immediately when an intra-batch target convergence
+    /// switched to an already-resident target that needs no reload command (`R2-06`).
+    pub fn complete_active_reload_already_resident(&mut self) -> bool {
+        if matches!(self.stage, RecoveryStage::AwaitingActiveThreadReload { .. }) {
+            self.finish_recovery();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Builds the generation-tagged reload command for the current `AwaitingActiveThreadReload`
+    /// target, if any (`R2-06`).
+    pub fn build_active_reload_command(&self) -> Option<RecoveryCommand> {
+        let RecoveryStage::AwaitingActiveThreadReload {
+            generation,
+            target_local_thread,
+            target_remote,
+        } = &self.stage
+        else {
+            return None;
+        };
+        if let Some((host_id, thread_id, shared_ws)) = target_remote.clone() {
+            return Some(RecoveryCommand {
+                generation: *generation,
+                target: RecoveryTarget::RemoteThread {
+                    host_id: host_id.clone(),
+                    thread_id: thread_id.clone(),
+                },
+                command: UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: shared_ws,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    stream_queue_capacity: None,
+                },
+            });
+        }
+        if let Some(thread_id) = target_local_thread.clone() {
+            return Some(RecoveryCommand {
+                generation: *generation,
+                target: RecoveryTarget::LocalThread(thread_id.clone()),
+                command: UiCommand::SelectThread {
+                    thread_id,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
+            });
+        }
+        None
     }
 
     /// Convenience wrapper over [`Self::classify_incoming_event_with_context`] for callers without
@@ -545,6 +618,30 @@ impl RecoveryCoordinator {
                         RecoveryEventDisposition::DropStale
                     } else {
                         self.block_unsolicited_idle_hydrate = true;
+                        RecoveryEventDisposition::Accept
+                    }
+                }
+                CoreEvent::ThreadSelected { thread, .. } => {
+                    if self.block_unsolicited_idle_local_reload.as_deref()
+                        == Some(thread.id.as_str())
+                    {
+                        self.block_unsolicited_idle_local_reload = None;
+                        RecoveryEventDisposition::DropStale
+                    } else {
+                        RecoveryEventDisposition::Accept
+                    }
+                }
+                CoreEvent::RemoteThreadOpened {
+                    host_id, thread, ..
+                } => {
+                    if self
+                        .block_unsolicited_idle_remote_reload
+                        .as_ref()
+                        .is_some_and(|(h, t)| h == host_id && t == &thread.thread_id)
+                    {
+                        self.block_unsolicited_idle_remote_reload = None;
+                        RecoveryEventDisposition::DropStale
+                    } else {
                         RecoveryEventDisposition::Accept
                     }
                 }
@@ -623,53 +720,125 @@ impl RecoveryCoordinator {
                 RecoveryEventDisposition::Accept
             }
             CoreEvent::ThreadSelected { thread, .. } => {
-                if let Some(pos) = self
-                    .stale_local_to_drain
-                    .iter()
-                    .position(|id| id == &thread.id)
-                {
-                    self.stale_local_to_drain.remove(pos);
-                    return RecoveryEventDisposition::DropStale;
-                }
-                if let RecoveryStage::AwaitingActiveThreadReload {
-                    target_local_thread,
-                    target_remote,
-                    ..
-                } = &self.stage
-                {
-                    if unaccepted_in_backpressure {
-                        return RecoveryEventDisposition::DropStale;
-                    }
-                    let matches_expected = target_remote.is_none()
-                        && target_local_thread.as_deref() == Some(thread.id.as_str());
+                let active_reload = match &self.stage {
+                    RecoveryStage::AwaitingActiveThreadReload {
+                        generation,
+                        target_local_thread,
+                        target_remote,
+                    } => Some((
+                        *generation,
+                        target_remote.is_none()
+                            && target_local_thread.as_deref() == Some(thread.id.as_str()),
+                    )),
+                    _ => None,
+                };
+                if let Some((generation, matches_expected)) = active_reload {
                     if !matches_expected {
+                        let _ = decrement_stale_count(&mut self.stale_local_to_drain, &thread.id);
                         return RecoveryEventDisposition::DropStale;
                     }
+                    if unaccepted_in_backpressure {
+                        let _ = decrement_stale_count(&mut self.stale_local_to_drain, &thread.id);
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    if decrement_stale_count(&mut self.stale_local_to_drain, &thread.id) {
+                        if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                            && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                        {
+                            self.confirm_refetch_count =
+                                self.confirm_refetch_count.saturating_add(1);
+                            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                            return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                                RecoveryCommand {
+                                    generation,
+                                    target: RecoveryTarget::LocalThread(thread.id.clone()),
+                                    command: UiCommand::SelectThread {
+                                        thread_id: thread.id.clone(),
+                                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                                    },
+                                },
+                            );
+                        }
+                        return RecoveryEventDisposition::DropStale;
+                    }
+                    return RecoveryEventDisposition::Accept;
+                }
+                if decrement_stale_count(&mut self.stale_local_to_drain, &thread.id) {
+                    return RecoveryEventDisposition::DropStale;
                 }
                 RecoveryEventDisposition::Accept
             }
             CoreEvent::RemoteThreadOpened {
                 host_id, thread, ..
             } => {
-                if let Some(pos) = self
-                    .stale_remote_to_drain
-                    .iter()
-                    .position(|(h, t)| h == host_id && t == &thread.thread_id)
-                {
-                    self.stale_remote_to_drain.remove(pos);
-                    return RecoveryEventDisposition::DropStale;
-                }
-                if let RecoveryStage::AwaitingActiveThreadReload { target_remote, .. } = &self.stage
-                {
+                let remote_key = (host_id.clone(), thread.thread_id.clone());
+                let active_reload = match &self.stage {
+                    RecoveryStage::AwaitingActiveThreadReload {
+                        generation,
+                        target_remote,
+                        ..
+                    } => {
+                        let matched_sw = target_remote.as_ref().and_then(|(h, t, sw)| {
+                            (h == host_id && t == &thread.thread_id).then(|| sw.clone())
+                        });
+                        Some((*generation, matched_sw))
+                    }
+                    _ => None,
+                };
+                if let Some((generation, matched_sw)) = active_reload {
+                    let Some(shared_ws) = matched_sw else {
+                        let _ = decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key);
+                        return RecoveryEventDisposition::DropStale;
+                    };
                     if unaccepted_in_backpressure {
+                        let _ = decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key);
                         return RecoveryEventDisposition::DropStale;
                     }
-                    let matches_expected = target_remote
-                        .as_ref()
-                        .is_some_and(|(h, t, _)| h == host_id && t == &thread.thread_id);
-                    if !matches_expected {
+                    // R2-05 (Core monotonic stream-generation guarantee — scoped strictly to
+                    // `OpenRemoteThread` recovery streams): Core's
+                    // `crates/core/src/command/remote_views.rs:945-947` drops any earlier remote
+                    // open signal once a newer `OpenRemoteThread` generation is active
+                    // (`if active_gen != Some(generation) { return; }`), so real Core strictly
+                    // prevents a Gen1 `RemoteThreadOpened` from arriving AFTER Gen2's fresh
+                    // `RemoteThreadOpened`. Bounding ambiguity with `DropAmbiguousAndRefetch`
+                    // therefore deterministically converges both when Gen1 was dropped in `Lagged`
+                    // and when Gen1 arrived ahead of Gen2.
+                    //
+                    // Note (R-205e P2-8): this `active_gen` ordering guarantee applies ONLY to
+                    // `OpenRemoteThread` recovery stream generations; it does NOT apply to
+                    // `CreateRemoteThread` completion callbacks invoking `dispatch_open_remote_thread`
+                    // (`crates/core/src/command/driver.rs:622-635`), which are guarded independently
+                    // by `R2-03`'s `tainted_at_creation` + `unresolved_expired_remote_creates`.
+                    if decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key) {
+                        if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                            && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                        {
+                            self.confirm_refetch_count =
+                                self.confirm_refetch_count.saturating_add(1);
+                            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                            return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                                RecoveryCommand {
+                                    generation,
+                                    target: RecoveryTarget::RemoteThread {
+                                        host_id: host_id.clone(),
+                                        thread_id: thread.thread_id.clone(),
+                                    },
+                                    command: UiCommand::OpenRemoteThread {
+                                        host_id: host_id.clone(),
+                                        thread_id: thread.thread_id.clone(),
+                                        shared_workspace_id: shared_ws,
+                                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                                        stream_queue_capacity: None,
+                                    },
+                                },
+                            );
+                        }
                         return RecoveryEventDisposition::DropStale;
                     }
+                    return RecoveryEventDisposition::Accept;
+                }
+                if decrement_stale_count(&mut self.stale_remote_to_drain, &remote_key) {
+                    return RecoveryEventDisposition::DropStale;
                 }
                 RecoveryEventDisposition::Accept
             }
@@ -783,6 +952,8 @@ impl RecoveryCoordinator {
         self.confirm_refetch_count = 0;
         self.block_unsolicited_idle_initial = true;
         self.block_unsolicited_idle_hydrate = true;
+        self.block_unsolicited_idle_local_reload = None;
+        self.block_unsolicited_idle_remote_reload = None;
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
@@ -818,6 +989,12 @@ impl RecoveryCoordinator {
         self.initial_domain_isolated = false;
         self.stage_command_state = StageCommandState::PendingDispatch;
         self.confirm_refetch_count = 0;
+        // R2-05 FIFO proof: Core executes local `SelectThread` and `LoadInitialState` synchronously
+        // in strict FIFO order on the single command loop. Once Gen N's confirmed fresh
+        // `InitialStateLoaded` arrives, every `< N` local `SelectThread` has already finished
+        // (delivered earlier or dropped in `Lagged`), so `stale_local_to_drain` is provably empty.
+        // Remote `stale_remote_to_drain` is NEVER cleared here because remote RPC is asynchronous!
+        self.stale_local_to_drain.clear();
         let hydrate_ids = collect_local_hydration_ids(prefs);
         if !hydrate_ids.is_empty() {
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
@@ -1006,7 +1183,28 @@ impl RecoveryCoordinator {
         }
         let err = format!("同步恢复失败（{operation}）：{message}");
         self.last_error = Some(err.clone());
+        let abandoned_local = match &self.stage {
+            RecoveryStage::AwaitingActiveThreadReload {
+                target_local_thread,
+                ..
+            } if matches!(self.stage_command_state, StageCommandState::Accepted { .. }) => {
+                target_local_thread.clone()
+            }
+            _ => None,
+        };
+        let abandoned_remote = match &self.stage {
+            RecoveryStage::AwaitingActiveThreadReload { target_remote, .. }
+                if matches!(self.stage_command_state, StageCommandState::Accepted { .. }) =>
+            {
+                target_remote
+                    .as_ref()
+                    .map(|(h, t, _)| (h.clone(), t.clone()))
+            }
+            _ => None,
+        };
         self.finish_recovery();
+        self.block_unsolicited_idle_local_reload = abandoned_local;
+        self.block_unsolicited_idle_remote_reload = abandoned_remote;
         Some(err)
     }
 
@@ -1021,6 +1219,8 @@ impl RecoveryCoordinator {
         self.confirm_refetch_count = 0;
         self.block_unsolicited_idle_initial = true;
         self.block_unsolicited_idle_hydrate = true;
+        self.block_unsolicited_idle_local_reload = None;
+        self.block_unsolicited_idle_remote_reload = None;
         self.last_finished_recovery_started_at = self.recovery_started_at.take();
         self.stage_deadline = None;
         // P2-02: always clear stale drain counters on recovery completion/failure so an
@@ -1030,6 +1230,18 @@ impl RecoveryCoordinator {
         self.stale_local_to_drain.clear();
         self.stale_remote_to_drain.clear();
     }
+}
+
+fn decrement_stale_count<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) -> bool {
+    let Some(count) = map.get_mut(key) else {
+        return false;
+    };
+    if *count <= 1 {
+        map.remove(key);
+    } else {
+        *count -= 1;
+    }
+    true
 }
 
 /// Parses Core error operation strings such as `"OpenRemoteThread(peer-a/thr-1)"` or

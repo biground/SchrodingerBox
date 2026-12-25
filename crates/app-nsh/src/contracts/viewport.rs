@@ -84,6 +84,7 @@ pub struct GhostPresentReceipt {
     pub key: GhostPresentKey,
     pub window_id: String,
     pub frame_id: u64,
+    pub invalidation_generation: u64,
     pub presented_at: Instant,
 }
 
@@ -105,7 +106,7 @@ pub struct GhostPresentTracker {
     frame_floor: u64,
     /// Monotonic invalidation generation incremented on blur, occlusion, or window switch (`Prep-E`).
     invalidation_generation: u64,
-    pending_by_owner: HashMap<String, GhostPresentKey>,
+    pending_by_owner: HashMap<String, (GhostPresentKey, u64)>,
     presented_by_owner: HashMap<String, GhostPresentReceipt>,
 }
 
@@ -204,19 +205,23 @@ impl GhostPresentTracker {
         self.presented_by_owner.clear();
     }
 
-    /// Registers a newly clipped ghost-text candidate as **pending** (not yet presented).
+    /// Registers a newly clipped ghost-text candidate as **pending** (not yet presented) bound to
+    /// the current [`Self::invalidation_generation`].
     /// Any previous presentation receipt for the same owner is invalidated immediately.
     pub fn mark_candidate_pending(&mut self, key: GhostPresentKey) {
         let owner = key.owner.clone();
         self.presented_by_owner.remove(&owner);
-        self.pending_by_owner.insert(owner, key);
+        self.pending_by_owner
+            .insert(owner, (key, self.invalidation_generation));
     }
 
     /// Confirms presentation strictly when:
     /// - the expected window is active and unoccluded,
     /// - `receipt.window_id` matches `expected_window_id`,
     /// - `receipt.frame_id` is non-zero and strictly greater than BOTH `last_confirmed_frame_id`
-    ///   and `frame_floor`, and
+    ///   and `frame_floor`,
+    /// - `receipt.invalidation_generation` matches BOTH the tracker's current
+    ///   `invalidation_generation` AND the generation captured when the pending key was registered,
     /// - `receipt.key` matches the currently pending key for that owner (`Prep-E`).
     pub fn confirm_presented(&mut self, receipt: GhostPresentReceipt) -> bool {
         if !self.window_active || self.window_occluded {
@@ -229,13 +234,17 @@ impl GhostPresentTracker {
             || receipt.frame_id == 0
             || receipt.frame_id <= self.last_confirmed_frame_id
             || receipt.frame_id <= self.frame_floor
+            || receipt.invalidation_generation != self.invalidation_generation
         {
             return false;
         }
-        let matches_pending = self
-            .pending_by_owner
-            .get(&receipt.key.owner)
-            .is_some_and(|pending| pending == &receipt.key);
+        let matches_pending = self.pending_by_owner.get(&receipt.key.owner).is_some_and(
+            |(pending_key, pending_gen)| {
+                pending_key == &receipt.key
+                    && *pending_gen == self.invalidation_generation
+                    && *pending_gen == receipt.invalidation_generation
+            },
+        );
         if matches_pending {
             self.last_confirmed_frame_id = receipt.frame_id;
             self.frame_floor = self.frame_floor.max(receipt.frame_id);
@@ -248,7 +257,8 @@ impl GhostPresentTracker {
     }
 
     /// Returns `true` strictly when `key` has an active verified presentation receipt on the
-    /// expected active, unoccluded window with a valid monotonic `frame_id` (`F8`, `Prep-E`).
+    /// expected active, unoccluded window with a valid monotonic `frame_id` and current
+    /// `invalidation_generation` (`F8`, `Prep-E`).
     pub fn is_presented(&self, key: &GhostPresentKey) -> bool {
         if !self.window_active || self.window_occluded {
             return false;
@@ -256,13 +266,15 @@ impl GhostPresentTracker {
         self.presented_by_owner.get(&key.owner).is_some_and(|r| {
             &r.key == key
                 && r.window_id == self.expected_window_id
+                && r.invalidation_generation == self.invalidation_generation
                 && r.frame_id > 0
                 && r.frame_id >= self.last_confirmed_frame_id
                 && r.frame_id >= self.frame_floor
         })
     }
 
-    /// Explicitly verifies `key` against a specific `window_id` and minimum `frame_id` (`Prep-E`).
+    /// Explicitly verifies `key` against a specific `window_id`, minimum `frame_id`, and current
+    /// `invalidation_generation` (`Prep-E`).
     pub fn is_presented_for(
         &self,
         key: &GhostPresentKey,
@@ -275,6 +287,7 @@ impl GhostPresentTracker {
         self.presented_by_owner.get(&key.owner).is_some_and(|r| {
             &r.key == key
                 && r.window_id == window_id
+                && r.invalidation_generation == self.invalidation_generation
                 && r.frame_id
                     >= min_frame_id
                         .max(self.last_confirmed_frame_id)
@@ -771,6 +784,7 @@ mod tests {
             "pending candidate must NOT steal Tab before presentation receipt"
         );
 
+        let gen0 = tracker.invalidation_generation();
         let wrong_round = GhostPresentReceipt {
             key: GhostPresentKey {
                 round: 99,
@@ -778,6 +792,7 @@ mod tests {
             },
             window_id: "workbench".to_owned(),
             frame_id: 1,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         };
         assert!(!tracker.confirm_presented(wrong_round));
@@ -787,6 +802,7 @@ mod tests {
             key: key.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 2,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         };
         assert!(tracker.confirm_presented(valid));
@@ -800,6 +816,7 @@ mod tests {
             key: key.clone(),
             window_id: "settings".to_owned(),
             frame_id: 3,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         };
         assert!(!tracker.confirm_presented(wrong_win));
@@ -808,6 +825,7 @@ mod tests {
             key: key.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 2,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         };
         assert!(!tracker.confirm_presented(stale_frame));
@@ -818,6 +836,7 @@ mod tests {
             key: key.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 4,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         }));
 
@@ -827,6 +846,7 @@ mod tests {
             key: key.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 5,
+            invalidation_generation: gen0,
             presented_at: Instant::now(),
         }));
         assert!(!tracker.is_presented_for(&key, "workbench", 1));
@@ -836,11 +856,13 @@ mod tests {
             ..key.clone()
         };
         tracker.mark_candidate_pending(key_after_blur.clone());
+        let gen_after_blur = tracker.invalidation_generation();
         tracker.set_window_occluded(true);
         assert!(!tracker.confirm_presented(GhostPresentReceipt {
             key: key_after_blur.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 6,
+            invalidation_generation: gen_after_blur,
             presented_at: Instant::now(),
         }));
         tracker.set_window_occluded(false);
@@ -849,6 +871,7 @@ mod tests {
             key: key_after_blur.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 7,
+            invalidation_generation: gen_after_blur,
             presented_at: Instant::now(),
         }));
 
@@ -857,11 +880,13 @@ mod tests {
             ..key_after_blur.clone()
         };
         tracker.mark_candidate_pending(key_after_occlude.clone());
+        let gen_after_occlude = tracker.invalidation_generation();
         let next_valid_frame = tracker.min_valid_frame_id();
         assert!(tracker.confirm_presented(GhostPresentReceipt {
             key: key_after_occlude.clone(),
             window_id: "workbench".to_owned(),
             frame_id: next_valid_frame,
+            invalidation_generation: gen_after_occlude,
             presented_at: Instant::now(),
         }));
         assert!(tracker.is_presented(&key_after_occlude));
@@ -873,6 +898,7 @@ mod tests {
             key: key_after_occlude.clone(),
             window_id: "workbench".to_owned(),
             frame_id: skipped_frame,
+            invalidation_generation: gen_after_occlude,
             presented_at: Instant::now(),
         }));
 
