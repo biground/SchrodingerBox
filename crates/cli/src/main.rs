@@ -1241,6 +1241,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Schedule(ScheduleCliAction::Trigger {
                     task_id,
                     db_path,
@@ -1276,6 +1277,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Schedule(ScheduleCliAction::List { db_path }),
             })
         }
@@ -1315,6 +1317,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Schedule(ScheduleCliAction::Status { task_id, db_path }),
             })
         }
@@ -1347,6 +1350,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Schedule(ScheduleCliAction::Sync { db_path, dry_run }),
             })
         }
