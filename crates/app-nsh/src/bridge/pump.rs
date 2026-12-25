@@ -105,6 +105,18 @@ impl PumpDriver {
         outcome: &mut PumpStepOutcome,
     ) {
         while let Some((new_local, new_remote)) = ui.take_pending_recovery_target() {
+            let (prev_local, prev_remote) = match &self.recovery.stage {
+                RecoveryStage::AwaitingActiveThreadReload {
+                    target_local_thread,
+                    target_remote,
+                    ..
+                } => (target_local_thread.clone(), target_remote.clone()),
+                _ => (None, None),
+            };
+            let target_changed = prev_local != new_local || prev_remote != new_remote;
+            let recovery_len_before = outcome.recovery_commands.len();
+            let post_ack_len_before = outcome.post_ack_commands.len();
+
             self.recovery
                 .update_user_target(new_local.clone(), new_remote.clone());
             outcome
@@ -113,6 +125,8 @@ impl PumpDriver {
             outcome
                 .post_ack_commands
                 .retain(|rcmd| self.recovery.is_command_valid(rcmd));
+            let pruned_old_recovery = outcome.recovery_commands.len() < recovery_len_before
+                || outcome.post_ack_commands.len() < post_ack_len_before;
             prune_stale_target_commands(
                 effects,
                 &mut outcome.commands,
@@ -140,13 +154,17 @@ impl PumpDriver {
                         .recovery_commands
                         .iter()
                         .any(|rc| matches!(&rc.target, RecoveryTarget::LocalThread(t) if t == tid));
+                    // R2-06 P2-2: only complete/re-issue when the recovery target genuinely
+                    // changed, an old recovery command was pruned, or reducer emitted a plain
+                    // load — preventing same-target duplicate notifications from prematurely
+                    // finishing an accepted reload or issuing a duplicate command.
                     if had_plain_load {
                         if !already_in_recovery
                             && let Some(rcmd) = self.recovery.build_active_reload_command()
                         {
                             outcome.recovery_commands.push(rcmd);
                         }
-                    } else if !already_in_recovery {
+                    } else if (target_changed || pruned_old_recovery) && !already_in_recovery {
                         let is_resident = ui
                             .model
                             .borrow()
@@ -181,7 +199,7 @@ impl PumpDriver {
                         {
                             outcome.recovery_commands.push(rcmd);
                         }
-                    } else if !already_in_recovery {
+                    } else if (target_changed || pruned_old_recovery) && !already_in_recovery {
                         let is_resident = ui
                             .model
                             .borrow()
@@ -340,9 +358,10 @@ impl PumpDriver {
                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
 
                     // 4. R2-04: arm the post-Lagged FIFO snapshot fence, release accepted
-                    //    in-flight Search / Page slots, and hold valid queued successors until
-                    //    the confirmed post-Lagged `InitialStateLoaded` arrives!
-                    reset_in_flight_reads_on_lagged(ui);
+                    //    in-flight Search / Page slots, prune any tracked reads emitted earlier
+                    //    in this batch (both `effects` and `outcome.commands`), and hold valid
+                    //    queued successors until confirmed post-Lagged `InitialStateLoaded` arrives!
+                    reset_in_flight_reads_on_lagged(ui, &mut effects, &mut outcome);
 
                     // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
@@ -394,6 +413,7 @@ impl PumpDriver {
                             if !self.recovery.is_recovering() {
                                 let prefs_snapshot = ui.preferences.get_untracked();
                                 let _ = ui.arm_hydration_guard(&prefs_snapshot);
+                                reset_in_flight_reads_on_lagged(ui, &mut effects, &mut outcome);
                                 let (active_local, active_remote) = active_reload_targets(ui);
                                 let rcmd = {
                                     let mut metrics = ui.metrics.borrow_mut();
@@ -1170,11 +1190,16 @@ fn active_reload_targets(
     (model.active_thread_id.clone(), remote)
 }
 
-/// Arms the post-`Lagged` FIFO snapshot fence on Search & Page coordinators, releases accepted
-/// in-flight slots whose replies may have been lost or delayed, keeps valid queued successors
-/// (updating same-consumer generations per `P1-01`), and holds dispatching until confirmed
+/// Arms the post-`Lagged` / post-gap FIFO snapshot fence on Search & Page coordinators, releases
+/// accepted in-flight slots whose replies may have been lost or delayed, keeps valid queued
+/// successors (updating same-consumer generations per `P1-01`), prunes any tracked reads already
+/// queued in `outcome.commands` earlier in the same batch, and holds dispatching until confirmed
 /// post-`Lagged` `InitialStateLoaded` arrives (`R2-04`).
-fn reset_in_flight_reads_on_lagged(ui: &UiStore) {
+fn reset_in_flight_reads_on_lagged(
+    ui: &UiStore,
+    effects: &mut Vec<EffectRequest>,
+    outcome: &mut PumpStepOutcome,
+) {
     let mut cancelled_reads: Vec<ReadTrackMeta> = Vec::new();
     {
         let mut coord = ui.search_coordinator.borrow_mut();
@@ -1295,11 +1320,33 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore) {
                 .is_none_or(|meta| !cancelled_reads.contains(meta))
         });
     }
+
+    // R2-04 P2-1: prune any tracked read commands emitted earlier in this same batch (both in
+    // `effects` from reducer events and in `outcome.commands` from snapshot fence promotion, e.g.
+    // `[InitialStateLoaded, Lagged]` or `[SearchResultsLoaded, Lagged]`), keeping
+    // `command_read_metas` 1:1 aligned so zero read commands can escape under the newly-armed fence!
+    effects.retain(|eff| !matches!(eff, EffectRequest::DispatchTrackedRead { .. }));
+    if outcome.command_read_metas.iter().any(Option::is_some) {
+        let mut kept_cmds = Vec::with_capacity(outcome.commands.len());
+        let mut kept_metas = Vec::with_capacity(outcome.command_read_metas.len());
+        for (idx, cmd) in outcome.commands.drain(..).enumerate() {
+            let meta = outcome
+                .command_read_metas
+                .get_mut(idx)
+                .and_then(Option::take);
+            if meta.is_none() {
+                kept_cmds.push(cmd);
+                kept_metas.push(None);
+            }
+        }
+        outcome.commands = kept_cmds;
+        outcome.command_read_metas = kept_metas;
+    }
 }
 
 /// Lifts the post-`Lagged` FIFO snapshot fence once the confirmed `InitialStateLoaded` is
-/// accepted and dispatches at most one latest valid queued search + one `Older` + one `Newer`
-/// page request (`R2-04`).
+/// accepted, clears any transient fence notice, and dispatches at most one latest valid queued
+/// search + one `Older` + one `Newer` page request (`R2-04`).
 fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOutcome) {
     let next_search = {
         let mut coord = ui.search_coordinator.borrow_mut();
@@ -1307,6 +1354,7 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
             None
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.last_error = None;
             if !coord.is_busy() {
                 if let Some(next) = coord.take_next_queued() {
                     coord.pending_dispatch = Some(next.clone());
@@ -1343,6 +1391,7 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
             Vec::new()
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.last_error = None;
             let mut promoted = Vec::new();
             if coord.older_in_flight.is_none()
                 && coord.older_pending_dispatch.is_none()

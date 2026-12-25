@@ -226,10 +226,13 @@ pub fn reduce(
                 ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
             }
 
-            // R2-03: if an expired remote creation is awaiting verification and this authoritative
-            // snapshot already reveals a newly created remote thread on the same `(H, W)`,
-            // auto-reconcile & clear verification WITHOUT clearing any current draft or focus.
-            maybe_reconcile_expired_remote_create_from_model(ui);
+            // R2-03: if an expired remote creation is awaiting verification or queued in
+            // `unresolved_expired_remote_creates` and this authoritative snapshot reveals a newly
+            // created remote thread on the same `(H, W)`, auto-reconcile & drain WITHOUT clearing
+            // any current draft or focus.
+            if maybe_reconcile_expired_remote_create_from_model(ui) {
+                dirty.transient = true;
+            }
 
             // R2-06: immediately load the transcript body for a persisted active tab that is
             // already resident in page 0 (or remote peer), without blocking on `PinnedThreadsHydrated`;
@@ -1931,12 +1934,17 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             } else {
-                // R2-03 (post-manual-verification disambiguation guard): if the user manually
-                // unlocked an expired remote create on `(H, W)` before its `RemoteThreadOpened`
-                // arrived, an unassociated `RemoteThreadOpened(X)` on `(H, W)` (not explicitly
-                // selected by `latest_selection.matches_remote` and not preexisting) MUST first
-                // decrement `unresolved_expired_remote_creates[(H, W)]` and update sidebar summary
-                // ONLY — NEVER claiming a newer create `Y`, NEVER wiping `v2`, NEVER switching to `X`!
+                // R2-03 (post-manual-verification disambiguation guard with zero leak):
+                // If `(H, W)` has manually-released unresolved expired remote creates and `tid`
+                // was NOT in the front entry's `preexisting_remote_thread_ids`:
+                // - When `explicitly_selected_remote` (user explicitly clicked X): pop the front
+                //   unresolved entry and continue opening `tid` normally.
+                // - When `is_preexisting_for_active_pending` (X already absorbed into Y's
+                //   `preexisting`): pop the front unresolved entry and continue without touching Y.
+                // - Otherwise (ambiguous with in-flight Y or idle): pop the front unresolved entry,
+                //   record `tid` in `Y.observed_tainted_remote_ids` (if Y is in-flight on the same
+                //   `(H, W)` so Y's 15s timeout cleanly reconciles instead of looping), and update
+                //   sidebar summary ONLY — NEVER claiming Y, NEVER wiping v2, NEVER switching to X!
                 let explicitly_selected_remote = ui
                     .latest_selection
                     .borrow()
@@ -1947,25 +1955,41 @@ pub fn reduce(
                     .borrow()
                     .as_ref()
                     .is_some_and(|p| p.preexisting_remote_thread_ids.contains(&tid));
-                let consumed_unresolved_taint =
-                    if !explicitly_selected_remote && !is_preexisting_for_active_pending {
-                        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
-                        let key = (host_id.clone(), sw_id.clone());
-                        if let Some(count) = unresolved.get_mut(&key) {
-                            if *count <= 1 {
+                let popped_unresolved = {
+                    let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                    let key = (host_id.clone(), sw_id.clone());
+                    let front_matches = unresolved
+                        .get(&key)
+                        .and_then(|q| q.front())
+                        .is_some_and(|entry| !entry.preexisting_remote_thread_ids.contains(&tid));
+                    if front_matches {
+                        if let Some(q) = unresolved.get_mut(&key) {
+                            let _ = q.pop_front();
+                            if q.is_empty() {
                                 unresolved.remove(&key);
-                            } else {
-                                *count -= 1;
                             }
-                            true
-                        } else {
-                            false
                         }
+                        true
                     } else {
                         false
-                    };
+                    }
+                };
+                let consumed_unresolved_taint = popped_unresolved
+                    && !explicitly_selected_remote
+                    && !is_preexisting_for_active_pending;
 
                 if consumed_unresolved_taint {
+                    {
+                        let mut slot = ui.pending_thread_create.borrow_mut();
+                        if let Some(ref mut pending) = *slot
+                            && pending.origin == PendingCreateOrigin::Remote
+                            && pending.is_accepted()
+                            && pending.host_id.as_deref() == Some(host_id.as_str())
+                            && pending.shared_workspace_id.as_deref() == Some(sw_id.as_str())
+                        {
+                            pending.observed_tainted_remote_ids.insert(tid.clone());
+                        }
+                    }
                     let mut model = ui.model.borrow_mut();
                     let entry = model.remote_host_states.entry(host_id.clone()).or_default();
                     if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {
@@ -2748,6 +2772,34 @@ pub fn reduce(
                     cleared = true;
                 }
             }
+            // R2-03 (P1-1a): if `pending_thread_create` is already `None` (after manual `finish`)
+            // and `CreateRemoteThread` fails for `(H, W)`, pop one unresolved entry so it can
+            // NEVER leak and swallow a subsequent valid create `Y`!
+            if !cleared
+                && base_op == "CreateRemoteThread"
+                && ui.pending_thread_create.borrow().is_none()
+            {
+                let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+                let matched_key = match target_arg {
+                    Some(arg) => unresolved
+                        .keys()
+                        .find(|(h, sw)| arg == format!("{h}/{sw}").as_str())
+                        .or_else(|| unresolved.keys().find(|(h, _)| arg == h.as_str()))
+                        .cloned(),
+                    None => (unresolved.len() == 1)
+                        .then(|| unresolved.keys().next().cloned())
+                        .flatten(),
+                };
+                if let Some(key) = matched_key
+                    && let Some(queue) = unresolved.get_mut(&key)
+                {
+                    let _ = queue.pop_front();
+                    if queue.is_empty() {
+                        unresolved.remove(&key);
+                    }
+                    cleared = true;
+                }
+            }
             if cleared {
                 ui.transient.borrow_mut().last_submit_rejection =
                     Some(format!("{operation}: {message}"));
@@ -2892,44 +2944,72 @@ fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
         .any(|e| e.read_track.as_ref() == Some(meta))
 }
 
-/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation once an authoritative
-/// `RemoteHostThreadsLoaded` or `InitialStateLoaded` snapshot after `expired_at` reveals a newly
-/// created thread on `(host_id, shared_workspace_id)` not present in `preexisting_remote_thread_ids`
-/// (`R2-03`). Never touches current drafts or active selection.
+/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation AND drains matching entries
+/// in `unresolved_expired_remote_creates` once an authoritative `RemoteHostThreadsLoaded` or
+/// `InitialStateLoaded` snapshot reveals newly created remote thread(s) on `(host_id,
+/// shared_workspace_id)` not present in `preexisting_remote_thread_ids` (`R2-03`).
+/// Never touches current drafts or active selection.
 fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
-    let should_clear = {
+    let mut reconciled = false;
+
+    let should_clear_slot = {
         let slot = ui.pending_thread_create.borrow();
-        let Some(p) = slot.as_ref() else {
-            return false;
-        };
-        if p.origin != PendingCreateOrigin::Remote || !p.is_expired_awaiting_verification() {
-            return false;
-        }
-        let Some(expired_at) = p.expired_at() else {
-            return false;
-        };
-        if Instant::now() < expired_at {
-            return false;
-        }
-        let (Some(hid), Some(sw_id)) = (p.host_id.as_deref(), p.shared_workspace_id.as_deref())
-        else {
-            return false;
-        };
-        let model = ui.model.borrow();
-        model.remote_host_states.get(hid).is_some_and(|st| {
-            st.threads.iter().any(|t| {
-                t.shared_workspace_id == sw_id
-                    && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
+        if let Some(p) = slot.as_ref()
+            && p.origin == PendingCreateOrigin::Remote
+            && p.is_expired_awaiting_verification()
+            && let (Some(hid), Some(sw_id)) =
+                (p.host_id.as_deref(), p.shared_workspace_id.as_deref())
+        {
+            let model = ui.model.borrow();
+            model.remote_host_states.get(hid).is_some_and(|st| {
+                st.threads.iter().any(|t| {
+                    t.shared_workspace_id == sw_id
+                        && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
+                })
             })
-        })
+        } else {
+            false
+        }
     };
-    if should_clear {
+    if should_clear_slot {
         *ui.pending_thread_create.borrow_mut() = None;
         ui.transient.borrow_mut().last_submit_rejection = None;
-        true
-    } else {
-        false
+        reconciled = true;
     }
+
+    {
+        let model = ui.model.borrow();
+        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
+        let keys: Vec<(String, String)> = unresolved.keys().cloned().collect();
+        for key in keys {
+            let (ref hid, ref sw_id) = key;
+            let Some(st) = model.remote_host_states.get(hid) else {
+                continue;
+            };
+            if let Some(queue) = unresolved.get_mut(&key) {
+                let mut matched_ids = std::collections::HashSet::new();
+                while let Some(front) = queue.front() {
+                    let newly_seen = st.threads.iter().find(|t| {
+                        t.shared_workspace_id == *sw_id
+                            && !front.preexisting_remote_thread_ids.contains(&t.thread_id)
+                            && !matched_ids.contains(&t.thread_id)
+                    });
+                    if let Some(t) = newly_seen {
+                        matched_ids.insert(t.thread_id.clone());
+                        let _ = queue.pop_front();
+                        reconciled = true;
+                    } else {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    unresolved.remove(&key);
+                }
+            }
+        }
+    }
+
+    reconciled
 }
 
 #[derive(Debug, Clone)]

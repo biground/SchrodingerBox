@@ -5448,6 +5448,7 @@ mod tests {
                 is_queued_submit: false,
                 created_at: pre_recovery_at,
                 preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                observed_tainted_remote_ids: std::collections::HashSet::new(),
             });
             std::thread::sleep(Duration::from_millis(2));
             let _ = driver.process_frames(
@@ -5502,6 +5503,7 @@ mod tests {
                 is_queued_submit: false,
                 created_at: during_recovery_at,
                 preexisting_remote_thread_ids: std::collections::HashSet::new(),
+                observed_tainted_remote_ids: std::collections::HashSet::new(),
             });
             let _ = driver.process_frames(
                 &ui,
@@ -9135,8 +9137,9 @@ mod tests {
             assert_eq!(
                 ui.unresolved_expired_remote_creates
                     .borrow()
-                    .get(&("peer-b".to_owned(), "sw-b".to_owned())),
-                Some(&1)
+                    .get(&("peer-b".to_owned(), "sw-b".to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
             );
 
             // Submit v2 (Y).
@@ -9220,6 +9223,485 @@ mod tests {
             assert_eq!(
                 ui.confirmed_draft_versions.borrow().get(&rkey),
                 Some(&(2, true))
+            );
+        }
+
+        // Scene E (R-205e R1 P1-1 — all 5 zero-leak & zero-loop consumption/reconciliation paths):
+        {
+            let ui = make_test_ui_store(make_active_thread_store("thr-p11-base"));
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let mut driver = PumpDriver::new();
+            let mut seq = 0u64;
+            let mut next_seq = || {
+                seq += 1;
+                seq
+            };
+            let host = "peer-e";
+            let sw = "sw-e";
+            let rkey = WorkbenchStore::remote_new_thread_draft_key(host, sw);
+
+            // Helper: submit remote create on (host, sw) and expire via 15s timeout.
+            let submit_and_expire = |ui: &UiStore, text: &str| {
+                handle_intent(
+                    ui,
+                    UiIntent::NewThread {
+                        workspace_id: None,
+                        harness: Some(HarnessKind::Codex),
+                        host_id: Some(host.to_owned()),
+                        shared_workspace_id: Some(sw.to_owned()),
+                    },
+                );
+                let cur_v = ui.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    ui,
+                    UiIntent::MutateDraft {
+                        target_owner: Some(rkey.clone()),
+                        expected_version: Some(cur_v),
+                        mutation: DraftMutation::SetText(text.to_owned()),
+                    },
+                );
+                let v_send = ui.model.borrow().draft_version_for(Some(&rkey));
+                handle_intent(
+                    ui,
+                    UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, text, v_send)),
+                );
+                let future = Instant::now()
+                    + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                    + Duration::from_secs(1);
+                assert!(check_pending_thread_create_timeout(ui, future));
+                assert!(
+                    ui.pending_thread_create
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| p.is_expired_awaiting_verification())
+                );
+            };
+
+            // (1) ExpiredAwaitingVerification directly receives CoreEvent::Error -> clears slot
+            //     WITHOUT adding any entry to unresolved_expired_remote_creates!
+            submit_and_expire(&ui, "e1-v1");
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("CreateRemoteThread({host}/{sw})"),
+                        message: "expired create failed".to_owned(),
+                    },
+                })],
+                1,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "e1-v1"
+            );
+
+            // (2) After manual `finish`, X receives CoreEvent::Error -> pops unresolved entry ->
+            //     subsequent Y is claimed normally & clears v2 draft!
+            submit_and_expire(&ui, "e2-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::Error {
+                        operation: format!("CreateRemoteThread({host}/{sw})"),
+                        message: "late X failed after finish".to_owned(),
+                    },
+                })],
+                2,
+            );
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            let v2_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v2_cur),
+                    mutation: DraftMutation::SetText("e2-y-ok".to_owned()),
+                },
+            );
+            let v2_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "e2-y-ok", v2_send)),
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e2-y"),
+                        snapshot: make_remote_snapshot("rem-e2-y", "m-e2-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 301,
+                    },
+                })],
+                3,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e2-y")
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .draft_payload_for(Some(&rkey))
+                    .text
+                    .is_empty()
+            );
+
+            // (3) After manual `finish`, RemoteHostThreadsLoaded includes X -> pops unresolved
+            //     entry -> subsequent Y is claimed normally!
+            submit_and_expire(&ui, "e3-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            assert_eq!(
+                ui.unresolved_expired_remote_creates
+                    .borrow()
+                    .get(&(host.to_owned(), sw.to_owned()))
+                    .map(|q| q.len()),
+                Some(1)
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteHostThreadsLoaded(
+                        workbench_core::peer::RemoteHostThreadsPage {
+                            host_id: host.to_owned(),
+                            shared_workspace_id: Some(sw.to_owned()),
+                            search: String::new(),
+                            threads: vec![
+                                make_remote_summary(host, sw, "rem-e2-y"),
+                                make_remote_summary(host, sw, "rem-e3-x-snap"),
+                            ],
+                            next_cursor: None,
+                            has_more: false,
+                            is_append: false,
+                            shared_workspaces: None,
+                        },
+                    ),
+                })],
+                4,
+            );
+            assert!(
+                ui.unresolved_expired_remote_creates.borrow().is_empty(),
+                "RemoteHostThreadsLoaded revealing X must drain unresolved queue"
+            );
+            let v3_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v3_cur),
+                    mutation: DraftMutation::SetText("e3-y-ok".to_owned()),
+                },
+            );
+            let v3_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "e3-y-ok", v3_send)),
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e3-y"),
+                        snapshot: make_remote_snapshot("rem-e3-y", "m-e3-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 302,
+                    },
+                })],
+                5,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e3-y")
+            );
+
+            // (4a) After manual `finish`, X absorbed into Y.preexisting -> X's RemoteThreadOpened
+            //      pops unresolved entry without touching Y -> Y is claimed normally!
+            submit_and_expire(&ui, "e4a-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            ui.in_flight_remote_opens
+                .borrow_mut()
+                .insert((host.to_owned(), "rem-e4a-x".to_owned()));
+            let v4a_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v4a_cur),
+                    mutation: DraftMutation::SetText("e4a-y".to_owned()),
+                },
+            );
+            let v4a_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "e4a-y", v4a_send)),
+            );
+            // X arrives (in Y.preexisting) -> pops unresolved without stealing Y!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e4a-x"),
+                        snapshot: make_remote_snapshot("rem-e4a-x", "m-e4a-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 303,
+                    },
+                })],
+                6,
+            );
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert!(
+                ui.pending_thread_create
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is_accepted())
+            );
+            // Y arrives -> claimed normally!
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e4a-y"),
+                        snapshot: make_remote_snapshot("rem-e4a-y", "m-e4a-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 304,
+                    },
+                })],
+                7,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e4a-y")
+            );
+
+            // (4b) After manual `finish`, user explicitly opens X -> pops unresolved AND opens X ->
+            //      subsequent Y is claimed normally!
+            submit_and_expire(&ui, "e4b-v1");
+            assert!(ui.finish_expired_pending_create_verification());
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                    thread_id: "rem-e4b-x".to_owned(),
+                    target_seq: None,
+                },
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e4b-x"),
+                        snapshot: make_remote_snapshot("rem-e4b-x", "m-e4b-x"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 305,
+                    },
+                })],
+                8,
+            );
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e4b-x"),
+                "explicitly selected X must open normally while draining unresolved queue"
+            );
+            handle_intent(
+                &ui,
+                UiIntent::NewThread {
+                    workspace_id: None,
+                    harness: Some(HarnessKind::Codex),
+                    host_id: Some(host.to_owned()),
+                    shared_workspace_id: Some(sw.to_owned()),
+                },
+            );
+            let v4b_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v4b_cur),
+                    mutation: DraftMutation::SetText("e4b-y".to_owned()),
+                },
+            );
+            let v4b_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "e4b-y", v4b_send)),
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e4b-y"),
+                        snapshot: make_remote_snapshot("rem-e4b-y", "m-e4b-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 306,
+                    },
+                })],
+                9,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e4b-y")
+            );
+
+            // (5) Zero self-sustaining loop: after manual `finish`, X silently vanishes, Y's reply
+            //     arrives first -> consumes unresolved & records Y.observed_tainted_remote_ids
+            //     (v2 intact) -> 15s timeout directly reconciles & clears Y (unresolved == 0,
+            //     v2 intact, NOT re-entering ExpiredAwaitingVerification) -> next create Z claims
+            //     cleanly on its very first RemoteThreadOpened!
+            submit_and_expire(&ui, "e5-x-vanish");
+            assert!(ui.finish_expired_pending_create_verification());
+            let v5_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v5_cur),
+                    mutation: DraftMutation::SetText("e5-y-v2-intact".to_owned()),
+                },
+            );
+            let v5_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(
+                    host,
+                    sw,
+                    &rkey,
+                    "e5-y-v2-intact",
+                    v5_send,
+                )),
+            );
+            // X silently vanished; Y's reply arrives first and consumes the unresolved entry.
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e5-y"),
+                        snapshot: make_remote_snapshot("rem-e5-y", "m-e5-y"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 307,
+                    },
+                })],
+                10,
+            );
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert!(ui.pending_thread_create.borrow().as_ref().is_some_and(|p| {
+                p.is_accepted() && p.observed_tainted_remote_ids.contains("rem-e5-y")
+            }));
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "e5-y-v2-intact"
+            );
+            // 15s timeout sees observed_tainted_remote_ids non-empty -> reconciles & clears Y!
+            let future_y = Instant::now()
+                + crate::store::PENDING_THREAD_CREATE_TIMEOUT
+                + Duration::from_secs(1);
+            assert!(check_pending_thread_create_timeout(&ui, future_y));
+            assert!(
+                ui.pending_thread_create.borrow().is_none(),
+                "Y with observed_tainted_remote_ids must reconcile cleanly on timeout (no loop!)"
+            );
+            assert!(ui.unresolved_expired_remote_creates.borrow().is_empty());
+            assert_eq!(
+                ui.model.borrow().draft_payload_for(Some(&rkey)).text,
+                "e5-y-v2-intact"
+            );
+
+            // Next create Z is claimed immediately on its very first RemoteThreadOpened!
+            let v5z_cur = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some(rkey.clone()),
+                    expected_version: Some(v5z_cur),
+                    mutation: DraftMutation::SetText("e5-z-clean".to_owned()),
+                },
+            );
+            let v5z_send = ui.model.borrow().draft_version_for(Some(&rkey));
+            handle_intent(
+                &ui,
+                UiIntent::SendDraft(mk_remote_payload(host, sw, &rkey, "e5-z-clean", v5z_send)),
+            );
+            let _ = driver.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: next_seq(),
+                    event: CoreEvent::RemoteThreadOpened {
+                        host_id: host.to_owned(),
+                        thread: make_remote_summary(host, sw, "rem-e5-z"),
+                        snapshot: make_remote_snapshot("rem-e5-z", "m-e5-z"),
+                        pending_interactions: Vec::new(),
+                        subscription_id: 308,
+                    },
+                })],
+                11,
+            );
+            assert!(ui.pending_thread_create.borrow().is_none());
+            assert_eq!(
+                ui.model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .map(|v| v.summary.thread_id.as_str()),
+                Some("rem-e5-z")
+            );
+            assert!(
+                ui.model
+                    .borrow()
+                    .draft_payload_for(Some(&rkey))
+                    .text
+                    .is_empty()
             );
         }
 
@@ -10052,6 +10534,148 @@ mod tests {
                 assert!(sc.queued_palette.is_none());
                 assert!(sc.last_error.is_some());
             }
+
+            // R2-04 P2-2: when recovery aborts while fenced, an idle coordinator with zero pending
+            // work MUST NOT receive a spurious `last_error`!
+            {
+                let ui_p22 = make_test_ui_store(make_active_thread_store("thr-p22"));
+                *ui_p22.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+                handle_intent(
+                    &ui_p22,
+                    UiIntent::SearchThreads {
+                        consumer: SearchConsumer::Sidebar,
+                        query: "only-search".to_owned(),
+                        inbox_only: false,
+                        page: 0,
+                        page_size: 10,
+                    },
+                );
+                let mut drv_p22 = PumpDriver::new();
+                let _ = drv_p22.process_frames(
+                    &ui_p22,
+                    vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                    0,
+                );
+                let expired_p22 = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+                assert!(
+                    drv_p22
+                        .check_recovery_timeout(&ui_p22, expired_p22)
+                        .is_some()
+                );
+                assert!(
+                    !ui_p22
+                        .page_coordinator
+                        .borrow()
+                        .lagged_fence_until_initial_snapshot
+                );
+                assert!(
+                    ui_p22.page_coordinator.borrow().last_error.is_none(),
+                    "idle PageCoordinatorState with no pending work must not get spurious last_error"
+                );
+            }
+
+            // R2-04 P2-1: Single batch `[Lagged, InitialStateLoaded, Lagged]` AND accepted-Lagged
+            // followed by single batch `[InitialStateLoaded, Lagged]` MUST prune any tracked read
+            // promoted by the first snapshot so ZERO reads escape under the 2nd fence!
+            sent.borrow_mut().clear();
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Sidebar,
+                    query: "batch-double-lag-1".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 10,
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SearchThreads {
+                    consumer: SearchConsumer::Palette,
+                    query: "batch-double-lag-2".to_owned(),
+                    inbox_only: false,
+                    page: 0,
+                    page_size: 10,
+                },
+            );
+            sent.borrow_mut().clear();
+            let mut drv_triple = PumpDriver::new();
+            // (a) Literal `[Lagged, InitialStateLoaded, Lagged]` in one batch -> 0 reads escape.
+            let triple_out = drv_triple.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Lagged { missed_from_seq: 1 },
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 10,
+                        event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    }),
+                    SubscriberFrame::Lagged {
+                        missed_from_seq: 11,
+                    },
+                ],
+                0,
+            );
+            assert!(
+                triple_out.commands.is_empty(),
+                "R2-04 P2-1: [Lagged, InitialStateLoaded, Lagged] must emit 0 reads"
+            );
+            // (b) Accept the LoadInitialState recovery command, then deliver
+            // `[InitialStateLoaded (promotes queued_palette), Lagged (arms 2nd fence)]` in ONE
+            // batch -> the promoted read MUST be pruned from `outcome.commands` and rolled back
+            // into `queued_palette`!
+            drv_triple
+                .recovery
+                .record_command_accepted(&triple_out.post_ack_commands[0].meta());
+            let snap_then_lag = drv_triple.process_frames(
+                &ui,
+                vec![
+                    SubscriberFrame::Event(SequencedEvent {
+                        seq: 12,
+                        event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    }),
+                    SubscriberFrame::Lagged {
+                        missed_from_seq: 13,
+                    },
+                ],
+                1,
+            );
+            assert!(
+                snap_then_lag.commands.is_empty(),
+                "R2-04 P2-1: second Lagged in same batch after confirmed InitialStateLoaded must prune promoted reads"
+            );
+            assert!(
+                ui.search_coordinator
+                    .borrow()
+                    .lagged_fence_until_initial_snapshot
+            );
+            assert!(ui.search_coordinator.borrow().pending_dispatch.is_none());
+            assert!(ui.search_coordinator.borrow().queued_palette.is_some());
+            // Even a direct dispatch_tracked_read_command_with under active fence MUST be blocked!
+            let pal_gen = ui
+                .search_coordinator
+                .borrow()
+                .current_generation(SearchConsumer::Palette);
+            assert!(
+                super::dispatch::dispatch_tracked_read_command_with(
+                    &ui,
+                    UiCommand::SearchThreads {
+                        query: "batch-double-lag-2".to_owned(),
+                        inbox_only: false,
+                        page: 0,
+                        page_size: 10,
+                    },
+                    crate::store::ReadTrackMeta::Search {
+                        consumer: SearchConsumer::Palette,
+                        generation: pal_gen,
+                    },
+                    |cmd| {
+                        sent.borrow_mut().push(cmd);
+                        Ok(SendDisposition::Queued)
+                    },
+                )
+                .is_err()
+            );
+            assert!(sent.borrow().is_empty());
         }
 
         owner.dispose();
@@ -10533,6 +11157,60 @@ mod tests {
             assert!(
                 ui.model.borrow().active_remote_thread.is_none(),
                 "abandoned recovery remote open arriving in Idle must be dropped"
+            );
+
+            // R2-05 P2-3: Mirror assertion for local active-reload timeout -> Idle drops late
+            // unsolicited ThreadSelected(T)!
+            let ui_loc = make_test_ui_store(WorkbenchStore::empty_state());
+            *ui_loc.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-idle-block".to_owned(),
+                generation: 1,
+            });
+            let mut drv_loc = PumpDriver::new();
+            let l1 = drv_loc.process_frames(
+                &ui_loc,
+                vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                0,
+            );
+            drv_loc
+                .recovery
+                .record_command_accepted(&l1.post_ack_commands[0].meta());
+            let s_loc = drv_loc.process_frames(
+                &ui_loc,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                })],
+                5,
+            );
+            drv_loc
+                .recovery
+                .record_command_accepted(&s_loc.recovery_commands[0].meta());
+            let expired_loc = Instant::now() + RECOVERY_STAGE_TIMEOUT + Duration::from_secs(1);
+            assert!(
+                drv_loc
+                    .check_recovery_timeout(&ui_loc, expired_loc)
+                    .is_some()
+            );
+            assert_eq!(drv_loc.recovery.stage, RecoveryStage::Idle);
+            let _ = drv_loc.process_frames(
+                &ui_loc,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 3,
+                    event: CoreEvent::ThreadSelected {
+                        thread: make_active_thread_store("thr-idle-block").threads.remove(0),
+                        tail_page: make_remote_snapshot("thr-idle-block", "late-idle-local"),
+                        draft: None,
+                        usage: None,
+                    },
+                })],
+                10,
+            );
+            assert!(
+                ui_loc.model.borrow().active_thread_id.is_none(),
+                "abandoned recovery local ThreadSelected arriving in Idle must be dropped"
             );
         }
 

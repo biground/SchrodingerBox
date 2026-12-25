@@ -156,27 +156,47 @@ pub(crate) fn dispatch_tracked_read_command(
 
 /// Explicitly fails and drains all in-flight, pending-dispatch, and queued Search/Page slots
 /// across both consumer domains when the Core command transport disconnects or a fenced recovery
-/// aborts without a confirmed snapshot (`R2-04`).
+/// aborts without a confirmed snapshot (`R2-04`). Only records `last_error` on coordinators that
+/// actually had pending/in-flight/queued work.
 pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
-    {
+    let search_had_work = {
         let mut coord = ui.search_coordinator.borrow_mut();
-        coord.clear_all_with_error(reason);
+        let had = coord.clear_all_with_error(reason);
         *ui.active_search.borrow_mut() = None;
-    }
-    {
+        had
+    };
+    let page_had_work = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        coord.clear_all_with_error(reason);
+        let had = coord.clear_all_with_error(reason);
         *ui.active_page_request.borrow_mut() = None;
-    }
+        had
+    };
     ui.pending_backpressure
         .borrow_mut()
         .retain(|entry| entry.read_track.is_none());
-    let mut dirty = DirtyFlags::default();
-    dirty.sidebar = true;
-    dirty.overlay = true;
-    dirty.workspace = true;
-    dirty.transient = true;
-    ui.commit_dirty(&dirty);
+    if search_had_work || page_had_work {
+        let mut dirty = DirtyFlags::default();
+        dirty.sidebar = search_had_work;
+        dirty.overlay = search_had_work;
+        dirty.workspace = page_had_work;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
+    }
+}
+
+fn is_read_track_fenced(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
+    match meta {
+        ReadTrackMeta::Search { .. } => {
+            ui.search_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+        }
+        ReadTrackMeta::Page { .. } => {
+            ui.page_coordinator
+                .borrow()
+                .lagged_fence_until_initial_snapshot
+        }
+    }
 }
 
 /// Parameterized tracked read dispatch preserving [`ReadTrackMeta`] (testable, `R2-04`).
@@ -189,6 +209,9 @@ pub(crate) fn dispatch_tracked_read_command_with<F>(
 where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
 {
+    if is_read_track_fenced(ui, &read_track) {
+        return Err(CommandSendError::Disconnected);
+    }
     dispatch_core_command_with_tracking(ui, cmd, None, Some(read_track), None, try_send)
 }
 
@@ -642,12 +665,15 @@ where
         return Err(CommandSendError::Disconnected);
     }
 
-    // R2-04: reject already-superseded read command BEFORE touching the Core channel.
-    if let Some(ref rmeta) = read_track
-        && !is_read_track_valid(ui, rmeta)
-    {
-        let _ = on_read_track_released(ui, rmeta, None, false);
-        return Err(CommandSendError::Disconnected);
+    // R2-04: reject already-superseded or fenced read command BEFORE touching the Core channel.
+    if let Some(ref rmeta) = read_track {
+        if is_read_track_fenced(ui, rmeta) {
+            return Err(CommandSendError::Disconnected);
+        }
+        if !is_read_track_valid(ui, rmeta) {
+            let _ = on_read_track_released(ui, rmeta, None, false);
+            return Err(CommandSendError::Disconnected);
+        }
     }
 
     let idempotent = is_idempotent_command(&cmd);
@@ -678,8 +704,8 @@ where
                     idempotent: false,
                     attempts: 0,
                     waiting_manual: false,
-                    recovery: None,
-                    read_track: None,
+                    recovery,
+                    read_track,
                     pending_create_id,
                 });
             }
@@ -807,6 +833,16 @@ fn show_backpressure_toast(ui: &UiStore, dedup_key: String, tone: ToastTone, mes
 /// Retries previously backpressured commands in strict FIFO order (`F3`, `R2-02`, `R2-05`).
 pub fn retry_backpressured_commands(ui: &UiStore) -> usize {
     if !has_live_command_transport(ui) {
+        let has_tracked_reads = ui
+            .pending_backpressure
+            .borrow()
+            .iter()
+            .any(|e| e.read_track.is_some())
+            || ui.search_coordinator.borrow().has_pending_work()
+            || ui.page_coordinator.borrow().has_pending_work();
+        if has_tracked_reads {
+            fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
+        }
         return 0;
     }
     retry_backpressured_with(ui, |cmd| try_send_to_transport(ui, cmd))
@@ -2840,6 +2876,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 is_queued_submit: payload.submit_source.is_queued(),
                 created_at: Instant::now(),
                 preexisting_remote_thread_ids,
+                observed_tainted_remote_ids: std::collections::HashSet::new(),
             }),
             new_sel_candidate,
         )
@@ -2945,24 +2982,52 @@ fn is_remote_open_blocked_by_pending_create(
 }
 
 /// Checks whether an unresolved [`PendingThreadCreate`] has exceeded
-/// [`crate::store::PENDING_THREAD_CREATE_TIMEOUT`]; if so, transitions it into
-/// [`PendingCreateLifecycle::ExpiredAwaitingVerification`] (retaining its full identity and
-/// blocking indistinguishable duplicate creates), preserves the user's draft (never auto-resending),
-/// and records a user-visible verification notice (`R2-03`, `P2-09`).
+/// [`crate::store::PENDING_THREAD_CREATE_TIMEOUT`]; if so:
+/// - when a remote creation already observed new non-preexisting remote thread(s) via the
+///   disambiguation queue (`!observed_tainted_remote_ids.is_empty()`), directly reconciles and
+///   clears the slot (preserving the user's draft and preventing a self-sustaining timeout loop);
+/// - otherwise transitions it into [`PendingCreateLifecycle::ExpiredAwaitingVerification`]
+///   (retaining its full identity and blocking indistinguishable duplicate creates), preserves the
+///   user's draft (never auto-resending), and records a user-visible verification notice (`R2-03`).
 pub fn check_pending_thread_create_timeout(ui: &UiStore, now: Instant) -> bool {
     let reason =
         "新建会话结果不明确（等待超时），已进入待核验状态并保留当前草稿，未自动重发".to_owned();
-    let transitioned = {
-        let mut slot = ui.pending_thread_create.borrow_mut();
-        slot.as_mut().is_some_and(|p| {
-            p.is_timed_out(now) && p.mark_expired_awaiting_verification(now, reason.clone())
-        })
-    };
-    if !transitioned {
-        return false;
+    enum TimeoutOutcome {
+        None,
+        ReconciledViaObservedTainted,
+        EnteredExpiredVerification,
     }
-    ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
-    let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
+    let outcome = {
+        let mut slot = ui.pending_thread_create.borrow_mut();
+        if slot.as_ref().is_some_and(|p| p.is_timed_out(now)) {
+            let has_observed_tainted = slot.as_ref().is_some_and(|p| {
+                p.origin == PendingCreateOrigin::Remote && !p.observed_tainted_remote_ids.is_empty()
+            });
+            if has_observed_tainted {
+                let _ = slot.take();
+                TimeoutOutcome::ReconciledViaObservedTainted
+            } else if slot
+                .as_mut()
+                .is_some_and(|p| p.mark_expired_awaiting_verification(now, reason.clone()))
+            {
+                TimeoutOutcome::EnteredExpiredVerification
+            } else {
+                TimeoutOutcome::None
+            }
+        } else {
+            TimeoutOutcome::None
+        }
+    };
+    let (tone, notice) = match outcome {
+        TimeoutOutcome::None => return false,
+        TimeoutOutcome::ReconciledViaObservedTainted => (
+            ToastTone::Info,
+            "新建远端会话期间已发现新增远端会话，已自动对账结案并完整保留当前草稿".to_owned(),
+        ),
+        TimeoutOutcome::EnteredExpiredVerification => (ToastTone::Warning, reason),
+    };
+    ui.transient.borrow_mut().last_submit_rejection = Some(notice.clone());
+    let id = ui.toast.borrow_mut().show(tone, notice);
     ui.signals.toast_action.set(None);
     ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
     let mut dirty = DirtyFlags::default();
@@ -3040,9 +3105,16 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     if pending.origin == PendingCreateOrigin::Remote
         && let (Some(host_id), Some(sw_id)) = (pending.host_id, pending.shared_workspace_id)
     {
+        let expired_at = pending.expired_at().unwrap_or_else(Instant::now);
         let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
-        let entry = unresolved.entry((host_id, sw_id)).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let queue = unresolved.entry((host_id, sw_id)).or_default();
+        if queue.len() >= crate::store::MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(crate::store::UnresolvedExpiredRemoteCreate {
+            preexisting_remote_thread_ids: pending.preexisting_remote_thread_ids,
+            expired_at,
+        });
     }
     ui.transient.borrow_mut().last_submit_rejection = None;
     let mut dirty = DirtyFlags::default();

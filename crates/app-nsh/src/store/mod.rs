@@ -9,7 +9,7 @@ pub mod selectors;
 pub mod signals;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,13 +194,21 @@ impl SearchCoordinatorState {
         self.in_flight.is_some() || self.pending_dispatch.is_some()
     }
 
-    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) {
+    pub fn has_pending_work(&self) -> bool {
+        self.is_busy() || self.queued_sidebar.is_some() || self.queued_palette.is_some()
+    }
+
+    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
+        let had_work = self.has_pending_work();
         self.in_flight = None;
         self.pending_dispatch = None;
         self.queued_sidebar = None;
         self.queued_palette = None;
         self.lagged_fence_until_initial_snapshot = false;
-        self.last_error = Some(reason.into());
+        if had_work {
+            self.last_error = Some(reason.into());
+        }
+        had_work
     }
 
     pub fn take_next_queued(&mut self) -> Option<ActiveSearchRequest> {
@@ -271,7 +279,19 @@ pub struct PageCoordinatorState {
 }
 
 impl PageCoordinatorState {
-    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) {
+    pub fn has_pending_work(&self) -> bool {
+        self.older_in_flight.is_some()
+            || self.older_pending_dispatch.is_some()
+            || self.newer_in_flight.is_some()
+            || self.newer_pending_dispatch.is_some()
+            || self.queued_older_transcript.is_some()
+            || self.queued_older_inspector.is_some()
+            || self.queued_newer_transcript.is_some()
+            || self.queued_newer_inspector.is_some()
+    }
+
+    pub fn clear_all_with_error(&mut self, reason: impl Into<String>) -> bool {
+        let had_work = self.has_pending_work();
         self.older_in_flight = None;
         self.older_pending_dispatch = None;
         self.newer_in_flight = None;
@@ -281,7 +301,10 @@ impl PageCoordinatorState {
         self.queued_newer_transcript = None;
         self.queued_newer_inspector = None;
         self.lagged_fence_until_initial_snapshot = false;
-        self.last_error = Some(reason.into());
+        if had_work {
+            self.last_error = Some(reason.into());
+        }
+        had_work
     }
 
     pub fn has_any_request(&self) -> bool {
@@ -426,6 +449,18 @@ pub enum PendingCreateLifecycle {
     },
 }
 
+/// Bounded cap on unresolved manually-released expired remote creates retained per
+/// `(host_id, shared_workspace_id)` (`R2-03`).
+pub const MAX_UNRESOLVED_EXPIRED_REMOTE_CREATES_PER_WORKSPACE: usize = 16;
+
+/// One manually-released unresolved expired remote creation retained for bounded disambiguation
+/// until reconciled by a late reply, error, authoritative snapshot, or explicit user open (`R2-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedExpiredRemoteCreate {
+    pub preexisting_remote_thread_ids: HashSet<String>,
+    pub expired_at: std::time::Instant,
+}
+
 /// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`, `R2-P2-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingThreadCreate {
@@ -450,6 +485,11 @@ pub struct PendingThreadCreate {
     /// opens from hijacking creation without false-negatives if `RemoteHostThreadsLoaded` arrives
     /// before `RemoteThreadOpened` (`R2-P2-01`, `R2-P2-05`).
     pub preexisting_remote_thread_ids: HashSet<String>,
+    /// Non-preexisting remote thread IDs observed on `(host_id, shared_workspace_id)` while this
+    /// creation was `AcceptedAwaitingReply` and consumed by the unresolved-expired disambiguation
+    /// queue (`R2-03`): prevents a self-sustaining timeout loop when an expired `X` silently
+    /// vanished and `Y`'s own reply was conservatively disambiguated as a background summary.
+    pub observed_tainted_remote_ids: HashSet<String>,
 }
 
 impl PendingThreadCreate {
@@ -899,10 +939,14 @@ pub struct UiStore {
     pub latest_selection: RefCell<Option<LatestSelectionTarget>>,
     /// Registered in-flight local/remote thread creation identity (`R2-03`).
     pub pending_thread_create: RefCell<Option<PendingThreadCreate>>,
-    /// Count of manually-released unresolved expired remote creates per `(host_id, shared_workspace_id)`
-    /// (`R2-03`): while `> 0`, an unassociated `RemoteThreadOpened` on that `(H, W)` decrements
-    /// this counter and updates sidebar summary only, NEVER claiming a newer create `Y` or wiping `v2`!
-    pub unresolved_expired_remote_creates: RefCell<BTreeMap<(String, String), usize>>,
+    /// Bounded per-`(host_id, shared_workspace_id)` queue of manually-released unresolved expired
+    /// remote creates (`R2-03`): while non-empty, unassociated `RemoteThreadOpened` events not in
+    /// the front entry's `preexisting_remote_thread_ids` are disambiguated as background summaries
+    /// instead of stealing a newer create `Y` or wiping `v2`, and entries are deterministically
+    /// drained on `CoreEvent::Error`, authoritative remote snapshots, preexisting absorption, or
+    /// explicit user opens so zero leak or self-sustaining loop can occur.
+    pub unresolved_expired_remote_creates:
+        RefCell<BTreeMap<(String, String), VecDeque<UnresolvedExpiredRemoteCreate>>>,
     /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
     /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-P2-01`).
     pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
