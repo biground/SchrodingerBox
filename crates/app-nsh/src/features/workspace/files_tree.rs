@@ -796,7 +796,11 @@ fn render_remote_workspace_tree(
                         .whitespace_normal(),
                 ),
         );
-    } else if let Some(err) = snapshot.dir_error.or(snapshot.preview_error) {
+    } else if let Some(err) = snapshot
+        .dir_error
+        .as_deref()
+        .or(snapshot.preview_error.as_deref())
+    {
         list = list.child(
             view()
                 .test_id("workspace-remote-tree-error")
@@ -807,7 +811,7 @@ fn render_remote_workspace_tree(
                 .border_1()
                 .border_color(theme.line)
                 .child(
-                    text(SharedString::from(err))
+                    text(SharedString::from(err.to_owned()))
                         .text_size(ui_font)
                         .text_color(theme.bad)
                         .whitespace_normal(),

@@ -1229,12 +1229,13 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
         if model.is_remote_composer_target() {
             return false;
         }
-        let thread = model.active_display_thread()?;
-        let cursor = ctl
-            .earliest_inspector_seq(&thread.id)
-            .or(thread.earliest_loaded_seq)
-            .filter(|&s| s > 1)?;
-        Some((thread.id.clone(), cursor))
+        model.active_display_thread().and_then(|thread| {
+            let cursor = ctl
+                .earliest_inspector_seq(&thread.id)
+                .or(thread.earliest_loaded_seq)
+                .filter(|&s| s > 1)?;
+            Some((thread.id.clone(), cursor))
+        })
     };
     let Some((thread_id, before_seq)) = target else {
         return false;
