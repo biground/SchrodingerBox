@@ -126,8 +126,9 @@ impl ComposerQueueManager {
             thinking_override,
             summary,
         };
-        // Explicit new enqueue clears any previous user-stop pause on that owner.
-        self.paused_owners.remove(&owner_key);
+        // Ordinary enqueue strictly preserves any existing user-stop pause on `owner_key`
+        // (`WO-209d`, `R3-P1-01`). Only explicit resume / immediate-send / send-all or a
+        // parent-accepted explicit new turn clears `paused_owners`.
         self.queues
             .entry(owner_key)
             .or_default()

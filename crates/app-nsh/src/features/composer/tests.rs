@@ -4698,3 +4698,246 @@ fn r2_p2_01_auto_dequeue_on_completed_preserves_queue_head_payload_and_order_on_
         );
     });
 }
+
+#[test]
+fn r3_p1_01_stop_error_followed_by_running_plus_enqueue_preserves_pause_until_explicit_resume() {
+    let _prefs_lock = ScopedPrefsTestLock::acquire();
+    let running = ThreadRunState::Running {
+        action_summary: "running".to_owned(),
+    };
+    let mut store = store_with_threads(
+        vec![make_thread("thr-other-ok", running.clone())],
+        Some("thr-other-ok"),
+    );
+    store.paired_peers.push(PairedPeerRecord {
+        host_id: "host-p".to_owned(),
+        display_name: "Peer P".to_owned(),
+        cert_sha256: "abc123".to_owned(),
+        endpoints: vec!["100.64.0.2:4443".to_owned()],
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 1,
+    });
+    let r_target_summary = make_remote_summary("host-p", "sw-p", "r-target", running.clone(), 0);
+    store.remote_host_states.insert(
+        "host-p".to_owned(),
+        RemoteHostSidebarState {
+            status: PeerConnectionStatus::Online,
+            threads: vec![r_target_summary.clone()],
+            ..RemoteHostSidebarState::default()
+        },
+    );
+    store.apply_remote_thread_opened_with_pending(
+        "host-p".to_owned(),
+        r_target_summary,
+        TranscriptPage {
+            thread_id: "r-target".to_owned(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        Vec::new(),
+        1,
+    );
+
+    TestHarness::run(store, |h| {
+        let rt = runtime_for_store(&h.cx.store);
+        h.cx.store.paired_peers_authoritative.set(true);
+
+        let r_target_key = queue_owner_key(Some("host-p"), "r-target");
+        for msg in ["remote-X1", "remote-X2"] {
+            let mut p = make_payload(Some("r-target"), &r_target_key, 1, msg, Vec::new());
+            p.remote_host_id = Some("host-p".to_owned());
+            p.remote_shared_workspace_id = Some("sw-p".to_owned());
+            h.cx.dispatch(UiIntent::QueueDraft(p));
+        }
+        h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+            Some("thr-other-ok"),
+            "thr-other-ok",
+            1,
+            "other-ok",
+            Vec::new(),
+        )));
+        let _ = h.take_commands();
+        let initial_remote_items = rt.state.borrow().queue.items_for(&r_target_key);
+        assert_eq!(initial_remote_items.len(), 2);
+
+        // Step 1: Online remote thread `T` is Running with `[X1, X2]` queued; click stop and
+        // replay `CoreEvent::Error { operation: "StopRemoteThread(host-p/r-target)", .. }` while
+        // `T` stays Running -> `stop_pending` clears AND `T` remains paused.
+        dispatch_stop_active_turn(
+            &h.cx,
+            &rt,
+            Some("host-p".to_owned()),
+            Some("r-target".to_owned()),
+        );
+        assert!(
+            rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains(&r_target_key)
+        );
+        assert!(rt.state.borrow().queue.is_paused(&r_target_key));
+        assert_eq!(
+            h.take_commands(),
+            vec![UiCommand::StopRemoteThread {
+                host_id: "host-p".to_owned(),
+                thread_id: "r-target".to_owned(),
+            }]
+        );
+
+        replay_core_event(
+            &h.cx.store,
+            CoreEvent::Error {
+                operation: "StopRemoteThread(host-p/r-target)".to_owned(),
+                message: "stop rpc rejected by peer".to_owned(),
+            },
+        );
+        assert!(
+            !rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains(&r_target_key),
+            "stop error must clear stop_pending spinner"
+        );
+        assert!(
+            rt.state.borrow().queue.is_paused(&r_target_key),
+            "stop error while still Running must keep T paused"
+        );
+        assert!(
+            h.cx.store
+                .model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .expect("active remote thread T")
+                .summary
+                .state
+                .is_running()
+        );
+        assert!(h.take_commands().is_empty());
+
+        // Step 2: Append `Y` via the running "+" `ForceQueue -> UiIntent::QueueDraft` path ->
+        // `T` remains paused, 0 send commands dispatched, and snapshot `[X1, X2, Y]` is intact.
+        handle_composer_text_change(&h.cx, &rt, "remote-Y");
+        trigger_composer_submit_with_mode(&h.cx, &rt, ComposerSubmitMode::ForceQueue);
+        assert!(
+            rt.state.borrow().queue.is_paused(&r_target_key),
+            "running '+' ForceQueue enqueue must preserve existing pause on T"
+        );
+        assert!(
+            !rt.state
+                .borrow()
+                .stop_pending_threads
+                .contains(&r_target_key)
+        );
+        let step2_cmds = h.take_commands();
+        assert!(
+            step2_cmds
+                .iter()
+                .all(|cmd| matches!(cmd, UiCommand::SaveDraft { .. })),
+            "running '+' enqueue must emit 0 send commands, got: {step2_cmds:?}"
+        );
+        {
+            let model = h.cx.store.model.borrow();
+            let owner = model.active_composer_draft_key();
+            assert!(model.draft_for(owner.as_deref()).is_empty());
+        }
+        let snapshot_x1_x2_y = rt.state.borrow().queue.items_for(&r_target_key);
+        let queued_contents: Vec<&str> = snapshot_x1_x2_y
+            .iter()
+            .map(|item| item.payload.content.as_str())
+            .collect();
+        assert_eq!(queued_contents, vec!["remote-X1", "remote-X2", "remote-Y"]);
+        assert_eq!(snapshot_x1_x2_y[0], initial_remote_items[0]);
+        assert_eq!(snapshot_x1_x2_y[1], initial_remote_items[1]);
+
+        // Step 3: Next batch replays normal `Completed` (`was_user_stop = false`) for BOTH `T`
+        // and unrelated eligible thread `thr-other-ok` -> `T` dispatches 0 commands with
+        // `[X1, X2, Y]` exact IDs/payloads/order unchanged, while unrelated thread dispatches 1.
+        replay_core_event_batch(
+            &h.cx.store,
+            vec![
+                CoreEvent::RemoteThreadUpdated {
+                    host_id: "host-p".to_owned(),
+                    thread_id: "r-target".to_owned(),
+                    update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        turn_metrics: TurnMetrics::empty(),
+                    },
+                    latest_seq: Some(2),
+                },
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: "thr-other-ok".to_owned(),
+                    state: ThreadRunState::Completed,
+                    turn_metrics: TurnMetrics::empty(),
+                },
+            ],
+        );
+        let step3_cmds = h.take_commands();
+        assert_eq!(
+            step3_cmds.len(),
+            1,
+            "ONLY unrelated thr-other-ok may auto-send; paused remote T MUST dispatch 0 commands"
+        );
+        assert!(matches!(
+            &step3_cmds[0],
+            UiCommand::SubmitPrompt {
+                thread_id: Some(tid),
+                content,
+                ..
+            } if tid == "thr-other-ok" && content == "other-ok"
+        ));
+        assert!(rt.state.borrow().queue.is_paused(&r_target_key));
+        assert_eq!(
+            rt.state.borrow().queue.items_for(&r_target_key),
+            snapshot_x1_x2_y,
+            "paused remote T must preserve [X1, X2, Y] exact IDs, payloads, and order unchanged"
+        );
+        assert_eq!(rt.state.borrow().queue.len_for("thr-other-ok"), 0);
+
+        // Step 4: Explicitly resume `T`'s queue -> pause cleared (without auto-sending) ->
+        // trigger allowed send action -> verify ONLY the intended item (`X1`) is delivered once.
+        assert!(resume_queue_for_owner(&rt, &r_target_key));
+        assert!(!rt.state.borrow().queue.is_paused(&r_target_key));
+        assert!(
+            h.take_commands().is_empty(),
+            "explicit resume alone must not immediately send queued items"
+        );
+        assert_eq!(
+            rt.state.borrow().queue.items_for(&r_target_key),
+            snapshot_x1_x2_y
+        );
+
+        let intended_x1_id = snapshot_x1_x2_y[0].queue_id;
+        assert_eq!(
+            dispatch_queued_item_now(&h.cx.store, &rt, &r_target_key, intended_x1_id),
+            Some(ComposerSubmitDecision::Dispatched)
+        );
+        let step4_cmds = h.take_commands();
+        assert_eq!(
+            step4_cmds.len(),
+            1,
+            "allowed send action after resume must deliver ONLY the intended item once"
+        );
+        assert!(matches!(
+            &step4_cmds[0],
+            UiCommand::SendRemoteThreadPrompt {
+                host_id,
+                thread_id,
+                content,
+                ..
+            } if host_id == "host-p" && thread_id == "r-target" && content == "remote-X1"
+        ));
+        assert_eq!(
+            rt.state.borrow().queue.items_for(&r_target_key),
+            snapshot_x1_x2_y[1..].to_vec(),
+            "only intended item X1 should be removed; [X2, Y] must remain intact in exact order"
+        );
+    });
+}
