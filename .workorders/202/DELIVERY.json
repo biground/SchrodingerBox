@@ -1,0 +1,53 @@
+{
+  "ticket": "202",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "e0de56281b750207df4b8303b3be2df20620dd8a",
+  "base_sha": "e96e25fb10bb58456249210c78d93ae5516c30a9",
+  "target_branch": "feat/nsh-migration",
+  "integrated_shas": [
+    "9253590e0573e016c00b3fcc465e8f7f2e20e00f",
+    "521f8bc0bf3713ec14e9bb282321de32dcef0f15",
+    "e0de56281b750207df4b8303b3be2df20620dd8a"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "third_party/nsh/PATCHES_WINDOWS.md",
+    "third_party/nsh/nsh-platform-windows/Cargo.toml",
+    "third_party/nsh/nsh-platform-windows/src/app.rs",
+    "third_party/nsh/nsh-platform-windows/src/app_window.rs",
+    "third_party/nsh/nsh-platform-windows/src/chrome.rs",
+    "third_party/nsh/nsh-platform-windows/src/gfx.rs",
+    "third_party/nsh/nsh-platform-windows/src/popup.rs",
+    "third_party/nsh/nsh-platform-windows/src/render.rs",
+    "third_party/nsh/nsh-platform-windows/src/shell.rs",
+    "third_party/nsh/nsh-platform-windows/src/surface.rs",
+    "third_party/nsh/nsh-platform-windows/src/text.rs",
+    "third_party/nsh/nsh-platform-windows/src/text_input.rs",
+    "third_party/nsh/nsh-platform-windows/src/tray.rs",
+    "third_party/nsh/nsh-platform-windows/src/window.rs",
+    "third_party/nsh/nsh-platform-windows/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+    "third_party/nsh/nsh-platform-windows/tests/fonts/Pacifico-Regular.ttf"
+  ],
+  "validation": [
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --tests -> EXIT=0",
+    "CARGO_BUILD_JOBS=2 cargo test --manifest-path third_party/nsh/nsh-platform-windows/Cargo.toml --no-default-features --features shader,editor,highlight,plot,rich-editor,svg,webp --lib -- <8 targeted tests> -> 8 passed, 0 failed"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2a91fd861-70",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "e0de56281b750207df4b8303b3be2df20620dd8a",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "Stage 1 complete milestone F-Stage1 by GPT 6.3 Astra Ultra after 201-205",
+  "review_notes": "Recorded R-202 P2 followups in .workorders/FOLLOWUP_NOTES.md (including live tray double-click check under NOTIFYICON_VERSION_4)",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": [
+    "Live desktop 100x minimize-restore flicker & NOTIFYICON_VERSION_4 WM_LBUTTONDBLCLK behavior require real-window QA in Stage 3"
+  ]
+}

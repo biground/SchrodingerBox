@@ -1,0 +1,2039 @@
+{
+  "schemaVersion": 2,
+  "projectName": "gpui-harness-workbench",
+  "projectRoot": "C:/Users/cyt4b/Documents/WorkSpace/AAABiground/gpui-harness-workbench",
+  "mode": "formal",
+  "supervisorThread": "thr-1a2a8ed212e-1091",
+  "targetBranch": "main",
+  "updatedAt": "2026-12-25T01:45:00+08:00",
+  "tickets": [
+    {
+      "id": "001",
+      "title": "新会话选定 Harness 自动同步模型 + 新会话默认模型配置",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "branch": "wo/001-auto-sync-default-model",
+      "commitSha": "0d1fb38",
+      "mergeSha": "4bb07b1",
+      "integratedShas": [
+        "4bb07b1"
+      ],
+      "owners": [
+        "thr-1a2834ddff6-7"
+      ],
+      "reviewThread": "thr-1a2836254b5-36",
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2834ddff6-7",
+          "delegation_id": "del-1a2834ddff6-6",
+          "state": "succeeded",
+          "result_cursor_seq": 113
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2836254b5-36",
+          "delegation_id": "del-1a2836254b5-35",
+          "watch_id": "watch-1a2836254b5-38",
+          "state": "running"
+        }
+      ],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "002",
+      "title": "新会话 agy 执行模式支持 `--dangerously-skip-permissions`",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "branch": "wo/002-agy-dangerous-skip-mode",
+      "commitSha": "6d0f084",
+      "mergeSha": "46edf00",
+      "integratedShas": [
+        "46edf00"
+      ],
+      "owners": [
+        "thr-1a2834df732-11"
+      ],
+      "reviewThread": "thr-1a283625a95-40",
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2834df732-11",
+          "delegation_id": "del-1a2834df732-10",
+          "state": "succeeded",
+          "result_cursor_seq": 131
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a283625a95-40",
+          "delegation_id": "del-1a283625a95-39",
+          "state": "succeeded",
+          "result_cursor_seq": 61,
+          "verdict": "approve"
+        }
+      ],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "003",
+      "title": "全局最小字体字号不小于 15px（含 35 文件静态扫描防回退守护）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [
+        "001",
+        "002",
+        "004",
+        "005"
+      ],
+      "targetBranch": "main",
+      "branch": "wo/003-min-font-size-15",
+      "commitSha": "604bf3b",
+      "mergeSha": "1a49662",
+      "integratedShas": [
+        "1a49662"
+      ],
+      "owners": [],
+      "sessions": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "004",
+      "title": "侧栏父子 / 孙 / 曾孙多层级代理委派树视觉关系优化（后由 020 AC-1 升级）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "branch": "wo/004-delegation-tree-ui",
+      "commitSha": "d9c2240",
+      "mergeSha": "81708d1",
+      "integratedShas": [
+        "81708d1"
+      ],
+      "owners": [
+        "thr-1a283508771-16"
+      ],
+      "reviewThread": "thr-1a283616277-31",
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a283508771-16",
+          "delegation_id": "del-1a283508771-15",
+          "state": "succeeded",
+          "result_cursor_seq": 64
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a283616277-31",
+          "delegation_id": "del-1a283616277-30",
+          "watch_id": "watch-1a283616277-33",
+          "state": "running"
+        }
+      ],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "005",
+      "title": "对话流相邻工具调用合并折叠显示与展开新样式",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "branch": "wo/005-tool-call-group-ui",
+      "commitSha": "df4d6bd",
+      "mergeSha": "1e86245",
+      "integratedShas": [
+        "1e86245"
+      ],
+      "owners": [
+        "thr-1a28351db15-21"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a28351db15-21",
+          "delegation_id": "del-1a28351db15-20",
+          "watch_id": "watch-1a28351db15-23",
+          "state": "running"
+        }
+      ],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "006",
+      "title": "思考/执行过程与最终回复隔离显示（生成最终回复时自动折叠本 turn 过程）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "8ecf0c1",
+      "mergeSha": "71e8d2a",
+      "integratedShas": [
+        "71e8d2a"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "007",
+      "title": "会话重命名 + 二次确认级联归档（复用 Harness）+ 设置页「已归档」",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "5c42ab3",
+      "mergeSha": "bf10318",
+      "integratedShas": [
+        "bf10318"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "008",
+      "title": "架构调研：派发 Subagent 复用 Harness 内置能力降内存并保持会话树",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Astra Max",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "DESIGN-ASTRA.md",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "009",
+      "title": "新会话支持 `/` 斜杠命令调用当前已有 Skill 及可用指令",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "404485a",
+      "mergeSha": "5d25891",
+      "integratedShas": [
+        "5d25891"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "010",
+      "title": "调研 `20261110-codex-host` 额度/上下文/性能/缓存/Token 估算与展示",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_research",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": null,
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "DESIGN-CODEXHOST-METRICS.md",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "011",
+      "title": "修复 agy 伪 Diff 全量变更（Myers 多 Hunk）与右栏大 Diff 渲染保护",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "22fb669",
+      "mergeSha": "bf256df",
+      "integratedShas": [
+        "bf256df"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "012",
+      "title": "按 Harness 配置默认模型与默认思考档位（打通新会话与子会话派发继承）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "94615a0",
+      "mergeSha": "d0024a9",
+      "integratedShas": [
+        "d0024a9"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "013",
+      "title": "修复聊天框输入换行后发送出的用户消息丢失单换行与多空行",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "8736127",
+      "mergeSha": "6a4f846",
+      "integratedShas": [
+        "6a4f846"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "014",
+      "title": "任务执行中会话排队模式（编辑 / 删除 / 立即 Steer / 自动出队）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "b3dd9d5",
+      "mergeSha": "567eaf4",
+      "integratedShas": [
+        "567eaf4"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "015",
+      "title": "修复流式 Markdown 表格渲染截断破坏（强制全量重解析）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "93b2c3f",
+      "mergeSha": "e55cbed",
+      "integratedShas": [
+        "e55cbed"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "016",
+      "title": "修复模型/模式浮层超框与无法滚动 + 底部按钮改为 32x32 简约图标按钮",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "71462ee",
+      "mergeSha": "1fb0c85",
+      "integratedShas": [
+        "1fb0c85"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "017",
+      "title": "持久化并自动继承各 Harness 上次新会话权限/执行模式（含 `auto` 防护）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "f22cc4f",
+      "mergeSha": "d621bd0",
+      "integratedShas": [
+        "d621bd0"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "018",
+      "title": "侧栏 UI 重构多方案 Demo 与 A+C 融合 Demo（用户选定 **AC-1**）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": null,
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "sidebar-demo-ac.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "019",
+      "title": "移除用户发出消息气泡上的「从此分叉」按钮（保留助手回复分叉）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "44b52d6",
+      "mergeSha": "bbdebeb",
+      "integratedShas": [
+        "bbdebeb"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "020",
+      "title": "侧栏 **AC-1** 重构 1:1 落地（内嵌子树槽 + 去除路径行 + 3px 三色进度条 + 折叠胶囊）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "d62074b",
+      "mergeSha": "80a3de0",
+      "integratedShas": [
+        "80a3de0"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "021",
+      "title": "P0 修复：agy 空模型目录误拒 + watch 投递失败退避/3 次熔断/去重与错误抑制",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "4b5bb50",
+      "mergeSha": "ca0c7d6",
+      "integratedShas": [
+        "ca0c7d6"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "022",
+      "title": "精简对话框上方运行状态栏（仅保留 `工作中… <动作类型>` + 单行防撑高）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "17fd24d",
+      "mergeSha": "ac6ffac",
+      "integratedShas": [
+        "ac6ffac"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "023",
+      "title": "修复 Pi `split_pi_model_ref` 对含 `/` 裸模型 ID（如 `group/deepseek-flash`）误拆失败",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "cffd030",
+      "mergeSha": "d32501c",
+      "integratedShas": [
+        "d32501c"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "024",
+      "title": "监听子会话完成通知（`[workbench thread watch]`）新样式 HTML Demo（含 v2 3 套方案）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Astra High",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "watch-wake-demos-v2.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "025",
+      "title": "会话左侧「用户提问点导览标尺（Prompt Anchor Rail）」UI 方案 HTML Demo",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Astra High",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "prompt-rail-demo.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "026",
+      "title": "修复会话权限模式自动回退到 Default & 派发子代理（含 agy->codex）继承跳过权限",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "2f3e825",
+      "mergeSha": "468525c",
+      "integratedShas": [
+        "468525c"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "027",
+      "title": "移除输入法组合时的「输入法组合中 · Enter 上屏」界面提示（保留 IME 守卫）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "0e66b2d",
+      "mergeSha": "85621b7",
+      "integratedShas": [
+        "85621b7"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "028",
+      "title": "落地会话左侧「用户提问点导览标尺（Prompt Anchor Rail）」与未加载历史全量补载跳转",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "5f9c138",
+      "mergeSha": "9e7c73c",
+      "integratedShas": [
+        "9e7c73c"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "029",
+      "title": "`agy` 会话支持用户消息「编辑 → 回退并重跑」（原生 DB 克隆裁剪 + 内联编辑）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "85ccda4",
+      "mergeSha": "616348e",
+      "integratedShas": [
+        "616348e"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "030",
+      "title": "对话框上方运行状态栏改为 `工作中… [hh时][mm分]ss秒` 实时计时显示（`tnum`）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "05f355d",
+      "mergeSha": "1246e96",
+      "integratedShas": [
+        "1246e96"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "031",
+      "title": "1:1 落地监听子会话完成通知（WO-024 v2 方案 A · 协作脉络样式）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "0d730b2",
+      "mergeSha": "dc27ec3",
+      "integratedShas": [
+        "dc27ec3"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "032",
+      "title": "Watch 监听绑定子会话生命周期（取消默认 29 分钟硬超时，保留显式超时）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "7f30591",
+      "mergeSha": "48a5495",
+      "integratedShas": [
+        "48a5495"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "033",
+      "title": "下一代许愿机「全部按推荐方案落地」统一交互式 HTML 演示",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Astra High",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "next-gen-ui-demo.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "034",
+      "title": "修复 Pi 模型胶囊匹配 `provider/id` 与裸 `id`（防回退显示首项）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "d2301e1",
+      "mergeSha": "76e9df6",
+      "integratedShas": [
+        "76e9df6"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "035",
+      "title": "世界级极简高级 UI/UX 蜂群设计升级（Claude Opus 5.5 × Neon 联合设计 → 6.3 Astra 把关 → Neon 旗舰 HTML）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Astra R-4 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "BD11C181",
+      "artifact": "v4-flagship-final.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "036",
+      "title": "v4 旗舰视觉底座与窗口壳层落地（五层材质主题令牌 + MicaAlt + 44px 光学顶栏 + 248/56px 代理树）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "71240db",
+      "mergeSha": "957dc74",
+      "integratedShas": [
+        "957dc74"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "037",
+      "title": "v4 阅读流、Watch 协作脉络卡、32px 工具折叠卡与右缘 Prompt Anchor Rail",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "78bfdba",
+      "mergeSha": "9640401",
+      "integratedShas": [
+        "9640401"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "038",
+      "title": "v4 底部悬浮光学输入坞与 `Ctrl+K` 12% 顶距五域命令面板",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "b1c5599",
+      "mergeSha": "ddd9e83",
+      "integratedShas": [
+        "ddd9e83"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "039",
+      "title": "v4 右侧 440 DIP 三模式按需工作区（跨会话审批 / 只读对照互换 / Worktree Diff 行批注）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "ba2ddf3",
+      "mergeSha": "dc585cc",
+      "integratedShas": [
+        "dc585cc"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "040",
+      "title": "v4 跨单联调接线与 P2 闭环（过期批注磁盘复查 + P2 假阳性修复 + Watch 精确定位）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "cbea635",
+      "mergeSha": "82eecd5",
+      "integratedShas": [
+        "82eecd5"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "041",
+      "title": "本地 `gpui-pre` Dual Kawase 元素级毛玻璃 Fork + 整窗深邃 Acrylic 透视材质",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "bc66d3f",
+      "mergeSha": "7509226",
+      "integratedShas": [
+        "7509226"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "042",
+      "title": "像素级 1:1 整容左侧栏、顶栏、空态页与深邃黑曜石明暗层级（清除旧 UI 残留）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "592bfb9",
+      "mergeSha": "c9b9109",
+      "integratedShas": [
+        "c9b9109"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "043",
+      "title": "Linux / Ubuntu 全栈适配（跨平台门控、Unix Socket 控制通道、wgpu/Linux 毛玻璃兼容与一键打包脚本）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "fce9384",
+      "mergeSha": "b1d1758",
+      "integratedShas": [
+        "b1d1758"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "044",
+      "title": "Linux / wgpu WGSL Dual Kawase 元素级毛玻璃 + GNOME 防透字深邃外壳",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "fb3786d",
+      "mergeSha": "00b3c90",
+      "integratedShas": [
+        "00b3c90"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "045",
+      "title": "第二版旗舰 UI（v5）协作设计（用户反馈太保守，升级至 WO-046）",
+      "kind": "research",
+      "lane": "done",
+      "status": "superseded",
+      "doneSubstate": "stopped",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": null,
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "v5-flagship-final.html",
+      "owners": [],
+      "stage": "已被后续方案替代",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "046",
+      "title": "次世代「许愿机」v6.1 实用主义高级石墨重构版（多活跃会话并行 + 零重复 + 去 AI 味）",
+      "kind": "research",
+      "lane": "done",
+      "status": "superseded",
+      "doneSubstate": "stopped",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": null,
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "v6-graphite-practical.html",
+      "owners": [],
+      "stage": "已被后续方案替代",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "047",
+      "title": "`medium` 复杂度高级石墨旗舰 UI（全功能演示 + 右侧 Library 缩略图 + 护眼亮色 + 顶栏内存监控）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Human Approved",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "v7-graphite-medium.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "048",
+      "title": "v7.2 护眼暖哑光石膏亮色 + `medium` 石墨色板 + 顶栏内存监控 + 主会话快捷终端/文件夹",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "ee414fc",
+      "mergeSha": "c8082ef",
+      "integratedShas": [
+        "c8082ef"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "049",
+      "title": "v7.2 左侧栏「进行中」多活跃会话并行 + 远端会话微标 + 全量 Harness 专属图标",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "356598d",
+      "mergeSha": "10d9938",
+      "integratedShas": [
+        "10d9938"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "050",
+      "title": "v7.2 主会话区左右分色对话流 + CodexHost 选区就地批注气泡 + 输入框上方可折叠执行计划",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "cb04bcc",
+      "mergeSha": "4ee8d77",
+      "integratedShas": [
+        "4ee8d77"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "051",
+      "title": "v7.2 右侧栏重构为 `Library` 双列缩略图资产库（含 HTML 后台静态快照缓存）+ `上下文`",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "da27f13",
+      "mergeSha": "08cc9aa",
+      "integratedShas": [
+        "08cc9aa"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "052",
+      "title": "Windows 平台适配（`crates/core`）：Win32 系统代理探测、本地时区、路径归一、Junction 与子进程静默",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "81b2092",
+      "mergeSha": "283240b",
+      "integratedShas": [
+        "283240b"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "053",
+      "title": "Windows 平台适配（`crates/app`）：资产库前缀忽略大小写、中文 URL 编码、导入路径归一与 CRLF 单测",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "e851858",
+      "mergeSha": "be55958",
+      "integratedShas": [
+        "be55958"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "054",
+      "title": "品牌焕新「薛定谔的魔盒 (SB)」：新图标（svg/png/6尺寸ico）、Slogan 与全仓 `oryn`/`orca`/`codexhost` 清理",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "2773202",
+      "mergeSha": "453bf48",
+      "integratedShas": [
+        "453bf48"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "055",
+      "title": "GitHub Actions 多平台免费 CI/CD（Windows x64 / Linux x64 `.tar.gz`+`.deb` / macOS arm64 `.app`）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-2 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "eeb051b",
+      "mergeSha": "b3c426f",
+      "integratedShas": [
+        "b3c426f"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "056",
+      "title": "左侧 4 级会话层级 + 主对话流主次强化 + 宽度线缓冲带交互重构设计（Claude Opus 5.5）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Claude 5.5",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "sb-layout-hierarchy-redesign.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "057",
+      "title": "Codex 配置告警降级去重 Toast + 分叉中进度提示与防连点 + 模型回答快捷操作移至底部左侧",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "7cf3462",
+      "mergeSha": "8ff0ee6",
+      "integratedShas": [
+        "8ff0ee6"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "058",
+      "title": "独立支持 `XHigh` / `Max` / `Ultra` 思考档位与 Codex 动态能力映射（不含 Persistent）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "ea44de8",
+      "mergeSha": "4c14e58",
+      "integratedShas": [
+        "4c14e58"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "059",
+      "title": "插件系统可行性与架构设计红蓝对抗（Carbon High 蓝方 × GPT 6.3 Astra 红方）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_research",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Red-Blue R2",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "PLUGIN-ARCHITECTURE-DEBATE.md",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "060",
+      "title": "右侧 Prompt Anchor Rail 紧凑居中聚合 + Dock 式波浪悬停动效（零空闲重绘）",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "fffae41",
+      "mergeSha": "82170c8",
+      "integratedShas": [
+        "82170c8"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "061",
+      "title": "左侧会话栏「运行中」状态指示器 5 套方案 + 方案 B 6 变体交互对比设计（Claude Opus 5.5）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "doneSubstate": "completed",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "reviewVerdict": "Claude 5.5",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "artifact": "sb-running-b-variants.html",
+      "owners": [],
+      "stage": "已完成归档",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "062",
+      "title": "vendored `gpui-pre` 补丁 P + B4 阶梯推进运行中指示器 + 左侧栏 4 级层级与智能折叠",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "d0bf7bb",
+      "mergeSha": "e8a15a9",
+      "integratedShas": [
+        "e8a15a9"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "063",
+      "title": "主对话流主次分层强化（过程/子会话降权 + 三档节奏）+ 宽度调整线外移防首字误触",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "77ca0c3",
+      "mergeSha": "1fe7866",
+      "integratedShas": [
+        "1fe7866"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "064",
+      "title": "对话流点击 `thread://` 与 `workbench://` 链接直接跳转本地/远端目标会话",
+      "kind": "standard",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "reviewVerdict": "R-1 approve",
+      "dependsOn": [],
+      "targetBranch": "main",
+      "commitSha": "ce3ef33",
+      "mergeSha": "ed491df",
+      "integratedShas": [
+        "ed491df"
+      ],
+      "owners": [],
+      "stage": "已合入 main · 待人工验收",
+      "updatedAt": "2026-12-23T09:15:00+08:00"
+    },
+    {
+      "id": "200",
+      "title": "NSH 全量迁移架构定案、补丁规格与 GPUI 疑难特性审批（GPT 6.3 Astra Ultra + DeepSeek 50 文件盲区核查）",
+      "kind": "research",
+      "lane": "done",
+      "status": "done_design",
+      "group": "已完成",
+      "actionNeeded": "none",
+      "reviewRequired": false,
+      "dependsOn": [],
+      "targetBranch": "feat/nsh-migration",
+      "owners": [
+        "thr-1a2a8f38cf9-6",
+        "thr-1a2a8f38f7d-10"
+      ],
+      "model": "codex/gpt-6.3-astra/ultra + pi/magpie/group/deepseek-flash/high",
+      "sessions": [
+        {
+          "role": "A-1",
+          "harness": "codex",
+          "model": "gpt-6.3-astra",
+          "thinking": "ultra",
+          "thread_id": "thr-1a2a8f38cf9-6",
+          "delegation_id": "del-1a2a8f38cf9-5",
+          "watch_id": "watch-1a2a8f38cf9-8",
+          "state": "succeeded",
+          "result_cursor_seq": 162
+        },
+        {
+          "role": "R-audit",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a8f38f7d-10",
+          "delegation_id": "del-1a2a8f38f7d-9",
+          "watch_id": "watch-1a2a8f38f7d-12",
+          "state": "succeeded",
+          "result_cursor_seq": 149
+        }
+      ],
+      "stage": "已完成归档（74.8 KiB 定案 + 28.8 KiB 盲区审计）",
+      "updatedAt": "2026-12-25T01:17:00+08:00",
+      "doneSubstate": "completed",
+      "artifact": "DECISION-MEMO.md",
+      "reviewVerdict": "Astra Ultra Approved"
+    },
+    {
+      "id": "201",
+      "title": "Stage 1 大模块 #1：third_party/nsh 受控补丁脚手架与 crates/app-nsh 纯 Rust 启动壳",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/201-nsh-scaffold",
+      "owners": [
+        "thr-1a2a8f3924d-14"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a8f3924d-14",
+          "delegation_id": "del-1a2a8f3924d-13",
+          "watch_id": "watch-1a2a8f3924d-16",
+          "state": "succeeded",
+          "result_cursor_seq": 137
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a905eb7d-24",
+          "delegation_id": "del-1a2a905eb7d-23",
+          "watch_id": "watch-1a2a905eb7d-26",
+          "state": "succeeded",
+          "result_cursor_seq": 165,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（待 Stage 1 闭环 F-Stage1 终审与人工验收）",
+      "updatedAt": "2026-12-25T01:19:30+08:00",
+      "commitSha": "e96e25fb10bb58456249210c78d93ae5516c30a9",
+      "reviewThread": "thr-1a2a905eb7d-24",
+      "mergeSha": "e96e25fb10bb58456249210c78d93ae5516c30a9",
+      "integratedShas": [
+        "e96e25fb10bb58456249210c78d93ae5516c30a9"
+      ],
+      "reviewVerdict": "R-2 approve_with_notes"
+    },
+    {
+      "id": "204",
+      "title": "Stage 1 大模块 #4：Theme v7.2 令牌、UiPreferences 持久化、Toast/FocusRing、Motion、统一平台启动与窗口/托盘基建",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "201"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/204-theme-window-tray",
+      "owners": [
+        "thr-1a2a905ed2f-28"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a905ed2f-28",
+          "delegation_id": "del-1a2a905ed2f-27",
+          "watch_id": "watch-1a2a905ed2f-30",
+          "state": "succeeded",
+          "result_cursor_seq": 199
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a91a2520-62",
+          "delegation_id": "del-1a2a91a2520-61",
+          "watch_id": "watch-1a2a91a2520-64",
+          "state": "succeeded",
+          "result_cursor_seq": 157,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（待 Stage 1 闭环 F-Stage1 终审与人工验收）",
+      "updatedAt": "2026-12-25T01:37:00+08:00",
+      "commitSha": "50b7673d6e873ed95d6221ce98765ef4e77fb73c",
+      "reviewThread": "thr-1a2a91a2520-62",
+      "mergeSha": "50b7673d6e873ed95d6221ce98765ef4e77fb73c",
+      "integratedShas": [
+        "7a8209784532cafd451a306eeff119632e4d6b63",
+        "50b7673d6e873ed95d6221ce98765ef4e77fb73c"
+      ],
+      "reviewVerdict": "R-1 approve_with_notes"
+    },
+    {
+      "id": "202",
+      "title": "Stage 1 大模块 #2：nsh-platform-windows 精准补丁包（按 200 定案 §1）",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "200",
+        "201"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/202-nsh-windows-patches",
+      "owners": [
+        "thr-1a2a90cd5fa-46"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a90cd5fa-46",
+          "delegation_id": "del-1a2a90cd5fa-45",
+          "watch_id": "watch-1a2a90cd5fa-48",
+          "state": "succeeded",
+          "result_cursor_seq": 157
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a91fd861-70",
+          "delegation_id": "del-1a2a91fd861-69",
+          "watch_id": "watch-1a2a91fd861-72",
+          "state": "succeeded",
+          "result_cursor_seq": 70,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（待 Stage 1 闭环 F-Stage1 终审与人工验收）",
+      "updatedAt": "2026-12-25T01:45:00+08:00",
+      "commitSha": "e0de56281b750207df4b8303b3be2df20620dd8a",
+      "reviewThread": "thr-1a2a91fd861-70",
+      "mergeSha": "261be037accefb1d3861e3370886fe926cb8e108",
+      "integratedShas": [
+        "9253590e0573e016c00b3fcc465e8f7f2e20e00f",
+        "521f8bc0bf3713ec14e9bb282321de32dcef0f15",
+        "e0de56281b750207df4b8303b3be2df20620dd8a"
+      ],
+      "reviewVerdict": "R-1 approve_with_notes"
+    },
+    {
+      "id": "203",
+      "title": "Stage 1 大模块 #3：nsh-base TextView 精准补丁包（按 200 定案 §2 & §5.1）",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "200",
+        "201"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/203-nsh-textview-patches",
+      "owners": [
+        "thr-1a2a90cc897-42"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a90cc897-42",
+          "delegation_id": "del-1a2a90cc897-41",
+          "watch_id": "watch-1a2a93c93d8-105",
+          "state": "succeeded",
+          "result_cursor_seq": 287
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a932ea74-89",
+          "delegation_id": "del-1a2a932ea74-88",
+          "watch_id": "watch-1a2a9465193-111",
+          "state": "succeeded",
+          "result_cursor_seq": 241,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（待 Stage 1 闭环 F-Stage1 终审与人工验收）",
+      "updatedAt": "2026-12-25T02:20:00+08:00",
+      "commitSha": "28d18a58d0c21630506ee87e3064f7e02018c642",
+      "reviewThread": "thr-1a2a932ea74-89",
+      "mergeSha": "210009016d89d6cae55223c97922b1e80c31abed",
+      "integratedShas": [
+        "1c4951bd772b8275886bc53ff7c35a8ac88b554f",
+        "22b078f96b383f7ca4cf75dad35d65bf2018e494",
+        "158fcebc821259424a7b7a515bbb0dd833b2c23b",
+        "a2a080380ece4b6fc9eb89cab8afa5d7d8b724b5",
+        "28d18a58d0c21630506ee87e3064f7e02018c642"
+      ],
+      "reviewVerdict": "R-2 approve_with_notes"
+    },
+    {
+      "id": "205",
+      "title": "Stage 1 大模块 #5：Core↔NSH 60 tok/s 响应式桥接、双窗 Signal Store、三栏骨架与 11 个 Stage 2 零冲突插槽",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "200",
+        "201",
+        "204"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205-bridge-layout-shell",
+      "owners": [
+        "thr-1a2a91a185c-58"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a91a185c-58",
+          "delegation_id": "del-1a2a91a185c-57",
+          "watch_id": "watch-1a2a95756af-130",
+          "state": "succeeded",
+          "result_cursor_seq": 482
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9383c0e-100",
+          "delegation_id": "del-1a2a9383c0e-99",
+          "watch_id": "watch-1a2a9583332-133",
+          "state": "succeeded",
+          "result_cursor_seq": 238,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（待 Stage 1 闭环 F-Stage1 终审与人工验收）",
+      "updatedAt": "2026-12-25T02:40:00+08:00",
+      "commitSha": "19b4d8173809621c9dfd3d0c1195a84d3fa5003f",
+      "reviewThread": "thr-1a2a9383c0e-100",
+      "mergeSha": "491ed1a5d9d7a8d57ed2c6410a588eb5ea6f1b1e",
+      "integratedShas": [
+        "04cfd12bc5f5387d8643d9941c3b5cfcdd6720bf",
+        "c89ca42fb315ea8a54268745d822cc9bb92d456f",
+        "54fbbc33e708d61811ad61c5247270c6846938a0",
+        "3f1ead8b669daac29b211afa0522d3cc222c0760",
+        "bb240011e42c4d97512259fcbd9c706784a07563",
+        "d6e4aeab82986a31e05391bfedbb10cf1e815922",
+        "4a500155797e58ed636a2c502c6be1876c257b61",
+        "809cc10e806400514e923474aa1021be80fd4518",
+        "19b4d8173809621c9dfd3d0c1195a84d3fa5003f"
+      ],
+      "reviewVerdict": "R-3 approve_with_notes"
+    },
+    {
+      "id": "205a",
+      "title": "F-Stage1 预备单 A（F8）：补齐同源 NSH 三端 Vendor、Patch、直接依赖与 build.rs",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205a-f8-vendor-platform-prep",
+      "owners": [
+        "thr-1a2a9712cfb-141"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9712cfb-141",
+          "delegation_id": "del-1a2a9712cfb-140",
+          "watch_id": "watch-1a2a9712cfb-143",
+          "state": "succeeded",
+          "result_cursor_seq": 51
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9798414-150",
+          "delegation_id": "del-1a2a9798414-149",
+          "watch_id": "watch-1a2a9798414-152",
+          "state": "succeeded",
+          "result_cursor_seq": 96,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration 并同步 Cargo.lock（待 205b 合入后送 F-Stage1 R2 复审）",
+      "updatedAt": "2026-12-25T03:21:00+08:00",
+      "commitSha": "e57f7ad4f3e9eb2d80efe79a3505c6c82b10c36c",
+      "reviewThread": "thr-1a2a9798414-150",
+      "mergeSha": "aef362bda7919b9786247a0b517fa4f7797a57c6",
+      "integratedShas": [
+        "e57f7ad4f3e9eb2d80efe79a3505c6c82b10c36c"
+      ],
+      "reviewVerdict": "R-1 approve_with_notes"
+    },
+    {
+      "id": "205b",
+      "title": "F-Stage1 预备单 B（F1–F7 + F8 应用侧 + 30 分钟微调）：共享层全面清零放行 Wave 2A",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205b-f1-f7-shared-prep",
+      "owners": [
+        "thr-1a2a9713bd7-145"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9713bd7-145",
+          "delegation_id": "del-1a2a9713bd7-144",
+          "watch_id": "watch-1a2a98db5eb-164",
+          "state": "succeeded",
+          "result_cursor_seq": 239
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9892b8d-159",
+          "delegation_id": "del-1a2a9892b8d-158",
+          "watch_id": "watch-1a2a990bfb6-167",
+          "state": "succeeded",
+          "result_cursor_seq": 170,
+          "verdict": "approve_with_notes"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration（70/70 --locked 全绿；F-Stage1 R2 签收 205a，并指出 7 组 P1 由 205c 集中串行收口）",
+      "updatedAt": "2026-12-25T04:01:00+08:00",
+      "commitSha": "179514e52c814a3b3549d4cbc2ad229af4c38f34",
+      "reviewThread": "thr-1a2a9892b8d-159",
+      "mergeSha": "380d701e56cc284269599a8a8a1cf2755fa95322",
+      "integratedShas": [
+        "25eecfe80efe240e67ac89527721803392f8acd5",
+        "abf339bbf232a5c53dde019291d567c4d997becf",
+        "179514e52c814a3b3549d4cbc2ad229af4c38f34"
+      ],
+      "reviewVerdict": "R-2 approve_with_notes"
+    },
+    {
+      "id": "205c",
+      "title": "F-Stage1 Round 2 共享层串行收口单（R2-01–R2-07 + Wave 2A/2B 5 项前置契约对齐）",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205a",
+        "205b"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205c-stage1-r2-closure",
+      "owners": [
+        "thr-1a2a9a52cca-173"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "commitSha": "2a17b5dba8082ac10bb21ef3e7961286c40e997e",
+      "mergeSha": "06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2",
+      "integratedShas": [
+        "5d7ae1d60946274c5bf619e8c62f3065e4d5a401",
+        "e4636467bd45c58e6731f18fb63d0d54ccd6867a",
+        "a1b274f800b3fc4d7d60b8ca21d2c6275ad9f770",
+        "ec41a58746e25022883a310f979e6a63eb9792d0",
+        "79933419bd7e1ad6f8ca5a1192ab4785992bbebf",
+        "543c80e37ece4f25c74e14cbd900049af1a8deb4",
+        "b7908a7bbcf93de5c812aa92a418e9563a6e046e",
+        "5c30c39fe75c1bafd0829f16c8d72fcd65ea9521",
+        "2a17b5dba8082ac10bb21ef3e7961286c40e997e"
+      ],
+      "reviewThread": "thr-1a2aa8bd0e0-204",
+      "reviewVerdict": "R-3 approve",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2a9a52cca-173",
+          "delegation_id": "del-1a2a9a52cca-172",
+          "watch_id": "watch-1a2aa9a80b7-215",
+          "state": "succeeded",
+          "result_cursor_seq": 557
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2aa8bd0e0-204",
+          "delegation_id": "del-1a2aa8bd0e0-203",
+          "watch_id": "watch-1a2aa9f288d-218",
+          "state": "succeeded",
+          "result_cursor_seq": 222,
+          "verdict": "approve"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration @ 06be8d5（81/81 --locked 单测全绿 + 0 告警 + R-205c R3 approve；F-Stage1 R3 解除 R2-01/02/07 与 Prep-A/C/D，余 4 组 P1 由 205d 收口）",
+      "updatedAt": "2026-12-25T08:52:00+08:00"
+    },
+    {
+      "id": "205d",
+      "title": "F-Stage1 Round 3 共享层最终收口单（R2-03/04/05/06 四组 P1 + Prep-B/E 与退出/零行守卫）",
+      "kind": "heavy",
+      "lane": "human_check",
+      "status": "human_check",
+      "group": "待验收",
+      "actionNeeded": "verify_now",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205c"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205d-stage1-r3-closure",
+      "owners": [
+        "thr-1a2aaaee610-224"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "commitSha": "780e06c967805f0080f22c17497f956e9c219627",
+      "mergeSha": "a96ff8887b911b8b4d9ca744979c87f78a140f1a",
+      "integratedShas": [
+        "1a9531da8ec474386b2e483efca16df3e04df413",
+        "4d15c34fd8b6cc4f3cb261c759fb8d9d8917ac6f",
+        "cb6b538f50b142818da7e8e6391cd26f92aa8832",
+        "30ce699c7bc56e36d1a7a297a7bab913c40d4936",
+        "780e06c967805f0080f22c17497f956e9c219627"
+      ],
+      "reviewThread": "thr-1a2aac8c2c4-235",
+      "reviewVerdict": "R-3 approve",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2aaaee610-224",
+          "delegation_id": "del-1a2aaaee610-223",
+          "watch_id": "watch-1a2aad9477b-246",
+          "state": "succeeded",
+          "result_cursor_seq": 178
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2aac8c2c4-235",
+          "delegation_id": "del-1a2aac8c2c4-234",
+          "watch_id": "watch-1a2aaddfcf9-249",
+          "state": "succeeded",
+          "result_cursor_seq": 254,
+          "verdict": "approve"
+        }
+      ],
+      "stage": "已合入 feat/nsh-migration @ a96ff88（87/87 ×3 多线程 --locked 单测全绿 + 0 告警 + R-205d R3 approve，送 F-Stage1 R4 终审放行 Wave 2A）",
+      "updatedAt": "2026-12-25T09:46:00+08:00"
+    },
+    {
+      "id": "205e",
+      "title": "F-Stage1 Round 4 四组残余 P1 + Prep-E 失效代最终收口单",
+      "kind": "heavy",
+      "lane": "coding",
+      "status": "coding",
+      "group": "施工中",
+      "actionNeeded": "none",
+      "reviewRequired": true,
+      "dependsOn": [
+        "205d"
+      ],
+      "targetBranch": "feat/nsh-migration",
+      "branch": "wo/205e-stage1-r4-closure",
+      "owners": [
+        "thr-1a2aaef659d-272"
+      ],
+      "model": "agy/gemini-4-neon/high",
+      "commitSha": "9c960e2e959ba0fbe670caffba2af4eef7eee115",
+      "reviewThread": "thr-1a2ab0c214b-292",
+      "reviewVerdict": "R-2 request_changes (0 P0, 1 P1)",
+      "sessions": [
+        {
+          "role": "D-1",
+          "harness": "agy",
+          "model": "gemini-4-neon",
+          "thinking": "high",
+          "thread_id": "thr-1a2aaef659d-272",
+          "delegation_id": "del-1a2aaef659d-271",
+          "watch_id": "watch-1a2ab20fd1d-318",
+          "state": "succeeded",
+          "result_cursor_seq": 225
+        },
+        {
+          "role": "R-1",
+          "harness": "pi",
+          "model": "magpie/group/deepseek-flash",
+          "thinking": "high",
+          "thread_id": "thr-1a2ab0c214b-292",
+          "delegation_id": "del-1a2ab0c214b-291",
+          "watch_id": "watch-1a2ab232f8a-322",
+          "state": "succeeded",
+          "verdict": "request_changes"
+        }
+      ],
+      "stage": "阶段交接中（已推 origin/wo/205e-stage1-r4-closure @ 9c960e2；92/92 ×3 全绿；仅余 R-205e R2 的 1 条 P1：RemoteThreadOpened 认领路径补检 observed_tainted_remote_ids.is_empty() + 快照 drain 与 Error 弹出收紧，修完过 R3 即合入送 F-Stage1 R5 放行 Wave 2A）",
+      "updatedAt": "2026-12-25T11:08:00+08:00"
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2026-12-23T09:15:00+08:00",
+      "ticketId": "124",
+      "event": "schema:migrate-v1-to-v2",
+      "summary": "WO-124 迁移 BOARD.json v1 -> v2（同步 BOARD.md 64 张已验证工单泳道与合入 SHA，修复 #001[undefined] 假战报）"
+    },
+    {
+      "at": "2026-12-25T00:48:00+08:00",
+      "ticketId": "200",
+      "event": "nsh-migration:kickoff",
+      "summary": "启动 NSH 全量迁移（分支 feat/nsh-migration，工单 200+），并行派发 200（GPT 6.3 Astra Ultra + DeepSeek）与 201（Neon high）"
+    }
+  ]
+}

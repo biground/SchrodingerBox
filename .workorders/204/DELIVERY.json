@@ -1,0 +1,47 @@
+{
+  "ticket": "204",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "50b7673d6e873ed95d6221ce98765ef4e77fb73c",
+  "base_sha": "e96e25fb10bb58456249210c78d93ae5516c30a9",
+  "target_branch": "feat/nsh-migration",
+  "integrated_shas": [
+    "7a8209784532cafd451a306eeff119632e4d6b63",
+    "50b7673d6e873ed95d6221ce98765ef4e77fb73c"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "crates/app-nsh/src/lib.rs",
+    "crates/app-nsh/src/main.rs",
+    "crates/app-nsh/src/platform_open.rs",
+    "crates/app-nsh/src/theme/focus.rs",
+    "crates/app-nsh/src/theme/mod.rs",
+    "crates/app-nsh/src/theme/motion.rs",
+    "crates/app-nsh/src/theme/preferences.rs",
+    "crates/app-nsh/src/theme/toast.rs",
+    "crates/app-nsh/src/theme/tokens.rs",
+    "crates/app-nsh/src/window/mod.rs",
+    "crates/app-nsh/src/window/tray.rs"
+  ],
+  "validation": [
+    "rustfmt --check --edition 2024 crates/app-nsh/src/**/*.rs -> EXIT=0",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh -> 32 passed, 0 failed"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2a91a2520-62",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "50b7673d6e873ed95d6221ce98765ef4e77fb73c",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "Stage 1 complete milestone F-Stage1 by GPT 6.3 Astra Ultra after 201-205",
+  "review_notes": "Recorded R-204 P2 followups in .workorders/FOLLOWUP_NOTES.md (205 tray wiring & 216 macOS QuitMode::LastWindowClosed)",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": [
+    "Linux/macOS cfg branches verified statically; CI build deferred to 216"
+  ]
+}

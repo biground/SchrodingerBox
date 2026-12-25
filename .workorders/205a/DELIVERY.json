@@ -1,0 +1,43 @@
+{
+  "ticket": "205a",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "e57f7ad4f3e9eb2d80efe79a3505c6c82b10c36c",
+  "base_sha": "491ed1a5d9d7a8d57ed2c6410a588eb5ea6f1b1e",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "aef362bda7919b9786247a0b517fa4f7797a57c6",
+  "integrated_shas": [
+    "e57f7ad4f3e9eb2d80efe79a3505c6c82b10c36c"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/app-nsh/Cargo.toml",
+    "crates/app-nsh/build.rs",
+    "third_party/nsh/README.md",
+    "third_party/nsh/nsh-core/**",
+    "third_party/nsh/nsh-platform-linux/**",
+    "third_party/nsh/nsh-platform-macos/**"
+  ],
+  "validation": [
+    "rustfmt --edition 2024 --check crates/app-nsh/build.rs -> EXIT=0",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh --locked -> 57 passed, 0 failed, 0 ignored",
+    "cargo tree -p workbench-app-nsh -i nsh-core --locked -> single nsh-core v0.11.0 (third_party/nsh/nsh-core), zero GPUI/QuickJS"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2a9798414-150",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "e57f7ad4f3e9eb2d80efe79a3505c6c82b10c36c",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "F-Stage1 Round 2 by GPT 6.3 Astra Ultra after 205b merges",
+  "review_notes": "R-205a approve_with_notes; Cargo.lock synced & verified under --locked upon integration into feat/nsh-migration.",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": []
+}

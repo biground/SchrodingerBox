@@ -1,0 +1,45 @@
+{
+  "ticket": "205c",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "2a17b5dba8082ac10bb21ef3e7961286c40e997e",
+  "base_sha": "380d701e56cc284269599a8a8a1cf2755fa95322",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2",
+  "integrated_shas": [
+    "5d7ae1d60946274c5bf619e8c62f3065e4d5a401",
+    "e4636467bd45c58e6731f18fb63d0d54ccd6867a",
+    "a1b274f800b3fc4d7d60b8ca21d2c6275ad9f770",
+    "ec41a58746e25022883a310f979e6a63eb9792d0",
+    "79933419bd7e1ad6f8ca5a1192ab4785992bbebf",
+    "543c80e37ece4f25c74e14cbd900049af1a8deb4",
+    "b7908a7bbcf93de5c812aa92a418e9563a6e046e",
+    "5c30c39fe75c1bafd0829f16c8d72fcd65ea9521",
+    "2a17b5dba8082ac10bb21ef3e7961286c40e997e"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "crates/app-nsh/src/**"
+  ],
+  "validation": [
+    "rustfmt --edition 2024 --check -> EXIT=0 (21/21 files)",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh --locked -> 81 passed, 0 failed, 0 ignored (2 consecutive runs + post-merge)",
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --bins --tests --locked -> EXIT=0 (0 warnings in workbench-app-nsh)",
+    "CARGO_BUILD_JOBS=2 cargo tree -p workbench-app-nsh -i nsh-core --locked -> single nsh-core v0.11.0"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2aa8bd0e0-204",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "2a17b5dba8082ac10bb21ef3e7961286c40e997e",
+    "verdict": "approve"
+  },
+  "full_feature_audit_pending": "F-Stage1 Round 3 by GPT 6.3 Astra Ultra on feat/nsh-migration @ 06be8d5cd53e945226d34c8cfa1c41d14c0ae7c2",
+  "review_notes": "All 7 R2 P1 groups (R2-01..R2-07), all 5 Prep handoff items (Prep-A..Prep-E), all 16 R-205c R1 P2 items, and all 4 R-205c R2 residuals closed and verified in R-205c R3 pure approve (0 P0, 0 P1, 0 P2).",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": []
+}

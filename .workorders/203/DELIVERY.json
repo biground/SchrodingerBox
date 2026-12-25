@@ -1,0 +1,52 @@
+{
+  "ticket": "203",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "28d18a58d0c21630506ee87e3064f7e02018c642",
+  "base_sha": "e96e25fb10bb58456249210c78d93ae5516c30a9",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "210009016d89d6cae55223c97922b1e80c31abed",
+  "integrated_shas": [
+    "1c4951bd772b8275886bc53ff7c35a8ac88b554f",
+    "22b078f96b383f7ca4cf75dad35d65bf2018e494",
+    "158fcebc821259424a7b7a515bbb0dd833b2c23b",
+    "a2a080380ece4b6fc9eb89cab8afa5d7d8b724b5",
+    "28d18a58d0c21630506ee87e3064f7e02018c642"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "third_party/nsh/PATCHES_BASE.md",
+    "third_party/nsh/nsh-base/Cargo.toml",
+    "third_party/nsh/nsh-base/src/lib.rs",
+    "third_party/nsh/nsh-base/src/text_view/annotations.rs",
+    "third_party/nsh/nsh-base/src/text_view/extension.rs",
+    "third_party/nsh/nsh-base/src/text_view/markdown/incremental.rs",
+    "third_party/nsh/nsh-base/src/text_view/markdown/latex.rs",
+    "third_party/nsh/nsh-base/src/text_view/markdown/mod.rs",
+    "third_party/nsh/nsh-base/src/text_view/mod.rs",
+    "third_party/nsh/nsh-base/src/text_view/search.rs",
+    "third_party/nsh/nsh-base/src/text_view/source_map.rs",
+    "third_party/nsh/nsh-base/src/text_view/view.rs"
+  ],
+  "validation": [
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --tests -> EXIT=0 (zero nsh-base warnings)",
+    "CARGO_BUILD_JOBS=2 cargo test --manifest-path third_party/nsh/nsh-base/Cargo.toml --no-default-features --features editor,highlight,plot,rich-editor --lib -- text_view -> 273 passed, 0 failed, 12 ignored"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2a932ea74-89",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "28d18a58d0c21630506ee87e3064f7e02018c642",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "Stage 1 complete milestone F-Stage1 by GPT 6.3 Astra Ultra after 201-205",
+  "review_notes": "R1 P1-1 (LaTeX display expansion valid_len), P1-2 (tracked footnote_bases), and P2-1/2/3/4/6/12/15/16 fixed and verified in R2 approve_with_notes.",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": [
+    "Streaming table content_width=None and deferred_list bypass while annotations present tracked as P2 for 210/217 tuning"
+  ]
+}

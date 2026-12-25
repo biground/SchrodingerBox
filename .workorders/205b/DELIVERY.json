@@ -1,0 +1,38 @@
+{
+  "ticket": "205b",
+  "task_type": "heavy",
+  "review_required": true,
+  "status": "merged_to_feat_nsh_migration",
+  "gate_passed": true,
+  "gateStatus": "passed",
+  "head_sha": "179514e52c814a3b3549d4cbc2ad229af4c38f34",
+  "base_sha": "491ed1a5d9d7a8d57ed2c6410a588eb5ea6f1b1e",
+  "target_branch": "feat/nsh-migration",
+  "merge_sha": "380d701e56cc284269599a8a8a1cf2755fa95322",
+  "integrated_shas": [
+    "25eecfe80efe240e67ac89527721803392f8acd5",
+    "abf339bbf232a5c53dde019291d567c4d997becf",
+    "179514e52c814a3b3549d4cbc2ad229af4c38f34"
+  ],
+  "scope_completed": true,
+  "artifacts": [
+    "crates/app-nsh/src/**"
+  ],
+  "validation": [
+    "rustfmt --edition 2024 --check -> EXIT=0",
+    "CARGO_BUILD_JOBS=2 cargo test -p workbench-app-nsh --locked -> 70 passed, 0 failed, 0 ignored (zero warnings)",
+    "CARGO_BUILD_JOBS=2 cargo check -p workbench-app-nsh --bins --tests --locked -> EXIT=0"
+  ],
+  "review_gate": {
+    "reviewThread": "thr-1a2a9892b8d-159",
+    "reviewStatus": "completed",
+    "approved": true,
+    "reviewedSha": "179514e52c814a3b3549d4cbc2ad229af4c38f34",
+    "verdict": "approve_with_notes"
+  },
+  "full_feature_audit_pending": "F-Stage1 Round 2 by GPT 6.3 Astra Ultra on feat/nsh-migration @ 380d701e56cc284269599a8a8a1cf2755fa95322",
+  "review_notes": "All F1-F7, F8 app-side, 30-min polish, and R-205b R1 P1-1 + P2-1/2/3/7 closed and verified in R-205b R2 approve_with_notes.",
+  "review_dispute": null,
+  "remaining_work": [],
+  "limitations": []
+}
