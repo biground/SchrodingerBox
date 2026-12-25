@@ -204,15 +204,7 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
         UiCommand::OpenRemoteThread {
             host_id, thread_id, ..
         } => {
-            let peer_valid = {
-                let model = ui.model.borrow();
-                !ui.paired_peers_authoritative.get()
-                    || model
-                        .paired_peers
-                        .iter()
-                        .any(|p| p.host_id == *host_id && !p.revoked)
-            };
-            if !peer_valid {
+            if !ui.is_remote_host_valid_for_open(host_id) {
                 return false;
             }
             match ui.latest_selection.borrow().as_ref() {
@@ -225,18 +217,30 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
                     .is_some_and(|v| v.host_id == *host_id && v.summary.thread_id == *thread_id),
             }
         }
-        UiCommand::SelectThread { thread_id, .. }
-        | UiCommand::SelectThreadAtSeq { thread_id, .. } => {
+        UiCommand::SelectThread { thread_id, .. } => {
             if ui.model.borrow().is_thread_archived(thread_id) {
                 return false;
             }
             match ui.latest_selection.borrow().as_ref() {
-                Some(sel) => sel.matches_local(thread_id),
+                Some(sel) => sel.matches_local_with_seq(thread_id, None),
                 None => {
                     let model = ui.model.borrow();
                     model.active_remote_thread.is_none()
                         && model.active_thread_id.as_deref() == Some(thread_id.as_str())
                 }
+            }
+        }
+        UiCommand::SelectThreadAtSeq {
+            thread_id,
+            target_seq,
+            ..
+        } => {
+            if ui.model.borrow().is_thread_archived(thread_id) {
+                return false;
+            }
+            match ui.latest_selection.borrow().as_ref() {
+                Some(sel) => sel.matches_local_with_seq(thread_id, Some(*target_seq)),
+                None => false,
             }
         }
         _ => true,
@@ -245,7 +249,8 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
 
 /// Synchronously prunes invalidated ordinary navigation commands (`OpenRemoteThread`,
 /// `SelectThread`, `SelectThreadAtSeq`) from `ui.pending_backpressure` and cleans up their
-/// `in_flight_remote_opens` entries without touching writes or unrelated commands (`R2-06`).
+/// `backpressured_remote_opens` counts without touching `accepted_remote_opens`, writes, or
+/// unrelated commands (`R2-03`, `R2-05`, `R2-06`).
 pub(crate) fn prune_invalid_navigation_backpressure(ui: &UiStore) -> usize {
     let mut removed_remote_opens: Vec<(String, String)> = Vec::new();
     let removed = {
@@ -269,14 +274,8 @@ pub(crate) fn prune_invalid_navigation_backpressure(ui: &UiStore) -> usize {
         });
         before.saturating_sub(pending.len())
     };
-    if !removed_remote_opens.is_empty() {
-        let accepted = ui.accepted_remote_opens.borrow();
-        let mut opens = ui.in_flight_remote_opens.borrow_mut();
-        for pair in removed_remote_opens {
-            if !accepted.contains(&pair) {
-                opens.remove(&pair);
-            }
-        }
+    for (host_id, thread_id) in removed_remote_opens {
+        ui.release_backpressured_remote_open(&host_id, &thread_id);
     }
     removed
 }
@@ -430,17 +429,9 @@ where
 
 fn is_recovery_meta_valid(ui: &UiStore, meta: &RecoveryCommandMeta) -> bool {
     if let RecoveryTarget::RemoteThread { host_id, .. } = &meta.target
-        && ui.paired_peers_authoritative.get()
+        && !ui.is_remote_host_valid_for_open(host_id)
     {
-        let peer_valid = ui
-            .model
-            .borrow()
-            .paired_peers
-            .iter()
-            .any(|p| p.host_id == *host_id && !p.revoked);
-        if !peer_valid {
-            return false;
-        }
+        return false;
     }
     ui.recovery_validator_hook
         .borrow()
@@ -800,12 +791,20 @@ fn clear_pending_create_if_matches(ui: &UiStore, command_id: u64) {
     // R2-03: atomically roll back `latest_selection` to `prev_latest_selection` whenever an
     // unaccepted/disconnected creation is cancelled and selection still points at its `NewThread`.
     if let Some(pending) = removed {
-        let mut sel = ui.latest_selection.borrow_mut();
-        if sel
-            .as_ref()
-            .is_some_and(|s| s.is_new_thread_with_gen(pending.selection_gen))
-        {
-            *sel = pending.prev_latest_selection;
+        let rolled_back = {
+            let mut sel = ui.latest_selection.borrow_mut();
+            if sel
+                .as_ref()
+                .is_some_and(|s| s.is_new_thread_with_gen(pending.selection_gen))
+            {
+                *sel = pending.prev_latest_selection;
+                true
+            } else {
+                false
+            }
+        };
+        if rolled_back {
+            let _ = prune_invalid_navigation_backpressure(ui);
         }
     }
 }
@@ -854,6 +853,12 @@ where
     if *ui.shutdown_closing.borrow()
         && !matches!(cmd, UiCommand::SaveDraft { .. } | UiCommand::Shutdown)
     {
+        if let UiCommand::OpenRemoteThread {
+            host_id, thread_id, ..
+        } = &cmd
+        {
+            ui.release_pending_effect_remote_open(host_id, thread_id);
+        }
         if let Some(cid) = pending_create_id {
             clear_pending_create_if_matches(ui, cid);
         }
@@ -867,6 +872,24 @@ where
     if let Some(ref meta) = recovery
         && !is_recovery_meta_valid(ui, meta)
     {
+        if let UiCommand::OpenRemoteThread {
+            host_id, thread_id, ..
+        } = &cmd
+        {
+            ui.release_pending_effect_remote_open(host_id, thread_id);
+        }
+        return Err(CommandSendError::Disconnected);
+    }
+
+    // R2-06: block opening a remote thread on a removed/revoked host BEFORE first-send so
+    // Idle or recovery paths NEVER send, backpressure-queue, or track invalid remote opens once
+    // paired peers are authoritative (startup unknown state stays compatible).
+    if let UiCommand::OpenRemoteThread {
+        host_id, thread_id, ..
+    } = &cmd
+        && !ui.is_remote_host_valid_for_open(host_id)
+    {
+        ui.release_pending_effect_remote_open(host_id, thread_id);
         return Err(CommandSendError::Disconnected);
     }
 
@@ -950,9 +973,8 @@ where
     match &result {
         Ok(SendDisposition::Queued | SendDisposition::Coalesced) => {
             *ui.transport_disconnected.borrow_mut() = false;
-            if let Some(ref key) = open_remote_key {
-                ui.in_flight_remote_opens.borrow_mut().insert(key.clone());
-                ui.accepted_remote_opens.borrow_mut().insert(key.clone());
+            if let Some((host_id, thread_id)) = open_remote_key {
+                ui.record_accepted_remote_open(host_id, thread_id);
             }
             if let Some(ref meta) = recovery
                 && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
@@ -969,8 +991,8 @@ where
         Err(CommandSendError::Backpressure { command, capacity }) => {
             *ui.transport_disconnected.borrow_mut() = false;
             let kind = command.kind_name();
-            if let Some(ref key) = open_remote_key {
-                ui.in_flight_remote_opens.borrow_mut().insert(key.clone());
+            if let Some((host_id, thread_id)) = open_remote_key {
+                ui.record_backpressured_remote_open(host_id, thread_id);
             }
             if let Some(ref meta) = recovery
                 && let Some(hook) = ui.recovery_backpressured_hook.borrow().clone()
@@ -1004,10 +1026,8 @@ where
         }
         Err(CommandSendError::Disconnected) => {
             *ui.transport_disconnected.borrow_mut() = true;
-            if let Some(ref key) = open_remote_key
-                && !ui.accepted_remote_opens.borrow().contains(key)
-            {
-                ui.in_flight_remote_opens.borrow_mut().remove(key);
+            if let Some((ref host_id, ref thread_id)) = open_remote_key {
+                ui.release_pending_effect_remote_open(host_id, thread_id);
             }
             if let Some(cid) = pending_create_id {
                 clear_pending_create_if_matches(ui, cid);
@@ -1116,10 +1136,7 @@ where
                 host_id, thread_id, ..
             } = &entry.command
             {
-                let key = (host_id.clone(), thread_id.clone());
-                if !ui.accepted_remote_opens.borrow().contains(&key) {
-                    ui.in_flight_remote_opens.borrow_mut().remove(&key);
-                }
+                ui.release_backpressured_remote_open(host_id, thread_id);
             }
             continue;
         }
@@ -1143,10 +1160,7 @@ where
                 host_id, thread_id, ..
             } = &entry.command
             {
-                let key = (host_id.clone(), thread_id.clone());
-                if !ui.accepted_remote_opens.borrow().contains(&key) {
-                    ui.in_flight_remote_opens.borrow_mut().remove(&key);
-                }
+                ui.release_backpressured_remote_open(host_id, thread_id);
             }
             continue;
         }
@@ -1172,6 +1186,12 @@ where
                 manual_head_blocked = true;
                 blocked = true;
             } else {
+                if let UiCommand::OpenRemoteThread {
+                    host_id, thread_id, ..
+                } = &entry.command
+                {
+                    ui.release_backpressured_remote_open(host_id, thread_id);
+                }
                 if entry.recovery.is_some() {
                     recovery_exhausted = true;
                 }
@@ -1190,9 +1210,10 @@ where
                     host_id, thread_id, ..
                 } = &entry.command
                 {
-                    let key = (host_id.clone(), thread_id.clone());
-                    ui.in_flight_remote_opens.borrow_mut().insert(key.clone());
-                    ui.accepted_remote_opens.borrow_mut().insert(key);
+                    ui.promote_backpressured_remote_open_to_accepted(
+                        host_id.clone(),
+                        thread_id.clone(),
+                    );
                 }
                 if let Some(ref meta) = entry.recovery
                     && let Some(hook) = ui.recovery_accepted_hook.borrow().clone()
@@ -1216,6 +1237,12 @@ where
                         manual_head_blocked = true;
                         blocked = true;
                     } else {
+                        if let UiCommand::OpenRemoteThread {
+                            host_id, thread_id, ..
+                        } = &entry.command
+                        {
+                            ui.release_backpressured_remote_open(host_id, thread_id);
+                        }
                         if entry.recovery.is_some() {
                             recovery_exhausted = true;
                         }
@@ -2137,10 +2164,16 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             thread_id,
             target_seq,
         } => {
+            // R2-06 / R-205h P2-2: reject authoritative removed/revoked remote hosts BEFORE
+            // writing `latest_selection`, flushing drafts, or mutating recovery targets (startup
+            // unknown `!paired_peers_authoritative` stays permitted).
             // R2-P2-02: evaluate remote create single-flight guard BEFORE mutating
             // `latest_selection`, `page_coordinator`, or `recovery_target` so a blocked
             // open never corrupts the active creation selection or recovery state!
             if let Some(host_id) = host_id {
+                if !ui.is_remote_host_valid_for_open(host_id) {
+                    return;
+                }
                 let _ = check_pending_thread_create_timeout(ui, Instant::now());
                 if is_remote_open_blocked_by_pending_create(
                     ui,
@@ -2185,11 +2218,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 ui.notify_recovery_target(Some(thread_id.clone()), *target_seq, None);
             }
             if let Some(host_id) = host_id {
-                let open_key = (host_id.clone(), thread_id.clone());
-                ui.in_flight_remote_opens
-                    .borrow_mut()
-                    .insert(open_key.clone());
-                let send_res = dispatch_navigation_command(
+                let _ = dispatch_navigation_command(
                     ui,
                     UiCommand::OpenRemoteThread {
                         host_id: host_id.clone(),
@@ -2199,12 +2228,6 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                         stream_queue_capacity: None,
                     },
                 );
-                if matches!(send_res, Err(CommandSendError::Disconnected))
-                    && has_live_command_transport(ui)
-                    && !ui.accepted_remote_opens.borrow().contains(&open_key)
-                {
-                    ui.in_flight_remote_opens.borrow_mut().remove(&open_key);
-                }
             } else if let Some(seq) = target_seq {
                 let _ = dispatch_navigation_command(
                     ui,
@@ -2661,8 +2684,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.toast = true;
         }
         UiIntent::ReopenClosedTab => {
-            if let Some(restored) = ui.reopen_closed_session_tab_authoritative() {
+            let (restored, changed) = ui.reopen_closed_session_tab_authoritative_with_change();
+            if let Some(restored) = restored {
                 dispatch_select_for_tab_key(ui, &restored);
+            }
+            if changed {
                 dirty.session_tabs = true;
             }
         }
@@ -2988,7 +3014,6 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
             UiCommand::OpenRemoteThread {
                 host_id,
-                thread_id,
                 shared_workspace_id,
                 ..
             } => {
@@ -3005,17 +3030,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
                     dirty.toast = true;
                 } else {
-                    let open_key = (host_id.clone(), thread_id.clone());
-                    ui.in_flight_remote_opens
-                        .borrow_mut()
-                        .insert(open_key.clone());
-                    let send_res = dispatch_navigation_command(ui, (**cmd).clone());
-                    if matches!(send_res, Err(CommandSendError::Disconnected))
-                        && has_live_command_transport(ui)
-                        && !ui.accepted_remote_opens.borrow().contains(&open_key)
-                    {
-                        ui.in_flight_remote_opens.borrow_mut().remove(&open_key);
-                    }
+                    let _ = dispatch_navigation_command(ui, (**cmd).clone());
                 }
             }
             _ => {
@@ -3138,6 +3153,11 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                     preexisting_remote_thread_ids.insert(tid.clone());
                 }
             }
+            for (h, tid) in ui.evicted_remote_open_keys.borrow().iter() {
+                if h == hid {
+                    preexisting_remote_thread_ids.insert(tid.clone());
+                }
+            }
         }
         // R2-03 / R3 P2-3: `build_submit_command` rejects empty/None `remote_shared_workspace_id`
         // on real remote creates; normalizing `shared_workspace_id.as_deref().unwrap_or("")`
@@ -3226,6 +3246,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
             // `build_submit_command` succeed so rejected/invalid submits never taint selection!
             if let Some(new_sel) = pending_new_selection {
                 *ui.latest_selection.borrow_mut() = Some(new_sel);
+                let _ = prune_invalid_navigation_backpressure(ui);
             }
             let pending_create_id = pending_create.as_ref().map(|p| p.command_id());
             if let Some(pending) = pending_create {
@@ -3504,13 +3525,7 @@ pub fn acknowledge_unresolved_remote_creates(
         .map_or(0, |q| q.len());
     let cleared_notice = {
         let mut tr = ui.transient.borrow_mut();
-        if cleared > 0 {
-            tr.last_submit_rejection = None;
-            if tr.remote_create_verification_notice.as_ref() == Some(&key) {
-                tr.remote_create_verification_notice = None;
-            }
-            true
-        } else if tr.remote_create_verification_notice.as_ref() == Some(&key) {
+        if tr.remote_create_verification_notice.as_ref() == Some(&key) {
             tr.last_submit_rejection = None;
             tr.remote_create_verification_notice = None;
             true
@@ -3518,6 +3533,7 @@ pub fn acknowledge_unresolved_remote_creates(
             false
         }
     };
+    ui.maybe_reset_remote_stream_mirror_uncertain();
     if cleared > 0 || cleared_notice {
         let mut dirty = DirtyFlags::default();
         dirty.composer = true;
@@ -3726,21 +3742,6 @@ fn enqueue_or_dispatch_page(
                 }
             }
         };
-        let (origin_window_earliest, origin_window_latest) = {
-            let model = ui.model.borrow();
-            model
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .or_else(|| {
-                    model
-                        .viewing_archived_thread
-                        .as_ref()
-                        .filter(|t| t.id == thread_id)
-                })
-                .map(|t| (t.earliest_loaded_seq, t.latest_loaded_seq))
-                .unwrap_or((None, None))
-        };
         let generation = coord.bump_generation(consumer, direction);
         let req = ActivePageRequest {
             consumer,
@@ -3751,8 +3752,6 @@ fn enqueue_or_dispatch_page(
             limit,
             until_seq,
             generation,
-            origin_window_earliest,
-            origin_window_latest,
         };
         let isolated = coord.is_read_isolated();
         let deferred =
@@ -3970,6 +3969,9 @@ fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) -> bool {
     if let Some(rest) = tab_key.strip_prefix("remote:")
         && let Some((host_id, _)) = rest.split_once(':')
     {
+        if !ui.is_remote_host_valid_for_open(host_id) {
+            return false;
+        }
         let _ = check_pending_thread_create_timeout(ui, Instant::now());
         if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
             let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();
@@ -4014,6 +4016,9 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
     } else if let Some(rest) = tab_key.strip_prefix("remote:")
         && let Some((host_id, thread_id)) = rest.split_once(':')
     {
+        if !ui.is_remote_host_valid_for_open(host_id) {
+            return;
+        }
         let _ = check_pending_thread_create_timeout(ui, Instant::now());
         if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
             let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();
@@ -4039,11 +4044,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             None,
             Some((host_id.to_owned(), thread_id.to_owned(), None)),
         );
-        let open_key = (host_id.to_owned(), thread_id.to_owned());
-        ui.in_flight_remote_opens
-            .borrow_mut()
-            .insert(open_key.clone());
-        let send_res = dispatch_navigation_command(
+        let _ = dispatch_navigation_command(
             ui,
             UiCommand::OpenRemoteThread {
                 host_id: host_id.to_owned(),
@@ -4053,12 +4054,6 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
                 stream_queue_capacity: None,
             },
         );
-        if matches!(send_res, Err(CommandSendError::Disconnected))
-            && has_live_command_transport(ui)
-            && !ui.accepted_remote_opens.borrow().contains(&open_key)
-        {
-            ui.in_flight_remote_opens.borrow_mut().remove(&open_key);
-        }
     }
 }
 

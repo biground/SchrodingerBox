@@ -145,6 +145,7 @@ impl PumpDriver {
             let pruned_old_recovery = outcome.recovery_commands.len() < recovery_len_before
                 || outcome.post_ack_commands.len() < post_ack_len_before;
             prune_stale_target_commands(
+                ui,
                 effects,
                 &mut outcome.commands,
                 &mut outcome.command_read_metas,
@@ -197,6 +198,7 @@ impl PumpDriver {
                     }
                 } else if let Some((ref hid, ref tid, _)) = new_remote {
                     let had_plain_load = take_plain_remote_load(
+                        ui,
                         hid,
                         tid,
                         effects,
@@ -234,6 +236,7 @@ impl PumpDriver {
         }
 
         dedup_plain_loads_covered_by_recovery(
+            ui,
             &outcome.recovery_commands,
             effects,
             &mut outcome.commands,
@@ -323,6 +326,7 @@ impl PumpDriver {
         }
         let prefs_snapshot = ui.preferences.get_untracked();
         let _ = ui.arm_hydration_guard(&prefs_snapshot);
+        ui.mark_remote_stream_mirror_uncertain();
         let (active_local, active_local_seq, active_remote) = active_reload_targets(ui);
         let mut metrics = ui.metrics.borrow_mut();
         Some(self.recovery.begin_resync(
@@ -447,6 +451,10 @@ impl PumpDriver {
                     //    in this batch (both `effects` and `outcome.commands`), and hold valid
                     //    queued successors until confirmed post-Lagged `InitialStateLoaded` arrives!
                     reset_in_flight_reads_on_lagged(ui, &mut effects, &mut outcome);
+                    // R2-03 / R-205h R2: an `Opened` frame may have been lost in `Lagged`, so mark
+                    // the opened-stream mirror uncertain to prevent post-open `RemoteThreadStream`
+                    // errors from falsely consuming a newer accepted open token.
+                    ui.mark_remote_stream_mirror_uncertain();
 
                     // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
@@ -488,8 +496,10 @@ impl PumpDriver {
                         }
                         SeqCheck::Accepted => {}
                         SeqCheck::AcceptedWithGap { .. } => {
-                            // Forward gap without explicit Lagged: flush prefix and start recovery
-                            // WITHOUT calling `ack_resync()` (`WO-200 §6.3`).
+                            // Forward gap without explicit Lagged: flush prefix, mark remote stream
+                            // mirror uncertain regardless of current recovery state (`R-205h R3 P1`),
+                            // and start recovery WITHOUT calling `ack_resync()` (`WO-200 §6.3`).
+                            ui.mark_remote_stream_mirror_uncertain();
                             self.flush_all_streams_with_kind(
                                 ui,
                                 LatencyFlushKind::Boundary,
@@ -921,11 +931,29 @@ impl PumpDriver {
                     current_stage_queued_in_backpressure,
                 ) {
                     RecoveryEventDisposition::DropStale => {
+                        if let CoreEvent::RemoteThreadOpened {
+                            host_id, thread, ..
+                        } = &other
+                        {
+                            ui.record_uncertain_opened_stream(
+                                host_id.clone(),
+                                thread.thread_id.clone(),
+                            );
+                        }
                         let mut metrics = ui.metrics.borrow_mut();
                         self.tracker.mark_applied(seq, &mut metrics);
                         return;
                     }
                     RecoveryEventDisposition::DropAmbiguousAndRefetch(confirm_cmd) => {
+                        if let CoreEvent::RemoteThreadOpened {
+                            host_id, thread, ..
+                        } = &other
+                        {
+                            ui.record_uncertain_opened_stream(
+                                host_id.clone(),
+                                thread.thread_id.clone(),
+                            );
+                        }
                         outcome.recovery_commands.push(confirm_cmd);
                         let mut metrics = ui.metrics.borrow_mut();
                         self.tracker.mark_applied(seq, &mut metrics);
@@ -1553,8 +1581,6 @@ fn refresh_queued_transcript_cursors_from_model(
             coord.queued_older_transcript = None;
         } else {
             req.cursor_seq = earliest;
-            req.origin_window_earliest = thr.earliest_loaded_seq;
-            req.origin_window_latest = thr.latest_loaded_seq;
         }
     }
     if let Some(ref mut req) = coord.queued_newer_transcript
@@ -1566,8 +1592,6 @@ fn refresh_queued_transcript_cursors_from_model(
             coord.queued_newer_transcript = None;
         } else {
             req.cursor_seq = latest;
-            req.origin_window_earliest = thr.earliest_loaded_seq;
-            req.origin_window_latest = thr.latest_loaded_seq;
         }
     }
 }
@@ -1753,6 +1777,7 @@ fn command_matches_active_target(
 }
 
 fn prune_stale_target_commands(
+    ui: &UiStore,
     effects: &mut Vec<EffectRequest>,
     commands: &mut Vec<UiCommand>,
     metas: &mut Vec<Option<ReadTrackMeta>>,
@@ -1761,7 +1786,15 @@ fn prune_stale_target_commands(
 ) {
     effects.retain(|eff| match eff {
         EffectRequest::DispatchCommand(cmd) => {
-            command_matches_active_target(cmd, new_local, new_remote)
+            let keep = command_matches_active_target(cmd, new_local, new_remote);
+            if !keep
+                && let UiCommand::OpenRemoteThread {
+                    host_id, thread_id, ..
+                } = &**cmd
+            {
+                ui.release_pending_effect_remote_open(host_id, thread_id);
+            }
+            keep
         }
         _ => true,
     });
@@ -1772,6 +1805,11 @@ fn prune_stale_target_commands(
         if command_matches_active_target(&cmd, new_local, new_remote) {
             kept_cmds.push(cmd);
             kept_metas.push(meta);
+        } else if let UiCommand::OpenRemoteThread {
+            host_id, thread_id, ..
+        } = &cmd
+        {
+            ui.release_pending_effect_remote_open(host_id, thread_id);
         }
     }
     *commands = kept_cmds;
@@ -1821,6 +1859,7 @@ fn take_plain_local_load(
 }
 
 fn take_plain_remote_load(
+    ui: &UiStore,
     target_host: &str,
     target_tid: &str,
     effects: &mut Vec<EffectRequest>,
@@ -1836,6 +1875,7 @@ fn take_plain_remote_load(
                     if host_id == target_host && thread_id == target_tid
             ) =>
         {
+            ui.release_pending_effect_remote_open(target_host, target_tid);
             found = true;
             false
         }
@@ -1850,6 +1890,7 @@ fn take_plain_remote_load(
             UiCommand::OpenRemoteThread { host_id, thread_id, .. }
                 if host_id == target_host && thread_id == target_tid
         ) {
+            ui.release_pending_effect_remote_open(target_host, target_tid);
             found = true;
         } else {
             kept_cmds.push(cmd);
@@ -1862,6 +1903,7 @@ fn take_plain_remote_load(
 }
 
 fn dedup_plain_loads_covered_by_recovery(
+    ui: &UiStore,
     recovery_commands: &[RecoveryCommand],
     effects: &mut Vec<EffectRequest>,
     commands: &mut Vec<UiCommand>,
@@ -1873,7 +1915,7 @@ fn dedup_plain_loads_covered_by_recovery(
                 let _ = take_plain_local_load(tid, effects, commands, metas);
             }
             RecoveryTarget::RemoteThread { host_id, thread_id } => {
-                let _ = take_plain_remote_load(host_id, thread_id, effects, commands, metas);
+                let _ = take_plain_remote_load(ui, host_id, thread_id, effects, commands, metas);
             }
             RecoveryTarget::InitialSnapshot | RecoveryTarget::PinnedHydration => {}
         }
