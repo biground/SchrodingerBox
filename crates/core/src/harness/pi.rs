@@ -5887,23 +5887,30 @@ mod tests {
         assert_eq!(su.output_tokens, 400);
         assert_eq!(su.cost_micros, Some(31_000));
 
-        let ev = client
-            .event_receiver()
-            .recv_timeout(Duration::from_secs(2))
-            .expect("turn_end event");
-        match ev {
-            PiEvent::TurnEnd {
-                usage_tokens,
-                usage,
-            } => {
-                assert_eq!(usage_tokens, Some(8_500));
-                let parsed = usage.expect("structured TurnEnd usage");
-                assert_eq!(parsed.output_tokens, 400);
-                assert_eq!(parsed.cache_read_tokens, 2_000);
-                assert_eq!(parsed.cost_micros, Some(31_000));
+        let mut saw_turn_end = false;
+        for _ in 0..4 {
+            let ev = client
+                .event_receiver()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("pi inbound event");
+            match ev {
+                PiEvent::MessageEnd { .. } => {}
+                PiEvent::TurnEnd {
+                    usage_tokens,
+                    usage,
+                } => {
+                    assert_eq!(usage_tokens, Some(8_500));
+                    let parsed = usage.expect("structured TurnEnd usage");
+                    assert_eq!(parsed.output_tokens, 400);
+                    assert_eq!(parsed.cache_read_tokens, 2_000);
+                    assert_eq!(parsed.cost_micros, Some(31_000));
+                    saw_turn_end = true;
+                    break;
+                }
+                other => panic!("expected PiEvent::MessageEnd or PiEvent::TurnEnd, got {other:?}"),
             }
-            other => panic!("expected PiEvent::TurnEnd, got {other:?}"),
         }
+        assert!(saw_turn_end, "must receive PiEvent::TurnEnd after MessageEnd");
 
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();

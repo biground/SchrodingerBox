@@ -4617,6 +4617,6 @@ mod tests {
         let summary = build_usage_strip_summary_at(&ui_state, store.codex_rate_limits.as_ref(), now + 100);
         assert_eq!(summary.items[0].text, "额度 60% (5h)");
         assert_eq!(summary.items[2].text, "费用 $0.315");
-        assert!(summary.context_tooltip_text.contains("150.0 tok/s"));
+        assert!(summary.context_tooltip_text.contains("150 tok/s"));
     }
 }
