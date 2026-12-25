@@ -4161,7 +4161,7 @@ fn wo213d_r2_p1_1_and_p2_4_real_nsh_numeric_selection_event_and_zero_guessing_re
             HarnessKind::Codex,
             ThreadRunState::Idle,
             vec![
-                TranscriptItem::assistant("a-0", "第一行 hello world", "10:00", false),
+                TranscriptItem::user("u-0", "第一行 hello world", "10:00"),
                 TranscriptItem::assistant("a-1", "foo 中🚀 foo", "10:01", false),
             ],
         ));
@@ -4176,7 +4176,7 @@ fn wo213d_r2_p1_1_and_p2_4_real_nsh_numeric_selection_event_and_zero_guessing_re
         let ctrl = ensure_controller(&cx);
         let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
 
-        let rk0 = make_row_key(&Origin::Local, "t-real-sel", "a-0");
+        let rk0 = make_row_key(&Origin::Local, "t-real-sel", "u-0");
         let rk1 = make_row_key(&Origin::Local, "t-real-sel", "a-1");
         ctrl.register_test_source_map(
             rk0.clone(),
@@ -4254,19 +4254,21 @@ fn wo213d_r2_p1_1_and_p2_4_real_nsh_numeric_selection_event_and_zero_guessing_re
         assert_eq!(btw.start_utf16, 8);
         assert_eq!(btw.end_utf16, 11);
 
-        // 2. Structural key `"S:a-0"` also resolves cleanly via `apply_selection_event`.
+        // 2. Structural keys `"S:u-0"` & `"S:a-1"` (and raw item key `"u-0"`) also resolve cleanly
+        //    via `apply_selection_event`.
         let mut ev_struct = TextSelectionEvent::default();
         ev_struct.text = "hello".to_owned();
         let mut sa = TextSelectionEndpoint::default();
-        sa.key = "S:a-0".to_owned();
+        sa.key = "S:u-0".to_owned();
         sa.offset = 4;
         let mut sf = TextSelectionEndpoint::default();
-        sf.key = "S:a-0".to_owned();
+        sf.key = "S:u-0".to_owned();
         sf.offset = 9;
         ev_struct.anchor = Some(sa);
         ev_struct.focus = Some(sf);
         ctrl.apply_selection_event(&ui, &Origin::Local, "t-real-sel", &ev_struct);
         assert_eq!(ctrl.outer_selection.borrow().row_key.as_ref(), Some(&rk0));
+        assert_eq!(ctrl.outer_selection.borrow().display_row_index, Some(0));
 
         // 3. P2-4: Selection missing `anchor`/`focus` (even with `row_key` & global `start_utf16`)
         //    is strictly REFUSED by Quote, Annotate (recycling `annotation_popover_open`), and

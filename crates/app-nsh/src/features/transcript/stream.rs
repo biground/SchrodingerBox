@@ -1900,14 +1900,27 @@ fn resolve_selection_endpoint_row(
     thread_id: &str,
     ep_key: &str,
 ) -> Option<(RowKey, usize)> {
-    let display_idx = ep_key
+    if let Some(display_idx) = ep_key
         .parse::<usize>()
         .ok()
         .filter(|&i| i < proj.rows.len())
         .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
-        .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
-    let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
-    let item_id = items.get(raw_idx)?.id();
+        .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))
+    {
+        let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
+        let item_id = items.get(raw_idx)?.id();
+        return Some((make_row_key(origin, thread_id, item_id), display_idx));
+    }
+    let item_id = ep_key.strip_prefix("S:").unwrap_or(ep_key);
+    if item_id.is_empty() {
+        return None;
+    }
+    let raw_idx = items.iter().position(|it| it.id() == item_id)?;
+    let display_idx = proj
+        .item_to_row
+        .get(raw_idx)
+        .copied()
+        .filter(|&r| r < proj.rows.len())?;
     Some((make_row_key(origin, thread_id, item_id), display_idx))
 }
 
