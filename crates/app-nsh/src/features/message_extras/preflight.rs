@@ -28,7 +28,7 @@ use crate::contracts::{
     PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest, UiIntent,
     is_diff_annotation,
 };
-use crate::store::UiStore;
+use crate::store::{PageDirection, UiStore};
 
 use super::MessageExtrasController;
 
@@ -137,6 +137,11 @@ pub struct PendingMessagePreflight {
     pub missing_item_id: String,
     pub pages_loaded: u16,
     pub last_requested_cursor: Option<i64>,
+    /// Last `(generation, cursor_seq)` consumed from `ui.page_outcomes` to prevent duplicate
+    /// budget advancement if the same outcome is ever re-delivered (`B01`).
+    pub last_consumed_outcome: Option<(u64, i64)>,
+    /// True when `ui.preflight_context(request_id)` was present at registration time (`N01`).
+    pub tracked_in_store_context: bool,
 }
 
 /// Reachability classification for a single message annotation (`GPUI annotations.rs` 1:1).
@@ -457,6 +462,8 @@ pub fn review_message_annotations(
             missing_item_id: missing_item_id.clone(),
             pages_loaded: budget.pages_loaded,
             last_requested_cursor: Some(before_seq),
+            last_consumed_outcome: None,
+            tracked_in_store_context: ui.preflight_context(request.request_id).is_some(),
         };
         ctrl.record_pending_preflight(pending);
 
@@ -471,6 +478,22 @@ pub fn review_message_annotations(
                 target_thread_id,
                 before_seq,
             );
+            // B02: if synchronous dispatch failed immediately (e.g. Disconnected / missing
+            // command transport / read-isolated), `dispatch.rs` synchronously emitted
+            // `PageOutcomeKind::Failed`, which already popped `pending` and latched
+            // `PageLoadFailed` into `preflight_budgets`. Return `Blocked` right away so `208`
+            // never enters a dead `NeedPage` wait!
+            let sync_terminal = ctrl
+                .preflight_budgets
+                .borrow()
+                .get(&budget_key)
+                .and_then(|b| b.terminal.clone());
+            if let Some(terminal) = sync_terminal {
+                ctrl.clear_preflight_tracking(&budget_key);
+                return PreflightReviewOutcome::Blocked {
+                    reason: terminal.blocked_reason(&missing_item_id),
+                };
+            }
         }
 
         return PreflightReviewOutcome::NeedPage {
@@ -520,7 +543,77 @@ pub fn source_slice_matches_quote(raw_slice: &str, quote: &str) -> bool {
     }
     let stripped_raw = strip_common_inline_markdown(&collapsed_raw);
     let stripped_quote = strip_common_inline_markdown(&collapsed_quote);
-    !stripped_raw.is_empty() && stripped_raw == stripped_quote
+    if !stripped_raw.is_empty() && stripped_raw == stripped_quote {
+        return true;
+    }
+    // N03: decode standard HTML/Markdown entities strictly on the raw Markdown side (matching
+    // `nsh_base::text_view::source_map` display projection, e.g. `&amp;` -> `&`) so valid
+    // entity selections pass preflight while true edits/corruption remain strictly `StaleLocked`.
+    let decoded_raw = collapse_whitespace(&decode_common_html_entities(&stripped_raw));
+    !decoded_raw.is_empty() && decoded_raw == stripped_quote
+}
+
+/// Decodes standard HTML/Markdown character entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&nbsp;`, and valid numeric references `&#DEC;` / `&#xHEX;`) on the raw source slice
+/// without modifying unknown or malformed sequences (`N03`).
+pub fn decode_common_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let search_end = (i + 16).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+                let semi_idx = i + 1 + rel_semi;
+                if s.is_char_boundary(i + 1) && s.is_char_boundary(semi_idx) {
+                    let entity = &s[i + 1..semi_idx];
+                    let decoded = match entity {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        _ => {
+                            if let Some(hex) = entity
+                                .strip_prefix("#x")
+                                .or_else(|| entity.strip_prefix("#X"))
+                            {
+                                (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                                    .then(|| u32::from_str_radix(hex, 16).ok())
+                                    .flatten()
+                                    .filter(|&code| code != 0)
+                                    .and_then(char::from_u32)
+                            } else if let Some(dec) = entity.strip_prefix('#') {
+                                (!dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                                    .then(|| dec.parse::<u32>().ok())
+                                    .flatten()
+                                    .filter(|&code| code != 0)
+                                    .and_then(char::from_u32)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i = semi_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn normalize_line_endings(s: &str) -> String {
@@ -622,18 +715,16 @@ fn is_older_page_already_active_for(
     before_seq: i64,
     keep_request: Option<&PreflightBudgetKey>,
 ) -> bool {
-    let coord_active = {
-        let coord = ui.page_coordinator.borrow();
-        let matches = |req: &crate::store::ActivePageRequest| {
-            req.consumer == PageConsumer::Transcript
-                && req.host_id.as_deref() == host_id
-                && req.thread_id == thread_id
-                && req.cursor_seq == before_seq
-        };
-        coord.older_in_flight.as_ref().is_some_and(matches)
-            || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-            || coord.queued_older_transcript.as_ref().is_some_and(matches)
-    };
+    // B01: query the authoritative `PageCoordinatorState::is_page_active_for` covering BOTH local
+    // (including FIFO overflow queues) AND remote (`LoadRemoteTranscriptPage`) in-flight/pending
+    // requests so same-cursor concurrent remote preflights never prune active waiters!
+    let coord_active = ui.page_coordinator.borrow().is_page_active_for(
+        PageConsumer::Transcript,
+        host_id,
+        thread_id,
+        PageDirection::Older,
+        before_seq,
+    );
     if coord_active {
         return true;
     }
@@ -654,6 +745,76 @@ fn is_older_page_already_active_for(
         })
     });
     false
+}
+
+/// Authoritative exact-target page error handler driven by `ui.page_outcomes` (`B01` / `B02`).
+///
+/// Directly fails ONLY `pending_preflights` matching the exact `(host_id, thread_id)` carried by
+/// [`crate::contracts::ports::PageOutcomeNotice`], latching `PageLoadFailed` and emitting
+/// [`PreflightRevalidateNotice`] for `208` without ever guessing via
+/// `last_dispatched_local_older_thread` or touching queued sibling threads.
+pub fn notify_preflight_page_error_for_target(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    host_id: Option<&str>,
+    thread_id: &str,
+    message: &str,
+) -> usize {
+    let drained = {
+        let mut pending = ctrl.pending_preflights.borrow_mut();
+        let mut failed = Vec::new();
+        let mut remaining = Vec::with_capacity(pending.len());
+        for item in pending.drain(..) {
+            if item.host_id.as_deref() == host_id && item.thread_id == thread_id {
+                let budget_key = PreflightBudgetKey::from_pending(&item);
+                ctrl.record_preflight_budget(
+                    budget_key,
+                    PreflightPaginationBudget {
+                        pages_loaded: item.pages_loaded,
+                        last_requested_cursor: item.last_requested_cursor,
+                        terminal: Some(PreflightPaginationTerminal::PageLoadFailed {
+                            message: message.to_owned(),
+                        }),
+                    },
+                );
+                failed.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        *pending = remaining;
+        failed
+    };
+
+    if let Some(hid) = host_id {
+        let clear = ctrl
+            .last_dispatched_remote_older_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|(lh, lt)| lh == hid && lt == thread_id);
+        if clear {
+            *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
+        }
+    } else {
+        let clear = ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(thread_id);
+        if clear {
+            *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
+        }
+    }
+
+    let count = drained.len();
+    for entry in drained {
+        ui.preflight_revalidate.notify(
+            ui,
+            &PreflightRevalidateNotice {
+                request_id: entry.request_id,
+                draft_key: entry.draft_key,
+                draft_version: entry.draft_version,
+                source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            },
+        );
+    }
+    count
 }
 
 fn parse_error_operation_and_target(operation: &str) -> (&str, Option<&str>) {
@@ -941,6 +1102,20 @@ pub fn notify_preflight_page_loaded(
     thread_id: &str,
     event_kind: PreflightPageEventKind,
 ) -> usize {
+    notify_preflight_page_loaded_with_outcome(ui, ctrl, host_id, thread_id, event_kind, None)
+}
+
+/// Authoritative variant of [`notify_preflight_page_loaded`] carrying the `(generation, cursor_seq)`
+/// token from [`crate::contracts::ports::PageOutcomeNotice`] to guarantee per-page deduplication
+/// (`B01`).
+pub fn notify_preflight_page_loaded_with_outcome(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    host_id: Option<&str>,
+    thread_id: &str,
+    event_kind: PreflightPageEventKind,
+    outcome_token: Option<(u64, i64)>,
+) -> usize {
     struct NextPageContinuation {
         host_id: Option<String>,
         shared_workspace_id: Option<String>,
@@ -984,6 +1159,22 @@ pub fn notify_preflight_page_loaded(
                 continue;
             }
             let budget_key = PreflightBudgetKey::from_pending(&item);
+            // N01: if this request was registered in `UiStore::preflight_context` and has since
+            // been removed/cancelled by `208` or evicted, drop it cleanly without continuing!
+            if item.tracked_in_store_context && ui.preflight_context(item.request_id).is_none() {
+                ctrl.preflight_budgets.borrow_mut().remove(&budget_key);
+                continue;
+            }
+            // B01: deduplicate identical `(generation, cursor_seq)` outcome replay.
+            if event_kind == PreflightPageEventKind::OlderPageReply
+                && let Some(token) = outcome_token
+            {
+                if item.last_consumed_outcome == Some(token) {
+                    remaining.push(item);
+                    continue;
+                }
+                item.last_consumed_outcome = Some(token);
+            }
             match event_kind {
                 PreflightPageEventKind::ThreadClosed => {
                     ctrl.preflight_budgets.borrow_mut().remove(&budget_key);
@@ -1130,19 +1321,15 @@ pub fn notify_preflight_page_loaded(
     }
 
     for cont in continuations {
-        // Avoid duplicate dispatch if `PageCoordinatorState` already has this exact cursor active.
-        let coord_active = {
-            let coord = ui.page_coordinator.borrow();
-            let matches = |req: &crate::store::ActivePageRequest| {
-                req.consumer == PageConsumer::Transcript
-                    && req.host_id == cont.host_id
-                    && req.thread_id == cont.thread_id
-                    && req.cursor_seq == cont.before_seq
-            };
-            coord.older_in_flight.as_ref().is_some_and(matches)
-                || coord.older_pending_dispatch.as_ref().is_some_and(matches)
-                || coord.queued_older_transcript.as_ref().is_some_and(matches)
-        };
+        // Avoid duplicate dispatch if `PageCoordinatorState` already has this exact cursor active
+        // (covers local queued/overflow AND remote in-flight/pending pages, `B01`).
+        let coord_active = ui.page_coordinator.borrow().is_page_active_for(
+            PageConsumer::Transcript,
+            cont.host_id.as_deref(),
+            &cont.thread_id,
+            PageDirection::Older,
+            cont.before_seq,
+        );
         if !coord_active {
             dispatch_preflight_older_page(
                 ui,

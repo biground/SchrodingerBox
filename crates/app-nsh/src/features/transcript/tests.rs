@@ -1762,6 +1762,7 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(ui.overlays.borrow().has_clearable_selection);
@@ -3739,6 +3740,7 @@ fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payload
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(
@@ -3789,6 +3791,7 @@ fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payload
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
@@ -3833,6 +3836,7 @@ fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payload
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
@@ -3869,6 +3873,7 @@ fn wo213d_p1_03_and_p1_04_quote_annotate_and_btw_use_sourcemap_and_exact_payload
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
@@ -4293,6 +4298,7 @@ fn wo213d_r2_p1_1_and_p2_4_real_nsh_numeric_selection_event_and_zero_guessing_re
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
+                ..Default::default()
             },
         );
         assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
@@ -5092,6 +5098,615 @@ fn wo213d_r3_p2_4_system_notice_and_watch_cards_remain_copyable_but_refuse_qab()
         assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
         assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
         assert!(dispatched.borrow().is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213g_b01_b02_transcript_page_outcomes_isolation_and_terminal_cleanup() {
+    use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let make_real_ctx = |model: WorkbenchStore| {
+            let ui = make_ui_store(model);
+            let ports = Rc::new(build_feature_ports(
+                Rc::clone(&ui.event_observers),
+                Rc::clone(&ui.intent_handlers),
+                ui.preflight_review.borrow().clone(),
+            ));
+            let ui_emit = Rc::clone(&ui);
+            let cx = FeatureCtx::new(
+                Rc::clone(&ui),
+                ports,
+                Rc::new(move |intent| {
+                    crate::bridge::dispatch::handle_intent(&ui_emit, intent);
+                }),
+                WindowScope::Workbench,
+            );
+            install_transcript_hooks(&cx);
+            (ui, cx)
+        };
+
+        let make_active_and_bg = || {
+            let mut model = WorkbenchStore::empty_state();
+            let mut active = make_thread(
+                "t-active",
+                HarnessKind::Codex,
+                ThreadRunState::Idle,
+                vec![TranscriptItem::assistant(
+                    "a-50",
+                    "最新页正文",
+                    "10:00",
+                    false,
+                )],
+            );
+            active.earliest_loaded_seq = Some(50);
+            active.has_older_history = true;
+            let mut bg = make_thread(
+                "t-bg",
+                HarnessKind::Codex,
+                ThreadRunState::Idle,
+                vec![TranscriptItem::assistant(
+                    "b-50",
+                    "后台会话",
+                    "10:00",
+                    false,
+                )],
+            );
+            bg.earliest_loaded_seq = Some(50);
+            bg.has_older_history = true;
+            model.threads.push(active);
+            model.threads.push(bg);
+            model.active_thread_id = Some("t-active".to_owned());
+            model
+        };
+
+        // 1. B01: LibraryInspector error on the SAME thread AND background thread error MUST NOT
+        //    clear active 207 `pending_older`, `pending_focus_locate`, or `active_reveal`!
+        {
+            let (ui, cx) = make_real_ctx(make_active_and_bg());
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let ctrl = ensure_controller(&cx);
+
+            // Arm active 207 reveal, focus_locate, and pagination on `t-active`.
+            assert!(ctrl.handle_jump_tool_item(&cx, &ui, Some("t-active|tool-old")));
+            assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-needle")));
+            assert!(ctrl.pagination.borrow().pending_older.is_some());
+            assert!(ctrl.pending_focus_locate.borrow().is_some());
+            assert!(ctrl.active_reveal.borrow().is_some());
+
+            // Simulate LibraryInspector holding in_flight for `t-active` and failing with bare CoreEvent::Error.
+            {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                let gen_insp =
+                    coord.bump_generation(PageConsumer::LibraryInspector, PageDirection::Older);
+                coord.older_in_flight = Some(ActivePageRequest {
+                    consumer: PageConsumer::LibraryInspector,
+                    host_id: None,
+                    thread_id: "t-active".to_owned(),
+                    direction: PageDirection::Older,
+                    cursor_seq: 50,
+                    limit: 10,
+                    until_seq: None,
+                    generation: gen_insp,
+                });
+            }
+            let mut drv = crate::bridge::pump::PumpDriver::new();
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::Error {
+                        operation: "LoadOlderTranscriptPage".to_owned(),
+                        message: "inspector boom".to_owned(),
+                    },
+                })],
+                1,
+            );
+            assert!(
+                ctrl.pagination.borrow().pending_older.is_some(),
+                "LibraryInspector error must NOT clear 207 pending_older"
+            );
+            assert!(
+                ctrl.pending_focus_locate.borrow().is_some(),
+                "LibraryInspector error must NOT clear 207 pending_focus_locate"
+            );
+            assert!(
+                ctrl.active_reveal.borrow().is_some(),
+                "LibraryInspector error must NOT clear 207 active_reveal"
+            );
+
+            // Background thread `t-bg` Transcript failure must ALSO leave `t-active` untouched!
+            {
+                let mut coord = ui.page_coordinator.borrow_mut();
+                let gen_bg = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+                coord.older_in_flight = Some(ActivePageRequest {
+                    consumer: PageConsumer::Transcript,
+                    host_id: None,
+                    thread_id: "t-bg".to_owned(),
+                    direction: PageDirection::Older,
+                    cursor_seq: 50,
+                    limit: 10,
+                    until_seq: None,
+                    generation: gen_bg,
+                });
+            }
+            let _ = drv.process_frames(
+                &ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 2,
+                    event: CoreEvent::Error {
+                        operation: "LoadOlderTranscriptPage".to_owned(),
+                        message: "bg thread fail".to_owned(),
+                    },
+                })],
+                2,
+            );
+            assert!(ctrl.pagination.borrow().pending_older.is_some());
+            assert!(ctrl.pending_focus_locate.borrow().is_some());
+            assert!(ctrl.active_reveal.borrow().is_some());
+        }
+
+        // 2. B02: Synchronous disconnect (no transport) immediately clears 207 loading/locate/reveal.
+        {
+            let (ui, cx) = make_real_ctx(make_active_and_bg());
+            let ctrl = ensure_controller(&cx);
+            assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-sync")));
+            assert!(ctrl.pagination.borrow().pending_older.is_none());
+            assert!(ctrl.pending_focus_locate.borrow().is_none());
+            assert!(ctrl.active_reveal.borrow().is_none());
+            let toast = ui.toast.borrow().current().cloned().expect("warning toast");
+            assert_eq!(toast.tone, ToastTone::Warning);
+        }
+
+        // 3. B02: Backpressure 5-attempt exhaustion (zero CoreEvent) clears 207 states & unblocks retry.
+        {
+            let (ui, cx) = make_real_ctx(make_active_and_bg());
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
+                Err(CommandSendError::Backpressure {
+                    command: Box::new(cmd),
+                    capacity: 1,
+                })
+            }));
+            let ctrl = ensure_controller(&cx);
+            assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-bp")));
+            assert!(ctrl.pagination.borrow().pending_older.is_some());
+            assert!(ctrl.pending_focus_locate.borrow().is_some());
+
+            for _ in 0..8 {
+                let _ = crate::bridge::dispatch::retry_backpressured_commands(&ui);
+            }
+            assert!(ctrl.pagination.borrow().pending_older.is_none());
+            assert!(ctrl.pending_focus_locate.borrow().is_none());
+            assert!(ctrl.active_reveal.borrow().is_none());
+
+            // Manual retry succeeds once transport recovers.
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            assert_eq!(
+                ctrl.request_load_older_for_active_thread(&cx),
+                Some(TranscriptPageKind::Older)
+            );
+        }
+
+        // 4. B02: Async disconnect & Lagged (zero Core page event) clear 207 states cleanly.
+        for is_lagged in [false, true] {
+            let (ui, cx) = make_real_ctx(make_active_and_bg());
+            *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+            let ctrl = ensure_controller(&cx);
+            assert!(ctrl.handle_jump_tool_item(&cx, &ui, Some("t-active|tool-lost")));
+            assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-lost")));
+            assert!(ctrl.pagination.borrow().pending_older.is_some());
+            assert!(ctrl.pending_focus_locate.borrow().is_some());
+            assert!(ctrl.active_reveal.borrow().is_some());
+
+            if is_lagged {
+                let mut drv = crate::bridge::pump::PumpDriver::new();
+                let _ = drv.process_frames(
+                    &ui,
+                    vec![SubscriberFrame::Lagged { missed_from_seq: 1 }],
+                    1,
+                );
+            } else {
+                crate::bridge::dispatch::fail_all_reads_on_disconnect(&ui, "transport lost");
+            }
+            assert!(ctrl.pagination.borrow().pending_older.is_none());
+            assert!(ctrl.pending_focus_locate.borrow().is_none());
+            assert!(ctrl.active_reveal.borrow().is_none());
+            assert!(
+                ui.signals
+                    .pending_reveal_annotation
+                    .get_untracked()
+                    .is_none()
+            );
+        }
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213g_b07_frozen_selection_survives_prepend_and_rejects_content_or_turn_process_drift() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-b07",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-msg",
+                "foo xx foo",
+                "10:01",
+                false,
+            )],
+        ));
+        model.active_thread_id = Some("t-b07".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        let rk_a = make_row_key(&Origin::Local, "t-b07", "a-msg");
+        let rk_b = make_row_key(&Origin::Local, "t-b07", "b-old");
+        let _ = ui.rows.borrow_mut().ensure_slot(rk_a.clone());
+        ctrl.register_test_source_map(rk_a.clone(), make_literal_test_sourcemap("foo xx foo"));
+        ctrl.register_test_source_map(rk_b.clone(), make_literal_test_sourcemap("foo xx foo"));
+
+        // 1. Select the SECOND `"foo"` (`7..10`) on message A via real numeric row index `"0"`.
+        let mut ev = TextSelectionEvent::default();
+        ev.text = "foo".to_owned();
+        let mut ep_a = TextSelectionEndpoint::default();
+        ep_a.key = "0".to_owned();
+        ep_a.offset = 7;
+        let mut ep_f = TextSelectionEndpoint::default();
+        ep_f.key = "0".to_owned();
+        ep_f.offset = 10;
+        ev.anchor = Some(ep_a);
+        ev.focus = Some(ep_f);
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-b07", &ev);
+        assert!(ctrl.outer_selection.borrow().frozen_from_live_event);
+        assert_eq!(ctrl.outer_selection.borrow().frozen_spans.len(), 1);
+        assert_eq!(ctrl.outer_selection.borrow().frozen_spans[0].row_key, rk_a);
+
+        // Prepend older message B with identical text `"foo xx foo"` BEFORE pressing Q/A/B so B
+        // now occupies numeric row index `"0"` and A shifts to index `"1"`!
+        {
+            let mut m = ui.model.borrow_mut();
+            m.threads[0].transcript.insert(
+                0,
+                TranscriptItem::assistant("b-old", "foo xx foo", "10:00", false),
+            );
+            let proj = build_transcript_display_projection(&m.threads[0].transcript);
+            *ctrl.last_projection.borrow_mut() = proj;
+        }
+
+        // Q -> MUST still bind to A (`a-msg`, `7..10`), NEVER B!
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        let q_ann = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::MutateDraft {
+                    mutation: DraftMutation::UpsertAnnotation(ann),
+                    ..
+                } => Some(ann.clone()),
+                _ => None,
+            })
+            .expect("Quote must emit UpsertAnnotation");
+        assert_eq!(q_ann.target_item_id, "a-msg");
+        assert_eq!(q_ann.source_start, 7);
+        assert_eq!(q_ann.source_end, 10);
+
+        // A -> MUST open popover strictly anchored on A (`a-msg`, `7..10`), NEVER B!
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        let pop_intent = dispatched
+            .borrow()
+            .first()
+            .cloned()
+            .expect("Annotate intent");
+        assert!(ui.intent_handlers.dispatch(&ui, &pop_intent));
+        let pop = extras_ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened");
+        assert_eq!(pop.primary_row_key, rk_a);
+        assert_eq!(pop.source_range, 7..10);
+
+        // B -> MUST emit BtwSelectionPayload targeting A (`a-msg`, `7..10`), NEVER B!
+        dispatched.borrow_mut().clear();
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::SendToBtw));
+        let btw = match &dispatched.borrow()[0] {
+            UiIntent::Custom {
+                domain,
+                action,
+                payload: Some(raw),
+            } if *domain == ACTION_DOMAIN_AUXILIARY && action == ACTION_ENQUEUE_BTW_SELECTION => {
+                BtwSelectionPayload::decode(raw).expect("valid BtwSelectionPayload")
+            }
+            other => panic!("unexpected SendToBtw intent: {other:?}"),
+        };
+        assert_eq!(btw.item_id, "a-msg");
+        assert_eq!(btw.start_utf16, 7);
+        assert_eq!(btw.end_utf16, 10);
+
+        // 2. Content mutation / `content_rev` bump after capture -> Q/A/B MUST safely refuse,
+        //    clear `outer_selection`, and recycle `annotation_popover_open`!
+        for action in [
+            UnfocusedSelectionAction::Quote,
+            UnfocusedSelectionAction::Annotate,
+            UnfocusedSelectionAction::SendToBtw,
+        ] {
+            // Re-capture on A (now at index `"1"`), then mutate A's content & bump content_rev.
+            let mut ev_a = TextSelectionEvent::default();
+            ev_a.text = "foo".to_owned();
+            let mut a1 = TextSelectionEndpoint::default();
+            a1.key = "1".to_owned();
+            a1.offset = 7;
+            let mut f1 = TextSelectionEndpoint::default();
+            f1.key = "1".to_owned();
+            f1.offset = 10;
+            ev_a.anchor = Some(a1);
+            ev_a.focus = Some(f1);
+            ctrl.apply_selection_event(&ui, &Origin::Local, "t-b07", &ev_a);
+
+            ui.model.borrow_mut().threads[0].transcript[1] =
+                TranscriptItem::assistant("a-msg", "bar yy baz", "10:01", false);
+            let _ = ui.rows.borrow_mut().bump_content(&rk_a);
+            ui.overlays.borrow_mut().annotation_popover_open = true;
+            dispatched.borrow_mut().clear();
+
+            assert!(
+                !ctrl.handle_selection_action(&cx, action),
+                "stale content must refuse {action:?}"
+            );
+            assert!(ctrl.outer_selection.borrow().is_empty());
+            assert!(!ui.overlays.borrow().annotation_popover_open);
+            assert!(dispatched.borrow().is_empty());
+
+            // Restore A text for next iteration.
+            ui.model.borrow_mut().threads[0].transcript[1] =
+                TranscriptItem::assistant("a-msg", "foo xx foo", "10:01", false);
+        }
+
+        // 3. Expanded `TurnProcess` selection invalidated when collapsed (both via
+        //    `toggle_turn_process_expanded` and via direct state removal before pressing Q/A/B).
+        let mut tp_model = WorkbenchStore::empty_state();
+        tp_model.threads.push(make_thread(
+            "t-b07-tp",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-0", "开始", "10:00"),
+                make_tool_call("tool-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+                TranscriptItem::assistant("proc-1", "alpha beta", "10:01", false),
+                TranscriptItem::assistant("final-1", "done", "10:02", false),
+            ],
+        ));
+        tp_model.active_thread_id = Some("t-b07-tp".to_owned());
+        let tp_ui = make_ui_store(tp_model);
+        let tp_dispatched = Rc::new(RefCell::new(Vec::new()));
+        let tp_cx = make_ctx(Rc::clone(&tp_ui), Rc::clone(&tp_dispatched), None);
+        install_transcript_hooks(&tp_cx);
+        let tp_ctrl = ensure_controller(&tp_cx);
+
+        let tp_proj =
+            build_transcript_display_projection(&tp_ui.model.borrow().threads[0].transcript);
+        let turn_key = match &tp_proj.rows[1] {
+            TranscriptDisplayRow::TurnProcess { turn_key, .. } => turn_key.clone(),
+            other => panic!("expected TurnProcess row at index 1, got {other:?}"),
+        };
+        let state_key = turn_process_state_key("t-b07-tp", &turn_key);
+        tp_ctrl.toggle_turn_process_expanded(&tp_ui, &state_key);
+        *tp_ctrl.last_projection.borrow_mut() = tp_proj;
+
+        let rk_proc = make_row_key(&Origin::Local, "t-b07-tp", "proc-1");
+        tp_ctrl.register_test_source_map(rk_proc, make_literal_test_sourcemap("alpha beta"));
+
+        let mut ev_tp = TextSelectionEvent::default();
+        ev_tp.text = "beta".to_owned();
+        let mut ta = TextSelectionEndpoint::default();
+        ta.key = "1".to_owned();
+        ta.offset = 6;
+        let mut tf = TextSelectionEndpoint::default();
+        tf.key = "1".to_owned();
+        tf.offset = 10;
+        ev_tp.anchor = Some(ta);
+        ev_tp.focus = Some(tf);
+        tp_ctrl.apply_selection_event(&tp_ui, &Origin::Local, "t-b07-tp", &ev_tp);
+        assert_eq!(
+            tp_ctrl.outer_selection.borrow().frozen_spans[0]
+                .turn_process_state_key
+                .as_deref(),
+            Some(state_key.as_str())
+        );
+
+        // Collapsing via `toggle_turn_process_expanded` proactively clears outer_selection.
+        tp_ctrl.toggle_turn_process_expanded(&tp_ui, &state_key);
+        assert!(tp_ctrl.outer_selection.borrow().is_empty());
+
+        // Re-expand, re-select, then simulate state-set collapse without going through toggle ->
+        // Q/A/B MUST still detect collapsed TurnProcess and refuse cleanly!
+        tp_ctrl.toggle_turn_process_expanded(&tp_ui, &state_key);
+        tp_ctrl.apply_selection_event(&tp_ui, &Origin::Local, "t-b07-tp", &ev_tp);
+        tp_ctrl
+            .expanded_turn_processes
+            .borrow_mut()
+            .remove(&state_key);
+        tp_ui.overlays.borrow_mut().annotation_popover_open = true;
+        assert!(!tp_ctrl.handle_selection_action(&tp_cx, UnfocusedSelectionAction::Quote));
+        assert!(tp_ctrl.outer_selection.borrow().is_empty());
+        assert!(!tp_ui.overlays.borrow().annotation_popover_open);
+        assert!(tp_dispatched.borrow().is_empty());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213g_n04_and_n06_expired_watch_approval_notifies_workspace_and_scroll_cancels_pending_focus_locate()
+ {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        // N04: Select valid approval X first, then click known-expired Watch approval Y ->
+        // 207 returns Warn AND still dispatches `ACTION_DOMAIN_WORKSPACE / ACTION_INSPECT_APPROVAL`
+        // carrying Y's 4-tuple so 211 clears stale X from Pending details!
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr_x = make_thread(
+            "t-child-x",
+            HarnessKind::Codex,
+            ThreadRunState::NeedsAttention,
+            vec![TranscriptItem::assistant(
+                "ax-1",
+                "等待审批 X",
+                "10:00",
+                false,
+            )],
+        );
+        thr_x.workspace_id = "ws-1".to_owned();
+        thr_x.pending_interactions.push(PendingInteractionRef {
+            id: "appr-x".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "Valid approval X".to_owned(),
+        });
+        let mut thr_y = make_thread(
+            "t-child-y",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "ay-1",
+                "已过期审批 Y",
+                "10:01",
+                false,
+            )],
+        );
+        thr_y.workspace_id = "ws-1".to_owned();
+        thr_y.earliest_loaded_seq = Some(20);
+        thr_y.has_older_history = true;
+        model.threads.push(thr_x);
+        model.threads.push(thr_y);
+        model.active_thread_id = Some("t-child-y".to_owned());
+
+        let ui = make_ui_store(model);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        let branch_x = WatchBranch {
+            number: 1,
+            title: "Child X".to_owned(),
+            engine: "Codex".to_owned(),
+            fact: BranchFact::Pending,
+            reason: None,
+            target: Some(WatchTarget {
+                host: None,
+                workspace: Some("ws-1".to_owned()),
+                thread: "t-child-x".to_owned(),
+                interaction: Some("appr-x".to_owned()),
+            }),
+            is_live: true,
+        };
+        assert!(matches!(
+            dispatch_watch_branch_click(&cx, &branch_x),
+            WatchTargetAction::InspectApproval { .. }
+        ));
+        dispatched.borrow_mut().clear();
+
+        let branch_y_expired = WatchBranch {
+            number: 2,
+            title: "Child Y".to_owned(),
+            engine: "Codex".to_owned(),
+            fact: BranchFact::Pending,
+            reason: None,
+            target: Some(WatchTarget {
+                host: None,
+                workspace: Some("ws-1".to_owned()),
+                thread: "t-child-y".to_owned(),
+                interaction: Some("appr-y-expired".to_owned()),
+            }),
+            is_live: true,
+        };
+        assert!(matches!(
+            dispatch_watch_branch_click(&cx, &branch_y_expired),
+            WatchTargetAction::Warn(_)
+        ));
+        let inspect_y = dispatched
+            .borrow()
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::Custom {
+                    domain,
+                    action,
+                    payload: Some(raw),
+                } if *domain == ACTION_DOMAIN_WORKSPACE && action == ACTION_INSPECT_APPROVAL => {
+                    InspectApprovalPayload::decode(raw)
+                }
+                _ => None,
+            })
+            .expect("expired Watch approval click MUST dispatch InspectApprovalPayload(Y)");
+        assert_eq!(
+            inspect_y,
+            InspectApprovalPayload {
+                host_id: None,
+                shared_workspace_id: Some("ws-1".to_owned()),
+                thread_id: "t-child-y".to_owned(),
+                interaction_id: "appr-y-expired".to_owned(),
+            }
+        );
+
+        // N06: Trigger cross-page `focus_locate`, then user scrolls/drags (`cancel_active_reveal`)
+        // -> `pending_focus_locate` is cancelled immediately, and a late older page containing the
+        // needle MUST NOT hijack viewport / set `pending_reveal_annotation`!
+        assert!(ctrl.handle_focus_locate(&cx, &ui, Some("secret-target")));
+        assert!(ctrl.pending_focus_locate.borrow().is_some());
+
+        ctrl.cancel_active_reveal(&ui);
+        assert!(
+            ctrl.pending_focus_locate.borrow().is_none(),
+            "manual scroll cancel must clear pending_focus_locate"
+        );
+
+        let late_page = TranscriptPage {
+            thread_id: "t-child-y".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 10,
+                item: TranscriptItem::assistant(
+                    "ay-10",
+                    "found secret-target here",
+                    "09:50",
+                    false,
+                ),
+            }],
+            earliest_seq: Some(10),
+            latest_seq: Some(10),
+            total_items: 2,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        };
+        let _ = ui
+            .model
+            .borrow_mut()
+            .apply_older_transcript_page(late_page.clone());
+        ui.event_observers
+            .notify(&ui, &CoreEvent::OlderTranscriptPageLoaded(late_page));
+        assert!(
+            ui.signals
+                .pending_reveal_annotation
+                .get_untracked()
+                .is_none(),
+            "late older page must NOT hijack viewport after manual scroll cancelled focus_locate"
+        );
+        assert!(ctrl.active_reveal.borrow().is_none());
     });
     owner.dispose();
 }

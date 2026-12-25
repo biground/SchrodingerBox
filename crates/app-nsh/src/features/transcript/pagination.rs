@@ -209,13 +209,14 @@ pub const fn should_auto_load_newer_on_scroll(
     delta_y_px < -0.5 && at_bottom_boundary && has_newer_history && !already_loading
 }
 
-/// Dispatches an upward (`Older`) transcript history page request strictly under
-/// [`PageConsumer::Transcript`] (or `LoadRemoteTranscriptPage` for remote threads).
-pub fn dispatch_load_older_for_active_thread(
-    cx: &FeatureCtx,
+/// Plans an upward (`Older`) transcript history page request strictly under
+/// [`PageConsumer::Transcript`] (or `LoadRemoteTranscriptPage` for remote threads) without
+/// invoking `cx.dispatch` while the caller holds a `RefCell` borrow on `pagination` (`B02`).
+pub fn prepare_load_older_for_active_thread(
+    ui: &UiStore,
     pagination: &mut PaginationState,
-) -> Option<TranscriptPageKind> {
-    let remote = cx.store.model.borrow().active_remote_thread.clone();
+) -> Option<(TranscriptPageKind, Option<UiIntent>)> {
+    let remote = ui.model.borrow().active_remote_thread.clone();
     if let Some(remote) = remote {
         let key = remote.draft_key();
         if pagination.is_loading_older_for(&key) || !remote.thread.has_older_history {
@@ -227,21 +228,23 @@ pub fn dispatch_load_older_for_active_thread(
             thread_key: key,
             top_anchor,
         });
-        cx.dispatch(UiIntent::DispatchCore(Box::new(
-            UiCommand::LoadRemoteTranscriptPage {
-                host_id: remote.host_id,
-                thread_id: remote.summary.thread_id,
-                shared_workspace_id: Some(remote.shared_workspace_id),
-                before_seq: Some(before_seq),
-                after_seq: None,
-                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            },
-        )));
-        return Some(TranscriptPageKind::Older);
+        return Some((
+            TranscriptPageKind::Older,
+            Some(UiIntent::DispatchCore(Box::new(
+                UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq: Some(before_seq),
+                    after_seq: None,
+                    limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
+            ))),
+        ));
     }
 
     let (thread_id, has_older, before_seq, has_archived_mem_pages) = {
-        let model = cx.store.model.borrow();
+        let model = ui.model.borrow();
         let thread = model.active_thread()?;
         (
             thread.id.clone(),
@@ -260,36 +263,52 @@ pub fn dispatch_load_older_for_active_thread(
             thread_key: thread_id.clone(),
             top_anchor,
         });
-        cx.dispatch(UiIntent::LoadOlderTranscript {
-            consumer: PageConsumer::Transcript,
-            thread_id,
-            before_seq,
-            limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-        });
-        return Some(TranscriptPageKind::Older);
+        return Some((
+            TranscriptPageKind::Older,
+            Some(UiIntent::LoadOlderTranscript {
+                consumer: PageConsumer::Transcript,
+                thread_id,
+                before_seq,
+                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            }),
+        ));
     }
 
     if has_archived_mem_pages {
-        let prepended = cx.store.model.borrow_mut().load_earlier_history(&thread_id);
+        let prepended = ui.model.borrow_mut().load_earlier_history(&thread_id);
         if prepended > 0 {
             let mut dirty = crate::store::DirtyFlags::default();
             dirty.mark_thread_list_rebuild(Origin::Local, thread_id);
             dirty.prompt_rail = true;
-            cx.store.commit_dirty(&dirty);
-            return Some(TranscriptPageKind::Older);
+            ui.commit_dirty(&dirty);
+            return Some((TranscriptPageKind::Older, None));
         }
     }
 
     None
 }
 
-/// Dispatches a downward (`Newer`) transcript history page request strictly under
+/// Dispatches an upward (`Older`) transcript history page request strictly under
 /// [`PageConsumer::Transcript`] (or `LoadRemoteTranscriptPage` for remote threads).
-pub fn dispatch_load_newer_for_active_thread(
+pub fn dispatch_load_older_for_active_thread(
     cx: &FeatureCtx,
     pagination: &mut PaginationState,
 ) -> Option<TranscriptPageKind> {
-    let remote = cx.store.model.borrow().active_remote_thread.clone();
+    let (kind, intent) = prepare_load_older_for_active_thread(&cx.store, pagination)?;
+    if let Some(intent) = intent {
+        cx.dispatch(intent);
+    }
+    Some(kind)
+}
+
+/// Plans a downward (`Newer`) transcript history page request strictly under
+/// [`PageConsumer::Transcript`] (or `LoadRemoteTranscriptPage` for remote threads) without
+/// invoking `cx.dispatch` while the caller holds a `RefCell` borrow on `pagination` (`B02`).
+pub fn prepare_load_newer_for_active_thread(
+    ui: &UiStore,
+    pagination: &mut PaginationState,
+) -> Option<(TranscriptPageKind, Option<UiIntent>)> {
+    let remote = ui.model.borrow().active_remote_thread.clone();
     if let Some(remote) = remote {
         let key = remote.draft_key();
         if pagination.is_loading_newer_for(&key) || !remote.thread.has_newer_history {
@@ -297,21 +316,23 @@ pub fn dispatch_load_newer_for_active_thread(
         }
         let after_seq = remote.thread.latest_loaded_seq?;
         pagination.pending_newer_thread_key = Some(key);
-        cx.dispatch(UiIntent::DispatchCore(Box::new(
-            UiCommand::LoadRemoteTranscriptPage {
-                host_id: remote.host_id,
-                thread_id: remote.summary.thread_id,
-                shared_workspace_id: Some(remote.shared_workspace_id),
-                before_seq: None,
-                after_seq: Some(after_seq),
-                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            },
-        )));
-        return Some(TranscriptPageKind::Newer);
+        return Some((
+            TranscriptPageKind::Newer,
+            Some(UiIntent::DispatchCore(Box::new(
+                UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq: None,
+                    after_seq: Some(after_seq),
+                    limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                },
+            ))),
+        ));
     }
 
     let (thread_id, has_newer, after_seq) = {
-        let model = cx.store.model.borrow();
+        let model = ui.model.borrow();
         let thread = model.active_thread()?;
         (
             thread.id.clone(),
@@ -324,13 +345,28 @@ pub fn dispatch_load_newer_for_active_thread(
     }
     let after_seq = after_seq?;
     pagination.pending_newer_thread_key = Some(thread_id.clone());
-    cx.dispatch(UiIntent::LoadNewerTranscript {
-        consumer: PageConsumer::Transcript,
-        thread_id,
-        after_seq,
-        limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    });
-    Some(TranscriptPageKind::Newer)
+    Some((
+        TranscriptPageKind::Newer,
+        Some(UiIntent::LoadNewerTranscript {
+            consumer: PageConsumer::Transcript,
+            thread_id,
+            after_seq,
+            limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+        }),
+    ))
+}
+
+/// Dispatches a downward (`Newer`) transcript history page request strictly under
+/// [`PageConsumer::Transcript`] (or `LoadRemoteTranscriptPage` for remote threads).
+pub fn dispatch_load_newer_for_active_thread(
+    cx: &FeatureCtx,
+    pagination: &mut PaginationState,
+) -> Option<TranscriptPageKind> {
+    let (kind, intent) = prepare_load_newer_for_active_thread(&cx.store, pagination)?;
+    if let Some(intent) = intent {
+        cx.dispatch(intent);
+    }
+    Some(kind)
 }
 
 /// Dispatches a `LoadTranscriptUntilSeq` request strictly under `PageConsumer::Transcript`
@@ -403,14 +439,14 @@ pub fn maybe_reload_needed_active_page(cx: &FeatureCtx) -> bool {
 }
 
 /// Evaluates a [`RevealAnnotationRequest`] against the active thread, protecting its target
-/// [`RowKey`] in `UiStore::rows`, requesting missing history pages when needed, and returning
-/// whether the target row is already resident.
-pub fn begin_reveal_request(
-    cx: &FeatureCtx,
+/// [`RowKey`] in `UiStore::rows` and returning any follow-up `UiIntent` (select thread or load
+/// older history) WITHOUT dispatching while the caller holds `pagination.borrow_mut()` (`B02`).
+pub fn prepare_reveal_request(
+    ui: &UiStore,
     pagination: &mut PaginationState,
     req: &RevealAnnotationRequest,
     cancelled_sig: nsh_core::prelude::Signal<bool>,
-) -> (RevealHandle, bool) {
+) -> (RevealHandle, bool, Option<UiIntent>) {
     let row_key = match &req.host_id {
         Some(host) => RowKey::remote(host.clone(), req.thread_id.clone(), req.item_id.clone()),
         None => RowKey::local(req.thread_id.clone(), req.item_id.clone()),
@@ -418,7 +454,7 @@ pub fn begin_reveal_request(
 
     // Protect the reveal target row immediately (including after row recycle).
     {
-        let mut rows = cx.store.rows.borrow_mut();
+        let mut rows = ui.rows.borrow_mut();
         rows.protect_row(row_key.clone());
     }
 
@@ -431,7 +467,7 @@ pub fn begin_reveal_request(
     };
 
     let (is_active_target, is_resident, has_older) = {
-        let model = cx.store.model.borrow();
+        let model = ui.model.borrow();
         let active_matches = match &req.host_id {
             Some(h) => model
                 .active_remote_thread
@@ -453,19 +489,41 @@ pub fn begin_reveal_request(
     };
 
     if !is_active_target {
-        cx.dispatch(UiIntent::SelectThread {
-            host_id: req.host_id.clone(),
-            shared_workspace_id: None,
-            thread_id: req.thread_id.clone(),
-            target_seq: None,
-        });
-        return (handle, false);
+        return (
+            handle,
+            false,
+            Some(UiIntent::SelectThread {
+                host_id: req.host_id.clone(),
+                shared_workspace_id: None,
+                thread_id: req.thread_id.clone(),
+                target_seq: None,
+            }),
+        );
     }
 
-    if !is_resident && has_older {
-        let _ = dispatch_load_older_for_active_thread(cx, pagination);
-    }
+    let follow_intent = if !is_resident && has_older {
+        prepare_load_older_for_active_thread(ui, pagination).and_then(|(_, intent)| intent)
+    } else {
+        None
+    };
 
+    (handle, is_resident, follow_intent)
+}
+
+/// Evaluates a [`RevealAnnotationRequest`] against the active thread, protecting its target
+/// [`RowKey`] in `UiStore::rows`, requesting missing history pages when needed, and returning
+/// whether the target row is already resident.
+pub fn begin_reveal_request(
+    cx: &FeatureCtx,
+    pagination: &mut PaginationState,
+    req: &RevealAnnotationRequest,
+    cancelled_sig: nsh_core::prelude::Signal<bool>,
+) -> (RevealHandle, bool) {
+    let (handle, is_resident, follow_intent) =
+        prepare_reveal_request(&cx.store, pagination, req, cancelled_sig);
+    if let Some(intent) = follow_intent {
+        cx.dispatch(intent);
+    }
     (handle, is_resident)
 }
 

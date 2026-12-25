@@ -18,7 +18,7 @@ pub mod table_scroll;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
 use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
@@ -27,10 +27,11 @@ use workbench_core::command::CoreEvent;
 use workbench_core::model::TranscriptItem;
 use workbench_core::peer::remote_view::RemoteResyncReason;
 
+use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
 use crate::contracts::{
     FeatureCtx, LightboxOpenRequest, LightboxTargetKind, MessageExtrasPort, MessageHostContext,
-    OverlayDismissTarget, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PromptRailHostContext, RailSlotPort,
-    UiIntent,
+    OverlayDismissTarget, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PageConsumer, PromptRailHostContext,
+    RailSlotPort, UiIntent,
 };
 use crate::features::transcript::pagination::is_accepted_local_transcript_page;
 use crate::store::{Origin, PageDirection, RowKey, UiStore};
@@ -45,7 +46,8 @@ use self::lightbox::{LightboxContent, close_lightbox, open_lightbox, render_ligh
 use self::preflight::{
     MessageAnnotationPreflightReviewer, PendingMessagePreflight, PreflightBudgetKey,
     PreflightPageEventKind, PreflightPaginationBudget, notify_preflight_page_error,
-    notify_preflight_page_loaded, upsert_bounded_preflight_budget,
+    notify_preflight_page_error_for_target, notify_preflight_page_loaded,
+    notify_preflight_page_loaded_with_outcome, upsert_bounded_preflight_budget,
 };
 use self::prompt_rail::{PromptRailState, reconcile_pending_rail_jump, render_prompt_rail};
 use self::table_scroll::{
@@ -126,6 +128,15 @@ pub struct MessageExtrasController {
     pub preflight_budgets: RefCell<HashMap<PreflightBudgetKey, PreflightPaginationBudget>>,
     pub last_dispatched_local_older_thread: RefCell<Option<String>>,
     pub last_dispatched_remote_older_target: RefCell<Option<(String, String)>>,
+    /// Tracks recent `PageOutcomeKind::Landed` older-page keys already consumed via
+    /// `ui.page_outcomes` so the immediately following `NotifyObservers` `CoreEvent` in the same
+    /// reducer frame never double-advances pagination budgets (`B01`).
+    pub recent_landed_older_outcomes:
+        RefCell<VecDeque<(Option<String>, String, Option<i64>, Option<i64>, usize)>>,
+    /// Tracks recent `PageOutcomeKind::Failed` reasons already handled (or deliberately ignored
+    /// for `LibraryInspector`) via `ui.page_outcomes` so the immediately following `CoreEvent::Error`
+    /// fallback observer never misattributes the error to another queued thread (`B01`).
+    pub recent_failed_page_outcomes: RefCell<VecDeque<(bool, PageDirection, String)>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
     pub annotations_rev: Signal<u64>,
@@ -155,6 +166,8 @@ impl MessageExtrasController {
             preflight_budgets: RefCell::new(HashMap::new()),
             last_dispatched_local_older_thread: RefCell::new(None),
             last_dispatched_remote_older_target: RefCell::new(None),
+            recent_landed_older_outcomes: RefCell::new(VecDeque::new()),
+            recent_failed_page_outcomes: RefCell::new(VecDeque::new()),
             prompt_rail: RefCell::new(PromptRailState::default()),
             lightbox_rev: signal(0),
             annotations_rev: signal(0),
@@ -262,6 +275,96 @@ impl MessageExtrasController {
         self.clear_preflight_tracking(&key);
     }
 
+    /// Reclaims all pending pagination waits and budgets owned by `request_id` when `UiStore`
+    /// removes or evicts that preflight context (`N01`).
+    pub fn cancel_preflight_request_by_id(&self, request_id: u64) {
+        self.pending_preflights
+            .borrow_mut()
+            .retain(|p| p.request_id != request_id);
+        self.preflight_budgets
+            .borrow_mut()
+            .retain(|k, _| k.request_id != request_id);
+    }
+
+    pub(crate) fn record_landed_older_outcome(
+        &self,
+        host_id: Option<String>,
+        thread_id: String,
+        earliest_seq: Option<i64>,
+        latest_seq: Option<i64>,
+        items_count: usize,
+    ) {
+        let mut q = self.recent_landed_older_outcomes.borrow_mut();
+        if q.len() >= 32 {
+            let _ = q.pop_front();
+        }
+        q.push_back((host_id, thread_id, earliest_seq, latest_seq, items_count));
+    }
+
+    pub(crate) fn consume_landed_older_outcome(
+        &self,
+        host_id: Option<&str>,
+        thread_id: &str,
+        earliest_seq: Option<i64>,
+        latest_seq: Option<i64>,
+        items_count: usize,
+    ) -> bool {
+        let mut q = self.recent_landed_older_outcomes.borrow_mut();
+        if let Some(pos) = q.iter().position(|(h, t, es, ls, cnt)| {
+            h.as_deref() == host_id
+                && t == thread_id
+                && *es == earliest_seq
+                && *ls == latest_seq
+                && *cnt == items_count
+        }) {
+            let _ = q.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn record_failed_page_outcome(
+        &self,
+        is_remote: bool,
+        direction: PageDirection,
+        reason: String,
+    ) {
+        let mut q = self.recent_failed_page_outcomes.borrow_mut();
+        if q.len() >= 32 {
+            let _ = q.pop_front();
+        }
+        q.push_back((is_remote, direction, reason));
+    }
+
+    pub(crate) fn consume_failed_page_outcome_for_core_error(
+        &self,
+        operation: &str,
+        message: &str,
+    ) -> bool {
+        let trimmed = operation.trim();
+        let base_op = trimmed
+            .split_once('(')
+            .map_or(trimmed, |(prefix, _)| prefix.trim());
+        let (is_remote, expected_dir) = match base_op {
+            "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" => {
+                (false, Some(PageDirection::Older))
+            }
+            "LoadNewerTranscriptPage" => (false, Some(PageDirection::Newer)),
+            "LoadRemoteTranscriptPage" => (true, None),
+            _ => return false,
+        };
+        let mut q = self.recent_failed_page_outcomes.borrow_mut();
+        if let Some(pos) = q.iter().position(|(rem, dir, reason)| {
+            *rem == is_remote && expected_dir.is_none_or(|d| *dir == d) && reason == message
+        }) {
+            let _ = q.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn table_key_cache_for(
         &self,
         row_key: &RowKey,
@@ -366,6 +469,80 @@ pub fn install(cx: &FeatureCtx) {
         Rc::new(MessageAnnotationPreflightReviewer::new(Rc::clone(&ctrl))),
     );
 
+    // 1b. Subscribe to authoritative `ui.page_outcomes` (`B01` / `B02`).
+    //     Strictly isolates `PageConsumer::Transcript` from `PageConsumer::LibraryInspector`
+    //     and attributes failures to the exact `(host_id, thread_id)` carried by `notice`.
+    {
+        let ctrl_po = Rc::clone(&ctrl);
+        cx.store
+            .page_outcomes
+            .subscribe(move |ui: &UiStore, notice: &PageOutcomeNotice| {
+                match &notice.outcome {
+                    PageOutcomeKind::Landed {
+                        items_count,
+                        earliest_seq,
+                        latest_seq,
+                        ..
+                    } => {
+                        if notice.consumer != PageConsumer::Transcript
+                            || notice.direction != PageDirection::Older
+                        {
+                            return;
+                        }
+                        ctrl_po.record_landed_older_outcome(
+                            notice.host_id.clone(),
+                            notice.thread_id.clone(),
+                            *earliest_seq,
+                            *latest_seq,
+                            *items_count,
+                        );
+                        let _ = notify_preflight_page_loaded_with_outcome(
+                            ui,
+                            &ctrl_po,
+                            notice.host_id.as_deref(),
+                            &notice.thread_id,
+                            PreflightPageEventKind::OlderPageReply,
+                            Some((notice.generation, notice.cursor_seq)),
+                        );
+                        let _ = reconcile_pending_rail_jump(ui, &ctrl_po);
+                    }
+                    PageOutcomeKind::Failed { reason } => {
+                        // Record every failed page outcome (including `LibraryInspector`) so the
+                        // trailing untargeted `CoreEvent::Error` observer in the same reducer frame
+                        // never misattributes it to another queued `Transcript` thread.
+                        ctrl_po.record_failed_page_outcome(
+                            notice.host_id.is_some(),
+                            notice.direction,
+                            reason.clone(),
+                        );
+                        if notice.consumer != PageConsumer::Transcript
+                            || notice.direction != PageDirection::Older
+                        {
+                            return;
+                        }
+                        let _ = notify_preflight_page_error_for_target(
+                            ui,
+                            &ctrl_po,
+                            notice.host_id.as_deref(),
+                            &notice.thread_id,
+                            reason,
+                        );
+                    }
+                }
+            });
+    }
+
+    // 1c. Subscribe to `ui.preflight_cancelled` so cancelled/evicted preflight contexts stop
+    //     continuing pagination immediately (`N01`).
+    {
+        let ctrl_cancel = Rc::clone(&ctrl);
+        cx.store
+            .preflight_cancelled
+            .subscribe(move |_ui: &UiStore, request_id: u64| {
+                ctrl_cancel.cancel_preflight_request_by_id(request_id);
+            });
+    }
+
     // 2. Register read-only CoreEvent observer for NeedPage continuation, rail reconciliation,
     //    and thread-switch annotation popover cleanup (`P1-2`, `P2-8`).
     let ctrl_ev = Rc::clone(&ctrl);
@@ -373,10 +550,18 @@ pub fn install(cx: &FeatureCtx) {
         "message_extras",
         move |ui: &UiStore, event: &CoreEvent| match event {
             CoreEvent::OlderTranscriptPageLoaded(page) => {
-                // P2-01 / P2-2: strictly verify that this page actually belonged to the main
-                // Transcript pipeline (never LibraryInspector, read-isolated, or unconsumed
-                // in-flight slot), while allowing completed pages when a queued next Transcript
-                // request was promoted into `older_pending_dispatch`.
+                // B01: if `ui.page_outcomes` already processed this exact landed page in the same
+                // reducer frame, do NOT consume budget a second time!
+                if ctrl_ev.consume_landed_older_outcome(
+                    None,
+                    &page.thread_id,
+                    page.earliest_seq,
+                    page.latest_seq,
+                    page.items.len(),
+                ) {
+                    return;
+                }
+                // Fallback path for direct event-observer unit tests without `PageOutcomeBus`.
                 if !is_accepted_local_transcript_page(ui, page, PageDirection::Older) {
                     return;
                 }
@@ -454,13 +639,27 @@ pub fn install(cx: &FeatureCtx) {
             CoreEvent::RemoteThreadResynced {
                 host_id,
                 thread_id,
+                snapshot,
                 reason,
                 ..
             } => {
+                let is_older = matches!(reason, RemoteResyncReason::OlderHistoryPage { .. });
+                if is_older
+                    && ctrl_ev.consume_landed_older_outcome(
+                        Some(host_id.as_str()),
+                        thread_id,
+                        snapshot.earliest_seq,
+                        snapshot.latest_seq,
+                        snapshot.items.len(),
+                    )
+                {
+                    ctrl_ev.bump_rail();
+                    return;
+                }
                 // P2-1: ONLY an explicit `OlderHistoryPage` resync counts as an older-page reply;
                 // `NewerHistoryPage` / `Lagged` / `Reconnected` perform read-only residency checks
                 // so unrelated resyncs never falsely lock a draft into `CursorStalled -> Blocked`.
-                let event_kind = if matches!(reason, RemoteResyncReason::OlderHistoryPage { .. }) {
+                let event_kind = if is_older {
                     PreflightPageEventKind::OlderPageReply
                 } else {
                     PreflightPageEventKind::PassiveRefresh
@@ -509,8 +708,12 @@ pub fn install(cx: &FeatureCtx) {
                 ctrl_ev.bump_rail();
             }
             CoreEvent::Error { operation, message } => {
-                // P1-2: clear failed pagination `pending_preflights` and emit revalidation notice
-                // so failed submissions transition cleanly to `Blocked` while new retries unblock.
+                // B01: if `ui.page_outcomes` already attributed (or ignored for LibraryInspector)
+                // this pagination error in the same reducer frame, skip the legacy fallback!
+                if ctrl_ev.consume_failed_page_outcome_for_core_error(operation, message) {
+                    return;
+                }
+                // Legacy fallback strictly for direct event-observer unit tests without reducer.
                 let _ = notify_preflight_page_error(ui, &ctrl_ev, operation, message);
             }
             CoreEvent::ThreadPromptAnchorsLoaded { .. } => {

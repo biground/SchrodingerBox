@@ -80,7 +80,11 @@ impl DisplayProjection {
 /// Active in-place annotation popover state for creating or editing a note on a message excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationPopoverState {
+    /// Row where the popover UI is currently mounted/displayed (may be a secondary span row `B`).
     pub row_key: RowKey,
+    /// Authoritative primary anchor row (`ann.target_item_id`, e.g. row `A`) preserved across
+    /// edits, quote-only saves, and `/btw` routing (`B06`).
+    pub primary_row_key: RowKey,
     pub annotation_id: Option<String>,
     pub source_range: Range<usize>,
     pub extra_ranges: Vec<AnnotationSourceSpan>,
@@ -88,6 +92,161 @@ pub struct AnnotationPopoverState {
     pub quote: String,
     pub draft_note: String,
     pub is_submitted_readonly: bool,
+}
+
+fn draft_owner_key_for_row(row_key: &RowKey) -> Option<String> {
+    if row_key.thread.trim().is_empty() {
+        return None;
+    }
+    match &row_key.origin {
+        Origin::Local => Some(row_key.thread.clone()),
+        Origin::Remote { host } => Some(WorkbenchStore::remote_draft_key(host, &row_key.thread)),
+    }
+}
+
+/// Builds an [`AnnotationPopoverState`] when opening an existing annotation from either its
+/// primary row or any secondary cross-message span row (`B06`): `row_key` tracks the mounted
+/// display row while `primary_row_key` strictly preserves `ann.target_item_id`.
+pub fn build_popover_state_for_existing_annotation(
+    mounted_row_key: &RowKey,
+    ann: &DraftAnnotation,
+    is_submitted_readonly: bool,
+) -> AnnotationPopoverState {
+    let primary_row_key = RowKey {
+        origin: mounted_row_key.origin.clone(),
+        thread: mounted_row_key.thread.clone(),
+        item: ann.target_item_id.clone(),
+    };
+    AnnotationPopoverState {
+        row_key: mounted_row_key.clone(),
+        primary_row_key,
+        annotation_id: Some(ann.id.clone()),
+        source_range: ann.primary_range(),
+        extra_ranges: ann.extra_ranges.clone(),
+        plain_range: None,
+        quote: ann.quote.clone(),
+        draft_note: ann.note.clone(),
+        is_submitted_readonly,
+    }
+}
+
+/// Opens the annotation popover in response to a highlight click on `mounted_row_key` (`B06`).
+pub fn open_popover_from_highlight_click(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    mounted_row_key: &RowKey,
+    ann_id: &str,
+    restore_focus: Option<Rc<dyn Fn()>>,
+) -> bool {
+    if ann_id.starts_with("search:") || ann_id.starts_with("focus-locate:") {
+        return false;
+    }
+    *ctrl.focused_annotation_id.borrow_mut() = Some(ann_id.to_owned());
+    let opened =
+        if let Some((ann, is_submitted)) = find_annotation_by_id(ui, mounted_row_key, ann_id) {
+            open_annotation_popover(
+                ui,
+                ctrl,
+                build_popover_state_for_existing_annotation(mounted_row_key, &ann, is_submitted),
+                restore_focus,
+            );
+            true
+        } else {
+            false
+        };
+    ctrl.bump_annotations();
+    opened
+}
+
+/// Opens the annotation popover in response to a chip click on `mounted_row_key` (`B06`).
+pub fn open_popover_from_chip_click(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    mounted_row_key: &RowKey,
+    ann: &DraftAnnotation,
+    is_submitted: bool,
+    restore_focus: Option<Rc<dyn Fn()>>,
+) {
+    *ctrl.focused_annotation_id.borrow_mut() = Some(ann.id.clone());
+    open_annotation_popover(
+        ui,
+        ctrl,
+        build_popover_state_for_existing_annotation(mounted_row_key, ann, is_submitted),
+        restore_focus,
+    );
+}
+
+/// Commits a popover "Save note" or "Quote only (Q)" mutation without ever rebinding an existing
+/// cross-message annotation's primary anchor to the mounted secondary row (`B06`).
+pub fn commit_popover_annotation_upsert(
+    cx: &FeatureCtx,
+    ctrl: &MessageExtrasController,
+    pop: &AnnotationPopoverState,
+    note: String,
+    quote_only: bool,
+) -> bool {
+    if pop.is_submitted_readonly {
+        return false;
+    }
+    let next_note = if quote_only {
+        String::new()
+    } else {
+        note.trim().to_owned()
+    };
+    let target_owner = draft_owner_key_for_row(&pop.primary_row_key);
+    let (current_version, ann) = {
+        let model = cx.store.model.borrow();
+        let ver = model.draft_version_for(target_owner.as_deref());
+        let built = if let Some(ref existing_id) = pop.annotation_id {
+            if let Some(live_ann) = model
+                .draft_annotations_for(target_owner.as_deref())
+                .iter()
+                .find(|a| a.id == *existing_id)
+            {
+                // B06: preserve byte-for-byte `target_item_id`, `primary_range()`,
+                // `extra_ranges`, and `quote` from the authoritative live draft annotation;
+                // mutate ONLY `note`!
+                DraftAnnotation::new(
+                    live_ann.id.clone(),
+                    live_ann.target_item_id.clone(),
+                    live_ann.primary_range(),
+                    live_ann.quote.clone(),
+                    next_note,
+                )
+                .with_extra_ranges(live_ann.extra_ranges.clone())
+            } else {
+                // Fallback if the draft annotation vanished concurrently: strictly use
+                // `pop.primary_row_key.item` (NEVER the mounted row `pop.row_key.item`).
+                DraftAnnotation::new(
+                    existing_id.clone(),
+                    pop.primary_row_key.item.clone(),
+                    pop.source_range.clone(),
+                    pop.quote.clone(),
+                    next_note,
+                )
+                .with_extra_ranges(pop.extra_ranges.clone())
+            }
+        } else {
+            let prefix = if quote_only { "quote" } else { "ann" };
+            let id = format!("{prefix}-{}", cx.store.next_reveal_request_id());
+            DraftAnnotation::new(
+                id,
+                pop.primary_row_key.item.clone(),
+                pop.source_range.clone(),
+                pop.quote.clone(),
+                next_note,
+            )
+            .with_extra_ranges(pop.extra_ranges.clone())
+        };
+        (ver, built)
+    };
+    cx.dispatch(UiIntent::MutateDraft {
+        target_owner,
+        expected_version: Some(current_version),
+        mutation: DraftMutation::UpsertAnnotation(ann),
+    });
+    let _ = close_annotation_popover(&cx.store, ctrl);
+    true
 }
 
 /// Authoritative raw Markdown spans resolved from a [`StructuredAnnotationSelectionPayload`]
@@ -685,28 +844,13 @@ pub fn sync_message_annotations_host(
     let restore_press = Rc::clone(&host.restore_focus);
     host.annotations.on_press(move |hit: HighlightHit| {
         let ann_id = hit.id.to_string();
-        if ann_id.starts_with("search:") || ann_id.starts_with("focus-locate:") {
-            return;
-        }
-        *ctrl_press.focused_annotation_id.borrow_mut() = Some(ann_id.clone());
-        if let Some((ann, is_submitted)) = find_annotation_by_id(&ui_press, &rk_press, &ann_id) {
-            open_annotation_popover(
-                &ui_press,
-                &ctrl_press,
-                AnnotationPopoverState {
-                    row_key: rk_press.clone(),
-                    annotation_id: Some(ann.id.clone()),
-                    source_range: ann.primary_range(),
-                    extra_ranges: ann.extra_ranges,
-                    plain_range: None,
-                    quote: ann.quote,
-                    draft_note: ann.note,
-                    is_submitted_readonly: is_submitted,
-                },
-                Some(Rc::clone(&restore_press)),
-            );
-        }
-        ctrl_press.bump_annotations();
+        let _ = open_popover_from_highlight_click(
+            &ui_press,
+            &ctrl_press,
+            &rk_press,
+            &ann_id,
+            Some(Rc::clone(&restore_press)),
+        );
     });
 
     // Respect live `effective_reveal_request_id`, `host.reveal_cancelled`, and full `RowKey`
@@ -961,20 +1105,12 @@ pub fn render_message_annotation_extras(
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_press(move || {
-                        *ctrl_click.focused_annotation_id.borrow_mut() = Some(ann_click.id.clone());
-                        open_annotation_popover(
+                        open_popover_from_chip_click(
                             &ui_click,
                             &ctrl_click,
-                            AnnotationPopoverState {
-                                row_key: rk_click.clone(),
-                                annotation_id: Some(ann_click.id.clone()),
-                                source_range: ann_click.primary_range(),
-                                extra_ranges: ann_click.extra_ranges.clone(),
-                                plain_range: None,
-                                quote: ann_click.quote.clone(),
-                                draft_note: ann_click.note.clone(),
-                                is_submitted_readonly: is_submitted,
-                            },
+                            &rk_click,
+                            &ann_click,
+                            is_submitted,
                             Some(Rc::clone(&rf_click)),
                         );
                     })
@@ -1012,6 +1148,7 @@ pub fn render_message_annotation_extras(
         let cx_del = cx.clone();
         let ctrl_del = Rc::clone(ctrl);
         let del_id = pop.annotation_id.clone();
+        let del_primary_rk = pop.primary_row_key.clone();
 
         let ctrl_cancel = Rc::clone(ctrl);
         let ui_cancel = Rc::clone(&cx.store);
@@ -1141,23 +1278,13 @@ pub fn render_message_annotation_extras(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_press(move || {
-                                    let id = pop_quote.annotation_id.clone().unwrap_or_else(|| {
-                                        format!("quote-{}", cx_quote.store.next_reveal_request_id())
-                                    });
-                                    let ann = DraftAnnotation::new(
-                                        id,
-                                        pop_quote.row_key.item.clone(),
-                                        pop_quote.source_range.clone(),
-                                        pop_quote.quote.clone(),
+                                    let _ = commit_popover_annotation_upsert(
+                                        &cx_quote,
+                                        &ctrl_quote,
+                                        &pop_quote,
                                         String::new(),
-                                    )
-                                    .with_extra_ranges(pop_quote.extra_ranges.clone());
-                                    cx_quote.dispatch(UiIntent::MutateDraft {
-                                        target_owner: None,
-                                        expected_version: None,
-                                        mutation: DraftMutation::UpsertAnnotation(ann),
-                                    });
-                                    let _ = close_annotation_popover(&cx_quote.store, &ctrl_quote);
+                                        true,
+                                    );
                                 })
                                 .child(
                                     text("仅加摘录 (Q)")
@@ -1204,9 +1331,15 @@ pub fn render_message_annotation_extras(
                     .border_color(theme.signal_error.opacity(0.45))
                     .cursor_pointer()
                     .on_press(move || {
+                        let target_owner = draft_owner_key_for_row(&del_primary_rk);
+                        let expected_version = cx_del
+                            .store
+                            .model
+                            .borrow()
+                            .draft_version_for(target_owner.as_deref());
                         cx_del.dispatch(UiIntent::MutateDraft {
-                            target_owner: None,
-                            expected_version: None,
+                            target_owner,
+                            expected_version: Some(expected_version),
                             mutation: DraftMutation::RemoveAnnotation(id_to_del.clone()),
                         });
                         let _ = close_annotation_popover(&cx_del.store, &ctrl_del);
@@ -1251,24 +1384,10 @@ pub fn render_message_annotation_extras(
                     .bg(theme.brand)
                     .cursor_pointer()
                     .on_press(move || {
-                        let note = note_sig.get_untracked().trim().to_owned();
-                        let id = pop_save.annotation_id.clone().unwrap_or_else(|| {
-                            format!("ann-{}", cx_save.store.next_reveal_request_id())
-                        });
-                        let ann = DraftAnnotation::new(
-                            id,
-                            pop_save.row_key.item.clone(),
-                            pop_save.source_range.clone(),
-                            pop_save.quote.clone(),
-                            note,
-                        )
-                        .with_extra_ranges(pop_save.extra_ranges.clone());
-                        cx_save.dispatch(UiIntent::MutateDraft {
-                            target_owner: None,
-                            expected_version: None,
-                            mutation: DraftMutation::UpsertAnnotation(ann),
-                        });
-                        let _ = close_annotation_popover(&cx_save.store, &ctrl_save);
+                        let note = note_sig.get_untracked();
+                        let _ = commit_popover_annotation_upsert(
+                            &cx_save, &ctrl_save, &pop_save, note, false,
+                        );
                     })
                     .child(
                         text("保存批注")
@@ -1397,21 +1516,37 @@ pub fn dispatch_popover_send_to_btw(
     if trimmed.is_empty() {
         return false;
     }
+    // B06: ALWAYS anchor `/btw` projection and payload on `pop.primary_row_key` (never on the
+    // mounted secondary span row `pop.row_key` / `host` when editing from a secondary span `B`).
+    let anchor_rk = &pop.primary_row_key;
+    let primary_item_owned = if *anchor_rk == host.row_key {
+        Some(item.clone())
+    } else {
+        let model = cx.store.model.borrow();
+        lookup_thread_transcript(&model, &anchor_rk.origin, &anchor_rk.thread)
+            .and_then(|tx| tx.iter().find(|it| it.id() == anchor_rk.item).cloned())
+    };
     let resolved_plain_range = if let Some((s, e)) = pop.plain_range
         && e > s
     {
         Some((s, e))
-    } else if let Some((projection, _)) = build_display_projection_for_item(item) {
-        let sm = host
-            .annotations
-            .source_map()
-            .or_else(|| ctrl.lookup_row_source_map(&pop.row_key))
-            .or_else(|| {
-                crate::features::transcript::stream::lookup_mounted_source_map(
-                    &cx.store,
-                    &pop.row_key,
-                )
-            });
+    } else if let Some(ref primary_item) = primary_item_owned
+        && let Some((projection, _)) = build_display_projection_for_item(primary_item)
+    {
+        let sm = if *anchor_rk == host.row_key {
+            host.annotations
+                .source_map()
+                .or_else(|| ctrl.lookup_row_source_map(anchor_rk))
+                .or_else(|| {
+                    crate::features::transcript::stream::lookup_mounted_source_map(
+                        &cx.store, anchor_rk,
+                    )
+                })
+        } else {
+            ctrl.lookup_row_source_map(anchor_rk).or_else(|| {
+                crate::features::transcript::stream::lookup_mounted_source_map(&cx.store, anchor_rk)
+            })
+        };
         let mapped =
             raw_range_to_plain_ranges(pop.source_range.clone(), &projection, sm.as_deref(), "");
         mapped.first().and_then(|first| {
@@ -1437,7 +1572,7 @@ pub fn dispatch_popover_send_to_btw(
 
     let Some(payload) = build_btw_selection_payload_for_row(
         &cx.store,
-        &pop.row_key,
+        anchor_rk,
         start_utf16,
         end_utf16,
         pop.quote.clone(),
@@ -1526,7 +1661,8 @@ pub fn open_popover_from_selection_payload(
         ui,
         ctrl,
         AnnotationPopoverState {
-            row_key: resolved.primary_row_key,
+            row_key: resolved.primary_row_key.clone(),
+            primary_row_key: resolved.primary_row_key,
             annotation_id: None,
             source_range: resolved.primary_range,
             extra_ranges: resolved.extra_ranges,
