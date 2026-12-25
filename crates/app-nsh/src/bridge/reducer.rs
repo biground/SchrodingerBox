@@ -695,7 +695,7 @@ pub fn reduce(
                             dirty.transient = true;
                         }
                         PageConsumer::Transcript => {
-                            if is_older_page_monotonic_for_thread(ui, &tid, &page) {
+                            if is_older_page_monotonic_for_thread(ui, &tid, &page, Some(&req)) {
                                 let prepended =
                                     ui.model.borrow_mut().apply_older_transcript_page(page);
                                 if prepended > 0 {
@@ -706,7 +706,9 @@ pub fn reduce(
                         }
                     }
                 }
-            } else if unsolicited_fallback && is_older_page_monotonic_for_thread(ui, &tid, &page) {
+            } else if unsolicited_fallback
+                && is_older_page_monotonic_for_thread(ui, &tid, &page, None)
+            {
                 let prepended = ui.model.borrow_mut().apply_older_transcript_page(page);
                 if prepended > 0 {
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
@@ -798,7 +800,7 @@ pub fn reduce(
                             dirty.transient = true;
                         }
                         PageConsumer::Transcript => {
-                            if is_newer_page_monotonic_for_thread(ui, &tid, &page) {
+                            if is_newer_page_monotonic_for_thread(ui, &tid, &page, Some(&req)) {
                                 let appended =
                                     ui.model.borrow_mut().apply_newer_transcript_page(page);
                                 if appended > 0 {
@@ -809,7 +811,9 @@ pub fn reduce(
                         }
                     }
                 }
-            } else if unsolicited_fallback && is_newer_page_monotonic_for_thread(ui, &tid, &page) {
+            } else if unsolicited_fallback
+                && is_newer_page_monotonic_for_thread(ui, &tid, &page, None)
+            {
                 let appended = ui.model.borrow_mut().apply_newer_transcript_page(page);
                 if appended > 0 {
                     dirty.mark_thread_list_rebuild(Origin::Local, tid);
@@ -1698,9 +1702,35 @@ pub fn reduce(
                     .and_then(|k| k.strip_prefix("remote:"))
                     .and_then(|rest| rest.split_once(':'))
                     .is_some_and(|(h, _)| revoked_hosts.iter().any(|rh| rh == h));
+                let has_valid_explicit_active =
+                    ui.latest_selection
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|sel| match sel {
+                            LatestSelectionTarget::Thread {
+                                host_id: Some(h), ..
+                            }
+                            | LatestSelectionTarget::NewThread {
+                                host_id: Some(h), ..
+                            } => !revoked_hosts.iter().any(|rh| rh == h),
+                            LatestSelectionTarget::Thread { host_id: None, .. }
+                            | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
+                        })
+                        || model
+                            .remote_new_thread_draft
+                            .as_ref()
+                            .is_some_and(|d| !revoked_hosts.iter().any(|rh| rh == &d.host_id))
+                        || model
+                            .active_remote_thread
+                            .as_ref()
+                            .is_some_and(|v| !revoked_hosts.iter().any(|rh| rh == &v.host_id))
+                        || model.active_thread_id.is_some();
                 (
                     ws,
-                    active_remote.is_some() || draft_remote || sel_revoked || tab_revoked,
+                    active_remote.is_some()
+                        || draft_remote
+                        || sel_revoked
+                        || (tab_revoked && !has_valid_explicit_active),
                     active_remote,
                 )
             };
@@ -1804,9 +1834,35 @@ pub fn reduce(
                     .and_then(|k| k.strip_prefix("remote:"))
                     .and_then(|rest| rest.split_once(':'))
                     .is_some_and(|(h, _)| h == host_id.as_str());
+                let has_valid_explicit_active =
+                    ui.latest_selection
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|sel| match sel {
+                            LatestSelectionTarget::Thread {
+                                host_id: Some(h), ..
+                            }
+                            | LatestSelectionTarget::NewThread {
+                                host_id: Some(h), ..
+                            } => h != &host_id,
+                            LatestSelectionTarget::Thread { host_id: None, .. }
+                            | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
+                        })
+                        || model
+                            .remote_new_thread_draft
+                            .as_ref()
+                            .is_some_and(|d| d.host_id != host_id)
+                        || model
+                            .active_remote_thread
+                            .as_ref()
+                            .is_some_and(|v| v.host_id != host_id)
+                        || model.active_thread_id.is_some();
                 (
                     ws,
-                    active_remote.is_some() || draft_remote || sel_removed || tab_removed,
+                    active_remote.is_some()
+                        || draft_remote
+                        || sel_removed
+                        || (tab_removed && !has_valid_explicit_active),
                     active_remote,
                 )
             };
@@ -3218,6 +3274,7 @@ fn is_older_page_monotonic_for_thread(
     ui: &UiStore,
     tid: &str,
     page: &workbench_core::model::TranscriptPage,
+    matched_req: Option<&crate::store::ActivePageRequest>,
 ) -> bool {
     if page.items.is_empty() {
         return true;
@@ -3241,7 +3298,22 @@ fn is_older_page_monotonic_for_thread(
     let page_max = page
         .latest_seq
         .or_else(|| page.items.iter().map(|i| i.item_seq).max());
-    page_max.is_some_and(|max_seq| max_seq < cur_earliest)
+    if page_max.is_some_and(|max_seq| max_seq < cur_earliest) {
+        return true;
+    }
+    // Allow an explicit cursor request ONLY when the thread's window has NOT been replaced since
+    // the request was created (`origin_window_*` unchanged), `cursor_seq > cur_earliest`, and the
+    // returned page strictly satisfies `page_max < cursor_seq`. Any window shift or unsolicited
+    // misplaced page (e.g. 251..=260 after window changed to 42..=89) is strictly rejected!
+    if let Some(req) = matched_req
+        && req.origin_window_earliest == Some(cur_earliest)
+        && req.origin_window_latest == thr.latest_loaded_seq
+        && req.cursor_seq > cur_earliest
+        && page_max.is_some_and(|max_seq| max_seq < req.cursor_seq)
+    {
+        return true;
+    }
+    false
 }
 
 /// R2-04 monotonic guard before appending a newer transcript page into `tid`.
@@ -3249,6 +3321,7 @@ fn is_newer_page_monotonic_for_thread(
     ui: &UiStore,
     tid: &str,
     page: &workbench_core::model::TranscriptPage,
+    matched_req: Option<&crate::store::ActivePageRequest>,
 ) -> bool {
     if page.items.is_empty() {
         return true;
@@ -3272,7 +3345,18 @@ fn is_newer_page_monotonic_for_thread(
     let page_min = page
         .earliest_seq
         .or_else(|| page.items.iter().map(|i| i.item_seq).min());
-    page_min.is_some_and(|min_seq| min_seq > cur_latest)
+    if page_min.is_some_and(|min_seq| min_seq > cur_latest) {
+        return true;
+    }
+    if let Some(req) = matched_req
+        && req.origin_window_earliest == thr.earliest_loaded_seq
+        && req.origin_window_latest == Some(cur_latest)
+        && req.cursor_seq < cur_latest
+        && page_min.is_some_and(|min_seq| min_seq > req.cursor_seq)
+    {
+        return true;
+    }
+    false
 }
 
 /// R2-04: when `ThreadSelected` or `ThreadTailPageLoaded` replaces `tid`'s transcript window,
@@ -3350,6 +3434,8 @@ fn reconcile_transcript_pagination_on_window_replace(
                 {
                     queued.cursor_seq = e;
                     queued.generation = new_gen;
+                    queued.origin_window_earliest = new_earliest;
+                    queued.origin_window_latest = new_latest;
                 } else {
                     coord.queued_older_transcript = None;
                 }
@@ -3361,6 +3447,8 @@ fn reconcile_transcript_pagination_on_window_replace(
             {
                 req.cursor_seq = e;
                 req.generation = new_gen;
+                req.origin_window_earliest = new_earliest;
+                req.origin_window_latest = new_latest;
                 coord.queued_older_transcript = Some(req);
             }
             if !coord.is_read_isolated()
@@ -3385,6 +3473,8 @@ fn reconcile_transcript_pagination_on_window_replace(
                 coord.queued_older_transcript = None;
             } else {
                 queued.cursor_seq = e;
+                queued.origin_window_earliest = new_earliest;
+                queued.origin_window_latest = new_latest;
             }
         }
 
@@ -3423,6 +3513,8 @@ fn reconcile_transcript_pagination_on_window_replace(
                 {
                     queued.cursor_seq = l;
                     queued.generation = new_gen;
+                    queued.origin_window_earliest = new_earliest;
+                    queued.origin_window_latest = new_latest;
                 } else {
                     coord.queued_newer_transcript = None;
                 }
@@ -3433,6 +3525,8 @@ fn reconcile_transcript_pagination_on_window_replace(
             {
                 req.cursor_seq = l;
                 req.generation = new_gen;
+                req.origin_window_earliest = new_earliest;
+                req.origin_window_latest = new_latest;
                 coord.queued_newer_transcript = Some(req);
             }
             if !coord.is_read_isolated()
@@ -3457,6 +3551,8 @@ fn reconcile_transcript_pagination_on_window_replace(
                 coord.queued_newer_transcript = None;
             } else {
                 queued.cursor_seq = l;
+                queued.origin_window_earliest = new_earliest;
+                queued.origin_window_latest = new_latest;
             }
         }
 
@@ -3578,11 +3674,40 @@ fn reconcile_authoritative_paired_peers(
                 hosts.insert(h.clone());
             }
         }
+        // Only treat a stale `session_tabs.active_tab` as affecting the active view when the user
+        // has NOT already navigated to another valid selection, valid remote draft, or valid
+        // active thread — preventing removal of an old peer from wiping a valid active composer!
+        let has_valid_explicit_active =
+            ui.latest_selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|sel| match sel {
+                    LatestSelectionTarget::Thread {
+                        host_id: Some(h), ..
+                    }
+                    | LatestSelectionTarget::NewThread {
+                        host_id: Some(h), ..
+                    } => is_valid_host(h),
+                    LatestSelectionTarget::Thread { host_id: None, .. }
+                    | LatestSelectionTarget::NewThread { host_id: None, .. } => true,
+                })
+                || model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| is_valid_host(&d.host_id))
+                || model
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| is_valid_host(&v.host_id))
+                || model.active_thread_id.is_some();
         (
             ws,
             hosts.into_iter().collect::<Vec<String>>(),
             tabs_to_remove,
-            active_remote.is_some() || draft_remote || sel_invalid || tab_invalid,
+            active_remote.is_some()
+                || draft_remote
+                || sel_invalid
+                || (tab_invalid && !has_valid_explicit_active),
             active_remote,
         )
     };

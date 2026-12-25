@@ -1553,6 +1553,8 @@ fn refresh_queued_transcript_cursors_from_model(
             coord.queued_older_transcript = None;
         } else {
             req.cursor_seq = earliest;
+            req.origin_window_earliest = thr.earliest_loaded_seq;
+            req.origin_window_latest = thr.latest_loaded_seq;
         }
     }
     if let Some(ref mut req) = coord.queued_newer_transcript
@@ -1564,6 +1566,8 @@ fn refresh_queued_transcript_cursors_from_model(
             coord.queued_newer_transcript = None;
         } else {
             req.cursor_seq = latest;
+            req.origin_window_earliest = thr.earliest_loaded_seq;
+            req.origin_window_latest = thr.latest_loaded_seq;
         }
     }
 }

@@ -289,6 +289,11 @@ pub struct ActivePageRequest {
     pub limit: usize,
     pub until_seq: Option<i64>,
     pub generation: u64,
+    /// Resident window boundaries (`earliest_loaded_seq`, `latest_loaded_seq`) on `thread_id`
+    /// when this request was created or refreshed (`R2-04`), enabling exact window-shift
+    /// detection without rejecting explicit cursor requests on an unchanged window.
+    pub origin_window_earliest: Option<i64>,
+    pub origin_window_latest: Option<i64>,
 }
 
 /// Consumer-isolated single-flight coordinator for transcript pagination (`R2-04`).

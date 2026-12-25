@@ -3726,6 +3726,21 @@ fn enqueue_or_dispatch_page(
                 }
             }
         };
+        let (origin_window_earliest, origin_window_latest) = {
+            let model = ui.model.borrow();
+            model
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .or_else(|| {
+                    model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == thread_id)
+                })
+                .map(|t| (t.earliest_loaded_seq, t.latest_loaded_seq))
+                .unwrap_or((None, None))
+        };
         let generation = coord.bump_generation(consumer, direction);
         let req = ActivePageRequest {
             consumer,
@@ -3736,6 +3751,8 @@ fn enqueue_or_dispatch_page(
             limit,
             until_seq,
             generation,
+            origin_window_earliest,
+            origin_window_latest,
         };
         let isolated = coord.is_read_isolated();
         let deferred =
