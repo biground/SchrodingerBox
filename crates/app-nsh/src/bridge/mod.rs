@@ -2619,10 +2619,14 @@ mod tests {
         let init_batch = core.commit().expect("initial mount batch");
         core.run_component_tasks();
         let init_cmds = collect_desktop_commands(&init_batch);
-        assert!(
-            init_cmds
-                .iter()
-                .any(|(_, c)| matches!(c, DesktopCommand::SetQuitMode(QuitMode::Explicit))),
+        // `DesktopCommand::SetQuitMode` is core-handled (`is_core_handled() == true`) inside
+        // `nsh-core` and applied directly to `Core::quit_mode`; verify policy mapping here and
+        // live enforcement below by closing the last window under Windows + `QuitMode::Platform`.
+        assert_eq!(
+            crate::window::quit_mode_for_lifecycle(
+                workbench_core::process::LifecycleMode::DesktopCoupled
+            ),
+            QuitMode::Explicit,
             "DesktopCoupled startup must enforce QuitMode::Explicit"
         );
         let wb_node = find_window_node_id(&init_cmds, "workbench").expect("workbench window node");
@@ -4463,6 +4467,7 @@ mod tests {
         // 5. Startup active tab triggers SelectThread body load vs start_in_new_thread_mode stays blank.
         {
             let mut prefs = UiPreferences::default();
+            prefs.new_session_model_policy = crate::theme::NewSessionModelPolicy::Manual;
             prefs
                 .manual_default_models
                 .insert(HarnessKind::Codex, "gpt-5.4".to_owned());

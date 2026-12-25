@@ -217,12 +217,15 @@ pub struct ActivePageRequest {
 /// Consumer-isolated single-flight coordinator for transcript pagination (`R2-04`).
 ///
 /// Serializes requests sharing the same reply event type (`OlderTranscriptPageLoaded`, including
-/// `LoadTranscriptUntilSeq`, vs `NewerTranscriptPageLoaded`) so `Transcript` and `LibraryInspector`
-/// can never cross-contaminate each other's buffers.
+/// `LoadTranscriptUntilSeq`, vs `NewerTranscriptPageLoaded`) with independent per-`(consumer,
+/// direction)` generations so `Older` and `Newer` requests on the same consumer never invalidate
+/// each other, and `Transcript` and `LibraryInspector` never cross-contaminate each other's buffers.
 #[derive(Debug, Clone, Default)]
 pub struct PageCoordinatorState {
-    pub transcript_generation: u64,
-    pub inspector_generation: u64,
+    pub transcript_older_generation: u64,
+    pub transcript_newer_generation: u64,
+    pub inspector_older_generation: u64,
+    pub inspector_newer_generation: u64,
     pub older_in_flight: Option<ActivePageRequest>,
     pub newer_in_flight: Option<ActivePageRequest>,
     pub queued_older_transcript: Option<ActivePageRequest>,
@@ -232,24 +235,48 @@ pub struct PageCoordinatorState {
 }
 
 impl PageCoordinatorState {
-    pub fn current_generation(&self, consumer: PageConsumer) -> u64 {
-        match consumer {
-            PageConsumer::Transcript => self.transcript_generation,
-            PageConsumer::LibraryInspector => self.inspector_generation,
+    pub fn has_any_request(&self) -> bool {
+        self.transcript_older_generation > 0
+            || self.transcript_newer_generation > 0
+            || self.inspector_older_generation > 0
+            || self.inspector_newer_generation > 0
+    }
+
+    pub fn current_generation(&self, consumer: PageConsumer, direction: PageDirection) -> u64 {
+        match (consumer, direction) {
+            (PageConsumer::Transcript, PageDirection::Older) => self.transcript_older_generation,
+            (PageConsumer::Transcript, PageDirection::Newer) => self.transcript_newer_generation,
+            (PageConsumer::LibraryInspector, PageDirection::Older) => {
+                self.inspector_older_generation
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Newer) => {
+                self.inspector_newer_generation
+            }
         }
     }
 
-    pub fn bump_generation(&mut self, consumer: PageConsumer) -> u64 {
-        let slot = match consumer {
-            PageConsumer::Transcript => &mut self.transcript_generation,
-            PageConsumer::LibraryInspector => &mut self.inspector_generation,
+    pub fn bump_generation(&mut self, consumer: PageConsumer, direction: PageDirection) -> u64 {
+        let slot = match (consumer, direction) {
+            (PageConsumer::Transcript, PageDirection::Older) => {
+                &mut self.transcript_older_generation
+            }
+            (PageConsumer::Transcript, PageDirection::Newer) => {
+                &mut self.transcript_newer_generation
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Older) => {
+                &mut self.inspector_older_generation
+            }
+            (PageConsumer::LibraryInspector, PageDirection::Newer) => {
+                &mut self.inspector_newer_generation
+            }
         };
         *slot = slot.saturating_add(1);
         *slot
     }
 
     pub fn invalidate_consumer(&mut self, consumer: PageConsumer) {
-        let _ = self.bump_generation(consumer);
+        let _ = self.bump_generation(consumer, PageDirection::Older);
+        let _ = self.bump_generation(consumer, PageDirection::Newer);
         match consumer {
             PageConsumer::Transcript => {
                 self.queued_older_transcript = None;
@@ -266,12 +293,12 @@ impl PageCoordinatorState {
         match direction {
             PageDirection::Older => {
                 if let Some(req) = self.queued_older_transcript.take()
-                    && req.generation == self.transcript_generation
+                    && req.generation == self.transcript_older_generation
                 {
                     return Some(req);
                 }
                 if let Some(req) = self.queued_older_inspector.take()
-                    && req.generation == self.inspector_generation
+                    && req.generation == self.inspector_older_generation
                 {
                     return Some(req);
                 }
@@ -279,12 +306,12 @@ impl PageCoordinatorState {
             }
             PageDirection::Newer => {
                 if let Some(req) = self.queued_newer_transcript.take()
-                    && req.generation == self.transcript_generation
+                    && req.generation == self.transcript_newer_generation
                 {
                     return Some(req);
                 }
                 if let Some(req) = self.queued_newer_inspector.take()
-                    && req.generation == self.inspector_generation
+                    && req.generation == self.inspector_newer_generation
                 {
                     return Some(req);
                 }

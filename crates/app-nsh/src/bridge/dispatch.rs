@@ -2137,7 +2137,7 @@ fn enqueue_or_dispatch_page(
 ) {
     let to_send = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        let generation = coord.bump_generation(consumer);
+        let generation = coord.bump_generation(consumer, direction);
         let req = ActivePageRequest {
             consumer,
             host_id,

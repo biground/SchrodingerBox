@@ -529,7 +529,8 @@ pub fn reduce(
                 if let Some(ref req) = coord.older_in_flight {
                     if req.thread_id == tid {
                         let req = coord.older_in_flight.take().expect("checked older");
-                        let valid = req.generation == coord.current_generation(req.consumer);
+                        let valid = req.generation
+                            == coord.current_generation(req.consumer, PageDirection::Older);
                         let next = coord.take_next_queued(PageDirection::Older);
                         if let Some(ref n) = next {
                             coord.older_in_flight = Some(n.clone());
@@ -542,8 +543,7 @@ pub fn reduce(
                         (None, false, false, None)
                     }
                 } else {
-                    let unsolicited =
-                        coord.transcript_generation == 0 && coord.inspector_generation == 0;
+                    let unsolicited = !coord.has_any_request();
                     (None, unsolicited, unsolicited, None)
                 }
             };
@@ -586,7 +586,8 @@ pub fn reduce(
                 if let Some(ref req) = coord.newer_in_flight {
                     if req.thread_id == tid {
                         let req = coord.newer_in_flight.take().expect("checked newer");
-                        let valid = req.generation == coord.current_generation(req.consumer);
+                        let valid = req.generation
+                            == coord.current_generation(req.consumer, PageDirection::Newer);
                         let next = coord.take_next_queued(PageDirection::Newer);
                         if let Some(ref n) = next {
                             coord.newer_in_flight = Some(n.clone());
@@ -599,8 +600,7 @@ pub fn reduce(
                         (None, false, false, None)
                     }
                 } else {
-                    let unsolicited =
-                        coord.transcript_generation == 0 && coord.inspector_generation == 0;
+                    let unsolicited = !coord.has_any_request();
                     (None, unsolicited, unsolicited, None)
                 }
             };
