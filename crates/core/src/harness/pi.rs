@@ -596,6 +596,595 @@ pub fn read_pi_empty_session_config(
     Ok(inspect_pi_session_file(session_file, None, None)?.empty_config)
 }
 
+/// One parsed entry along the active root-to-leaf branch of a native Pi JSONL v3 file (`WO-153`).
+#[derive(Debug, Clone)]
+pub struct PiBranchEntry {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub entry_type: String,
+    pub role: Option<String>,
+    pub visible_text: Option<String>,
+    pub thinking_text: Option<String>,
+    pub tool_call_ids: Vec<String>,
+    pub tool_result_call_id: Option<String>,
+}
+
+/// Active root-to-leaf branch parsed read-only from a Pi JSONL v3 session file (`WO-153`).
+#[derive(Debug, Clone)]
+pub struct PiBranchPlan {
+    pub active_branch: Vec<PiBranchEntry>,
+}
+
+/// Newly materialized, strictly truncated Pi JSONL v3 session file derived from a source branch (`WO-153`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiTruncatedBranchResult {
+    pub session_id: String,
+    pub session_file: PathBuf,
+}
+
+struct ParsedPiSessionGraph {
+    header: PiSessionHeader,
+    entries: Vec<Value>,
+    active_branch_indices: Vec<usize>,
+    labels_by_target: HashMap<String, (String, Option<String>)>,
+    label_target_order: Vec<String>,
+    all_entry_ids: std::collections::HashSet<String>,
+}
+
+fn non_empty_str_field(val: &Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_pi_session_file_graph(session_file: &Path) -> Result<ParsedPiSessionGraph, HarnessError> {
+    let header = read_pi_session_header(session_file)
+        .map_err(|err| HarnessError::new(format!("读取 Pi JSONL v3 会话头失败：{err}")))?;
+    let file = File::open(session_file)
+        .map_err(|err| HarnessError::new(format!("只读打开 Pi 会话文件失败：{err}")))?;
+    let reader = BufReader::new(file);
+
+    let mut entries = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut all_entry_ids = std::collections::HashSet::new();
+    let mut leaf_id: Option<String> = None;
+    let mut labels_by_target: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut label_target_order: Vec<String> = Vec::new();
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res
+            .map_err(|err| HarnessError::new(format!("读取 Pi 会话行失败：{err}")))?;
+        if line_idx == 0 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = value.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("session") {
+            continue;
+        }
+        let Some(entry_id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("label")
+            && let Some(target_id) = obj
+                .get("targetId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        {
+            let label_text = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let label_ts = obj
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(label) = label_text {
+                if !labels_by_target.contains_key(&target_id) {
+                    label_target_order.push(target_id.clone());
+                }
+                labels_by_target.insert(target_id, (label, label_ts));
+            } else {
+                labels_by_target.remove(&target_id);
+            }
+        }
+        let idx = entries.len();
+        entries.push(value);
+        by_id.insert(entry_id.clone(), idx);
+        all_entry_ids.insert(entry_id.clone());
+        leaf_id = Some(entry_id);
+    }
+
+    let mut active_branch_indices = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cursor = leaf_id;
+    while let Some(curr_id) = cursor {
+        if !visited.insert(curr_id.clone()) {
+            break;
+        }
+        let Some(&idx) = by_id.get(&curr_id) else {
+            break;
+        };
+        active_branch_indices.push(idx);
+        cursor = entries[idx]
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    active_branch_indices.reverse();
+
+    Ok(ParsedPiSessionGraph {
+        header,
+        entries,
+        active_branch_indices,
+        labels_by_target,
+        label_target_order,
+        all_entry_ids,
+    })
+}
+
+fn extract_pi_user_message_text(msg: &Value) -> Option<String> {
+    let raw = match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut parts = Vec::new();
+            for block in arr {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    parts.push(text);
+                }
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+    let stripped = crate::model::next_prompts::strip_prediction_instruction(&raw);
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn extract_pi_assistant_tool_call_ids(msg: &Value) -> Vec<String> {
+    let Some(arr) = msg.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for block in arr {
+        if matches!(
+            str_field(block, "type").as_deref(),
+            Some("toolCall" | "tool_use")
+        ) && let Some(id) = str_field(block, "id")
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Parses the active root-to-leaf branch of a Pi JSONL v3 session file strictly read-only (`WO-153`).
+pub fn read_pi_active_branch(session_file: &Path) -> Result<PiBranchPlan, HarnessError> {
+    let graph = parse_pi_session_file_graph(session_file)?;
+    let mut active_branch = Vec::with_capacity(graph.active_branch_indices.len());
+    for idx in graph.active_branch_indices {
+        let entry = &graph.entries[idx];
+        let id = non_empty_str_field(entry, "id").unwrap_or_default();
+        let parent_id = non_empty_str_field(entry, "parentId");
+        let entry_type = non_empty_str_field(entry, "type").unwrap_or_default();
+        let mut role = None;
+        let mut visible_text = None;
+        let mut thinking_text = None;
+        let mut tool_call_ids = Vec::new();
+        let mut tool_result_call_id = None;
+        if entry_type == "message"
+            && let Some(msg) = entry.get("message").filter(|v| v.is_object())
+        {
+            role = non_empty_str_field(msg, "role");
+            match role.as_deref() {
+                Some("user") => {
+                    visible_text = extract_pi_user_message_text(msg);
+                }
+                Some("assistant") => {
+                    let (text_opt, think_opt) = extract_assistant_message_blocks(msg);
+                    if let Some(text) = text_opt {
+                        let cleaned =
+                            crate::model::next_prompts::sanitize_complete(&text, None).visible_text;
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() {
+                            visible_text = Some(trimmed.to_string());
+                        }
+                    }
+                    if let Some(think) = think_opt {
+                        let cleaned =
+                            crate::model::next_prompts::sanitize_complete(&think, None).visible_text;
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() {
+                            thinking_text = Some(trimmed.to_string());
+                        }
+                    }
+                    tool_call_ids = extract_pi_assistant_tool_call_ids(msg);
+                }
+                Some("toolResult") => {
+                    tool_result_call_id = non_empty_str_field(msg, "toolCallId");
+                }
+                _ => {}
+            }
+        }
+        active_branch.push(PiBranchEntry {
+            id,
+            parent_id,
+            entry_type,
+            role,
+            visible_text,
+            thinking_text,
+            tool_call_ids,
+            tool_result_call_id,
+        });
+    }
+    Ok(PiBranchPlan { active_branch })
+}
+
+fn generate_pi_uuid_v4() -> Result<String, HarnessError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| HarnessError::new("生成新 Pi 会话 UUID 失败"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    ))
+}
+
+fn generate_pi_short_entry_id(
+    existing: &std::collections::HashSet<String>,
+) -> Result<String, HarnessError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    for _ in 0..64 {
+        let mut bytes = [0u8; 4];
+        rng.fill(&mut bytes)
+            .map_err(|_| HarnessError::new("生成 Pi 分叉条目 ID 失败"))?;
+        let candidate = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3]
+        );
+        if !existing.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    generate_pi_uuid_v4()
+}
+
+fn format_pi_utc_iso8601_now() -> String {
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_i64, |d| d.as_millis() as i64);
+    if epoch_ms <= 0 {
+        return "1970-01-01T00:00:00.000Z".to_string();
+    }
+    let total_secs = epoch_ms.div_euclid(1000);
+    let millis = epoch_ms.rem_euclid(1000);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Clones `source_file` (opened strictly read-only) into a brand-new Pi JSONL v3 session file
+/// containing ONLY the active branch prefix from root through `target_entry_id` (inclusive),
+/// aligned with Pi's `SessionManager.createBranchedSession(targetLeafId)` (`WO-153`).
+///
+/// - Never modifies `source_file`.
+/// - Re-chains `parentId` across stripped intermediate `label` entries, remaps
+///   `compaction.firstKeptEntryId` when needed, and strips any trailing `toolCall` blocks whose
+///   `toolResult` fell in the truncated suffix so the derived history stays valid for LLM APIs.
+/// - Fail-closed: deletes any newly created file if writing or JSONL v3 validation fails.
+pub fn clone_and_truncate_pi_session_file(
+    source_file: &Path,
+    target_entry_id: &str,
+    expected_cwd: Option<&str>,
+) -> Result<PiTruncatedBranchResult, HarnessError> {
+    let target_id = target_entry_id.trim();
+    if target_id.is_empty() {
+        return Err(HarnessError::new("Pi 截断分叉需要非空的 target_entry_id"));
+    }
+    let graph = parse_pi_session_file_graph(source_file)?;
+    let Some(target_pos) = graph.active_branch_indices.iter().position(|&idx| {
+        graph.entries[idx]
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(target_id)
+    }) else {
+        return Err(HarnessError::new(format!(
+            "未在源 Pi 会话活动分支中找到目标分叉节点：{target_id}"
+        )));
+    };
+
+    let kept_indices = &graph.active_branch_indices[..=target_pos];
+    let target_raw_idx = graph.active_branch_indices[target_pos];
+
+    let mut kept_tool_result_ids = std::collections::HashSet::new();
+    for &idx in kept_indices {
+        let entry = &graph.entries[idx];
+        if entry.get("type").and_then(Value::as_str) == Some("message")
+            && let Some(msg) = entry.get("message")
+            && str_field(msg, "role").as_deref() == Some("toolResult")
+            && let Some(call_id) = non_empty_str_field(msg, "toolCallId")
+        {
+            kept_tool_result_ids.insert(call_id);
+        }
+    }
+
+    let mut path_without_labels: Vec<Value> = Vec::with_capacity(kept_indices.len());
+    let mut replacement_by_label_id: HashMap<String, String> = HashMap::new();
+    let mut pending_label_ids: Vec<String> = Vec::new();
+    let mut path_parent_id: Option<String> = None;
+
+    for &idx in kept_indices {
+        let entry = &graph.entries[idx];
+        let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let entry_id = non_empty_str_field(entry, "id").unwrap_or_default();
+        if entry_type == "label" {
+            pending_label_ids.push(entry_id);
+            continue;
+        }
+
+        let mut cloned = entry.clone();
+        // Strip every assistant `toolCall` / `tool_use` block whose matching `toolResult` is not
+        // present in `kept_indices` (covering both calls truncated at the cutoff and orphaned /
+        // in-flight calls that never produced a `toolResult` in the source JSONL).
+        if entry_type == "message"
+            && let Some(msg) = cloned.get_mut("message").and_then(Value::as_object_mut)
+            && msg.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(content) = msg.get_mut("content").and_then(Value::as_array_mut)
+        {
+            let before_len = content.len();
+            content.retain(|block| {
+                let is_tool_call = matches!(
+                    str_field(block, "type").as_deref(),
+                    Some("toolCall" | "tool_use")
+                );
+                if !is_tool_call {
+                    return true;
+                }
+                non_empty_str_field(block, "id")
+                    .is_some_and(|cid| kept_tool_result_ids.contains(&cid))
+            });
+            if before_len > 0 && content.is_empty() {
+                if idx == target_raw_idx {
+                    return Err(HarnessError::new(
+                        "目标 Pi 分叉节点仅包含未配对的 toolCall，剥离后无有效消息内容，无法安全构建分叉会话",
+                    ));
+                }
+                continue;
+            }
+        }
+
+        for lbl_id in pending_label_ids.drain(..) {
+            replacement_by_label_id.insert(lbl_id, entry_id.clone());
+        }
+
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert(
+                "parentId".to_string(),
+                match &path_parent_id {
+                    Some(pid) => Value::String(pid.clone()),
+                    None => Value::Null,
+                },
+            );
+            if entry_type == "compaction"
+                && let Some(first_kept) = obj
+                    .get("firstKeptEntryId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                && first_kept != entry_id
+                && let Some(mapped) = replacement_by_label_id.get(&first_kept)
+            {
+                obj.insert(
+                    "firstKeptEntryId".to_string(),
+                    Value::String(mapped.clone()),
+                );
+            }
+        }
+        path_parent_id = Some(entry_id);
+        path_without_labels.push(cloned);
+    }
+
+    if path_without_labels.is_empty() {
+        return Err(HarnessError::new(
+            "裁剪后的 Pi 分叉历史为空，无法构建有效原生会话文件",
+        ));
+    }
+
+    let mut path_entry_ids: std::collections::HashSet<String> = path_without_labels
+        .iter()
+        .filter_map(|e| non_empty_str_field(e, "id"))
+        .collect();
+    if !path_entry_ids.contains(target_id) {
+        return Err(HarnessError::new(format!(
+            "裁剪后的 Pi 分叉历史缺失目标分叉节点：{target_id}"
+        )));
+    }
+
+    let new_session_id = generate_pi_uuid_v4()?;
+    let timestamp = format_pi_utc_iso8601_now();
+    let file_timestamp = timestamp.replace([':', '.'], "-");
+
+    let mut label_entries = Vec::new();
+    let mut label_parent_id = path_parent_id;
+    for target_key in &graph.label_target_order {
+        if !path_entry_ids.contains(target_key) {
+            continue;
+        }
+        let Some((label, label_ts)) = graph.labels_by_target.get(target_key) else {
+            continue;
+        };
+        let label_id = generate_pi_short_entry_id(&path_entry_ids)?;
+        path_entry_ids.insert(label_id.clone());
+        let ts = label_ts.clone().unwrap_or_else(|| timestamp.clone());
+        label_entries.push(json!({
+            "type": "label",
+            "id": label_id,
+            "parentId": label_parent_id,
+            "timestamp": ts,
+            "targetId": target_key,
+            "label": label,
+        }));
+        label_parent_id = Some(label_id);
+    }
+
+    let header_json = json!({
+        "type": "session",
+        "version": 3,
+        "id": new_session_id,
+        "timestamp": timestamp,
+        "cwd": graph.header.cwd,
+        "parentSession": source_file.to_string_lossy().to_string(),
+    });
+
+    let parent_dir = source_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|err| HarnessError::new(format!("创建 Pi 会话目录失败：{err}")))?;
+    let target_path = parent_dir.join(format!("{file_timestamp}_{new_session_id}.jsonl"));
+
+    let write_res: Result<(), HarnessError> = (|| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_path)
+            .map_err(|err| HarnessError::new(format!("创建截断后的 Pi 会话文件失败：{err}")))?;
+        let mut writer = BufWriter::new(file);
+        let write_entry = |w: &mut BufWriter<File>, val: &Value| -> Result<(), HarnessError> {
+            let line = serde_json::to_string(val)
+                .map_err(|err| HarnessError::new(format!("序列化 Pi 会话条目失败：{err}")))?;
+            w.write_all(line.as_bytes())
+                .and_then(|()| w.write_all(b"\n"))
+                .map_err(|err| HarnessError::new(format!("写入 Pi 会话文件失败：{err}")))
+        };
+        write_entry(&mut writer, &header_json)?;
+        for entry in &path_without_labels {
+            write_entry(&mut writer, entry)?;
+        }
+        for entry in &label_entries {
+            write_entry(&mut writer, entry)?;
+        }
+        writer
+            .flush()
+            .map_err(|err| HarnessError::new(format!("刷新 Pi 会话文件失败：{err}")))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&target_path);
+        return Err(err);
+    }
+
+    if let Err(err) = inspect_pi_session_file(&target_path, Some(&new_session_id), expected_cwd) {
+        let _ = std::fs::remove_file(&target_path);
+        return Err(HarnessError::new(format!(
+            "校验截断后的 Pi JSONL v3 会话文件失败：{err}"
+        )));
+    }
+
+    Ok(PiTruncatedBranchResult {
+        session_id: new_session_id,
+        session_file: target_path,
+    })
+}
+
+/// Verifies that a forked Pi JSONL v3 session file is schema-valid, retains `required_kept_entry_id`
+/// on its active branch, and contains ZERO entries from `forbidden_dropped_entry_ids` (`WO-153`).
+pub fn verify_pi_session_file_truncated(
+    forked_file: &Path,
+    expected_session_id: Option<&str>,
+    expected_cwd: Option<&str>,
+    required_kept_entry_id: &str,
+    forbidden_dropped_entry_ids: &[String],
+) -> Result<(), HarnessError> {
+    inspect_pi_session_file(forked_file, expected_session_id, expected_cwd)
+        .map_err(|err| HarnessError::new(format!("校验 Pi 分叉会话文件失败：{err}")))?;
+    let graph = parse_pi_session_file_graph(forked_file)?;
+    for dropped in forbidden_dropped_entry_ids {
+        if graph.all_entry_ids.contains(dropped) {
+            return Err(HarnessError::new(format!(
+                "Pi 分叉会话文件仍包含截断点之后的条目：{dropped}"
+            )));
+        }
+    }
+    let has_required = graph.active_branch_indices.iter().any(|&idx| {
+        graph.entries[idx]
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(required_kept_entry_id)
+    });
+    if !has_required {
+        return Err(HarnessError::new(format!(
+            "Pi 分叉会话文件缺少目标分叉节点：{required_kept_entry_id}"
+        )));
+    }
+    Ok(())
+}
+
 /// One model entry returned by Pi `get_available_models` or `get_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiNativeModel {
@@ -5713,5 +6302,290 @@ mod tests {
 
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn wo_153_pi_jsonl_v3_truncate_preserves_compaction_labels_and_strips_cutoff_tool_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-wo153-pi-jsonl-trunc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let source_path = dir.join("pi-source.jsonl");
+
+        let lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-src-wo153",
+                "timestamp": "2026-12-25T00:00:00.000Z",
+                "cwd": ws_str,
+            }),
+            json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": null,
+                "timestamp": "2026-12-25T00:00:01.000Z",
+                "message": { "role": "user", "content": "第一轮问题" }
+            }),
+            json!({
+                "type": "label",
+                "id": "lbl-kept",
+                "parentId": "u1",
+                "timestamp": "2026-12-25T00:00:02.000Z",
+                "targetId": "u1",
+                "label": "checkpoint-1"
+            }),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "parentId": "lbl-kept",
+                "timestamp": "2026-12-25T00:00:03.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "并行执行两个工具" },
+                        { "type": "toolCall", "id": "tc-keep", "name": "read", "arguments": {} },
+                        { "type": "toolCall", "id": "tc-drop", "name": "bash", "arguments": {} }
+                    ]
+                }
+            }),
+            json!({
+                "type": "compaction",
+                "id": "cmp1",
+                "parentId": "a1",
+                "timestamp": "2026-12-25T00:00:04.000Z",
+                "summary": "summary",
+                "firstKeptEntryId": "lbl-kept",
+                "tokensBefore": 1200
+            }),
+            json!({
+                "type": "message",
+                "id": "tr-keep",
+                "parentId": "cmp1",
+                "timestamp": "2026-12-25T00:00:05.000Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc-keep",
+                    "toolName": "read",
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "isError": false
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "tr-drop",
+                "parentId": "tr-keep",
+                "timestamp": "2026-12-25T00:00:06.000Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc-drop",
+                    "toolName": "bash",
+                    "content": [{ "type": "text", "text": "later tool result" }],
+                    "isError": false
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "u2",
+                "parentId": "tr-drop",
+                "timestamp": "2026-12-25T00:00:07.000Z",
+                "message": { "role": "user", "content": "第二轮绝不能泄漏" }
+            }),
+            json!({
+                "type": "label",
+                "id": "lbl-drop",
+                "parentId": "u2",
+                "timestamp": "2026-12-25T00:00:08.000Z",
+                "targetId": "u2",
+                "label": "dropped-label"
+            }),
+            json!({
+                "type": "message",
+                "id": "a2",
+                "parentId": "lbl-drop",
+                "timestamp": "2026-12-25T00:00:09.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "第二轮回复绝不能泄漏" }]
+                }
+            }),
+        ];
+        let source_content = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&source_path, &source_content).unwrap();
+
+        let truncated = clone_and_truncate_pi_session_file(&source_path, "tr-keep", Some(&ws_str))
+            .expect("truncated JSONL v3 clone succeeds");
+        assert_ne!(truncated.session_id, "pi-src-wo153");
+        assert_ne!(truncated.session_file, source_path);
+
+        // Source file must remain byte-for-byte untouched.
+        assert_eq!(std::fs::read_to_string(&source_path).unwrap(), source_content);
+
+        // Verification accepts the truncated file and rejects the untruncated source file.
+        let dropped = vec![
+            "tr-drop".to_string(),
+            "u2".to_string(),
+            "lbl-drop".to_string(),
+            "a2".to_string(),
+        ];
+        verify_pi_session_file_truncated(
+            &truncated.session_file,
+            Some(&truncated.session_id),
+            Some(&ws_str),
+            "tr-keep",
+            &dropped,
+        )
+        .expect("truncated file passes verification");
+        assert!(
+            verify_pi_session_file_truncated(
+                &source_path,
+                Some("pi-src-wo153"),
+                Some(&ws_str),
+                "tr-keep",
+                &dropped,
+            )
+            .is_err(),
+            "untruncated file containing dropped entries must fail verification"
+        );
+
+        let raw_forked = std::fs::read_to_string(&truncated.session_file).unwrap();
+        assert!(!raw_forked.contains("第二轮绝不能泄漏"));
+        assert!(!raw_forked.contains("第二轮回复绝不能泄漏"));
+        assert!(!raw_forked.contains("tc-drop"));
+        assert!(!raw_forked.contains("dropped-label"));
+        assert!(raw_forked.contains("tc-keep"));
+        assert!(raw_forked.contains("checkpoint-1"));
+
+        // Verify re-chained parentId & remapped compaction.firstKeptEntryId + pruned toolCall.
+        let parsed_lines: Vec<Value> = raw_forked
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        let a1_entry = parsed_lines
+            .iter()
+            .find(|v| v.get("id").and_then(Value::as_str) == Some("a1"))
+            .expect("a1 retained");
+        assert_eq!(a1_entry["parentId"], "u1");
+        let a1_tool_ids = extract_pi_assistant_tool_call_ids(&a1_entry["message"]);
+        assert_eq!(a1_tool_ids, vec!["tc-keep".to_string()]);
+
+        let cmp_entry = parsed_lines
+            .iter()
+            .find(|v| v.get("id").and_then(Value::as_str) == Some("cmp1"))
+            .expect("compaction retained");
+        assert_eq!(cmp_entry["firstKeptEntryId"], "a1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_153_r1_pi_jsonl_v3_strips_never_resolved_orphan_tool_call_and_rejects_empty_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-wo153-r1-pi-orphan-tc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let source_path = dir.join("pi-orphan-src.jsonl");
+
+        // `tc-orphan-mixed` and `tc-orphan-only` have NO `toolResult` anywhere in the file.
+        let lines = [
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-src-orphan",
+                "timestamp": "2026-12-25T00:00:00.000Z",
+                "cwd": ws_str,
+            }),
+            json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": null,
+                "timestamp": "2026-12-25T00:00:01.000Z",
+                "message": { "role": "user", "content": "排查构建" }
+            }),
+            json!({
+                "type": "message",
+                "id": "a-mixed",
+                "parentId": "u1",
+                "timestamp": "2026-12-25T00:00:02.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "先看日志" },
+                        { "type": "toolCall", "id": "tc-orphan-mixed", "name": "bash", "arguments": {} }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "a-tool-only",
+                "parentId": "a-mixed",
+                "timestamp": "2026-12-25T00:00:03.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "toolCall", "id": "tc-orphan-only", "name": "read", "arguments": {} }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "u2",
+                "parentId": "a-tool-only",
+                "timestamp": "2026-12-25T00:00:04.000Z",
+                "message": { "role": "user", "content": "后续绝不能泄漏" }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&source_path, &body).unwrap();
+
+        // 1. Truncating at `a-mixed` strips `tc-orphan-mixed` (which never had any toolResult)
+        //    while keeping the text block and dropping `a-tool-only` + `u2`.
+        let truncated = clone_and_truncate_pi_session_file(&source_path, "a-mixed", Some(&ws_str))
+            .expect("mixed entry with orphan toolCall truncates cleanly");
+        let forked_raw = std::fs::read_to_string(&truncated.session_file).unwrap();
+        assert!(forked_raw.contains("先看日志"));
+        assert!(!forked_raw.contains("tc-orphan-mixed"));
+        assert!(!forked_raw.contains("a-tool-only"));
+        assert!(!forked_raw.contains("后续绝不能泄漏"));
+
+        // 2. Truncating directly at `a-tool-only` (which becomes empty once its unpaired toolCall
+        //    is stripped) MUST fail closed instead of silently dropping the target entry.
+        let err = clone_and_truncate_pi_session_file(&source_path, "a-tool-only", Some(&ws_str))
+            .expect_err("tool-only target entry with no toolResult must fail closed");
+        assert!(err.message.contains("未配对的 toolCall"));
+
+        // Ensure no stray files were created by the failed attempt (only source + first good fork).
+        let jsonl_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .count();
+        assert_eq!(jsonl_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -148,6 +148,16 @@ pub struct AgyRollbackTargetInfo {
     pub target_is_watch_wake: bool,
 }
 
+/// Chronological transcript item snapshot used to align a fork cutoff (`resolved_seq`) with
+/// harness-native turns/entries (`WO-153`).
+#[derive(Debug, Clone)]
+pub struct StoredTranscriptForkRow {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub item: TranscriptItem,
+    pub native_message_id: Option<String>,
+}
+
 /// Creation provenance metadata written once when a new thread row is inserted (`Schema v19`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThreadCreationMeta {
@@ -3215,6 +3225,42 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Loads all persisted transcript items of `thread_id` in ascending `item_seq` order along
+    /// with any stored `native_message_id` for fork cutoff alignment (`WO-153`).
+    pub fn list_transcript_items_for_fork(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<StoredTranscriptForkRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, item_id, payload_json, native_message_id
+             FROM transcript_items
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (item_seq, item_id, payload_json, native_message_id) = row?;
+            let item: TranscriptItem = serde_json::from_str(&payload_json)?;
+            out.push(StoredTranscriptForkRow {
+                item_seq,
+                item_id,
+                item,
+                native_message_id: native_message_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+        Ok(out)
     }
 
     /// Resolves a target `UserMessage` in `thread_id` by `item_id` for `agy` rollback/rerun (`WO-029`).
