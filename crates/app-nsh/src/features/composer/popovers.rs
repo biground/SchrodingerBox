@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 use nsh_core::prelude::*;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    AgyModeOption, CODEX_MODE_AUTO, HarnessKind, ThinkingLevel, agy_mode_label,
-    codex_permission_catalog, format_compact_tokens, is_codex_full_access_mode,
-    normalize_codex_permission_mode,
+    AgyModeOption, CODEX_MODE_AUTO, HarnessKind, agy_mode_label, codex_permission_catalog,
+    format_compact_tokens, is_codex_full_access_mode, normalize_codex_permission_mode,
 };
 use workbench_core::theme::SignalPriority;
 

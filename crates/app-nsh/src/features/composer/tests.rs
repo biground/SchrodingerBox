@@ -263,6 +263,15 @@ impl PreflightReviewPort for StubReviewer {
             PreflightReviewOutcome::Loading { .. } => PreflightReviewOutcome::Loading {
                 request_id: req.request_id,
             },
+            PreflightReviewOutcome::StaleLocked {
+                stale_annotation_ids,
+                reason,
+                ..
+            } => PreflightReviewOutcome::StaleLocked {
+                request_id: req.request_id,
+                stale_annotation_ids,
+                reason,
+            },
             other => other,
         }
     }
@@ -710,8 +719,7 @@ fn install_intercepts_queue_steer_intents_and_prevents_direct_fallback() {
     let cmds = h.take_commands();
     assert_eq!(cmds.len(), 1);
     match &cmds[0] {
-        UiCommand::SubmitPromptWithAttachments { origin, .. }
-        | UiCommand::SubmitPrompt { origin, .. } => {
+        UiCommand::SubmitMediaPrompt { origin, .. } | UiCommand::SubmitPrompt { origin, .. } => {
             let (dk, _) = origin
                 .user_draft_key_and_version()
                 .expect("user submit origin");
@@ -788,7 +796,12 @@ fn per_event_thread_transitions_dequeue_only_completed_thread_a_not_running_b_or
     });
 
     let dequeued = process_pending_thread_transitions(&h.cx.store, &rt);
-    assert_eq!(dequeued, vec!["thr-a".to_owned()]);
+    let dequeued_owners: Vec<&str> = dequeued
+        .iter()
+        .map(|(owner, _, _)| owner.as_str())
+        .collect();
+    assert_eq!(dequeued_owners, vec!["thr-a"]);
+    assert_eq!(dequeued[0].2, ComposerSubmitDecision::Dispatched);
     assert_eq!(rt.state.borrow().queue.len_for("thr-a"), 0);
     assert_eq!(rt.state.borrow().queue.len_for("thr-b"), 1);
     assert_eq!(rt.state.borrow().queue.len_for("thr-c"), 1);
@@ -936,7 +949,7 @@ fn preflight_dual_stubs_need_page_and_loading_never_send_and_revalidate_once_on_
     assert!(
         !cmds.iter().any(|c| matches!(
             c,
-            UiCommand::SubmitPrompt { .. } | UiCommand::SubmitPromptWithAttachments { .. }
+            UiCommand::SubmitPrompt { .. } | UiCommand::SubmitMediaPrompt { .. }
         )),
         "NeedPage/Loading must NEVER dispatch SubmitPrompt"
     );
@@ -947,7 +960,7 @@ fn preflight_dual_stubs_need_page_and_loading_never_send_and_revalidate_once_on_
         request_id: req_id,
         draft_key: "thr-1".to_owned(),
         draft_version: final_ver,
-        thread_id: Some("thr-1".to_owned()),
+        source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
     });
     assert!(
         h.take_commands().is_empty(),
@@ -960,7 +973,7 @@ fn preflight_dual_stubs_need_page_and_loading_never_send_and_revalidate_once_on_
         request_id: req_id,
         draft_key: "thr-1".to_owned(),
         draft_version: final_ver,
-        thread_id: Some("thr-1".to_owned()),
+        source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
     });
     let sent = h.take_commands();
     assert_eq!(sent.len(), 1);
@@ -971,7 +984,7 @@ fn preflight_dual_stubs_need_page_and_loading_never_send_and_revalidate_once_on_
         request_id: req_id,
         draft_key: "thr-1".to_owned(),
         draft_version: final_ver,
-        thread_id: Some("thr-1".to_owned()),
+        source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
     });
     assert!(h.take_commands().is_empty());
 }
@@ -1009,7 +1022,7 @@ fn preflight_revalidate_aborts_on_draft_version_drift_and_stale_locked_latches_u
         request_id: req_id,
         draft_key: "thr-1".to_owned(),
         draft_version: v1,
-        thread_id: Some("thr-1".to_owned()),
+        source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
     });
     assert!(
         h.take_commands().is_empty(),
@@ -1019,6 +1032,7 @@ fn preflight_revalidate_aborts_on_draft_version_drift_and_stale_locked_latches_u
     // StaleLocked latches until user explicitly rebinds or deletes the stale annotation.
     let v2 = h.cx.store.model.borrow().draft_version_for(Some("thr-1"));
     *outcome.borrow_mut() = PreflightReviewOutcome::StaleLocked {
+        request_id: 0,
         stale_annotation_ids: vec!["ann-stale".to_owned()],
         reason: "引用已失锚".to_owned(),
     };
@@ -1230,15 +1244,15 @@ fn slash_trigger_folded_commands_chip_strip_and_three_field_template_validation(
     );
 
     // 3-field prompt template manager validation & dangerous_confirm delete guard.
-    open_slash_template_modal(&h.cx.store, &rt, None);
+    open_slash_template_modal(&h.cx.store, &rt);
     {
         let mut st = rt.state.borrow_mut();
         st.slash_template_modal.name_value = "audit".to_owned();
-        st.slash_template_modal.desc_value = "安全审计".to_owned();
+        st.slash_template_modal.description_value = "安全审计".to_owned();
         st.slash_template_modal.body_value = "请逐行审计变更".to_owned();
-        st.slash_template_modal.harness_value = Some(HarnessKind::Codex);
+        st.slash_template_modal.selected_harness = Some(HarnessKind::Codex);
         st.slash_template_modal.model_value = "gpt-5.3-codex".to_owned();
-        st.slash_template_modal.thinking_value = Some(ThinkingLevel::XHigh);
+        st.slash_template_modal.selected_thinking = Some(ThinkingLevel::XHigh);
     }
     assert!(save_current_slash_template(&h.cx, &rt).is_ok());
     let cmds = h.take_commands();

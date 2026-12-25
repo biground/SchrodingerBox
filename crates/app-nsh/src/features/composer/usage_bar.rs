@@ -1181,7 +1181,8 @@ pub fn build_codex_quota_backcalc_specs(
         let duration_ms = win
             .window_duration_mins
             .filter(|&m| m > 0)
-            .map(|m| i64::from(m).saturating_mul(60_000))
+            .and_then(|m| i64::try_from(m).ok())
+            .map(|mins| mins.saturating_mul(60_000))
             .unwrap_or(fallback_ms);
         let reset_ms = win
             .resets_at

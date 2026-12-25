@@ -593,7 +593,6 @@ where
 
     for (line_idx, raw_line) in logical_lines.iter().enumerate() {
         if rows.len() >= max_visible_rows {
-            overflowed = true;
             break;
         }
         let mut remaining = *raw_line;
