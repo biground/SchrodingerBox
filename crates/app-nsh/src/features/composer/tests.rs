@@ -2006,6 +2006,19 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
                 "thr-q",
                 qid_b
             ));
+            assert!(rt.state.borrow().pending_preflight_submit.is_none());
+            // Editing restores draft text/annotations via `MutateDraft` (which emits SaveDraft,
+            // never SubmitPrompt); drain those draft-save commands before testing late Ready notice.
+            let edit_cmds = h.take_commands();
+            assert!(
+                !edit_cmds.iter().any(|c| matches!(
+                    c,
+                    UiCommand::SubmitPrompt { .. }
+                        | UiCommand::SubmitAnnotatedPrompt { .. }
+                        | UiCommand::SubmitMediaPrompt { .. }
+                )),
+                "editing a queued item back into the composer must never submit"
+            );
 
             *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
             h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
@@ -2018,6 +2031,48 @@ fn queued_item_deleted_or_edited_during_async_preflight_never_sends_on_ready() {
                 h.take_commands().is_empty(),
                 "edited queued item must NEVER send when late Ready notice arrives"
             );
+
+            // Case C: Queued item payload mutated in-place while `pending_preflight_submit` is
+            // still armed -> late Ready notice MUST detect payload drift and dispatch ZERO prompts!
+            *msg_outcome.borrow_mut() = PreflightReviewOutcome::Loading { request_id: 0 };
+            let ann_c = DraftAnnotation::new("ann-qc", "msg-3", 0..4, "diff", "fix c");
+            h.cx.dispatch(UiIntent::QueueDraft(make_payload(
+                Some("thr-q"),
+                "thr-q",
+                3,
+                "queued item C original",
+                vec![ann_c],
+            )));
+            let qid_c = rt.state.borrow().queue.items_for("thr-q")[0].queue_id;
+            let dec_c = dispatch_queued_item_now(&h.cx.store, &rt, "thr-q", qid_c);
+            let req_c = match dec_c {
+                Some(ComposerSubmitDecision::AwaitingLoading { request_id }) => request_id,
+                other => panic!("expected AwaitingLoading for queued item C, got {other:?}"),
+            };
+            let _ = h.take_commands();
+
+            // Mutate the queued item's payload while keeping `queue_id` and `pending_preflight_submit`.
+            {
+                let mut st = rt.state.borrow_mut();
+                let mut item_c = st
+                    .queue
+                    .remove_item("thr-q", qid_c)
+                    .expect("queued item C present");
+                item_c.payload.content = "queued item C mutated".to_owned();
+                st.queue.push_front(item_c);
+            }
+            *msg_outcome.borrow_mut() = PreflightReviewOutcome::Ready;
+            h.cx.notify_preflight_revalidate(PreflightRevalidateNotice {
+                request_id: req_c,
+                draft_key: "thr-q".to_owned(),
+                draft_version: 3,
+                source_slot: PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS,
+            });
+            assert!(
+                h.take_commands().is_empty(),
+                "mutated queued payload must NEVER send on late Ready notice"
+            );
+            assert!(rt.state.borrow().pending_preflight_submit.is_none());
         },
     );
 }

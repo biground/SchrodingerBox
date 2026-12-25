@@ -672,6 +672,12 @@ fn render_model_popover_body(
             .get(&dk)
             .cloned();
         let cur = override_id
+            .or_else(|| {
+                model
+                    .active_display_thread()
+                    .and_then(|t| t.model_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+            })
             .or_else(|| model.active_selected_model().map(|m| m.id))
             .unwrap_or_else(|| model.selected_model_id.clone());
         (h, list, cur)
@@ -773,6 +779,7 @@ fn render_thinking_popover_body(
             .draft_thinking_overrides
             .get(&dk)
             .copied()
+            .or_else(|| model.active_display_thread().and_then(|t| t.thinking_level))
             .unwrap_or_else(|| model.active_thinking_level());
         (lvls, cur)
     };

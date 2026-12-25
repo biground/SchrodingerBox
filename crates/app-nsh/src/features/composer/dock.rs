@@ -209,13 +209,18 @@ pub fn snapshot_active_composer_target(
         )
     };
     let model_id = override_model
-        .or_else(|| model.active_selected_model().map(|m| m.id))
         .or_else(|| {
             model
                 .active_display_thread()
                 .and_then(|t| t.model_id.clone())
-        });
-    let thinking_level = Some(override_thinking.unwrap_or_else(|| model.active_thinking_level()));
+                .filter(|id| !id.trim().is_empty())
+        })
+        .or_else(|| model.active_selected_model().map(|m| m.id));
+    let thinking_level = Some(
+        override_thinking
+            .or_else(|| model.active_display_thread().and_then(|t| t.thinking_level))
+            .unwrap_or_else(|| model.active_thinking_level()),
+    );
 
     let (
         workspace_id,
