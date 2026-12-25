@@ -20,8 +20,8 @@ use workbench_core::command::{CoreHandle, UiCommand};
 use workbench_core::delegation::DelegationRecord;
 use workbench_core::layout::{LayoutState, RightPanelTab, WindowChromeMode};
 use workbench_core::model::{
-    CodexRateLimitsSnapshot, DraftAnnotation, LocalSessionScanSummary, ThreadReferenceExcerpt,
-    ThreadRunState, ThreadSearchPage, TranscriptPage, WorkbenchStore,
+    CodexRateLimitsSnapshot, DraftAnnotation, LocalSessionScanSummary, PendingInteractionRef,
+    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, TranscriptPage, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntry};
 use workbench_core::theme::ThemeMode;
@@ -2225,6 +2225,14 @@ pub struct TransientPayloads {
     pub accepted_remote_reconcile_opens: HashMap<(String, String), VecDeque<(usize, u64)>>,
     /// Per-`(host_id, thread_id)` queue of backpressured (unaccepted) remote reconcile open tickets (`C06`).
     pub queued_remote_reconcile_opens: HashMap<(String, String), VecDeque<u64>>,
+    /// Bounded (64-entry FIFO) cache of the latest authoritative `pending_interactions` carried by
+    /// `CoreEvent::RemoteThreadOpened` per `(host_id, thread_id)` so background / off-focus remote
+    /// reconciliation does not require `model.active_remote_thread` to hold focus (`C06`).
+    pub last_authoritative_remote_pending:
+        HashMap<(String, String), (Option<String>, Vec<PendingInteractionRef>)>,
+    /// Deterministic FIFO insertion order enforcing the 64-entry cap on
+    /// [`Self::last_authoritative_remote_pending`] (`C06`).
+    pub last_authoritative_remote_pending_order: VecDeque<(String, String)>,
     /// Per-local-thread reconcile ticket armed when a `SelectThread` / `SelectThreadAtSeq` is
     /// accepted AFTER an interaction became uncertain (`C06`).
     pub accepted_local_select_reconcile_tickets: HashMap<String, u64>,
@@ -3240,16 +3248,47 @@ impl UiStore {
         activated
     }
 
-    /// Decrements `skip_prior_opens` when a pre-existing `OpenRemoteThread` fails before opening (`C06`).
-    pub fn decrement_remote_reconcile_open_skip(&self, host_id: &str, thread_id: &str) {
+    /// Returns `true` when at least one backpressured remote reconcile `OpenRemoteThread` is
+    /// waiting for `(host_id, thread_id)` (`C06`).
+    pub fn has_queued_remote_reconcile_open(&self, host_id: &str, thread_id: &str) -> bool {
+        let tr = self.transient.borrow();
+        tr.queued_remote_reconcile_opens
+            .iter()
+            .find(|((h, t), _)| h == host_id && t == thread_id)
+            .is_some_and(|(_, q)| !q.is_empty())
+    }
+
+    /// Clears queued and accepted remote reconcile open tickets for a specific `(host_id, thread_id)`
+    /// (e.g. when a host becomes invalid and its navigation backpressure is pruned, `C06`).
+    pub fn clear_remote_reconcile_opens_for_target(&self, host_id: &str, thread_id: &str) {
         let key = (host_id.to_owned(), thread_id.to_owned());
         let mut tr = self.transient.borrow_mut();
-        if let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) {
-            for (skip, _) in queue.iter_mut() {
-                if *skip > 0 {
-                    *skip -= 1;
-                }
+        tr.queued_remote_reconcile_opens.remove(&key);
+        tr.accepted_remote_reconcile_opens.remove(&key);
+    }
+
+    /// Reconciles pending remote reconcile open tickets when `CoreEvent::Error("OpenRemoteThread(h/t)")`
+    /// arrives (`C06`): if the front entry had `skip == 0` (the reconcile open itself failed), pop
+    /// it to reclaim the orphan ticket; decrement `skip > 0` for remaining entries waiting behind
+    /// earlier opens, removing the key once empty.
+    pub fn on_remote_open_error(&self, host_id: &str, thread_id: &str) {
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        let mut tr = self.transient.borrow_mut();
+        let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) else {
+            return;
+        };
+        if let Some(&(skip, _)) = queue.front()
+            && skip == 0
+        {
+            let _ = queue.pop_front();
+        }
+        for (skip, _) in queue.iter_mut() {
+            if *skip > 0 {
+                *skip -= 1;
             }
+        }
+        if queue.is_empty() {
+            tr.accepted_remote_reconcile_opens.remove(&key);
         }
     }
 
@@ -3558,22 +3597,44 @@ impl UiStore {
         self.apply_interaction_reconcile_decisions(to_clear, to_fail)
     }
 
-    /// Target-scoped, ticket-freshness-checked reconciliation for ONE active REMOTE thread ONLY (`C06`).
-    ///
-    /// - Strictly inspects `self.model.active_remote_thread` matching `(host_id, thread_id)`.
-    /// - Never relies on cached history pagination snapshots or `remote_host_states` summaries.
-    /// - If `interaction_id` is absent from `view.thread.pending_interactions` -> clears lock.
-    /// - If `interaction_id` is STILL pending -> transitions to `Failed` STRICTLY when
-    ///   `confirmed_ticket >= Some(marked_ticket)`.
-    pub fn reconcile_remote_thread_interactions(
+    /// Target-scoped, ticket-freshness-checked reconciliation for ONE remote thread against an
+    /// explicit authoritative `pending_interactions` slice (works both when focused and when
+    /// running in the background while another thread has focus, `C06`).
+    pub fn reconcile_remote_thread_interactions_with_pending(
         &self,
         host_id: &str,
         shared_workspace_id: Option<&str>,
         thread_id: &str,
+        authoritative_pending: &[PendingInteractionRef],
         confirmed_ticket: Option<u64>,
     ) -> usize {
+        const MAX_AUTHORITATIVE_REMOTE_PENDING_CACHE: usize = 64;
         let tracked: Vec<(SharedInteractionKey, Option<u64>)> = {
-            let tr = self.transient.borrow();
+            let mut tr = self.transient.borrow_mut();
+            let cache_key = (host_id.to_owned(), thread_id.to_owned());
+            if !tr
+                .last_authoritative_remote_pending
+                .contains_key(&cache_key)
+            {
+                while tr.last_authoritative_remote_pending.len()
+                    >= MAX_AUTHORITATIVE_REMOTE_PENDING_CACHE
+                {
+                    if let Some(oldest) = tr.last_authoritative_remote_pending_order.pop_front() {
+                        tr.last_authoritative_remote_pending.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                tr.last_authoritative_remote_pending_order
+                    .push_back(cache_key.clone());
+            }
+            tr.last_authoritative_remote_pending.insert(
+                cache_key,
+                (
+                    shared_workspace_id.map(str::to_owned),
+                    authoritative_pending.to_vec(),
+                ),
+            );
             tr.accepted_interaction_attempts
                 .keys()
                 .filter(|k| {
@@ -3597,34 +3658,70 @@ impl UiStore {
         }
         let mut to_clear = Vec::new();
         let mut to_fail = Vec::new();
-        {
-            let model = self.model.borrow();
-            let active_view = model.active_remote_thread.as_ref().filter(|v| {
-                v.host_id == host_id
-                    && v.summary.thread_id == thread_id
-                    && shared_workspace_id.is_none_or(|sw| {
-                        v.shared_workspace_id.is_empty() || v.shared_workspace_id == sw
-                    })
-            });
-            if let Some(view) = active_view {
-                for (key, marked_ticket) in tracked {
-                    let still_pending = view
-                        .thread
-                        .pending_interactions
-                        .iter()
-                        .any(|p| p.id == key.interaction_id);
-                    if !still_pending {
-                        to_clear.push(key);
-                    } else if let (Some(marked), Some(confirmed)) =
-                        (marked_ticket, confirmed_ticket)
-                        && confirmed >= marked
-                    {
-                        to_fail.push(key);
-                    }
-                }
+        for (key, marked_ticket) in tracked {
+            let still_pending = authoritative_pending
+                .iter()
+                .any(|p| p.id == key.interaction_id);
+            if !still_pending {
+                to_clear.push(key);
+            } else if let (Some(marked), Some(confirmed)) = (marked_ticket, confirmed_ticket)
+                && confirmed >= marked
+            {
+                to_fail.push(key);
             }
         }
         self.apply_interaction_reconcile_decisions(to_clear, to_fail)
+    }
+
+    /// Target-scoped, ticket-freshness-checked reconciliation for ONE remote thread (`C06`).
+    ///
+    /// Prefers the matching `self.model.active_remote_thread` authoritative pending list, and
+    /// falls back to `last_authoritative_remote_pending` when the remote thread was opened in the
+    /// background while another session held focus.
+    pub fn reconcile_remote_thread_interactions(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+        thread_id: &str,
+        confirmed_ticket: Option<u64>,
+    ) -> usize {
+        let active_snapshot: Option<(Option<String>, Vec<PendingInteractionRef>)> = {
+            let model = self.model.borrow();
+            model
+                .active_remote_thread
+                .as_ref()
+                .filter(|v| {
+                    v.host_id == host_id
+                        && v.summary.thread_id == thread_id
+                        && shared_workspace_id.is_none_or(|sw| {
+                            v.shared_workspace_id.is_empty() || v.shared_workspace_id == sw
+                        })
+                })
+                .map(|v| {
+                    (
+                        (!v.shared_workspace_id.is_empty()).then(|| v.shared_workspace_id.clone()),
+                        v.thread.pending_interactions.clone(),
+                    )
+                })
+        };
+        let resolved = active_snapshot.or_else(|| {
+            let tr = self.transient.borrow();
+            tr.last_authoritative_remote_pending
+                .iter()
+                .find(|((h, t), _)| h == host_id && t == thread_id)
+                .map(|(_, entry)| entry.clone())
+        });
+        let Some((cached_sw, pending)) = resolved else {
+            return 0;
+        };
+        let effective_sw = shared_workspace_id.or(cached_sw.as_deref());
+        self.reconcile_remote_thread_interactions_with_pending(
+            host_id,
+            effective_sw,
+            thread_id,
+            &pending,
+            confirmed_ticket,
+        )
     }
 
     fn apply_interaction_reconcile_decisions(
@@ -4536,6 +4633,17 @@ impl UiStore {
         self.in_flight_remote_opens
             .borrow_mut()
             .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+        {
+            let mut tr = self.transient.borrow_mut();
+            tr.last_authoritative_remote_pending
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.last_authoritative_remote_pending_order
+                .retain(|(h, _)| !hosts.iter().any(|target| target == h));
+            tr.accepted_remote_reconcile_opens
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            tr.queued_remote_reconcile_opens
+                .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        }
         self.maybe_reset_remote_stream_mirror_uncertain();
     }
 

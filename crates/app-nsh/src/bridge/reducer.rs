@@ -2326,6 +2326,14 @@ pub fn reduce(
             // consumes `U2`'s accepted open token (`R-205h P1`).
             let was_accepted_open = ui.consume_accepted_remote_open(&host_id, &tid);
             let was_evicted_open = ui.is_evicted_remote_open(&host_id, &tid);
+            // C06: capture the event's authoritative `pending_interactions` and consume at most
+            // one reconcile-open ticket uniformly across BOTH focused and background branches!
+            let authoritative_pending = pending_interactions.clone();
+            let confirmed_open_ticket = if was_accepted_open || was_evicted_open {
+                ui.consume_remote_reconcile_open_ticket(&host_id, &tid)
+            } else {
+                None
+            };
             ui.record_opened_remote_stream(host_id.clone(), tid.clone());
             ui.maybe_reset_remote_stream_mirror_uncertain();
             let explicitly_selected_remote = ui
@@ -2595,8 +2603,6 @@ pub fn reduce(
                         };
 
                         if !accept_active {
-                            // C06: a stale non-active open still consumed one prior open slot.
-                            ui.decrement_remote_reconcile_open_skip(&host_id, &tid);
                             // Stale remote open OR remote create completed after user switched to
                             // thread B: update sidebar summary only, clear original draft only if
                             // version matches, NEVER steal active view or rebind remote stream!
@@ -2655,21 +2661,6 @@ pub fn reduce(
                                     "远端会话视图已切换或重新打开，历史分页已取消",
                                 )));
                             }
-                            // C06: reconcile strictly this `(host_id, sw_id, tid)` remote thread
-                            // using only a reconcile open ticket confirmed after `marked_ticket`.
-                            let confirmed_ticket =
-                                ui.consume_remote_reconcile_open_ticket(&host_id, &tid);
-                            let sw_ref = (!sw_id.is_empty()).then_some(sw_id.as_str());
-                            if ui.reconcile_remote_thread_interactions(
-                                &host_id,
-                                sw_ref,
-                                &tid,
-                                confirmed_ticket,
-                            ) > 0
-                            {
-                                dirty.workspace = true;
-                                dirty.transient = true;
-                            }
                             if matched_pending_create.is_some() {
                                 // R2-03: transition `latest_selection` from remote `NewThread` -> concrete remote `Thread`!
                                 let next_gen = ui.next_request_generation();
@@ -2688,7 +2679,7 @@ pub fn reduce(
                                     Some((
                                         host_id.clone(),
                                         tid.clone(),
-                                        (!sw_id.is_empty()).then_some(sw_id),
+                                        (!sw_id.is_empty()).then_some(sw_id.clone()),
                                     )),
                                 );
                             }
@@ -2705,7 +2696,7 @@ pub fn reduce(
                                 thread_id: tid.clone(),
                             });
                             dirty.mark_thread_list_rebuild(origin.clone(), tid.clone());
-                            dirty.mark_refresh_mounted_thread(origin, tid);
+                            dirty.mark_refresh_mounted_thread(origin, tid.clone());
                             dirty.evict_non_resident_rows = true;
                             dirty.sidebar = true;
                             dirty.session_tabs = true;
@@ -2716,6 +2707,21 @@ pub fn reduce(
                         }
                     }
                 }
+            }
+            // C06: uniformly reconcile this remote thread's interactions against the authoritative
+            // `pending_interactions` snapshot carried by this `RemoteThreadOpened` event (covers
+            // both focused and background/off-focus reconciliation opens).
+            let sw_ref = (!sw_id.is_empty()).then_some(sw_id.as_str());
+            if ui.reconcile_remote_thread_interactions_with_pending(
+                &host_id,
+                sw_ref,
+                &tid,
+                &authoritative_pending,
+                confirmed_open_ticket,
+            ) > 0
+            {
+                dirty.workspace = true;
+                dirty.transient = true;
             }
         }
         CoreEvent::RemoteThreadUpdated {
@@ -3472,7 +3478,7 @@ pub fn reduce(
                 && let Some((h, t)) = arg.split_once('/')
             {
                 let _ = ui.consume_accepted_remote_open(h, t);
-                ui.decrement_remote_reconcile_open_skip(h, t);
+                ui.on_remote_open_error(h, t);
                 ui.maybe_reset_remote_stream_mirror_uncertain();
             } else if base_op == "RemoteThreadStream"
                 && let Some(arg) = target_arg

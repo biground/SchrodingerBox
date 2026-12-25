@@ -211,6 +211,11 @@ pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand
             if !ui.is_remote_host_valid_for_open(host_id) {
                 return false;
             }
+            // C06: preserve backpressured background interaction-reconcile opens even when the
+            // user's active focus moved to another session.
+            if ui.has_queued_remote_reconcile_open(host_id, thread_id) {
+                return true;
+            }
             match ui.latest_selection.borrow().as_ref() {
                 Some(sel) => sel.matches_remote(host_id, thread_id),
                 None => ui
@@ -280,6 +285,7 @@ pub(crate) fn prune_invalid_navigation_backpressure(ui: &UiStore) -> usize {
     };
     for (host_id, thread_id) in removed_remote_opens {
         ui.release_backpressured_remote_open(&host_id, &thread_id);
+        ui.clear_remote_reconcile_opens_for_target(&host_id, &thread_id);
     }
     removed
 }
@@ -1861,6 +1867,7 @@ where
             } = &entry.command
             {
                 ui.release_backpressured_remote_open(host_id, thread_id);
+                ui.clear_remote_reconcile_opens_for_target(host_id, thread_id);
             }
             continue;
         }
