@@ -3,8 +3,10 @@
 //! preview, and strict `PageConsumer::LibraryInspector` history pagination (`WO-211`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use nsh_base::input;
 use nsh_core::prelude::*;
@@ -27,9 +29,13 @@ use crate::platform_open::{
 };
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
-use super::WorkspaceController;
+use super::{WorkspaceController, show_workspace_toast};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Maximum bytes read when parsing an HTML file's structural skeleton off the UI thread (`P1-8`).
+pub const MAX_HTML_SKELETON_READ_BYTES: usize = 24 * 1024;
+/// Upper bound waiting for a headless browser screenshot child before killing it (`P1-8`).
+const HTML_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Filter chip selection for `会话资源库`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -382,6 +388,77 @@ pub struct HtmlSkeletonPreview {
     pub lines: Vec<String>,
 }
 
+/// Pure in-memory HTML detail preview state populated asynchronously off the UI thread (`P1-8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlDetailState {
+    pub key: String,
+    pub display_name: String,
+    pub resolved_path: Option<PathBuf>,
+    pub loading: bool,
+    pub skeleton: Option<HtmlSkeletonPreview>,
+    pub snapshot_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
+/// Reads at most [`MAX_HTML_SKELETON_READ_BYTES`] from `path` to build an [`HtmlSkeletonPreview`]
+/// without risking unbounded memory or UI-thread stalls on huge HTML bundles (`P1-8`).
+pub fn read_html_skeleton_bounded(
+    path: &Path,
+    fallback_title: &str,
+) -> Option<HtmlSkeletonPreview> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let _ = file
+        .take(MAX_HTML_SKELETON_READ_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    Some(parse_html_skeleton(&raw, fallback_title))
+}
+
+/// Validates that an HTML preview target stays strictly inside the active local workspace or a
+/// trusted Agy artifact directory, rejecting `..` traversal and arbitrary outside paths (`P1-8`/`P2-7`).
+pub fn validate_html_preview_path(
+    workspace_root: Option<&str>,
+    display_path: &str,
+    resolved: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = display_path.trim();
+    if trimmed.is_empty() && resolved.is_none() {
+        return Err("缺少有效的本地 HTML 文件路径".to_owned());
+    }
+    if !trimmed.is_empty() && !is_absolute_asset_path(trimmed) {
+        let Some(root) = workspace_root.filter(|r| !r.trim().is_empty()) else {
+            return Err("当前会话未绑定本地工作区，拒绝预览相对 HTML 路径".to_owned());
+        };
+        let (canon, _) = resolve_workspace_path(Path::new(root), trimmed, false)
+            .map_err(|err| format!("HTML 预览路径越界或不可读：{err}"))?;
+        if !canon.is_file() {
+            return Err("目标 HTML 文件不存在".to_owned());
+        }
+        return Ok(canon);
+    }
+    let abs = resolved
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(trimmed));
+    let canon =
+        std::fs::canonicalize(&abs).map_err(|err| format!("无法访问目标 HTML 文件：{err}"))?;
+    if !canon.is_file() {
+        return Err("目标 HTML 路径不是普通文件".to_owned());
+    }
+    if is_trusted_agy_artifact_path(&canon) {
+        return Ok(canon);
+    }
+    if let Some(root) = workspace_root.filter(|r| !r.trim().is_empty())
+        && let Ok(canon_root) = std::fs::canonicalize(root)
+        && canon.starts_with(&canon_root)
+    {
+        return Ok(canon);
+    }
+    Err("安全限制：仅允许预览当前工作区或受信任产物目录内的 HTML 文件".to_owned())
+}
+
 pub fn parse_html_skeleton(raw_html: &str, fallback_title: &str) -> HtmlSkeletonPreview {
     let title = extract_html_tag_inner(raw_html, "title")
         .map(|s| decode_basic_html_entities(s.trim()))
@@ -514,16 +591,19 @@ fn is_valid_png_bytes(bytes: &[u8]) -> bool {
     bytes.len() > 32 && bytes.starts_with(PNG_SIGNATURE)
 }
 
-/// Captures or reuses a cached 320x200 PNG snapshot of a local HTML file off the UI thread.
-pub fn load_or_capture_html_snapshot_blocking(path: &Path) -> Option<PathBuf> {
-    let (mtime_secs, mtime_nanos, len) = file_cache_fingerprint(path)?;
+/// Captures or reuses a cached 320x200 PNG snapshot of a local HTML file off the UI thread
+/// with an explicit bounded timeout (`P1-8`). Never caches failures.
+pub fn load_or_capture_html_snapshot_blocking(path: &Path) -> Result<PathBuf, String> {
+    let (mtime_secs, mtime_nanos, len) =
+        file_cache_fingerprint(path).ok_or_else(|| "无法读取 HTML 文件元数据".to_owned())?;
     let cache_path = html_snapshot_cache_path(path, mtime_secs, mtime_nanos, len);
     if let Ok(bytes) = std::fs::read(&cache_path)
         && is_valid_png_bytes(&bytes)
     {
-        return Some(cache_path);
+        return Ok(cache_path);
     }
-    let browser = detect_headless_browser()?;
+    let browser = detect_headless_browser()
+        .ok_or_else(|| "未检测到可用的无头浏览器（Edge/Chrome），已降级显示结构骨架".to_owned())?;
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -535,21 +615,58 @@ pub fn load_or_capture_html_snapshot_blocking(path: &Path) -> Option<PathBuf> {
     let url = file_path_to_file_url(path);
     let args = build_headless_screenshot_args("--headless=new", &cache_path, &profile_dir, &url);
     let mut cmd = std::process::Command::new(browser);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let ok = cmd.status().is_ok_and(|s| s.success());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(format!("无法启动无头浏览器生成快照：{err}"));
+        }
+    };
+    let deadline = Instant::now() + HTML_SNAPSHOT_TIMEOUT;
+    let mut succeeded = false;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                succeeded = status.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&profile_dir);
-    if ok
+    if timed_out {
+        return Err("HTML 快照生成超时（8 秒），可点击重试或直接打开文件".to_owned());
+    }
+    if succeeded
         && let Ok(bytes) = std::fs::read(&cache_path)
         && is_valid_png_bytes(&bytes)
     {
-        return Some(cache_path);
+        return Ok(cache_path);
     }
-    None
+    Err("HTML 快照生成失败，已显示结构骨架，可点击重试".to_owned())
 }
 
 /// Extracts `@path/to/file.ext` mentions from text.
@@ -1222,7 +1339,7 @@ pub fn collect_session_assets(
 }
 
 /// Dispatches an isolated `PageConsumer::LibraryInspector` history load for the active local
-/// thread (never competing with `PageConsumer::Transcript`).
+/// thread (never competing with `PageConsumer::Transcript`), guarded by single-flight state (`P2-14`).
 pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController) -> bool {
     let target = {
         let model = cx.store.model.borrow();
@@ -1240,6 +1357,9 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
     let Some((thread_id, before_seq)) = target else {
         return false;
     };
+    if !ctl.begin_library_history_load(&thread_id, before_seq) {
+        return false;
+    }
     cx.dispatch(UiIntent::LoadOlderTranscript {
         consumer: PageConsumer::LibraryInspector,
         thread_id,
@@ -1257,9 +1377,20 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
 
     let filter = ctl.library_filter.get();
     let query = ctl.library_query.get();
-    let html_detail_key = ctl.html_detail_key.borrow().clone();
+    let html_detail = ctl.html_detail_state.borrow().clone();
+    if let Some(detail) = html_detail {
+        return render_html_detail_view(cx, ctl, &theme, ui_font, detail);
+    }
 
-    let (is_remote, workspace_root, active_tid, active_remote_host, has_older_history, assets) = {
+    let (
+        is_remote,
+        workspace_root,
+        active_tid,
+        active_remote_host,
+        active_remote_scope,
+        has_older_history,
+        assets,
+    ) = {
         let model = cx.store.model.borrow();
         let is_remote = model.is_remote_composer_target();
         let ws_root = (!is_remote)
@@ -1270,11 +1401,21 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
             .active_remote_thread
             .as_ref()
             .map(|r| r.host_id.clone());
+        let active_remote_scope = model
+            .active_remote_thread
+            .as_ref()
+            .map(|r| (r.host_id.clone(), r.shared_workspace_id.clone()))
+            .or_else(|| {
+                model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .map(|d| (d.host_id.clone(), d.shared_workspace_id.clone()))
+            });
         let pages = ctl.inspector_pages_snapshot();
         let has_older = !is_remote
             && model.active_display_thread().is_some_and(|t| {
                 let earliest = ctl.earliest_inspector_seq(&t.id).or(t.earliest_loaded_seq);
-                t.has_older_history || earliest.is_some_and(|s| s > 1)
+                earliest.is_some_and(|s| s > 1)
             });
         let assets = collect_session_assets(&model, ws_root.as_deref(), &pages);
         (
@@ -1282,18 +1423,13 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
             ws_root,
             active_tid,
             active_remote_host,
+            active_remote_scope,
             has_older,
             assets,
         )
     };
 
-    // If an HTML detail preview is open, show the dedicated HTML snapshot + skeleton view.
-    if let Some(ref detail_key) = html_detail_key
-        && let Some(asset) = assets.iter().find(|a| &a.key == detail_key)
-    {
-        return render_html_detail_view(cx, ctl, &theme, ui_font, asset);
-    }
-
+    let loading_older = ctl.is_library_history_loading();
     let layout = partition_library_assets(&assets, filter, &query);
     let ctl_search = Rc::clone(&ctl);
 
@@ -1396,9 +1532,17 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                 .items_center()
                 .justify_center()
                 .child(
-                    text("扫描更早历史消息中的资源（LibraryInspector 隔离分页）")
-                        .text_size(ui_font)
-                        .text_color(theme.brand),
+                    text(if loading_older {
+                        "正在扫描更早历史消息中的资源…"
+                    } else {
+                        "扫描更早历史消息中的资源（LibraryInspector 隔离分页）"
+                    })
+                    .text_size(ui_font)
+                    .text_color(if loading_older {
+                        theme.text_muted
+                    } else {
+                        theme.brand
+                    }),
                 ),
             &theme,
         ));
@@ -1453,7 +1597,6 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                 for (col_ix, asset) in pair.iter().enumerate() {
                     grid_row = grid_row.child(render_media_grid_card(
                         &cx,
-                        Rc::clone(&ctl),
                         &theme,
                         ui_font,
                         asset,
@@ -1491,8 +1634,10 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                     ui_font,
                     asset,
                     filter,
+                    workspace_root.as_deref(),
                     active_tid.as_deref(),
                     active_remote_host.as_deref(),
+                    active_remote_scope.as_ref(),
                     is_remote,
                     ix,
                 ));
@@ -1514,7 +1659,6 @@ pub fn render_library_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
 #[allow(clippy::too_many_arguments)]
 fn render_media_grid_card(
     cx: &FeatureCtx,
-    ctl: Rc<WorkspaceController>,
     theme: &NshTheme,
     ui_font: Points,
     asset: &SessionAsset,
@@ -1557,9 +1701,6 @@ fn render_media_grid_card(
             .into_element()
     };
 
-    let ctl_sel = Rc::clone(&ctl);
-    let key_sel = asset.key.clone();
-
     with_neutral_focus(
         view()
             .test_id(&format!("library-media-card-{idx}"))
@@ -1573,12 +1714,22 @@ fn render_media_grid_card(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_press(move || {
-                let _ = ctl_sel.selected_asset_key.replace(Some(key_sel.clone()));
                 if let Some(ref p) = resolved_open
                     && p.is_file()
-                    && let Err(err) = open_file_in_os(p)
                 {
-                    let _ = cx_open.store.toast.borrow_mut().show(ToastTone::Error, err);
+                    if let Err(err) = open_file_in_os(p) {
+                        show_workspace_toast(&cx_open.store, ToastTone::Error, err);
+                    }
+                } else {
+                    show_workspace_toast(
+                        &cx_open.store,
+                        ToastTone::Info,
+                        if is_remote {
+                            "远端媒体暂不支持本机打开，请在工作区目录或来源会话查看"
+                        } else {
+                            "该媒体文件在本机不存在或已被移动"
+                        },
+                    );
                 }
             })
             .flex()
@@ -1622,8 +1773,10 @@ fn render_file_list_row(
     ui_font: Points,
     asset: &SessionAsset,
     filter: LibraryFilter,
+    workspace_root: Option<&str>,
     active_tid: Option<&str>,
     active_remote_host: Option<&str>,
+    active_remote_scope: Option<&(String, String)>,
     is_remote: bool,
     idx: usize,
 ) -> AnyElement {
@@ -1641,9 +1794,13 @@ fn render_file_list_row(
         .items_center()
         .gap(px(6.));
 
-    if is_html && !is_remote {
+    if is_html && !is_remote && asset.allows_inline_preview() {
         let ctl_html = Rc::clone(&ctl);
+        let cx_html = cx.clone();
         let key_html = asset.key.clone();
+        let name_html = asset.name.clone();
+        let ws_root_html = workspace_root.map(str::to_owned);
+        let disp_html = asset.display_path.clone();
         let resolved_html = asset.resolved_path.clone();
         actions = actions.child(with_neutral_focus(
             view()
@@ -1655,7 +1812,14 @@ fn render_file_list_row(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_press(move || {
-                    ctl_html.open_html_detail(key_html.clone(), resolved_html.clone());
+                    let _ = ctl_html.open_html_detail(
+                        &cx_html,
+                        key_html.clone(),
+                        name_html.clone(),
+                        ws_root_html.clone(),
+                        disp_html.clone(),
+                        resolved_html.clone(),
+                    );
                 })
                 .child(text("快照预览").text_size(ui_font).text_color(theme.brand)),
             theme,
@@ -1682,6 +1846,71 @@ fn render_file_list_row(
                     )));
                 })
                 .child(text("只读预览").text_size(ui_font).text_color(theme.text)),
+            theme,
+        ));
+    } else if is_remote
+        && asset.is_workspace_relative()
+        && let Some((host_id, sw_id)) = active_remote_scope
+    {
+        let ctl_prev = Rc::clone(&ctl);
+        let cx_prev = cx.clone();
+        let h_prev = host_id.clone();
+        let sw_prev = sw_id.clone();
+        let rel_prev = asset.display_path.clone();
+        actions = actions.child(with_neutral_focus(
+            view()
+                .test_id(&format!("btn-library-remote-preview-{idx}"))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(theme.r_chip)
+                .bg(theme.panel)
+                .border_1()
+                .border_color(theme.line_strong)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_press(move || {
+                    ctl_prev.open_remote_file(
+                        &cx_prev,
+                        h_prev.clone(),
+                        sw_prev.clone(),
+                        rel_prev.clone(),
+                    );
+                    cx_prev.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Files(
+                        FilesSubTab::WorkspaceTree,
+                    )));
+                })
+                .child(text("只读预览").text_size(ui_font).text_color(theme.text)),
+            theme,
+        ));
+    }
+
+    {
+        let ctl_copy = Rc::clone(&ctl);
+        let cx_copy = cx.clone();
+        let copy_key = format!("lib:{}", asset.key);
+        let copy_path = asset.display_path.clone();
+        actions = actions.child(with_neutral_focus(
+            view()
+                .test_id(&format!("btn-library-copy-path-{idx}"))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(theme.r_chip)
+                .bg(theme.inset)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_press(move || {
+                    ctl_copy.copy_text_with_toast(
+                        &cx_copy,
+                        copy_key.clone(),
+                        copy_path.clone(),
+                        "已复制资源路径",
+                    );
+                })
+                .child(
+                    text("复制路径")
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
             theme,
         ));
     }
@@ -1736,7 +1965,7 @@ fn render_file_list_row(
                     .hover(move |s| s.bg(hover_bg))
                     .on_press(move || {
                         if let Err(err) = open_file_in_os(&p_open) {
-                            let _ = cx_open.store.toast.borrow_mut().show(ToastTone::Error, err);
+                            show_workspace_toast(&cx_open.store, ToastTone::Error, err);
                         }
                     })
                     .child(text("打开").text_size(ui_font).text_color(theme.text_muted)),
@@ -1753,7 +1982,7 @@ fn render_file_list_row(
                     .hover(move |s| s.bg(hover_bg))
                     .on_press(move || {
                         if let Err(err) = reveal_file_in_os(&p_rev) {
-                            let _ = cx_rev.store.toast.borrow_mut().show(ToastTone::Error, err);
+                            show_workspace_toast(&cx_rev.store, ToastTone::Error, err);
                         }
                     })
                     .child(text("位置").text_size(ui_font).text_color(theme.text_muted)),
@@ -1818,16 +2047,10 @@ fn render_html_detail_view(
     ctl: Rc<WorkspaceController>,
     theme: &NshTheme,
     ui_font: Points,
-    asset: &SessionAsset,
+    detail: HtmlDetailState,
 ) -> AnyElement {
     let hover_bg = theme.hover;
     let ctl_back = Rc::clone(&ctl);
-    let snapshot_path = ctl.html_snapshot_cache.borrow().get(&asset.key).cloned();
-    let skeleton = asset
-        .resolved_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|raw| parse_html_skeleton(&raw, &asset.name));
 
     let mut body = scroll()
         .test_id("workspace-html-detail-scroll")
@@ -1839,7 +2062,25 @@ fn render_html_detail_view(
         .flex_col()
         .gap(px(10.));
 
-    if let Some(Some(snap_path)) = snapshot_path {
+    if detail.loading {
+        body = body.child(
+            view()
+                .test_id("workspace-html-loading")
+                .w_full()
+                .p(px(12.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    text("正在后台解析 HTML 结构并生成静态快照…")
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
+        );
+    }
+
+    if let Some(ref snap_path) = detail.snapshot_path {
         body = body.child(
             view()
                 .test_id("workspace-html-snapshot-img")
@@ -1851,12 +2092,12 @@ fn render_html_detail_view(
                 .border_color(theme.line)
                 .overflow_hidden()
                 .child(
-                    image(SharedString::from(file_path_to_file_url(&snap_path)))
+                    image(SharedString::from(file_path_to_file_url(snap_path)))
                         .size_full()
                         .object_fit(ResizeMode::Contain),
                 ),
         );
-    } else if let Some(skel) = skeleton {
+    } else if let Some(skel) = detail.skeleton {
         body = body.child(
             view()
                 .test_id("workspace-html-skeleton")
@@ -1889,63 +2130,97 @@ fn render_html_detail_view(
         );
     }
 
-    if let Some(ref resolved) = asset.resolved_path {
+    if let Some(ref err) = detail.error {
+        body = body.child(
+            view()
+                .test_id("workspace-html-error")
+                .w_full()
+                .p(px(10.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    text(SharedString::from(err.clone()))
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted)
+                        .whitespace_normal(),
+                ),
+        );
+    }
+
+    let mut actions = view().w_full().flex().flex_row().flex_wrap().gap(px(8.));
+
+    if !detail.loading && detail.snapshot_path.is_none() && detail.resolved_path.is_some() {
+        let ctl_retry = Rc::clone(&ctl);
+        let cx_retry = cx.clone();
+        actions = actions.child(with_neutral_focus(
+            view()
+                .test_id("btn-html-retry-snapshot")
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .bg(theme.accent_soft)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_press(move || ctl_retry.retry_html_snapshot(&cx_retry))
+                .child(text("重试快照").text_size(ui_font).text_color(theme.brand)),
+            theme,
+        ));
+    }
+
+    if let Some(ref resolved) = detail.resolved_path {
         let p_open = resolved.clone();
         let cx_open = cx.clone();
         let p_rev = resolved.clone();
         let cx_rev = cx.clone();
-        body = body.child(
-            view()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(8.))
-                .child(with_neutral_focus(
-                    view()
-                        .test_id("btn-html-open-os")
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(theme.r_control)
-                        .bg(theme.brand)
-                        .cursor_pointer()
-                        .on_press(move || {
-                            if let Err(err) = open_file_in_os(&p_open) {
-                                let _ =
-                                    cx_open.store.toast.borrow_mut().show(ToastTone::Error, err);
-                            }
-                        })
-                        .child(
-                            text("直接打开文件")
-                                .text_size(ui_font)
-                                .text_color(theme.brand_fg),
-                        ),
-                    theme,
-                ))
-                .child(with_neutral_focus(
-                    view()
-                        .test_id("btn-html-reveal-os")
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(theme.r_control)
-                        .bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_press(move || {
-                            if let Err(err) = reveal_file_in_os(&p_rev) {
-                                let _ = cx_rev.store.toast.borrow_mut().show(ToastTone::Error, err);
-                            }
-                        })
-                        .child(
-                            text("打开所在位置")
-                                .text_size(ui_font)
-                                .text_color(theme.text),
-                        ),
-                    theme,
-                )),
-        );
+        actions = actions
+            .child(with_neutral_focus(
+                view()
+                    .test_id("btn-html-open-os")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(theme.r_control)
+                    .bg(theme.brand)
+                    .cursor_pointer()
+                    .on_press(move || {
+                        if let Err(err) = open_file_in_os(&p_open) {
+                            show_workspace_toast(&cx_open.store, ToastTone::Error, err);
+                        }
+                    })
+                    .child(
+                        text("直接打开文件")
+                            .text_size(ui_font)
+                            .text_color(theme.brand_fg),
+                    ),
+                theme,
+            ))
+            .child(with_neutral_focus(
+                view()
+                    .test_id("btn-html-reveal-os")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(theme.r_control)
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_press(move || {
+                        if let Err(err) = reveal_file_in_os(&p_rev) {
+                            show_workspace_toast(&cx_rev.store, ToastTone::Error, err);
+                        }
+                    })
+                    .child(
+                        text("打开所在位置")
+                            .text_size(ui_font)
+                            .text_color(theme.text),
+                    ),
+                theme,
+            ));
     }
+
+    body = body.child(actions);
 
     view()
         .test_id("workspace-html-detail")
@@ -1983,7 +2258,7 @@ fn render_html_detail_view(
                 ))
                 .child(
                     view().flex_1().min_w(px(0.)).child(
-                        text(SharedString::from(asset.name.clone()))
+                        text(SharedString::from(detail.display_name))
                             .text_size(ui_font)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)

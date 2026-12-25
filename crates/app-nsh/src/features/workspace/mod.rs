@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
-use workbench_core::command::CoreEvent;
+use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::RightPanelTab;
 use workbench_core::model::files::list_workspace_dir_for_tree;
 use workbench_core::model::{
@@ -47,14 +47,19 @@ use crate::contracts::{
     DraftMutation, FeatureCtx, FilesSubTab, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PaletteCommandSpec,
     PreflightReviewPort, ReviewSubTab, RightPanelRoute, SessionSubTab, UiIntent,
 };
+use crate::platform_open::file_cache_fingerprint;
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::UiStore;
-use crate::theme::ToastTone;
+use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 use self::diff_preflight::{
-    DiffAnchor, DiffPreflightCoordinator, DiffPreflightReviewer, GitRow, GitSnapshot, git_snapshot,
+    DiffAnchor, DiffAnchorCheckResult, DiffAnchorVerifier, DiffPreflightCoordinator,
+    DiffPreflightReviewer, GitRow, GitSnapshot, git_snapshot,
 };
-use self::files_library::{LibraryFilter, load_or_capture_html_snapshot_blocking};
+use self::files_library::{
+    HtmlDetailState, LibraryFilter, load_or_capture_html_snapshot_blocking,
+    read_html_skeleton_bounded, validate_html_preview_path,
+};
 use self::files_tree::{
     RemoteFileBrowserState, dispatch_load_remote_dir, dispatch_read_remote_file,
     is_permission_denied_message,
@@ -62,10 +67,32 @@ use self::files_tree::{
 use self::review_diff::DiffSectionMode;
 use self::review_pending::{PendingCompareState, PendingRequest, PendingTarget};
 
+/// Unified workspace Toast publisher (`P1-1`): records the toast item, clears any stale action
+/// binding, schedules auto-expiry via `UiStore::schedule_toast_expiry`, and bumps `toast_rev`
+/// so the floating Toast overlay always renders and auto-dismisses cleanly.
+pub fn show_workspace_toast(ui: &UiStore, tone: ToastTone, message: impl Into<String>) -> u64 {
+    let id = ui.toast.borrow_mut().show(tone, message);
+    ui.signals.toast_action.set(None);
+    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    let next = ui.signals.toast_rev.get_untracked().saturating_add(1);
+    ui.signals.toast_rev.set(next);
+    id
+}
+
+/// Parses a `CoreEvent::Error` operation formatted as `"<prefix><first>/<second>)"` into
+/// `(first, second)` (`P1-4`, `P2-3`). Returns `None` when malformed or missing either side.
+pub fn parse_remote_op_pair(operation: &str, prefix: &str) -> Option<(String, String)> {
+    let rest = operation.strip_prefix(prefix)?.strip_suffix(')')?;
+    let (first, second) = rest.split_once('/')?;
+    let first = first.trim();
+    let second = second.trim();
+    (!first.is_empty() && !second.is_empty()).then(|| (first.to_owned(), second.to_owned()))
+}
+
 thread_local! {
     /// Per-`UiStore` controller registry keyed by `Rc::as_ptr(&store) as usize` so `install(cx)`
-    /// and `mount(cx)` share the exact same controller instance (and isolated unit tests never
-    /// collide across different `UiStore` instances).
+    /// and `mount(cx)` share the exact same controller instance, automatically evicted when
+    /// `store.app_owner` disposes (`P2-14`).
     static CONTROLLERS: RefCell<BTreeMap<usize, Rc<WorkspaceController>>> =
         const { RefCell::new(BTreeMap::new()) };
 }
@@ -76,15 +103,28 @@ fn store_key(store: &UiStore) -> usize {
 
 pub(crate) fn controller_for_store(store: &Rc<UiStore>) -> Rc<WorkspaceController> {
     let key = store_key(store);
+    if let Some(existing) = CONTROLLERS.with(|reg| reg.borrow().get(&key).cloned()) {
+        return existing;
+    }
+    let ctl = Rc::new(WorkspaceController::new());
+    {
+        let ctl_pf = Rc::clone(&ctl);
+        ctl.preflight.set_on_state_updated(move || {
+            ctl_pf.bump_local();
+        });
+    }
     CONTROLLERS.with(|reg| {
-        let mut map = reg.borrow_mut();
-        if let Some(existing) = map.get(&key) {
-            return Rc::clone(existing);
-        }
-        let ctl = Rc::new(WorkspaceController::new());
-        map.insert(key, Rc::clone(&ctl));
-        ctl
-    })
+        reg.borrow_mut().insert(key, Rc::clone(&ctl));
+    });
+    // Evict registry entry automatically when the owning `UiStore::app_owner` is disposed (`P2-14`).
+    store.app_owner.run(|| {
+        cleanup(move || {
+            CONTROLLERS.with(|reg| {
+                reg.borrow_mut().remove(&key);
+            });
+        });
+    });
+    ctl
 }
 
 /// Shared per-workbench controller backing WO-211 UI, observers, intent handlers, F6 focus, and
@@ -109,26 +149,37 @@ pub struct WorkspaceController {
     /// Independent Diff annotation preflight reviewer coordinator (works even when panel closed).
     pub preflight: Rc<DiffPreflightCoordinator>,
 
-    /// Pending approval/question selection, Compare View, and rejection note draft.
+    /// Pending approval/question selection, Compare View, per-target rejection drafts (`P1-7`),
+    /// and in-flight anti-double-submit guard (`P2-9`).
     pub pending_compare: RefCell<PendingCompareState>,
     pub pending_expanded_reason: RefCell<Option<PendingTarget>>,
-    pub pending_reason_draft: RefCell<String>,
+    pub pending_reason_drafts: RefCell<BTreeMap<PendingTarget, String>>,
+    pub pending_submitting: RefCell<Option<PendingTarget>>,
 
-    /// Confirmed diff collapse/full-expand keys, focus path, read-mark tracking & Worktree Git state.
+    /// Confirmed diff collapse/full-expand keys, focus path, read-mark tracking & Worktree Git
+    /// state strictly isolated per `(thread_id, dir)` with monotonic request generation (`P1-5`).
     pub collapsed_diff_keys: RefCell<BTreeSet<String>>,
     pub focus_change_path: RefCell<Option<String>>,
     pub marked_changes_read_threads: RefCell<BTreeSet<String>>,
     pub remote_changes_denied: RefCell<Option<(String, String)>>,
+    pub requested_remote_changes_key: RefCell<Option<(String, String)>>,
+    pub git_snapshot_scope: RefCell<Option<(String, String)>>,
+    pub git_request_gen: Cell<u64>,
     pub git_snapshot: RefCell<Option<Result<GitSnapshot, String>>>,
     pub selected_git_row: RefCell<Option<GitRow>>,
-    pub diff_editor: RefCell<Option<(DiffAnchor, String)>>,
+    /// Per-thread inline Diff annotation editor state (`P1-6`: never leaks across threads).
+    pub diff_editors: RefCell<BTreeMap<String, (DiffAnchor, String)>>,
     next_diff_ann_seq: RefCell<u64>,
 
-    /// Isolated `PageConsumer::LibraryInspector` history pages (never touches main transcript).
+    /// Isolated `PageConsumer::LibraryInspector` history pages (never touches main transcript),
+    /// single-flight pagination guard (`P2-14`), and async HTML detail state (`P1-8`).
     pub inspector_pages: RefCell<Vec<TranscriptPage>>,
-    pub selected_asset_key: RefCell<Option<String>>,
-    pub html_detail_key: RefCell<Option<String>>,
-    pub html_snapshot_cache: RefCell<BTreeMap<String, Option<PathBuf>>>,
+    pub library_history_loading: RefCell<Option<(String, i64)>>,
+    pub html_detail_state: RefCell<Option<HtmlDetailState>>,
+    pub html_detail_thread_scope: RefCell<Option<String>>,
+    pub html_detail_gen: Cell<u64>,
+    /// Successful PNG snapshot cache keyed strictly by `(canonical_path, mtime_secs, mtime_nanos, len)`.
+    pub html_snapshot_cache: RefCell<BTreeMap<(PathBuf, u64, u32, u64), PathBuf>>,
 
     /// Local lazy directory tree & read-only preview state.
     pub local_workspace_root: RefCell<Option<String>>,
@@ -172,18 +223,24 @@ impl WorkspaceController {
             preflight: Rc::new(DiffPreflightCoordinator::default()),
             pending_compare: RefCell::new(PendingCompareState::default()),
             pending_expanded_reason: RefCell::new(None),
-            pending_reason_draft: RefCell::new(String::new()),
+            pending_reason_drafts: RefCell::new(BTreeMap::new()),
+            pending_submitting: RefCell::new(None),
             collapsed_diff_keys: RefCell::new(BTreeSet::new()),
             focus_change_path: RefCell::new(None),
             marked_changes_read_threads: RefCell::new(BTreeSet::new()),
             remote_changes_denied: RefCell::new(None),
+            requested_remote_changes_key: RefCell::new(None),
+            git_snapshot_scope: RefCell::new(None),
+            git_request_gen: Cell::new(0),
             git_snapshot: RefCell::new(None),
             selected_git_row: RefCell::new(None),
-            diff_editor: RefCell::new(None),
+            diff_editors: RefCell::new(BTreeMap::new()),
             next_diff_ann_seq: RefCell::new(1),
             inspector_pages: RefCell::new(Vec::new()),
-            selected_asset_key: RefCell::new(None),
-            html_detail_key: RefCell::new(None),
+            library_history_loading: RefCell::new(None),
+            html_detail_state: RefCell::new(None),
+            html_detail_thread_scope: RefCell::new(None),
+            html_detail_gen: Cell::new(0),
             html_snapshot_cache: RefCell::new(BTreeMap::new()),
             local_workspace_root: RefCell::new(None),
             loaded_dirs: RefCell::new(BTreeMap::new()),
@@ -216,6 +273,15 @@ impl WorkspaceController {
         *self.last_session_sub.borrow_mut() = sub;
     }
 
+    pub fn sync_remembered_subtab_from_route(&self, route: RightPanelRoute) {
+        match route {
+            RightPanelRoute::Review(sub) => self.remember_review_sub(sub),
+            RightPanelRoute::Files(sub) => self.remember_files_sub(sub),
+            RightPanelRoute::Session(sub) => self.remember_session_sub(sub),
+            RightPanelRoute::Scratchpad => {}
+        }
+    }
+
     pub fn route_for_tab(&self, tab: RightPanelTab) -> RightPanelRoute {
         RightPanelRoute::from_tab(
             tab,
@@ -223,6 +289,43 @@ impl WorkspaceController {
             *self.last_files_sub.borrow(),
             *self.last_session_sub.borrow(),
         )
+    }
+
+    /// Reconciles active-thread-scoped caches whenever `active_thread` or workspace changes (`P1-5`).
+    pub fn sync_on_active_thread_change(&self, cx: &FeatureCtx) {
+        let mut changed = self.sync_git_scope(&cx.store);
+        let active_tid = cx
+            .store
+            .model
+            .borrow()
+            .active_display_thread()
+            .map(|t| t.id.clone());
+
+        let stale_html_detail = self.html_detail_state.borrow().is_some()
+            && *self.html_detail_thread_scope.borrow() != active_tid;
+        if stale_html_detail {
+            self.html_detail_gen
+                .set(self.html_detail_gen.get().saturating_add(1));
+            *self.html_detail_state.borrow_mut() = None;
+            *self.html_detail_thread_scope.borrow_mut() = None;
+            changed = true;
+        }
+
+        let loading_tid = self
+            .library_history_loading
+            .borrow()
+            .as_ref()
+            .map(|(tid, _)| tid.clone());
+        if let Some(loading_tid) = loading_tid
+            && active_tid.as_deref() != Some(loading_tid.as_str())
+        {
+            *self.library_history_loading.borrow_mut() = None;
+            changed = true;
+        }
+
+        if changed {
+            self.bump_local();
+        }
     }
 
     // ---- F6 Focus Consumer Management ----
@@ -267,14 +370,15 @@ impl WorkspaceController {
     // ---- Pending Approvals & Compare View ----
 
     pub fn select_pending_request(&self, req: PendingRequest) {
-        self.pending_compare.borrow_mut().primary = Some(req);
+        self.pending_compare.borrow_mut().select_primary(req);
+        *self.pending_expanded_reason.borrow_mut() = None;
         self.bump_local();
     }
 
     pub fn clear_selected_pending(&self) {
         self.pending_compare.borrow_mut().primary = None;
         *self.pending_expanded_reason.borrow_mut() = None;
-        self.pending_reason_draft.borrow_mut().clear();
+        *self.pending_submitting.borrow_mut() = None;
         self.bump_local();
     }
 
@@ -306,22 +410,139 @@ impl WorkspaceController {
         self.bump_local();
     }
 
-    pub fn set_pending_reason_draft(&self, text: String) {
-        *self.pending_reason_draft.borrow_mut() = text;
+    pub fn pending_reason_draft_for(&self, key: &PendingTarget) -> String {
+        self.pending_reason_drafts
+            .borrow()
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub fn take_pending_reason_note(&self) -> Option<String> {
-        let raw = std::mem::take(&mut *self.pending_reason_draft.borrow_mut());
+    pub fn set_pending_reason_draft_for(&self, key: PendingTarget, text: String) {
+        if text.is_empty() {
+            self.pending_reason_drafts.borrow_mut().remove(&key);
+        } else {
+            self.pending_reason_drafts.borrow_mut().insert(key, text);
+        }
+    }
+
+    pub fn take_pending_reason_note_for(&self, key: &PendingTarget) -> Option<String> {
+        let raw = self
+            .pending_reason_drafts
+            .borrow_mut()
+            .remove(key)
+            .unwrap_or_default();
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    // ---- Confirmed Diff & Worktree Git ----
+    pub fn begin_pending_submit(&self, key: PendingTarget) -> bool {
+        let mut slot = self.pending_submitting.borrow_mut();
+        if slot.as_ref() == Some(&key) {
+            return false;
+        }
+        *slot = Some(key);
+        drop(slot);
+        self.bump_local();
+        true
+    }
+
+    // ---- Confirmed Diff, Remote Changes & Worktree Git ----
 
     pub fn mark_changes_read_if_unseen(&self, thread_id: &str) -> bool {
         self.marked_changes_read_threads
             .borrow_mut()
             .insert(thread_id.to_owned())
+    }
+
+    /// Executes the foreground `MarkChangesRead` gate outside render closures (`P2-5`, `P2-10`):
+    /// clears `has_unread_changes` in memory immediately and persists `UiCommand::MarkChangesRead`.
+    pub fn maybe_mark_changes_read(&self, cx: &FeatureCtx) -> bool {
+        if !cx.store.signals.right_panel_open.get_untracked()
+            || cx.store.signals.right_panel_route.get_untracked()
+                != RightPanelRoute::Review(ReviewSubTab::Diff)
+            || self.diff_section_mode.get_untracked() != DiffSectionMode::ConfirmedChanges
+            || !cx.store.signals.workbench_window_active.get_untracked()
+            || crate::shell::esc_stack::has_blocking_modal_overlay(
+                cx.store.overlays.borrow().to_blocking_modal_state(),
+            )
+        {
+            return false;
+        }
+        let tid = {
+            let mut model = cx.store.model.borrow_mut();
+            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+                return false;
+            }
+            let Some(tid) = model.active_thread_id.clone() else {
+                return false;
+            };
+            let unread = model
+                .active_display_thread()
+                .is_some_and(|t| t.id == tid && t.has_unread_changes);
+            if !unread || !self.mark_changes_read_if_unseen(&tid) {
+                return false;
+            }
+            let _ = model.mark_thread_changes_read(&tid);
+            tid
+        };
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::MarkChangesRead { thread_id: tid },
+        )));
+        true
+    }
+
+    /// Loads confirmed remote thread changes via `UiCommand::LoadRemoteThreadChanges` when the
+    /// active remote thread has `allow_read_diff`, or records explicit denial otherwise (`P1-4`).
+    pub fn request_remote_thread_changes_if_eligible(&self, cx: &FeatureCtx) -> bool {
+        let target = {
+            let model = cx.store.model.borrow();
+            model.active_remote_thread().map(|r| {
+                (
+                    r.host_id.clone(),
+                    r.shared_workspace_id.clone(),
+                    r.summary.thread_id.clone(),
+                )
+            })
+        };
+        let Some((host_id, shared_workspace_id, thread_id)) = target else {
+            return false;
+        };
+        self.request_remote_thread_changes_for(cx, &host_id, &shared_workspace_id, &thread_id)
+    }
+
+    pub fn request_remote_thread_changes_for(
+        &self,
+        cx: &FeatureCtx,
+        host_id: &str,
+        shared_workspace_id: &str,
+        thread_id: &str,
+    ) -> bool {
+        let allow_read_diff = {
+            let model = cx.store.model.borrow();
+            model
+                .remote_capabilities_for(host_id, Some(shared_workspace_id))
+                .is_none_or(|caps| caps.capabilities.allow_read_diff)
+        };
+        let pair = (host_id.to_owned(), thread_id.to_owned());
+        if !allow_read_diff {
+            *self.remote_changes_denied.borrow_mut() = Some(pair);
+            self.bump_local();
+            return false;
+        }
+        if self.requested_remote_changes_key.borrow().as_ref() == Some(&pair) {
+            return false;
+        }
+        *self.requested_remote_changes_key.borrow_mut() = Some(pair);
+        cx.dispatch(UiIntent::DispatchCore(Box::new(
+            UiCommand::LoadRemoteThreadChanges {
+                host_id: host_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                shared_workspace_id: (!shared_workspace_id.trim().is_empty())
+                    .then(|| shared_workspace_id.to_owned()),
+            },
+        )));
+        true
     }
 
     pub fn toggle_diff_key(&self, key: String) {
@@ -335,7 +556,7 @@ impl WorkspaceController {
 
     pub fn resolve_local_git_dir(&self, ui: &UiStore) -> Option<String> {
         let model = ui.model.borrow();
-        if model.is_remote_composer_target() {
+        if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
             return None;
         }
         if let Some(tid) = model.active_thread_id.as_deref()
@@ -351,9 +572,41 @@ impl WorkspaceController {
             .filter(|p| !p.trim().is_empty())
     }
 
+    /// Returns the active local `(thread_id, git_dir)` scope used to isolate Git snapshots (`P1-5`).
+    pub fn current_git_scope(&self, ui: &UiStore) -> Option<(String, String)> {
+        let dir = self.resolve_local_git_dir(ui)?;
+        let tid = {
+            let model = ui.model.borrow();
+            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+                return None;
+            }
+            model.active_thread_id.clone()?
+        };
+        Some((tid, dir))
+    }
+
+    /// Synchronizes Git snapshot scope against the active thread/workspace, immediately discarding
+    /// stale snapshots, bumping `git_request_gen`, and invalidating preflight Git epoch (`P1-5`/`P1-2`).
+    pub fn sync_git_scope(&self, ui: &UiStore) -> bool {
+        let next_scope = self.current_git_scope(ui);
+        if *self.git_snapshot_scope.borrow() == next_scope {
+            return false;
+        }
+        self.git_request_gen
+            .set(self.git_request_gen.get().saturating_add(1));
+        *self.git_snapshot_scope.borrow_mut() = next_scope;
+        *self.git_snapshot.borrow_mut() = None;
+        *self.selected_git_row.borrow_mut() = None;
+        self.preflight.bump_git_epoch();
+        true
+    }
+
     pub fn set_diff_section_mode(&self, mode: DiffSectionMode, cx: &FeatureCtx) {
         self.diff_section_mode.set(mode);
-        if mode == DiffSectionMode::WorktreeGit && self.git_snapshot.borrow().is_none() {
+        let scope_changed = self.sync_git_scope(&cx.store);
+        if mode == DiffSectionMode::WorktreeGit
+            && (scope_changed || self.git_snapshot.borrow().is_none())
+        {
             self.refresh_git(cx, None);
         } else {
             self.bump_local();
@@ -361,57 +614,207 @@ impl WorkspaceController {
     }
 
     pub fn refresh_git(&self, cx: &FeatureCtx, selected: Option<GitRow>) {
+        let _ = self.sync_git_scope(&cx.store);
+        let req_gen = self.git_request_gen.get().saturating_add(1);
+        self.git_request_gen.set(req_gen);
+
         if let Some(ref row) = selected {
             *self.selected_git_row.borrow_mut() = Some(row.clone());
         }
         let effective_row = selected.or_else(|| self.selected_git_row.borrow().clone());
-        let Some(dir) = self.resolve_local_git_dir(&cx.store) else {
+        let Some(scope) = self.current_git_scope(&cx.store) else {
             *self.git_snapshot.borrow_mut() = None;
+            *self.git_snapshot_scope.borrow_mut() = None;
             self.bump_local();
             return;
+        };
+        let (tid, dir) = scope.clone();
+        let active_anns = {
+            let model = cx.store.model.borrow();
+            model.draft_annotations_for(Some(&tid)).to_vec()
         };
 
         if nsh_core::element::try_os().is_some() {
             let ctl = controller_for_store(&cx.store);
+            let cx_bg = cx.clone();
             let row_bg = effective_row.clone();
             let dir_bg = dir.clone();
+            let verifier = self.preflight.verifier();
+            let tid_bg = tid.clone();
             let _task = spawn(async move {
-                let res = blocking(move || git_snapshot(&dir_bg, row_bg.as_ref())).await;
-                if let Ok(snap_res) = res {
+                let res = blocking(move || {
+                    let snap_res = git_snapshot(&dir_bg, row_bg.as_ref());
+                    let checks: Vec<(
+                        workbench_core::model::DraftAnnotation,
+                        DiffAnchor,
+                        DiffAnchorCheckResult,
+                    )> = active_anns
+                        .into_iter()
+                        .filter_map(|ann| {
+                            let anchor = DiffAnchor::decode(&ann)?;
+                            if anchor.thread != tid_bg {
+                                return None;
+                            }
+                            let check = verifier.verify_anchor(&anchor);
+                            Some((ann, anchor, check))
+                        })
+                        .collect();
+                    (snap_res, checks)
+                })
+                .await;
+                if let Ok((snap_res, checks)) = res {
+                    if ctl.git_request_gen.get() != req_gen
+                        || ctl.current_git_scope(&cx_bg.store).as_ref() != Some(&scope)
+                    {
+                        return;
+                    }
+                    *ctl.git_snapshot_scope.borrow_mut() = Some(scope);
                     *ctl.git_snapshot.borrow_mut() = Some(snap_res);
+                    ctl.preflight.bump_git_epoch();
+                    ctl.apply_diff_annotation_checks(&cx_bg, &tid, checks);
                     ctl.bump_local();
                 }
             });
         } else {
             let snap_res = git_snapshot(&dir, effective_row.as_ref());
+            if self.git_request_gen.get() != req_gen
+                || self.current_git_scope(&cx.store).as_ref() != Some(&scope)
+            {
+                return;
+            }
+            *self.git_snapshot_scope.borrow_mut() = Some(scope);
             *self.git_snapshot.borrow_mut() = Some(snap_res);
+            self.preflight.bump_git_epoch();
+            let _ = self.recheck_active_diff_annotations(cx);
             self.bump_local();
         }
     }
 
+    fn apply_diff_annotation_checks(
+        &self,
+        cx: &FeatureCtx,
+        tid: &str,
+        checks: Vec<(
+            workbench_core::model::DraftAnnotation,
+            DiffAnchor,
+            DiffAnchorCheckResult,
+        )>,
+    ) -> usize {
+        let mut stale_count = 0usize;
+        for (ann, mut anchor, check) in checks {
+            match check {
+                DiffAnchorCheckResult::Matched => {
+                    if !anchor.stale {
+                        self.preflight.clear_annotation_state(tid, &ann.id);
+                    }
+                }
+                DiffAnchorCheckResult::Stale { current } => {
+                    stale_count += 1;
+                    self.preflight.record_observed_stale(tid, &ann.id, current);
+                    if !anchor.stale {
+                        let mut updated = ann.clone();
+                        anchor.mark_stale(&mut updated);
+                        cx.dispatch(UiIntent::MutateDraft {
+                            target_owner: Some(tid.to_owned()),
+                            expected_version: None,
+                            mutation: DraftMutation::UpsertAnnotation(updated),
+                        });
+                    }
+                }
+                DiffAnchorCheckResult::Blocked { .. } => {}
+            }
+        }
+        stale_count
+    }
+
+    /// Re-verifies all Diff annotations on the active local thread using the coordinator's verifier (`P1-3`).
+    pub fn recheck_active_diff_annotations(&self, cx: &FeatureCtx) -> usize {
+        let verifier = self.preflight.verifier();
+        self.recheck_diff_annotations_with(cx, verifier.as_ref())
+    }
+
+    /// Re-verifies active local thread Diff annotations with a supplied verifier, latching
+    /// `anchor.mark_stale` via `UiIntent::MutateDraft` and populating per-`(thread_id, ann_id)`
+    /// rebind candidates (`P1-3`, `P2-4`).
+    pub fn recheck_diff_annotations_with(
+        &self,
+        cx: &FeatureCtx,
+        verifier: &dyn DiffAnchorVerifier,
+    ) -> usize {
+        let (tid, annotations) = {
+            let model = cx.store.model.borrow();
+            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+                return 0;
+            }
+            let Some(tid) = model.active_thread_id.clone() else {
+                return 0;
+            };
+            let anns = model.draft_annotations_for(Some(&tid)).to_vec();
+            (tid, anns)
+        };
+        let checks: Vec<_> = annotations
+            .into_iter()
+            .filter_map(|ann| {
+                let anchor = DiffAnchor::decode(&ann)?;
+                if anchor.thread != tid {
+                    return None;
+                }
+                let check = verifier.verify_anchor(&anchor);
+                Some((ann, anchor, check))
+            })
+            .collect();
+        let stale_count = self.apply_diff_annotation_checks(cx, &tid, checks);
+        if stale_count > 0 {
+            self.bump_local();
+        }
+        stale_count
+    }
+
+    pub fn diff_editor_for_thread(&self, thread_id: &str) -> Option<(DiffAnchor, String)> {
+        self.diff_editors.borrow().get(thread_id).cloned()
+    }
+
     pub fn open_diff_editor(&self, anchor: DiffAnchor) {
-        *self.diff_editor.borrow_mut() = Some((anchor, String::new()));
+        let tid = anchor.thread.clone();
+        self.diff_editors
+            .borrow_mut()
+            .insert(tid, (anchor, String::new()));
         self.bump_local();
     }
 
-    pub fn update_diff_editor_note(&self, note: String) {
-        if let Some((_, ref mut existing)) = *self.diff_editor.borrow_mut() {
+    pub fn update_diff_editor_note(&self, thread_id: &str, note: String) {
+        if let Some((_, existing)) = self.diff_editors.borrow_mut().get_mut(thread_id) {
             *existing = note;
         }
     }
 
-    pub fn cancel_diff_editor(&self) {
-        *self.diff_editor.borrow_mut() = None;
-        self.bump_local();
+    pub fn cancel_diff_editor(&self, thread_id: &str) {
+        if self.diff_editors.borrow_mut().remove(thread_id).is_some() {
+            self.bump_local();
+        }
     }
 
-    pub fn save_diff_editor(&self, cx: &FeatureCtx) {
-        let Some((anchor, raw_note)) = self.diff_editor.borrow().clone() else {
-            return;
+    /// Saves the inline Diff annotation strictly for `thread_id`, rejecting cross-thread, remote,
+    /// and archived writes (`P1-6`).
+    pub fn save_diff_editor(&self, cx: &FeatureCtx, thread_id: &str) -> bool {
+        let can_write = {
+            let model = cx.store.model.borrow();
+            !model.is_remote_composer_target()
+                && !model.is_viewing_archived_thread()
+                && model.active_thread_id.as_deref() == Some(thread_id)
         };
+        if !can_write {
+            return false;
+        }
+        let Some((anchor, raw_note)) = self.diff_editors.borrow().get(thread_id).cloned() else {
+            return false;
+        };
+        if anchor.thread != thread_id {
+            return false;
+        }
         let note = raw_note.trim().to_owned();
         if note.is_empty() {
-            return;
+            return false;
         }
         let ann_id = {
             let model = cx.store.model.borrow();
@@ -430,7 +833,7 @@ impl WorkspaceController {
         };
         let ann = anchor.annotation(ann_id, note);
         let thread = anchor.thread.clone();
-        *self.diff_editor.borrow_mut() = None;
+        self.diff_editors.borrow_mut().remove(thread_id);
         self.preflight.invalidate_draft(&thread);
         cx.dispatch(UiIntent::MutateDraft {
             target_owner: Some(thread),
@@ -438,11 +841,34 @@ impl WorkspaceController {
             mutation: DraftMutation::UpsertAnnotation(ann),
         });
         self.bump_local();
+        true
     }
 
-    // ---- Library Inspector Pagination & HTML Snapshot ----
+    // ---- Library Inspector Pagination & Async HTML Snapshot ----
+
+    pub fn begin_library_history_load(&self, thread_id: &str, before_seq: i64) -> bool {
+        let mut slot = self.library_history_loading.borrow_mut();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some((thread_id.to_owned(), before_seq));
+        drop(slot);
+        self.bump_local();
+        true
+    }
+
+    pub fn clear_library_history_loading(&self) {
+        if self.library_history_loading.borrow_mut().take().is_some() {
+            self.bump_local();
+        }
+    }
+
+    pub fn is_library_history_loading(&self) -> bool {
+        self.library_history_loading.borrow().is_some()
+    }
 
     pub fn ingest_inspector_page(&self, page: TranscriptPage) {
+        *self.library_history_loading.borrow_mut() = None;
         let mut pages = self.inspector_pages.borrow_mut();
         if let Some(existing) = pages
             .iter_mut()
@@ -470,38 +896,184 @@ impl WorkspaceController {
             .min()
     }
 
-    pub fn open_html_detail(&self, key: String, resolved_path: Option<PathBuf>) {
-        *self.html_detail_key.borrow_mut() = Some(key.clone());
-        if let Some(path) = resolved_path
-            && !self.html_snapshot_cache.borrow().contains_key(&key)
-        {
-            let snap = load_or_capture_html_snapshot_blocking(&path);
-            self.html_snapshot_cache.borrow_mut().insert(key, snap);
-        }
+    /// Validates the target HTML path against workspace / trusted artifact boundaries (`P1-8`/`P2-7`)
+    /// and asynchronously loads its bounded skeleton + PNG snapshot off the UI thread.
+    pub fn open_html_detail(
+        &self,
+        cx: &FeatureCtx,
+        key: String,
+        display_name: String,
+        workspace_root: Option<String>,
+        display_path: String,
+        resolved_path: Option<PathBuf>,
+    ) -> bool {
+        let canon = match validate_html_preview_path(
+            workspace_root.as_deref(),
+            &display_path,
+            resolved_path.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                show_workspace_toast(&cx.store, ToastTone::Error, err);
+                return false;
+            }
+        };
+        let cached_snap = file_cache_fingerprint(&canon).and_then(|(ms, mn, len)| {
+            self.html_snapshot_cache
+                .borrow()
+                .get(&(canon.clone(), ms, mn, len))
+                .cloned()
+        });
+        let next_gen = self.html_detail_gen.get().saturating_add(1);
+        self.html_detail_gen.set(next_gen);
+        let active_tid = cx
+            .store
+            .model
+            .borrow()
+            .active_display_thread()
+            .map(|t| t.id.clone());
+        *self.html_detail_thread_scope.borrow_mut() = active_tid;
+        *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
+            key,
+            display_name: display_name.clone(),
+            resolved_path: Some(canon.clone()),
+            loading: true,
+            skeleton: None,
+            snapshot_path: cached_snap.clone(),
+            error: None,
+            generation: next_gen,
+        });
         self.bump_local();
+        self.launch_html_detail_load(cx, canon, display_name, next_gen, cached_snap);
+        true
+    }
+
+    pub fn retry_html_snapshot(&self, cx: &FeatureCtx) {
+        let Some(state) = self.html_detail_state.borrow().clone() else {
+            return;
+        };
+        let Some(canon) = state.resolved_path.clone() else {
+            return;
+        };
+        let next_gen = self.html_detail_gen.get().saturating_add(1);
+        self.html_detail_gen.set(next_gen);
+        *self.html_detail_state.borrow_mut() = Some(HtmlDetailState {
+            loading: true,
+            error: None,
+            generation: next_gen,
+            ..state.clone()
+        });
+        self.bump_local();
+        self.launch_html_detail_load(cx, canon, state.display_name, next_gen, None);
+    }
+
+    fn launch_html_detail_load(
+        &self,
+        cx: &FeatureCtx,
+        canon: PathBuf,
+        display_name: String,
+        detail_gen: u64,
+        cached_snap: Option<PathBuf>,
+    ) {
+        if nsh_core::element::try_os().is_some() {
+            let ctl = controller_for_store(&cx.store);
+            let canon_bg = canon.clone();
+            let name_bg = display_name;
+            let cached_bg = cached_snap;
+            let _task = spawn(async move {
+                let res = blocking(move || {
+                    let skel = read_html_skeleton_bounded(&canon_bg, &name_bg);
+                    let snap_res = match cached_bg {
+                        Some(p) => Ok(p),
+                        None => load_or_capture_html_snapshot_blocking(&canon_bg),
+                    };
+                    let fp = file_cache_fingerprint(&canon_bg);
+                    (canon_bg, skel, snap_res, fp)
+                })
+                .await;
+                if let Ok((canon_done, skel, snap_res, fp)) = res {
+                    if ctl.html_detail_gen.get() != detail_gen {
+                        return;
+                    }
+                    let (snap_opt, err_opt) = match snap_res {
+                        Ok(png_path) => {
+                            if let Some((ms, mn, len)) = fp {
+                                ctl.html_snapshot_cache
+                                    .borrow_mut()
+                                    .insert((canon_done, ms, mn, len), png_path.clone());
+                            }
+                            (Some(png_path), None)
+                        }
+                        Err(err) => {
+                            // Never cache failure permanently (`P1-8`).
+                            (None, Some(err))
+                        }
+                    };
+                    if let Some(ref mut st) = *ctl.html_detail_state.borrow_mut()
+                        && st.generation == detail_gen
+                    {
+                        st.loading = false;
+                        st.skeleton = skel;
+                        st.snapshot_path = snap_opt;
+                        st.error = err_opt;
+                    }
+                    ctl.bump_local();
+                }
+            });
+        } else {
+            let skel = read_html_skeleton_bounded(&canon, &display_name);
+            let (snap_opt, err_opt) = match cached_snap {
+                Some(p) => (Some(p), None),
+                None => (
+                    None,
+                    Some("当前环境未运行无头快照进程，已展示有界 HTML 结构骨架".to_owned()),
+                ),
+            };
+            if let Some(ref mut st) = *self.html_detail_state.borrow_mut()
+                && st.generation == detail_gen
+            {
+                st.loading = false;
+                st.skeleton = skel;
+                st.snapshot_path = snap_opt;
+                st.error = err_opt;
+            }
+            self.bump_local();
+        }
     }
 
     pub fn close_html_detail(&self) {
-        if self.html_detail_key.borrow_mut().take().is_some() {
+        self.html_detail_gen
+            .set(self.html_detail_gen.get().saturating_add(1));
+        *self.html_detail_thread_scope.borrow_mut() = None;
+        if self.html_detail_state.borrow_mut().take().is_some() {
             self.bump_local();
         }
     }
 
     // ---- Local Lazy Directory Tree & Preview ----
 
-    pub fn ensure_local_tree_root_loaded(&self, root: &str) {
-        let changed_root = self.local_workspace_root.borrow().as_deref() != Some(root);
-        if changed_root {
+    fn sync_local_tree_root_preserving_preview(&self, root: &str) {
+        if self.local_workspace_root.borrow().as_deref() != Some(root) {
             *self.local_workspace_root.borrow_mut() = Some(root.to_owned());
             self.loaded_dirs.borrow_mut().clear();
             self.expanded_dirs.borrow_mut().clear();
             self.loading_dirs.borrow_mut().clear();
             *self.local_tree_error.borrow_mut() = None;
+        }
+    }
+
+    pub fn ensure_local_tree_root_loaded(&self, root: &str) {
+        let changed_root = self.local_workspace_root.borrow().as_deref() != Some(root);
+        if changed_root {
+            self.sync_local_tree_root_preserving_preview(root);
             *self.local_preview.borrow_mut() = None;
             *self.local_preview_error.borrow_mut() = None;
             *self.selected_tree_path.borrow_mut() = None;
         }
-        if !self.loaded_dirs.borrow().contains_key("") && !self.loading_dirs.borrow().contains("") {
+        if !self.loaded_dirs.borrow().contains_key("")
+            && !self.loading_dirs.borrow().contains("")
+            && self.local_tree_error.borrow().is_none()
+        {
             self.load_local_dir_sync(root, String::new());
         }
     }
@@ -565,6 +1137,14 @@ impl WorkspaceController {
                 model.active_thread_workspace().map(|w| w.path.clone())
             }
         };
+        // P1-10: align `local_workspace_root` BEFORE storing `local_preview` so mounting
+        // `Files(WorkspaceTree)` for the first time never mistakes it for a workspace switch and
+        // wipes the freshly opened preview!
+        if let Some(ref root) = root_opt
+            && !root.trim().is_empty()
+        {
+            self.sync_local_tree_root_preserving_preview(root);
+        }
         *self.selected_tree_path.borrow_mut() = Some(relative_path.clone());
         let res = match root_opt.as_deref() {
             Some(root) if !Path::new(&relative_path).is_absolute() => read_workspace_file_preview(
@@ -700,11 +1280,7 @@ impl WorkspaceController {
             let _ = set_clipboard_text(text);
         }
         *self.copied_key.borrow_mut() = Some(copied_key);
-        let _ = cx
-            .store
-            .toast
-            .borrow_mut()
-            .show(ToastTone::Success, toast_msg);
+        show_workspace_toast(&cx.store, ToastTone::Success, toast_msg);
         self.bump_local();
     }
 }
@@ -867,6 +1443,7 @@ pub fn install(cx: &FeatureCtx) {
     // 4. Register workspace CoreEvent observer (`"workspace-211"`).
     {
         let ctl_obs = Rc::clone(&ctl);
+        let cx_obs = cx.clone();
         cx.register_event_observer("workspace-211", move |ui, event| match event {
             CoreEvent::RemoteWorkspaceDirLoaded {
                 host_id,
@@ -904,6 +1481,37 @@ pub fn install(cx: &FeatureCtx) {
                     ctl_obs.bump_local();
                 }
             }
+            CoreEvent::RemoteThreadOpened {
+                host_id, thread, ..
+            } => {
+                // P1-4: proactively load remote thread changes (or record permission denial)
+                // whenever a remote thread opens.
+                let _ = ctl_obs.request_remote_thread_changes_for(
+                    &cx_obs,
+                    host_id,
+                    &thread.shared_workspace_id,
+                    &thread.thread_id,
+                );
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let mut req_key = ctl_obs.requested_remote_changes_key.borrow_mut();
+                if req_key
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == host_id && t == thread_id)
+                {
+                    *req_key = None;
+                }
+                drop(req_key);
+                let mut denied = ctl_obs.remote_changes_denied.borrow_mut();
+                if denied
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == host_id && t == thread_id)
+                {
+                    *denied = None;
+                    drop(denied);
+                    ctl_obs.bump_local();
+                }
+            }
             CoreEvent::RemoteThreadChangesLoaded {
                 host_id, thread_id, ..
             } => {
@@ -917,43 +1525,112 @@ pub fn install(cx: &FeatureCtx) {
                     ctl_obs.bump_local();
                 }
             }
+            CoreEvent::RemoteInteractionResolved {
+                host_id,
+                thread_id,
+                interaction_id,
+                ..
+            } => {
+                let mut submitting = ctl_obs.pending_submitting.borrow_mut();
+                let cleared_submit = submitting.as_ref().is_some_and(|k| {
+                    k.remote
+                        && k.host == *host_id
+                        && k.thread == *thread_id
+                        && k.interaction == *interaction_id
+                });
+                if cleared_submit {
+                    *submitting = None;
+                }
+                drop(submitting);
+                let mut cmp = ctl_obs.pending_compare.borrow_mut();
+                let cleared_primary = cmp.primary.as_ref().is_some_and(|r| {
+                    r.key.remote
+                        && r.key.host == *host_id
+                        && r.key.thread == *thread_id
+                        && r.key.interaction == *interaction_id
+                });
+                if cleared_primary {
+                    cmp.primary = None;
+                }
+                drop(cmp);
+                if cleared_submit || cleared_primary {
+                    ctl_obs.bump_local();
+                }
+            }
             CoreEvent::PairedPeerRevocationUpdated {
                 host_id,
                 revoked: true,
                 ..
             }
             | CoreEvent::PairedPeerRemoved { host_id, .. } => {
-                if ctl_obs.remote_files.borrow_mut().clear_if_host(host_id) {
+                let mut changed = ctl_obs.remote_files.borrow_mut().clear_if_host(host_id);
+                let clear_req_key = ctl_obs
+                    .requested_remote_changes_key
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(h, _)| h == host_id);
+                if clear_req_key {
+                    *ctl_obs.requested_remote_changes_key.borrow_mut() = None;
+                    changed = true;
+                }
+                let clear_denied = ctl_obs
+                    .remote_changes_denied
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(h, _)| h == host_id);
+                if clear_denied {
+                    *ctl_obs.remote_changes_denied.borrow_mut() = None;
+                    changed = true;
+                }
+                if changed {
                     ctl_obs.bump_local();
                 }
             }
             CoreEvent::Error { operation, message } => {
-                let scope = ctl_obs.remote_files.borrow().scope.clone();
-                if let Some((h, sw)) = scope {
-                    if operation.contains("LoadRemoteWorkspaceDir") {
-                        if ctl_obs
-                            .remote_files
-                            .borrow_mut()
-                            .apply_dir_error(&h, &sw, message)
-                        {
-                            ctl_obs.bump_local();
-                        }
-                    } else if operation.contains("ReadRemoteWorkspaceFile") {
-                        if ctl_obs
-                            .remote_files
-                            .borrow_mut()
-                            .apply_file_error(&h, &sw, message)
-                        {
-                            ctl_obs.bump_local();
-                        }
-                    } else if operation.contains("LoadRemoteThreadChanges")
-                        && is_permission_denied_message(message)
-                        && let Some(remote) = ui.model.borrow().active_remote_thread.as_ref()
+                // P1-4 & P2-3: parse exact `(host, target)` from `operation` independently of
+                // `remote_files.scope` so errors never misattribute across hosts or get dropped
+                // when `WorkspaceTree` has never been opened.
+                if let Some((h, sw)) = parse_remote_op_pair(operation, "LoadRemoteWorkspaceDir(") {
+                    if ctl_obs
+                        .remote_files
+                        .borrow_mut()
+                        .apply_dir_error(&h, &sw, message)
                     {
-                        *ctl_obs.remote_changes_denied.borrow_mut() =
-                            Some((remote.host_id.clone(), remote.summary.thread_id.clone()));
                         ctl_obs.bump_local();
                     }
+                } else if let Some((h, sw)) =
+                    parse_remote_op_pair(operation, "ReadRemoteWorkspaceFile(")
+                {
+                    if ctl_obs
+                        .remote_files
+                        .borrow_mut()
+                        .apply_file_error(&h, &sw, message)
+                    {
+                        ctl_obs.bump_local();
+                    }
+                } else if let Some((h, tid)) =
+                    parse_remote_op_pair(operation, "LoadRemoteThreadChanges(")
+                {
+                    let mut req_key = ctl_obs.requested_remote_changes_key.borrow_mut();
+                    if req_key
+                        .as_ref()
+                        .is_some_and(|(rh, rt)| rh == &h && rt == &tid)
+                    {
+                        *req_key = None;
+                    }
+                    drop(req_key);
+                    if is_permission_denied_message(message) {
+                        *ctl_obs.remote_changes_denied.borrow_mut() = Some((h, tid));
+                        ctl_obs.bump_local();
+                    }
+                } else if operation.contains("LoadOlderTranscriptPage")
+                    || operation.contains("LoadNewerTranscriptPage")
+                {
+                    ctl_obs.clear_library_history_loading();
+                } else if operation.contains("ResolveRemoteInteraction")
+                    && ctl_obs.pending_submitting.borrow_mut().take().is_some()
+                {
+                    ctl_obs.bump_local();
                 }
             }
             CoreEvent::OlderTranscriptPageLoaded(_) | CoreEvent::NewerTranscriptPageLoaded(_) => {
@@ -963,9 +1640,13 @@ pub fn install(cx: &FeatureCtx) {
                 let inspector_page = ui.transient.borrow_mut().library_inspector_page.take();
                 if let Some(page) = inspector_page {
                     ctl_obs.ingest_inspector_page(page);
+                } else {
+                    ctl_obs.clear_library_history_loading();
                 }
             }
             CoreEvent::TurnChangesUpdated { thread_id, .. } => {
+                // P1-2: bump preflight git epoch when confirmed turn changes update.
+                ctl_obs.preflight.bump_git_epoch();
                 ctl_obs
                     .marked_changes_read_threads
                     .borrow_mut()

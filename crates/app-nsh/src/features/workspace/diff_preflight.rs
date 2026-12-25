@@ -5,15 +5,20 @@
 //! - Runs independently of whether the right inspector panel is currently mounted or closed.
 //! - Registers exclusively under [`PREFLIGHT_SLOT_DIFF_ANNOTATIONS`] without touching `210`'s
 //!   [`crate::contracts::PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`] slot.
-//! - Tracks per-`(draft_key)` request version & `request_id`: delayed async results for an older
-//!   `draft_version` or superseded `request_id` NEVER unlock or mutate a newer draft.
-//! - Returns `StaleLocked` carrying **every** mismatched `stale_annotation_ids` entry and fails
-//!   closed (`Blocked`) on malformed anchors, wrong thread ownership, or unreadable Git state.
+//! - Tracks per-`draft_key` request version, `request_id`, and `git_epoch` + short TTL so:
+//!   1. Delayed async results for an older `draft_version` or superseded `request_id` NEVER unlock
+//!      or mutate a newer draft;
+//!   2. Workspace/Git changes invalidate cached `Ready` entries so stale disk diffs are never
+//!      bypassed.
+//! - Never short-circuits on latched stale anchors before checking remaining anchors for higher-
+//!   priority `Blocked` errors or collecting rebind candidates (`Blocked > StaleLocked > Ready`).
+//! - Keys `rebind_candidates` strictly by `(thread_id, annotation_id)` to avoid cross-thread collisions.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use workbench_core::model::{DraftAnnotation, UnifiedDiffFile};
@@ -24,8 +29,14 @@ use crate::contracts::{
 };
 use crate::store::UiStore;
 
-/// Default maximum rendered lines per file before large-diff folding kicks in (`A/cards/mod.rs`).
-pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 240;
+/// Default maximum rendered lines per file before large-diff folding kicks in
+/// (1:1 aligned with `crates/app/src/cards/mod.rs:167`).
+pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 400;
+
+/// Short validity window for a cached `Ready` preflight verification so `208`'s immediate
+/// re-submit after `PreflightRevalidateNotice` succeeds without re-blocking, while later edits
+/// on disk (outside `app-nsh`) are always re-checked rather than bypassed forever.
+pub const READY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Worktree Git change classification matching `crates/app/src/right_panel/files.rs`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
@@ -68,6 +79,7 @@ pub struct GitSnapshot {
     pub root: String,
     pub base: String,
     pub rows: Vec<GitRow>,
+    pub selected_row: Option<GitRow>,
     pub patch: Option<Result<UnifiedDiffFile, String>>,
 }
 
@@ -295,6 +307,7 @@ pub fn git_snapshot(dir: &str, selected: Option<&GitRow>) -> Result<GitSnapshot,
         root,
         base,
         rows,
+        selected_row: selected.cloned(),
         patch,
     })
 }
@@ -456,8 +469,6 @@ impl DiffAnchorVerifier for GitDiskDiffVerifier {
         let patch = match git_patch(&anchor.root, anchor.group, &anchor.path) {
             Ok(p) => p,
             Err(err) => {
-                // If the file moved out of its group or diff disappeared, classify as Stale
-                // when the repository itself is readable; otherwise fail closed as Blocked.
                 if err.contains("没有可显示的文本差异")
                     || err.contains("文件已移出未跟踪分组")
                     || err.contains("文件状态已改变")
@@ -496,14 +507,17 @@ impl DiffAnchorVerifier for GitDiskDiffVerifier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffPreflightBatchResult {
     pub outcome: PreflightReviewOutcome,
-    /// Optional rebind candidates keyed by `annotation.id` for stale anchors.
-    pub rebind_candidates: BTreeMap<String, Option<DiffAnchor>>,
+    /// Optional rebind candidates keyed by `(thread_id, annotation_id)` for stale anchors.
+    pub rebind_candidates: BTreeMap<(String, String), Option<DiffAnchor>>,
+    /// All annotation IDs confirmed stale for the target thread in this verification pass.
+    pub stale_annotation_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedPreflightEntry {
-    request_id: u64,
     draft_version: u64,
+    git_epoch: u64,
+    verified_at: Instant,
     fingerprint: String,
     result: DiffPreflightBatchResult,
 }
@@ -512,17 +526,15 @@ struct CachedPreflightEntry {
 struct InFlightPreflightEntry {
     request_id: u64,
     draft_version: u64,
-    fingerprint: String,
+    git_epoch: u64,
 }
 
 /// Execution mode for [`DiffPreflightReviewer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffPreflightExecutionMode {
-    /// Production mode: returns `Loading { request_id }` and runs `verifier` asynchronously
-    /// (via NSH `spawn`/`blocking` when OS runtime exists, or awaiting manual completion in tests).
+    /// Production mode: returns `Loading { request_id }` and runs `verifier` asynchronously.
     Async,
-    /// Immediate mode: runs `verifier` synchronously inside `review_before_submit` (useful for
-    /// deterministic unit tests asserting immediate `Ready`/`StaleLocked`/`Blocked`).
+    /// Immediate mode: runs `verifier` synchronously inside `review_before_submit`.
     Sync,
 }
 
@@ -531,12 +543,20 @@ pub enum DiffPreflightExecutionMode {
 pub struct DiffPreflightCoordinator {
     verifier: std::sync::Arc<dyn DiffAnchorVerifier>,
     mode: RefCell<DiffPreflightExecutionMode>,
+    /// Monotonic workspace/Git epoch incremented on Git refresh, `TurnChangesUpdated`, or
+    /// workspace switches so cached `Ready` outcomes NEVER survive workspace mutations.
+    git_epoch: Cell<u64>,
     /// Latest known `(draft_version, request_id)` per `draft_key` to reject delayed older results.
     latest_version_by_draft: RefCell<BTreeMap<String, (u64, u64)>>,
     in_flight: RefCell<BTreeMap<String, InFlightPreflightEntry>>,
     cached: RefCell<BTreeMap<String, CachedPreflightEntry>>,
-    /// Rebind candidates surfaced to the Diff review panel when open (`annotation_id -> candidate`).
-    pub rebind_candidates: RefCell<BTreeMap<String, Option<DiffAnchor>>>,
+    /// Rebind candidates keyed strictly by `(thread_id, annotation_id)` (`P2-4`).
+    pub rebind_candidates: RefCell<BTreeMap<(String, String), Option<DiffAnchor>>>,
+    /// Annotations observed stale per `thread_id` so UI reflects stale badges immediately even
+    /// prior to `DraftSaved` round-trip (`P1-3`).
+    pub observed_stale_ids: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// Optional UI wake hook invoked after async verification updates candidates/stale state.
+    on_state_updated: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Default for DiffPreflightCoordinator {
@@ -556,11 +576,43 @@ impl DiffPreflightCoordinator {
         Self {
             verifier,
             mode: RefCell::new(mode),
+            git_epoch: Cell::new(0),
             latest_version_by_draft: RefCell::new(BTreeMap::new()),
             in_flight: RefCell::new(BTreeMap::new()),
             cached: RefCell::new(BTreeMap::new()),
             rebind_candidates: RefCell::new(BTreeMap::new()),
+            observed_stale_ids: RefCell::new(BTreeMap::new()),
+            on_state_updated: RefCell::new(None),
         }
+    }
+
+    pub fn set_on_state_updated(&self, hook: impl Fn() + 'static) {
+        *self.on_state_updated.borrow_mut() = Some(Rc::new(hook));
+    }
+
+    fn notify_ui_updated(&self) {
+        let cb = self.on_state_updated.borrow().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub fn verifier(&self) -> std::sync::Arc<dyn DiffAnchorVerifier> {
+        std::sync::Arc::clone(&self.verifier)
+    }
+
+    pub fn current_git_epoch(&self) -> u64 {
+        self.git_epoch.get()
+    }
+
+    /// Advances the Git/workspace epoch and clears all cached preflight entries so subsequent
+    /// sends must re-verify against the latest worktree state (`P1-2`).
+    pub fn bump_git_epoch(&self) -> u64 {
+        let next = self.git_epoch.get().saturating_add(1);
+        self.git_epoch.set(next);
+        self.in_flight.borrow_mut().clear();
+        self.cached.borrow_mut().clear();
+        next
     }
 
     /// Computes a deterministic fingerprint over all Diff annotations in a preflight request.
@@ -587,24 +639,71 @@ impl DiffPreflightCoordinator {
         buf
     }
 
-    /// Invalidates cached/in-flight verification for `draft_key` (e.g. when a draft mutates).
+    /// Invalidates cached/in-flight verification and stale/rebind entries for `draft_key`.
     pub fn invalidate_draft(&self, draft_key: &str) {
         self.in_flight.borrow_mut().remove(draft_key);
         self.cached.borrow_mut().remove(draft_key);
+        self.rebind_candidates
+            .borrow_mut()
+            .retain(|(tid, _), _| tid != draft_key);
+        self.observed_stale_ids.borrow_mut().remove(draft_key);
     }
 
-    /// Clears all cached/in-flight state (e.g. when switching workspace or reloading Git).
+    /// Removes one rebind/stale entry when a user rebinds or deletes an annotation.
+    pub fn clear_annotation_state(&self, thread_id: &str, annotation_id: &str) {
+        self.rebind_candidates
+            .borrow_mut()
+            .remove(&(thread_id.to_owned(), annotation_id.to_owned()));
+        if let Some(set) = self.observed_stale_ids.borrow_mut().get_mut(thread_id) {
+            set.remove(annotation_id);
+        }
+    }
+
+    /// Clears all cached/in-flight state and rebind candidates.
     pub fn clear_all(&self) {
-        self.in_flight.borrow_mut().clear();
-        self.cached.borrow_mut().clear();
+        let _ = self.bump_git_epoch();
+        self.rebind_candidates.borrow_mut().clear();
+        self.observed_stale_ids.borrow_mut().clear();
     }
 
-    /// Performs pure synchronous validation of Diff annotations' structure, ownership, and stale
-    /// latches before any disk/Git I/O.
+    pub fn rebind_candidate(&self, thread_id: &str, annotation_id: &str) -> Option<DiffAnchor> {
+        self.rebind_candidates
+            .borrow()
+            .get(&(thread_id.to_owned(), annotation_id.to_owned()))
+            .and_then(Option::as_ref)
+            .cloned()
+    }
+
+    pub fn is_observed_stale(&self, thread_id: &str, annotation_id: &str) -> bool {
+        self.observed_stale_ids
+            .borrow()
+            .get(thread_id)
+            .is_some_and(|set| set.contains(annotation_id))
+    }
+
+    /// Records live stale & rebind observation for `(thread_id, annotation_id)`.
+    pub fn record_observed_stale(
+        &self,
+        thread_id: &str,
+        annotation_id: &str,
+        candidate: Option<DiffAnchor>,
+    ) {
+        self.observed_stale_ids
+            .borrow_mut()
+            .entry(thread_id.to_owned())
+            .or_default()
+            .insert(annotation_id.to_owned());
+        self.rebind_candidates
+            .borrow_mut()
+            .insert((thread_id.to_owned(), annotation_id.to_owned()), candidate);
+    }
+
+    /// Performs pure synchronous validation of Diff annotations' structure and ownership.
     ///
-    /// Returns `Ok(decoded_pairs)` when every Diff annotation is structurally valid, belongs to
-    /// the target draft/thread, and is not already latched `stale == true`.
-    /// Returns `Err(outcome)` with `Blocked` or `StaleLocked` otherwise.
+    /// IMPORTANT (`P2-1` / `P1-3`): Latched `anchor.stale == true` entries are NOT short-circuited
+    /// here—they are returned alongside fresh entries so `evaluate_anchors` checks EVERY anchor
+    /// for higher-priority `Blocked` failures, collects ALL stale IDs, and populates fresh
+    /// `rebind_candidates` for latched stale annotations too.
     pub fn validate_structural(
         request: &PreflightReviewRequest,
     ) -> Result<Vec<(String, DiffAnchor)>, PreflightReviewOutcome> {
@@ -631,9 +730,6 @@ impl DiffPreflightCoordinator {
             });
 
         let mut decoded = Vec::with_capacity(diff_anns.len());
-        let mut latched_stale_ids = Vec::new();
-        let mut seen_stale = HashSet::new();
-
         for ann in diff_anns {
             let Some(anchor) = DiffAnchor::decode(ann) else {
                 return Err(PreflightReviewOutcome::Blocked {
@@ -651,28 +747,18 @@ impl DiffPreflightCoordinator {
                     ),
                 });
             }
-            if anchor.stale {
-                if seen_stale.insert(ann.id.clone()) {
-                    latched_stale_ids.push(ann.id.clone());
-                }
-            } else {
-                decoded.push((ann.id.clone(), anchor));
-            }
-        }
-
-        if !latched_stale_ids.is_empty() {
-            return Err(PreflightReviewOutcome::StaleLocked {
-                request_id: request.request_id,
-                stale_annotation_ids: latched_stale_ids,
-                reason: "部分 Diff 批注已过期锁存，请重新绑定或移除后再发送".to_owned(),
-            });
+            decoded.push((ann.id.clone(), anchor));
         }
 
         Ok(decoded)
     }
 
     /// Runs `verifier` across all decoded `(annotation_id, DiffAnchor)` pairs and aggregates
-    /// priority `Blocked > StaleLocked (all mismatched IDs) > Ready`.
+    /// strictly with priority `Blocked > StaleLocked (all mismatched IDs) > Ready` (`P2-1`).
+    ///
+    /// Even when an anchor is already latched `stale == true`, we still probe `verifier` with a
+    /// non-stale clone to detect `Blocked` repositories and obtain a fresh `rebind` candidate
+    /// while NEVER clearing the latched stale status.
     pub fn evaluate_anchors(
         verifier: &dyn DiffAnchorVerifier,
         request_id: u64,
@@ -684,6 +770,40 @@ impl DiffPreflightCoordinator {
         let mut rebind_candidates = BTreeMap::new();
 
         for (ann_id, anchor) in decoded {
+            if anchor.stale {
+                let probe = DiffAnchor {
+                    stale: false,
+                    ..anchor.clone()
+                };
+                match verifier.verify_anchor(&probe) {
+                    DiffAnchorCheckResult::Blocked { reason } => {
+                        if !blocked_reasons.contains(&reason) {
+                            blocked_reasons.push(reason);
+                        }
+                    }
+                    DiffAnchorCheckResult::Matched => {
+                        if !stale_ids.contains(ann_id) {
+                            stale_ids.push(ann_id.clone());
+                        }
+                        if !stale_paths.contains(&anchor.path) {
+                            stale_paths.push(anchor.path.clone());
+                        }
+                        rebind_candidates
+                            .insert((anchor.thread.clone(), ann_id.clone()), Some(probe));
+                    }
+                    DiffAnchorCheckResult::Stale { current } => {
+                        if !stale_ids.contains(ann_id) {
+                            stale_ids.push(ann_id.clone());
+                        }
+                        if !stale_paths.contains(&anchor.path) {
+                            stale_paths.push(anchor.path.clone());
+                        }
+                        rebind_candidates.insert((anchor.thread.clone(), ann_id.clone()), current);
+                    }
+                }
+                continue;
+            }
+
             match verifier.verify_anchor(anchor) {
                 DiffAnchorCheckResult::Matched => {}
                 DiffAnchorCheckResult::Stale { current } => {
@@ -693,7 +813,7 @@ impl DiffPreflightCoordinator {
                     if !stale_paths.contains(&anchor.path) {
                         stale_paths.push(anchor.path.clone());
                     }
-                    rebind_candidates.insert(ann_id.clone(), current);
+                    rebind_candidates.insert((anchor.thread.clone(), ann_id.clone()), current);
                 }
                 DiffAnchorCheckResult::Blocked { reason } => {
                     if !blocked_reasons.contains(&reason) {
@@ -724,14 +844,35 @@ impl DiffPreflightCoordinator {
         DiffPreflightBatchResult {
             outcome,
             rebind_candidates,
+            stale_annotation_ids: stale_ids,
         }
     }
 
-    /// Commits a completed async verification result ONLY if `(draft_version, request_id)` still
-    /// matches the latest active request for `draft_key` AND the live draft in `ui` has not moved
-    /// to a newer version (`R2 §四`: older version result NEVER unlocks a newer draft!).
-    ///
-    /// Returns `true` when accepted and [`PreflightRevalidateNotice`] was emitted to `208`.
+    fn apply_batch_observations(&self, thread_key: &str, batch_result: &DiffPreflightBatchResult) {
+        {
+            let mut rebinds = self.rebind_candidates.borrow_mut();
+            rebinds.retain(|(tid, _), _| tid != thread_key);
+            for (k, cand) in &batch_result.rebind_candidates {
+                rebinds.insert(k.clone(), cand.clone());
+            }
+        }
+        {
+            let mut stale_map = self.observed_stale_ids.borrow_mut();
+            if batch_result.stale_annotation_ids.is_empty() {
+                stale_map.remove(thread_key);
+            } else {
+                let set = stale_map.entry(thread_key.to_owned()).or_default();
+                set.clear();
+                for id in &batch_result.stale_annotation_ids {
+                    set.insert(id.clone());
+                }
+            }
+        }
+    }
+
+    /// Commits a completed async verification result ONLY if `(draft_version, request_id,
+    /// git_epoch)` still matches the latest active request for `draft_key` AND the live draft in
+    /// `ui` has not moved to a newer version (`R2 §四`: older version NEVER unlocks newer draft!).
     pub fn complete_async_verification(
         &self,
         ui: &UiStore,
@@ -741,6 +882,34 @@ impl DiffPreflightCoordinator {
         fingerprint: String,
         batch_result: DiffPreflightBatchResult,
     ) -> bool {
+        self.complete_async_verification_at(
+            ui,
+            request_id,
+            draft_key,
+            draft_version,
+            self.git_epoch.get(),
+            fingerprint,
+            batch_result,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_async_verification_at(
+        &self,
+        ui: &UiStore,
+        request_id: u64,
+        draft_key: &str,
+        draft_version: u64,
+        started_git_epoch: u64,
+        fingerprint: String,
+        batch_result: DiffPreflightBatchResult,
+    ) -> bool {
+        // 0. Reject if workspace/Git epoch moved while background check ran.
+        if self.git_epoch.get() != started_git_epoch {
+            self.in_flight.borrow_mut().remove(draft_key);
+            return false;
+        }
+
         // 1. Reject if a newer draft_version or newer request_id has already superseded this one.
         let version_is_latest = self
             .latest_version_by_draft
@@ -757,7 +926,6 @@ impl DiffPreflightCoordinator {
         let owner_opt = (!draft_key.is_empty()).then_some(draft_key);
         let live_payload = ui.model.borrow().draft_payload_for(owner_opt);
         if live_payload.version != draft_version {
-            // Draft mutated while background Git read was running -> drop stale result.
             self.in_flight.borrow_mut().remove(draft_key);
             return false;
         }
@@ -766,31 +934,29 @@ impl DiffPreflightCoordinator {
             return false;
         }
 
-        // 3. Clear matching in-flight slot, store verified cache & rebind candidates.
+        // 3. Clear matching in-flight slot, store verified cache & thread-scoped rebind candidates.
         {
             let mut in_flight = self.in_flight.borrow_mut();
-            if in_flight
-                .get(draft_key)
-                .is_some_and(|e| e.request_id == request_id && e.draft_version == draft_version)
-            {
+            if in_flight.get(draft_key).is_some_and(|e| {
+                e.request_id == request_id
+                    && e.draft_version == draft_version
+                    && e.git_epoch == started_git_epoch
+            }) {
                 in_flight.remove(draft_key);
             }
         }
-        {
-            let mut rebinds = self.rebind_candidates.borrow_mut();
-            for (ann_id, cand) in &batch_result.rebind_candidates {
-                rebinds.insert(ann_id.clone(), cand.clone());
-            }
-        }
+        self.apply_batch_observations(draft_key, &batch_result);
         self.cached.borrow_mut().insert(
             draft_key.to_owned(),
             CachedPreflightEntry {
-                request_id,
                 draft_version,
+                git_epoch: started_git_epoch,
+                verified_at: Instant::now(),
                 fingerprint,
                 result: batch_result,
             },
         );
+        self.notify_ui_updated();
 
         // 4. Emit `PreflightRevalidateNotice` to `208` so pending send re-evaluates cleanly.
         let notice = PreflightRevalidateNotice {
@@ -804,7 +970,7 @@ impl DiffPreflightCoordinator {
     }
 
     /// Runs the configured verifier synchronously for a pending async request and feeds it through
-    /// [`Self::complete_async_verification`]. Useful in tests and headless completion hooks.
+    /// [`Self::complete_async_verification`].
     pub fn finish_pending_with_verifier(
         &self,
         ui: &UiStore,
@@ -814,15 +980,34 @@ impl DiffPreflightCoordinator {
             return false;
         };
         let fingerprint = Self::annotations_fingerprint(&request.annotations);
+        let started_epoch = self
+            .in_flight
+            .borrow()
+            .get(&request.draft_key)
+            .map(|e| e.git_epoch)
+            .unwrap_or_else(|| self.git_epoch.get());
         let result = Self::evaluate_anchors(self.verifier.as_ref(), request.request_id, &decoded);
-        self.complete_async_verification(
+        self.complete_async_verification_at(
             ui,
             request.request_id,
             &request.draft_key,
             request.draft_version,
+            started_epoch,
             fingerprint,
             result,
         )
+    }
+
+    /// Ages a cached entry backward in time (test helper to verify TTL expiry without sleeping).
+    #[cfg(test)]
+    pub(crate) fn expire_cached_ttl_for_test(&self, draft_key: &str) {
+        if let Some(entry) = self.cached.borrow_mut().get_mut(draft_key)
+            && let Some(past) = entry
+                .verified_at
+                .checked_sub(READY_CACHE_TTL + Duration::from_secs(1))
+        {
+            entry.verified_at = past;
+        }
     }
 
     /// Returns whether `draft_key` currently has an in-flight async verification.
@@ -871,11 +1056,17 @@ impl PreflightReviewPort for DiffPreflightReviewer {
 
         let fingerprint = DiffPreflightCoordinator::annotations_fingerprint(&request.annotations);
         let draft_key = request.draft_key.clone();
+        let cur_epoch = self.coordinator.git_epoch.get();
 
-        // Check cached verified result strictly matching `(draft_version, fingerprint)`.
+        // Check cached verified result strictly matching `(draft_version, git_epoch, fingerprint)`
+        // AND short `READY_CACHE_TTL` so workspace disk edits can NEVER permanently bypass checks.
         if let Some(entry) = self.coordinator.cached.borrow().get(&draft_key).cloned() {
-            if entry.draft_version == request.draft_version && entry.fingerprint == fingerprint {
-                // Keep request_id aligned with the current caller's request_id if StaleLocked.
+            let fresh_ttl = entry.verified_at.elapsed() <= READY_CACHE_TTL;
+            if entry.draft_version == request.draft_version
+                && entry.git_epoch == cur_epoch
+                && entry.fingerprint == fingerprint
+                && fresh_ttl
+            {
                 return match entry.result.outcome {
                     PreflightReviewOutcome::StaleLocked {
                         stale_annotation_ids,
@@ -912,34 +1103,29 @@ impl PreflightReviewPort for DiffPreflightReviewer {
                 request.request_id,
                 &decoded,
             );
-            {
-                let mut rebinds = self.coordinator.rebind_candidates.borrow_mut();
-                for (ann_id, cand) in &batch_res.rebind_candidates {
-                    rebinds.insert(ann_id.clone(), cand.clone());
-                }
-            }
+            self.coordinator
+                .apply_batch_observations(&draft_key, &batch_res);
             let outcome = batch_res.outcome.clone();
             self.coordinator.cached.borrow_mut().insert(
                 draft_key,
                 CachedPreflightEntry {
-                    request_id: request.request_id,
                     draft_version: request.draft_version,
+                    git_epoch: cur_epoch,
+                    verified_at: Instant::now(),
                     fingerprint,
                     result: batch_res,
                 },
             );
+            self.coordinator.notify_ui_updated();
             return outcome;
         }
 
-        // Async mode: if an identical `(draft_version, fingerprint)` check is already in flight,
-        // coalesce onto its existing `request_id`? Always update watermark and report `Loading`
-        // with the caller's `request_id` so `PendingPreflightReview` correlates 1:1 with `notice`.
         self.coordinator.in_flight.borrow_mut().insert(
             draft_key.clone(),
             InFlightPreflightEntry {
                 request_id: request.request_id,
                 draft_version: request.draft_version,
-                fingerprint: fingerprint.clone(),
+                git_epoch: cur_epoch,
             },
         );
 
@@ -961,8 +1147,9 @@ impl PreflightReviewPort for DiffPreflightReviewer {
                 if let Ok(batch_res) = batch_res
                     && let Some(ui_rc) = ui_weak.upgrade()
                 {
-                    let _ = coord
-                        .complete_async_verification(&ui_rc, req_id, &dk, draft_ver, fp, batch_res);
+                    let _ = coord.complete_async_verification_at(
+                        &ui_rc, req_id, &dk, draft_ver, cur_epoch, fp, batch_res,
+                    );
                 }
             });
         }

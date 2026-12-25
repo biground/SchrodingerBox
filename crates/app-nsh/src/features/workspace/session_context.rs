@@ -17,8 +17,8 @@ use crate::contracts::{DraftMutation, FeatureCtx, UiIntent};
 use crate::theme::{NshTheme, current_theme, with_neutral_focus};
 use crate::window::SettingsSection;
 
-use super::WorkspaceController;
 use super::files_library::extract_at_file_mentions;
+use super::{WorkspaceController, show_workspace_toast};
 
 /// Truthful, zero-leakage session context snapshot built from [`WorkbenchStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1062,7 +1062,8 @@ pub fn render_context_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
                         }
                         MountedContextAction::Hide => {
                             ctl_row.dismiss_context_item(scope_row.clone(), key_rm.clone());
-                            let _ = cx_row.store.toast.borrow_mut().show(
+                            show_workspace_toast(
+                                &cx_row.store,
                                 crate::theme::ToastTone::Info,
                                 format!("已隐藏历史记录（仅当前视图）：{label_rm}"),
                             );

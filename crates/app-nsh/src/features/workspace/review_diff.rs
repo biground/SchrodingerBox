@@ -1,12 +1,11 @@
 //! `审阅 -> 改动` sub-tab: Confirmed Session Changes + Worktree Git Status/Diff with line-level
 //! [`DiffAnchor`] annotations, large-diff folding protection, stale rebind/remove controls,
-//! and foreground post-render `MarkChangesRead` gate (`WO-211`).
+//! and strict per-`(thread_id, dir)` Git & editor isolation (`WO-211`).
 
 use std::rc::Rc;
 
 use nsh_base::input;
 use nsh_core::prelude::*;
-use workbench_core::command::UiCommand;
 use workbench_core::model::{DiffLineKind, UnifiedDiffFile};
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
@@ -36,8 +35,7 @@ impl DiffSectionMode {
     }
 }
 
-/// Renders a read-only unified diff card with large-diff folding protection (used in confirmed
-/// changes & approval evidence).
+/// Renders a read-only unified diff card with large-diff folding protection.
 pub fn render_unified_diff_readonly(
     theme: &NshTheme,
     test_id: &str,
@@ -283,7 +281,7 @@ pub fn render_diff_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyEl
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let code_font = px(theme.typo.code_size.max(13.));
 
-    let (is_remote, active_tid, confirmed_files, has_unread, remote_diff_denied) = {
+    let (is_remote, active_tid, confirmed_files, remote_diff_denied) = {
         let model = cx.store.model.borrow();
         let is_remote = model.active_remote_thread().is_some();
         let thread = model.active_display_thread();
@@ -291,7 +289,6 @@ pub fn render_diff_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyEl
         let files = thread
             .map(|t| t.confirmed_file_changes())
             .unwrap_or_default();
-        let unread = thread.is_some_and(|t| t.has_unread_changes);
         let denied = model.active_remote_thread().is_some_and(|r| {
             ctl.remote_changes_denied
                 .borrow()
@@ -301,7 +298,7 @@ pub fn render_diff_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyEl
                     .remote_capabilities_for(&r.host_id, Some(&r.shared_workspace_id))
                     .is_some_and(|caps| !caps.capabilities.allow_read_diff)
         });
-        (is_remote, tid, files, unread, denied)
+        (is_remote, tid, files, denied)
     };
 
     let mode = {
@@ -313,31 +310,18 @@ pub fn render_diff_subtab(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyEl
         }
     };
 
-    // Foreground post-render `MarkChangesRead` gate (`005` / E2): only mark read when local,
-    // viewing confirmed changes, window is active, and no blocking modal overlays are open.
-    if !is_remote
-        && mode == DiffSectionMode::ConfirmedChanges
-        && has_unread
-        && cx.store.signals.workbench_window_active.get()
-        && !crate::shell::esc_stack::has_blocking_modal_overlay(
-            cx.store.overlays.borrow().to_blocking_modal_state(),
-        )
-        && let Some(ref tid) = active_tid
-        && ctl.mark_changes_read_if_unseen(tid)
-    {
-        cx.dispatch(UiIntent::DispatchCore(Box::new(
-            UiCommand::MarkChangesRead {
-                thread_id: tid.clone(),
-            },
-        )));
-    }
-
-    let git_count = ctl
-        .git_snapshot
-        .borrow()
-        .as_ref()
-        .and_then(|res| res.as_ref().ok())
-        .map_or(0, |snap| snap.rows.len());
+    let expected_scope = ctl.current_git_scope(&cx.store);
+    let git_scope_matches = ctl.git_snapshot_scope.borrow().as_ref() == expected_scope.as_ref()
+        && expected_scope.is_some();
+    let git_count = if git_scope_matches {
+        ctl.git_snapshot
+            .borrow()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map_or(0, |snap| snap.rows.len())
+    } else {
+        0
+    };
 
     let hover_bg = theme.hover;
     let mode_bar = view()
@@ -594,9 +578,21 @@ fn render_worktree_git_body(
     code_font: Points,
 ) -> AnyElement {
     let hover_bg = theme.hover;
-    let dir_opt = ctl.resolve_local_git_dir(&cx.store);
-    let snapshot_opt = ctl.git_snapshot.borrow().clone();
-    let selected_row = ctl.selected_git_row.borrow().clone();
+    let current_scope = ctl.current_git_scope(&cx.store);
+    let dir_opt = current_scope.as_ref().map(|(_, dir)| dir.clone());
+    // P1-5: NEVER display a cached snapshot belonging to a different `(thread_id, dir)`!
+    let snapshot_opt = if ctl.git_snapshot_scope.borrow().as_ref() == current_scope.as_ref()
+        && current_scope.is_some()
+    {
+        ctl.git_snapshot.borrow().clone()
+    } else {
+        None
+    };
+    let selected_row = if snapshot_opt.is_some() {
+        ctl.selected_git_row.borrow().clone()
+    } else {
+        None
+    };
 
     let ctl_refresh = Rc::clone(&ctl);
     let cx_refresh = cx.clone();
@@ -786,7 +782,9 @@ fn render_worktree_git_body(
                             let full_key = diff_full_expand_key("git-patch", &diff_file.path);
                             let full_expanded =
                                 ctl.collapsed_diff_keys.borrow().contains(&full_key);
-                            let selected_group = selected_row
+                            // Use the exact row group bound into `snapshot` rather than a racing UI selection (`P1-5`).
+                            let selected_group = snapshot
+                                .selected_row
                                 .as_ref()
                                 .map(|r| r.group)
                                 .unwrap_or(GitGroup::Unstaged);
@@ -847,8 +845,7 @@ fn render_git_diff_with_annotations(
         let is_remote = model.active_remote_thread().is_some();
         let is_archived = model.is_viewing_archived_thread();
         let active_tid = model.active_thread_id.clone();
-        let rebinds = ctl.preflight.rebind_candidates.borrow();
-        let anns: Vec<(String, DiffAnchor, String, Option<DiffAnchor>)> = active_tid
+        let anns: Vec<(String, DiffAnchor, String, bool, Option<DiffAnchor>)> = active_tid
             .as_deref()
             .filter(|_| !is_remote)
             .map(|tid| {
@@ -858,8 +855,10 @@ fn render_git_diff_with_annotations(
                     .filter_map(|ann| {
                         let anchor = DiffAnchor::decode(ann)?;
                         if anchor.thread == tid && anchor.root == root && anchor.path == file.path {
-                            let rebind = rebinds.get(&ann.id).and_then(Option::as_ref).cloned();
-                            Some((ann.id.clone(), anchor, ann.note.clone(), rebind))
+                            let is_stale =
+                                anchor.stale || ctl.preflight.is_observed_stale(tid, &ann.id);
+                            let rebind = ctl.preflight.rebind_candidate(tid, &ann.id);
+                            Some((ann.id.clone(), anchor, ann.note.clone(), is_stale, rebind))
                         } else {
                             None
                         }
@@ -871,11 +870,16 @@ fn render_git_diff_with_annotations(
     };
 
     let can_annotate = !is_remote && !is_archived && active_tid.is_some();
-    let active_editor = ctl
-        .diff_editor
-        .borrow()
-        .clone()
-        .filter(|(anchor, _)| anchor.root == root && anchor.path == file.path);
+    // P1-6: editor is strictly scoped to `(active_tid, root, path)` and suppressed on remote/archived!
+    let active_editor = if can_annotate {
+        active_tid.as_deref().and_then(|tid| {
+            ctl.diff_editor_for_thread(tid).filter(|(anchor, _)| {
+                anchor.thread == tid && anchor.root == root && anchor.path == file.path
+            })
+        })
+    } else {
+        None
+    };
 
     let added_bg = match theme.mode {
         ThemeMode::Light => theme.good.opacity(0.11),
@@ -894,7 +898,6 @@ fn render_git_diff_with_annotations(
         .flex_col()
         .gap(px(8.));
 
-    // 1. Existing file-scoped Diff annotations (with stale rebind & remove actions).
     if !file_annotations.is_empty() {
         let mut ann_list = view()
             .test_id("git-diff-annotations-list")
@@ -902,9 +905,9 @@ fn render_git_diff_with_annotations(
             .flex()
             .flex_col()
             .gap(px(6.));
-        for (ix, (ann_id, anchor, note, rebind_target)) in file_annotations.into_iter().enumerate()
+        for (ix, (ann_id, anchor, note, is_stale, rebind_target)) in
+            file_annotations.into_iter().enumerate()
         {
-            let is_stale = anchor.stale;
             let sig = theme.signal(if is_stale {
                 SignalPriority::Error
             } else {
@@ -946,12 +949,9 @@ fn render_git_diff_with_annotations(
                                 expected_version: None,
                                 mutation: DraftMutation::UpsertAnnotation(updated),
                             });
-                            ctl_rb
-                                .preflight
-                                .rebind_candidates
-                                .borrow_mut()
-                                .remove(&id_rb);
+                            ctl_rb.preflight.clear_annotation_state(&tid_rb, &id_rb);
                             ctl_rb.preflight.invalidate_draft(&tid_rb);
+                            ctl_rb.bump_local();
                         })
                         .child(text("重新绑定").text_size(ui_font).text_color(theme.brand)),
                     theme,
@@ -974,10 +974,9 @@ fn render_git_diff_with_annotations(
                         });
                         ctl_rm
                             .preflight
-                            .rebind_candidates
-                            .borrow_mut()
-                            .remove(&id_for_rm);
+                            .clear_annotation_state(&tid_for_rm, &id_for_rm);
                         ctl_rm.preflight.invalidate_draft(&tid_for_rm);
+                        ctl_rm.bump_local();
                     })
                     .child(text("移除").text_size(ui_font).text_color(theme.text_muted)),
                 theme,
@@ -1029,10 +1028,12 @@ fn render_git_diff_with_annotations(
         wrapper = wrapper.child(ann_list);
     }
 
-    // 2. Active inline Diff annotation editor.
     if let Some((editing_anchor, draft_note)) = active_editor {
+        let edit_tid = editing_anchor.thread.clone();
         let ctl_edit = Rc::clone(&ctl);
+        let tid_edit = edit_tid.clone();
         let ctl_cancel = Rc::clone(&ctl);
+        let tid_cancel = edit_tid.clone();
         let ctl_save = Rc::clone(&ctl);
         let cx_save = cx.clone();
         wrapper = wrapper.child(
@@ -1074,7 +1075,7 @@ fn render_git_diff_with_annotations(
                         .placeholder("写下针对这一行的批注…")
                         .value(draft_note)
                         .on_change(move |text: &str| {
-                            ctl_edit.update_diff_editor_note(text.to_owned());
+                            ctl_edit.update_diff_editor_note(&tid_edit, text.to_owned());
                         }),
                 )
                 .child(
@@ -1093,7 +1094,7 @@ fn render_git_diff_with_annotations(
                                 .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .on_press(move || ctl_cancel.cancel_diff_editor())
+                                .on_press(move || ctl_cancel.cancel_diff_editor(&tid_cancel))
                                 .child(
                                     text("取消").text_size(ui_font).text_color(theme.text_muted),
                                 ),
@@ -1108,7 +1109,7 @@ fn render_git_diff_with_annotations(
                                 .bg(theme.brand)
                                 .cursor_pointer()
                                 .on_press(move || {
-                                    ctl_save.save_diff_editor(&cx_save);
+                                    let _ = ctl_save.save_diff_editor(&cx_save, &edit_tid);
                                 })
                                 .child(
                                     text("保存批注")
@@ -1122,7 +1123,6 @@ fn render_git_diff_with_annotations(
         );
     }
 
-    // 3. Clickable diff patch lines (each line creates a DiffAnchor editor when clicked).
     let plan = plan_diff_render_lines(
         file,
         (!show_all_lines).then_some(DEFAULT_DIFF_MAX_RENDER_LINES),

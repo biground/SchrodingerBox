@@ -18,7 +18,7 @@ use crate::contracts::{DraftMutation, FeatureCtx, UiIntent};
 use crate::platform_open::{open_file_in_os, reveal_file_in_os};
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
-use super::WorkspaceController;
+use super::{WorkspaceController, show_workspace_toast};
 
 pub const REMOTE_FILES_PERMISSION_DENIED_MESSAGE: &str = "当前远端授权未开放文件浏览";
 
@@ -362,11 +362,19 @@ fn render_local_workspace_tree(
     let preview_err = ctl.local_preview_error.borrow().clone();
     let root_err = ctl.local_tree_error.borrow().clone();
     let selected_path = ctl.selected_tree_path.borrow().clone();
-    let rows = {
+    let (rows, root_truncated, root_skipped_ignored) = {
         let loaded = ctl.loaded_dirs.borrow();
         let expanded = ctl.expanded_dirs.borrow();
         let loading = ctl.loading_dirs.borrow();
-        collect_visible_local_tree_rows(&loaded, &expanded, &loading)
+        let (trunc, skipped) = loaded
+            .get("")
+            .map(|l| (l.truncated, l.skipped_ignored_dirs))
+            .unwrap_or((false, 0));
+        (
+            collect_visible_local_tree_rows(&loaded, &expanded, &loading),
+            trunc,
+            skipped,
+        )
     };
 
     if let Some(doc) = preview_doc {
@@ -470,6 +478,32 @@ fn render_local_workspace_tree(
         .flex()
         .flex_col()
         .gap(px(4.));
+
+    if root_truncated || (!show_ignored && root_skipped_ignored > 0) {
+        let mut hints = Vec::new();
+        if root_truncated {
+            hints.push("根目录条目较多已截断展示".to_owned());
+        }
+        if !show_ignored && root_skipped_ignored > 0 {
+            hints.push(format!("已默认隐藏 {root_skipped_ignored} 个忽略目录"));
+        }
+        list = list.child(
+            view()
+                .test_id("workspace-local-tree-hint")
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    text(SharedString::from(hints.join(" · ")))
+                        .text_size(ui_font)
+                        .text_color(theme.text_muted),
+                ),
+        );
+    }
 
     if let Some(err) = root_err.or(preview_err) {
         list = list.child(
@@ -646,10 +680,15 @@ fn render_remote_workspace_tree(
         }
     }
 
-    // Trigger root directory load on demand when not yet cached/loading and permitted.
+    // P1-9: trigger root directory load ONLY when not denied, no prior dir_error, not yet cached,
+    // and not currently loading (prevents infinite retry loops on non-403 RPC errors; user clicks
+    // "刷新" to explicitly clear `dir_error` and retry).
     let need_root_load = {
         let rb = ctl.remote_files.borrow();
-        !rb.permission_denied && !rb.loaded_dirs.contains_key("") && rb.loading_dir.is_none()
+        !rb.permission_denied
+            && rb.dir_error.is_none()
+            && !rb.loaded_dirs.contains_key("")
+            && rb.loading_dir.is_none()
     };
     if need_root_load {
         ctl.load_remote_dir(
@@ -1031,7 +1070,7 @@ fn render_file_preview_pane(
                     .hover(move |s| s.bg(hover_bg))
                     .on_press(move || {
                         if let Err(err) = open_file_in_os(&p_open) {
-                            let _ = cx_open.store.toast.borrow_mut().show(ToastTone::Error, err);
+                            show_workspace_toast(&cx_open.store, ToastTone::Error, err);
                         }
                     })
                     .child(text("打开").text_size(ui_font).text_color(theme.text_muted)),
@@ -1048,7 +1087,7 @@ fn render_file_preview_pane(
                     .hover(move |s| s.bg(hover_bg))
                     .on_press(move || {
                         if let Err(err) = reveal_file_in_os(&p_rev) {
-                            let _ = cx_rev.store.toast.borrow_mut().show(ToastTone::Error, err);
+                            show_workspace_toast(&cx_rev.store, ToastTone::Error, err);
                         }
                     })
                     .child(text("位置").text_size(ui_font).text_color(theme.text_muted)),
@@ -1128,6 +1167,27 @@ fn render_file_preview_pane(
         | FilePreviewContent::PlainText {
             raw_text: raw_code, ..
         } => {
+            let total_lines = raw_code.lines().count();
+            if total_lines > 600 {
+                body = body.child(
+                    view()
+                        .test_id("workspace-file-preview-line-truncation")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .child(
+                            text(SharedString::from(format!(
+                                "预览已按行数上限截断：显示前 600 / 共 {total_lines} 行"
+                            )))
+                            .text_size(ui_font)
+                            .text_color(theme.text_muted),
+                        ),
+                );
+            }
             let mut lines_col = view()
                 .test_id("workspace-file-preview-code")
                 .w_full()

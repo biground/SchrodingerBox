@@ -22,10 +22,10 @@ use crate::theme::{NshTheme, current_theme, with_neutral_focus};
 use super::WorkspaceController;
 use super::files_library::render_library_subtab;
 use super::files_tree::render_workspace_tree_subtab;
-use super::review_diff::render_diff_subtab;
+use super::review_diff::{DiffSectionMode, render_diff_subtab};
 use super::review_pending::{collect_pending_requests, render_pending_subtab};
 use super::session_background::render_background_subtab;
-use super::session_context::render_context_subtab;
+use super::session_context::{build_session_context, render_context_subtab};
 
 /// Mounts the complete reactive right workspace panel tree under a single stable owner.
 pub fn mount_workspace_shell(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyElement {
@@ -37,6 +37,36 @@ pub fn mount_workspace_shell(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> An
         let ctl_clean = Rc::clone(&ctl);
         cleanup(move || {
             ctl_clean.detach_panel_mount(focus_el_ref);
+        });
+    }
+
+    // Reactive side-effect coordinator (runs outside render closures):
+    // - Keeps remembered sub-tabs synced with external `right_panel_route` updates (`P2-2`);
+    // - Invalidates stale Git snapshots / HTML detail / history locks on thread switch (`P1-5`);
+    // - Triggers `LoadRemoteThreadChanges` when viewing remote Diff (`P1-4`);
+    // - Executes foreground `MarkChangesRead` gate strictly outside render (`P2-5`, `P2-10`).
+    {
+        let cx_eff = cx.clone();
+        let ctl_eff = Rc::clone(&ctl);
+        effect(move || {
+            let _active = cx_eff.store.signals.active_thread.get();
+            let route = cx_eff.store.signals.right_panel_route.get();
+            let open = cx_eff.store.signals.right_panel_open.get();
+            let _win_active = cx_eff.store.signals.workbench_window_active.get();
+            let _ws_rev = cx_eff.store.signals.workspace_rev.get();
+            let _ov_rev = cx_eff.store.signals.overlay_rev.get();
+            let diff_mode = ctl_eff.diff_section_mode.get();
+
+            ctl_eff.sync_remembered_subtab_from_route(route);
+            ctl_eff.sync_on_active_thread_change(&cx_eff);
+
+            if open && route == RightPanelRoute::Review(ReviewSubTab::Diff) {
+                if cx_eff.store.model.borrow().active_remote_thread().is_some() {
+                    let _ = ctl_eff.request_remote_thread_changes_if_eligible(&cx_eff);
+                } else if diff_mode == DiffSectionMode::ConfirmedChanges {
+                    let _ = ctl_eff.maybe_mark_changes_read(&cx_eff);
+                }
+            }
         });
     }
 
@@ -491,7 +521,15 @@ fn render_session_section(
 ) -> AnyElement {
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let hover_bg = theme.hover;
-    let badges = select_right_panel_badges(&cx.store);
+    let background_count = {
+        let model = cx.store.model.borrow();
+        let ctx_snap = build_session_context(&model);
+        let agy_count = ctx_snap
+            .agy_background
+            .as_ref()
+            .map_or(0, |bg| bg.detached_task_count + bg.running_subagent_count);
+        agy_count + ctx_snap.running_tools.len()
+    };
 
     let seg = view()
         .test_id("session-sub-segmented")
@@ -508,7 +546,7 @@ fn render_session_section(
         .children(SessionSubTab::ALL.into_iter().enumerate().map(|(ix, sub)| {
             let on = sub == active_sub;
             let badge_count = match sub {
-                SessionSubTab::Background => badges.background_running_count,
+                SessionSubTab::Background => background_count,
                 _ => 0,
             };
             let cx_sub = cx.clone();

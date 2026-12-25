@@ -3,50 +3,62 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
 use nsh_core::prelude::*;
-use workbench_core::command::CoreEvent;
+use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::{RightPanelTab, WindowChromeMode};
 use workbench_core::model::{
     ActiveRemoteThreadState, ApprovalDetail, ApprovalTargetKind, DraftAnnotation, HarnessKind,
     InteractionCard, InteractionPayload, PendingInteractionKind, PendingInteractionRef,
     RemoteHostSidebarState, SequencedTranscriptItem, ThreadRunState, ThreadSummary,
     ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkbenchStore,
+    WorkbenchStore, WorkspaceProject, WorktreePolicy,
 };
-use workbench_core::peer::{RemoteDirEntry, RemotePendingInteraction, RemoteThreadSummary};
+use workbench_core::peer::{
+    PeerCapabilities, RemoteCapabilitiesResponse, RemoteDirEntry, RemotePendingInteraction,
+    RemoteThreadSummary,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::contracts::{
-    AuxSlotPort, CardRenderPort, CardTargetContext, FeatureCtx, FeaturePorts, FilesSubTab,
-    PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PageConsumer,
+    AuxSlotPort, CardRenderPort, CardTargetContext, DraftMutation, FeatureCtx, FeaturePorts,
+    FilesSubTab, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS, PageConsumer,
     PaletteCommandRegistry, PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort,
-    PreflightReviewRequest, ReviewSubTab, RightPanelRoute, SessionSubTab, UiIntent, WindowScope,
+    PreflightReviewRequest, ReviewSubTab, RightPanelRoute, SessionSubTab, ToastActionIntent,
+    UiIntent, WindowScope,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::UiStore;
-use crate::theme::UiPreferences;
+use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone, UiPreferences};
 
 use super::diff_preflight::{
     DEFAULT_DIFF_MAX_RENDER_LINES, DiffAnchor, DiffAnchorCheckResult, DiffAnchorVerifier,
-    DiffPreflightCoordinator, DiffPreflightExecutionMode, DiffPreflightReviewer, GitGroup,
-    parse_git_status, plan_diff_render_lines,
+    DiffPreflightCoordinator, DiffPreflightExecutionMode, DiffPreflightReviewer, GitGroup, GitRow,
+    GitSnapshot, parse_git_status, plan_diff_render_lines,
 };
 use super::files_library::{
-    AssetKind, LibraryFilter, collect_session_assets, parse_html_skeleton,
-    partition_library_assets, request_library_older_history,
+    AssetKind, LibraryFilter, MAX_HTML_SKELETON_READ_BYTES, collect_session_assets,
+    parse_html_skeleton, partition_library_assets, read_html_skeleton_bounded,
+    request_library_older_history, validate_html_preview_path,
 };
 use super::files_tree::{
-    REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RemoteFileBrowserState, collect_visible_local_tree_rows,
+    REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RemoteFileBrowserState,
+    collect_visible_local_tree_rows, render_workspace_tree_subtab,
 };
-use super::review_pending::{PendingCompareState, collect_pending_requests, render_pending_subtab};
+use super::review_pending::{
+    PendingCompareState, PendingRequest, PendingTarget, collect_pending_requests,
+    render_pending_subtab,
+};
 use super::session_context::{
     TokenWindowSource, build_session_context, compute_context_token_breakdown,
 };
-use super::{controller_for_store, install, mount};
+use super::{
+    CONTROLLERS, controller_for_store, install, mount, parse_remote_op_pair, show_workspace_toast,
+};
 
 struct RecordingAuxPort {
     btw_calls: Cell<usize>,
@@ -631,19 +643,20 @@ fn worktree_git_status_diff_anchor_codec_and_large_diff_folding() {
     assert!(!rebound.stale);
     assert_eq!(rebound.original, "let x = 2;");
 
-    // 3. Large diff folding plan (> DEFAULT_DIFF_MAX_RENDER_LINES = 240).
-    let mut raw_diff = String::from("@@ -1,1 +1,320 @@\n");
-    for i in 1..=320 {
+    // 3. Large diff folding plan (> DEFAULT_DIFF_MAX_RENDER_LINES = 400).
+    assert_eq!(DEFAULT_DIFF_MAX_RENDER_LINES, 400);
+    let mut raw_diff = String::from("@@ -1,1 +1,520 @@\n");
+    for i in 1..=520 {
         raw_diff.push_str(&format!("+line {i}\n"));
     }
     let big_file = UnifiedDiffFile::from_unified_diff("src/big.rs", &raw_diff, true);
     let folded = plan_diff_render_lines(&big_file, Some(DEFAULT_DIFF_MAX_RENDER_LINES));
-    assert_eq!(folded.total_lines, 320);
+    assert_eq!(folded.total_lines, 520);
     assert_eq!(folded.visible_lines, DEFAULT_DIFF_MAX_RENDER_LINES);
-    assert_eq!(folded.omitted_lines, 320 - DEFAULT_DIFF_MAX_RENDER_LINES);
+    assert_eq!(folded.omitted_lines, 520 - DEFAULT_DIFF_MAX_RENDER_LINES);
 
     let full = plan_diff_render_lines(&big_file, None);
-    assert_eq!(full.visible_lines, 320);
+    assert_eq!(full.visible_lines, 520);
     assert_eq!(full.omitted_lines, 0);
 }
 
@@ -1172,5 +1185,830 @@ fn static_guard_zero_sub_15px_ui_fonts_and_zero_per_token_row_subscriptions() {
             !src.contains("app.exe 私有工作集") && !src.contains("Harness 进程树"),
             "{name} must NOT embed system memory telemetry inside right panel"
         );
+
+        // 5. P1-1: zero bare `.toast.borrow_mut().show(` calls outside `show_workspace_toast` in `mod.rs`.
+        let bare_toast_calls = src.matches(".toast.borrow_mut().show(").count();
+        let allowed = usize::from(name == "mod.rs");
+        assert_eq!(
+            bare_toast_calls, allowed,
+            "{name} must route all Toasts through show_workspace_toast (found {bare_toast_calls}, allowed {allowed})"
+        );
+
+        // 6. P2-12: non-code/non-diff modules must NEVER reference `code_font`.
+        if !matches!(
+            name,
+            "files_tree.rs" | "review_diff.rs" | "review_pending.rs"
+        ) {
+            assert!(
+                !src.contains("code_font"),
+                "{name} is a pure UI module and must NOT use code_font (< 15px)"
+            );
+        }
+
+        // 7. P1-8: `files_library.rs` must never synchronously call `read_to_string` or `cmd.status()`.
+        if name == "files_library.rs" {
+            assert!(
+                !src.contains("read_to_string") && !src.contains("cmd.status()"),
+                "files_library.rs must never read unbounded files or block synchronously on cmd.status()"
+            );
+        }
     }
+}
+
+struct MutableStubDiffVerifier {
+    results: Mutex<BTreeMap<String, DiffAnchorCheckResult>>,
+}
+
+impl MutableStubDiffVerifier {
+    fn new(results: BTreeMap<String, DiffAnchorCheckResult>) -> Self {
+        Self {
+            results: Mutex::new(results),
+        }
+    }
+
+    fn set(&self, path: &str, result: DiffAnchorCheckResult) {
+        self.results
+            .lock()
+            .expect("lock")
+            .insert(path.to_owned(), result);
+    }
+}
+
+impl DiffAnchorVerifier for MutableStubDiffVerifier {
+    fn verify_anchor(&self, anchor: &DiffAnchor) -> DiffAnchorCheckResult {
+        self.results
+            .lock()
+            .expect("lock")
+            .get(&anchor.path)
+            .cloned()
+            .unwrap_or(DiffAnchorCheckResult::Matched)
+    }
+}
+
+fn make_remote_thread_state(
+    host_id: &str,
+    sw_id: &str,
+    thread_id: &str,
+) -> ActiveRemoteThreadState {
+    ActiveRemoteThreadState {
+        host_id: host_id.to_owned(),
+        host_display_name: format!("Host-{host_id}"),
+        shared_workspace_id: sw_id.to_owned(),
+        subscription_id: 1,
+        summary: RemoteThreadSummary {
+            host_id: host_id.to_owned(),
+            shared_workspace_id: sw_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            title: format!("远端会话 {thread_id}"),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".to_owned(),
+            updated_at_ms: 100,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        },
+        items_by_seq: BTreeMap::new(),
+        thread: make_basic_thread(thread_id, sw_id, "远端会话"),
+        resync_notice: None,
+    }
+}
+
+#[test]
+fn toast_helper_publishes_toast_rev_clears_action_and_schedules_expiry() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(WorkbenchStore::empty_state(), aux, cards);
+
+        cx.store
+            .signals
+            .toast_action
+            .set(Some(ToastActionIntent::RetryBackpressuredCommands));
+        let scheduled: Rc<RefCell<Vec<(u64, Duration)>>> = Rc::new(RefCell::new(Vec::new()));
+        let sched_cb = Rc::clone(&scheduled);
+        *cx.store.toast_expiry_hook.borrow_mut() = Some(Rc::new(move |id, dur| {
+            sched_cb.borrow_mut().push((id, dur));
+        }));
+
+        let prev_rev = cx.store.signals.toast_rev.get_untracked();
+        let id = show_workspace_toast(&cx.store, ToastTone::Success, "已复制命令");
+
+        assert_eq!(cx.store.signals.toast_rev.get_untracked(), prev_rev + 1);
+        assert!(cx.store.signals.toast_action.get_untracked().is_none());
+        assert_eq!(
+            scheduled.borrow().as_slice(),
+            &[(id, TOAST_DEFAULT_DURATION)]
+        );
+        assert_eq!(
+            cx.store
+                .toast
+                .borrow()
+                .current()
+                .map(|t| t.message.as_str()),
+            Some("已复制命令")
+        );
+    });
+    owner.dispose();
+}
+
+#[test]
+fn preflight_ready_cache_invalidates_on_git_epoch_turn_changes_and_ttl_expiry() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .threads
+            .push(make_basic_thread("thr-pf-cache", "ws-1", "预检缓存失效"));
+        model.active_thread_id = Some("thr-pf-cache".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(model, aux, cards);
+        install(&cx);
+
+        let mut init = BTreeMap::new();
+        init.insert("src/hot.rs".to_owned(), DiffAnchorCheckResult::Matched);
+        let verifier = Arc::new(MutableStubDiffVerifier::new(init));
+        let coord = Rc::new(DiffPreflightCoordinator::new(
+            Arc::clone(&verifier) as Arc<dyn DiffAnchorVerifier>,
+            DiffPreflightExecutionMode::Sync,
+        ));
+        let ui_bumps = Rc::new(Cell::new(0usize));
+        let ui_bumps_cb = Rc::clone(&ui_bumps);
+        coord.set_on_state_updated(move || ui_bumps_cb.set(ui_bumps_cb.get() + 1));
+
+        let reviewer = Rc::new(DiffPreflightReviewer::new(
+            Rc::clone(&coord),
+            Some(&cx.store),
+        ));
+        let ann = make_diff_anchor("thr-pf-cache", "src/hot.rs", 7, "let a = 1;")
+            .annotation("diff-hot".to_owned(), "检查这里".to_owned());
+        let req = PreflightReviewRequest {
+            request_id: 1,
+            draft_key: "thr-pf-cache".to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some("thr-pf-cache".to_owned()),
+            annotations: vec![ann],
+        };
+
+        // Initial check -> Ready & cached.
+        assert_eq!(
+            reviewer.review_before_submit(&cx.store, &req),
+            PreflightReviewOutcome::Ready
+        );
+        assert_eq!(ui_bumps.get(), 1);
+
+        // Disk changes underneath!
+        verifier.set(
+            "src/hot.rs",
+            DiffAnchorCheckResult::Stale {
+                current: Some(make_diff_anchor(
+                    "thr-pf-cache",
+                    "src/hot.rs",
+                    7,
+                    "let a = 2;",
+                )),
+            },
+        );
+
+        // 1. Advancing git_epoch immediately invalidates cached Ready -> must return StaleLocked!
+        coord.bump_git_epoch();
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &req),
+            PreflightReviewOutcome::StaleLocked { .. }
+        ));
+
+        // 2. Restore Matched, re-cache Ready, then expire TTL -> next edit on disk MUST be caught!
+        verifier.set("src/hot.rs", DiffAnchorCheckResult::Matched);
+        coord.bump_git_epoch();
+        assert_eq!(
+            reviewer.review_before_submit(&cx.store, &req),
+            PreflightReviewOutcome::Ready
+        );
+        verifier.set("src/hot.rs", DiffAnchorCheckResult::Stale { current: None });
+        coord.expire_cached_ttl_for_test("thr-pf-cache");
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &req),
+            PreflightReviewOutcome::StaleLocked { .. }
+        ));
+
+        // 3. `CoreEvent::TurnChangesUpdated` bumps controller's preflight git_epoch.
+        let ctl = controller_for_store(&cx.store);
+        let epoch_before = ctl.preflight.current_git_epoch();
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::TurnChangesUpdated {
+                thread_id: "thr-pf-cache".to_owned(),
+                changes: Vec::new(),
+            },
+        );
+        assert!(ctl.preflight.current_git_epoch() > epoch_before);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn stale_diff_annotation_recheck_latches_mark_stale_preserves_blocked_priority_and_isolates_rebind_by_thread()
+ {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .threads
+            .push(make_basic_thread("thr-a", "ws-1", "会话 A"));
+        model
+            .threads
+            .push(make_basic_thread("thr-b", "ws-1", "会话 B"));
+        model.active_thread_id = Some("thr-a".to_owned());
+
+        let anchor_a = make_diff_anchor("thr-a", "src/a.rs", 10, "old a");
+        let ann_a = anchor_a.annotation("diff-1".to_owned(), "检查 A".to_owned());
+        let _ = model.upsert_draft_annotation(Some("thr-a"), ann_a);
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // 1. Live recheck latches `mark_stale` via `UiIntent::MutateDraft` AND records rebind
+        //    candidate strictly under `("thr-a", "diff-1")` without colliding with `thr-b`!
+        let cand_a = make_diff_anchor("thr-a", "src/a.rs", 10, "new a");
+        let mut map = BTreeMap::new();
+        map.insert(
+            "src/a.rs".to_owned(),
+            DiffAnchorCheckResult::Stale {
+                current: Some(cand_a.clone()),
+            },
+        );
+        let verifier = StubDiffVerifier::new(map);
+        assert_eq!(ctl.recheck_diff_annotations_with(&cx, &verifier), 1);
+        assert!(ctl.preflight.is_observed_stale("thr-a", "diff-1"));
+        assert!(!ctl.preflight.is_observed_stale("thr-b", "diff-1"));
+        assert_eq!(
+            ctl.preflight.rebind_candidate("thr-a", "diff-1"),
+            Some(cand_a)
+        );
+        assert_eq!(ctl.preflight.rebind_candidate("thr-b", "diff-1"), None);
+
+        let latched = dispatched
+            .borrow()
+            .iter()
+            .find_map(|intent| match intent {
+                UiIntent::MutateDraft {
+                    target_owner,
+                    mutation: DraftMutation::UpsertAnnotation(updated),
+                    ..
+                } if target_owner.as_deref() == Some("thr-a") => DiffAnchor::decode(updated),
+                _ => None,
+            })
+            .expect("expected MutateDraft UpsertAnnotation with latched stale");
+        assert!(latched.stale);
+
+        // 2. P2-1: Latched stale anchor MUST NOT short-circuit `Blocked` priority on sibling anchor
+        //    AND must still populate rebind candidates for latched stale anchors!
+        let mut latched_anchor = make_diff_anchor("thr-a", "src/latched.rs", 5, "old");
+        let mut latched_ann = latched_anchor.annotation("diff-latched".to_owned(), "n1".to_owned());
+        latched_anchor.mark_stale(&mut latched_ann);
+
+        let blocked_ann = make_diff_anchor("thr-a", "src/broken.rs", 1, "x")
+            .annotation("diff-broken".to_owned(), "n2".to_owned());
+        let mut map2 = BTreeMap::new();
+        map2.insert(
+            "src/latched.rs".to_owned(),
+            DiffAnchorCheckResult::Stale {
+                current: Some(make_diff_anchor("thr-a", "src/latched.rs", 5, "fresh")),
+            },
+        );
+        map2.insert(
+            "src/broken.rs".to_owned(),
+            DiffAnchorCheckResult::Blocked {
+                reason: "仓库损坏".to_owned(),
+            },
+        );
+        let verifier2 = StubDiffVerifier::new(map2);
+        let req_mixed = PreflightReviewRequest {
+            request_id: 901,
+            draft_key: "thr-a".to_owned(),
+            draft_version: 2,
+            host_id: None,
+            thread_id: Some("thr-a".to_owned()),
+            annotations: vec![latched_ann.clone(), blocked_ann],
+        };
+        let decoded = DiffPreflightCoordinator::validate_structural(&req_mixed)
+            .expect("latched stale must not short-circuit validate_structural");
+        assert_eq!(decoded.len(), 2);
+        let batch = DiffPreflightCoordinator::evaluate_anchors(&verifier2, 901, &decoded);
+        assert!(matches!(
+            batch.outcome,
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+        assert_eq!(
+            batch
+                .rebind_candidates
+                .get(&("thr-a".to_owned(), "diff-latched".to_owned()))
+                .and_then(Option::as_ref)
+                .map(|a| a.original.as_str()),
+            Some("fresh")
+        );
+    });
+    owner.dispose();
+}
+
+#[test]
+fn remote_diff_loading_dispatches_command_respects_capability_and_parses_errors_without_file_scope()
+{
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        // Parse helper checks.
+        assert_eq!(
+            parse_remote_op_pair(
+                "LoadRemoteThreadChanges(peer-a/rthr-1)",
+                "LoadRemoteThreadChanges("
+            ),
+            Some(("peer-a".to_owned(), "rthr-1".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_op_pair(
+                "LoadRemoteWorkspaceDir(peer-a/sw-1)",
+                "LoadRemoteWorkspaceDir("
+            ),
+            Some(("peer-a".to_owned(), "sw-1".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_op_pair(
+                "LoadRemoteThreadChanges(malformed)",
+                "LoadRemoteThreadChanges("
+            ),
+            None
+        );
+
+        let mut model = WorkbenchStore::empty_state();
+        model.active_remote_thread = Some(make_remote_thread_state("peer-a", "sw-1", "rthr-1"));
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // 1. Permitted remote thread -> dispatches `UiCommand::LoadRemoteThreadChanges` once.
+        assert!(ctl.request_remote_thread_changes_if_eligible(&cx));
+        assert!(!ctl.request_remote_thread_changes_if_eligible(&cx));
+        assert!(dispatched.borrow().iter().any(|intent| matches!(
+            intent,
+            UiIntent::DispatchCore(cmd) if matches!(
+                cmd.as_ref(),
+                UiCommand::LoadRemoteThreadChanges { host_id, thread_id, .. }
+                    if host_id == "peer-a" && thread_id == "rthr-1"
+            )
+        )));
+
+        // 2. 403 error on `LoadRemoteThreadChanges(peer-a/rthr-1)` MUST be observed EVEN WHEN
+        //    `remote_files.scope` is `None` (WorkspaceTree never opened)!
+        assert!(ctl.remote_files.borrow().scope.is_none());
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::Error {
+                operation: "LoadRemoteThreadChanges(peer-a/rthr-1)".to_owned(),
+                message: "403 permission_denied: allow_read_diff".to_owned(),
+            },
+        );
+        assert_eq!(
+            ctl.remote_changes_denied.borrow().as_ref(),
+            Some(&("peer-a".to_owned(), "rthr-1".to_owned()))
+        );
+
+        // 3. Mismatched host error for `LoadRemoteWorkspaceDir(peer-other/sw-x)` must NOT pollute
+        //    active `remote_files` bound to `(peer-a, sw-1)`.
+        ctl.remote_files
+            .borrow_mut()
+            .sync_scope(Some(("peer-a".to_owned(), "sw-1".to_owned())));
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::Error {
+                operation: "LoadRemoteWorkspaceDir(peer-other/sw-x)".to_owned(),
+                message: "network timeout".to_owned(),
+            },
+        );
+        assert!(ctl.remote_files.borrow().dir_error.is_none());
+
+        // 4. Capability cache with `allow_read_diff = false` immediately marks denied without RPC.
+        {
+            let mut m = cx.store.model.borrow_mut();
+            m.remote_capabilities_cache.insert(
+                ("peer-b".to_owned(), "sw-2".to_owned()),
+                RemoteCapabilitiesResponse {
+                    host_id: "peer-b".to_owned(),
+                    shared_workspace_id: Some("sw-2".to_owned()),
+                    harnesses: Vec::new(),
+                    models_by_harness: BTreeMap::new(),
+                    capabilities: PeerCapabilities {
+                        allow_read_diff: false,
+                        ..Default::default()
+                    },
+                    features: Vec::new(),
+                },
+            );
+            m.active_remote_thread = Some(make_remote_thread_state("peer-b", "sw-2", "rthr-2"));
+        }
+        let prev_len = dispatched.borrow().len();
+        assert!(!ctl.request_remote_thread_changes_if_eligible(&cx));
+        assert_eq!(dispatched.borrow().len(), prev_len);
+        assert_eq!(
+            ctl.remote_changes_denied.borrow().as_ref(),
+            Some(&("peer-b".to_owned(), "rthr-2".to_owned()))
+        );
+    });
+    owner.dispose();
+}
+
+#[test]
+fn git_snapshot_and_diff_editor_isolate_strictly_across_threads_remote_and_archived() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(WorkspaceProject {
+            id: "ws-a".to_owned(),
+            name: "RepoA".to_owned(),
+            path: "D:/repo-a".to_owned(),
+            short_badge: "A".to_owned(),
+            last_active_label: "刚刚".to_owned(),
+            worktree_policy: WorktreePolicy::default(),
+            is_unity_project: false,
+        });
+        model.workspaces.push(WorkspaceProject {
+            id: "ws-b".to_owned(),
+            name: "RepoB".to_owned(),
+            path: "D:/repo-b".to_owned(),
+            short_badge: "B".to_owned(),
+            last_active_label: "刚刚".to_owned(),
+            worktree_policy: WorktreePolicy::default(),
+            is_unity_project: false,
+        });
+        model
+            .threads
+            .push(make_basic_thread("thr-a", "ws-a", "线程 A"));
+        model
+            .threads
+            .push(make_basic_thread("thr-b", "ws-b", "线程 B"));
+        model.active_thread_id = Some("thr-a".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // Seed Git snapshot & editor on thread A.
+        let scope_a = ctl.current_git_scope(&cx.store).expect("scope A");
+        *ctl.git_snapshot_scope.borrow_mut() = Some(scope_a);
+        *ctl.git_snapshot.borrow_mut() = Some(Ok(GitSnapshot {
+            root: "D:/repo-a".to_owned(),
+            base: "abc1234".to_owned(),
+            rows: vec![GitRow {
+                group: GitGroup::Unstaged,
+                path: "src/a.rs".to_owned(),
+                status: 'M',
+            }],
+            selected_row: None,
+            patch: None,
+        }));
+        *ctl.selected_git_row.borrow_mut() = Some(GitRow {
+            group: GitGroup::Unstaged,
+            path: "src/a.rs".to_owned(),
+            status: 'M',
+        });
+        ctl.open_diff_editor(make_diff_anchor("thr-a", "src/a.rs", 12, "let x = 1;"));
+        ctl.update_diff_editor_note("thr-a", "线程 A 批注".to_owned());
+
+        // Switch active thread to B -> `sync_git_scope` clears A's snapshot & selected row,
+        // bumps generation, and `diff_editor_for_thread("thr-b")` is None!
+        let gen_before = ctl.git_request_gen.get();
+        cx.store.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
+        assert!(ctl.sync_git_scope(&cx.store));
+        assert!(ctl.git_request_gen.get() > gen_before);
+        assert!(ctl.git_snapshot.borrow().is_none());
+        assert!(ctl.selected_git_row.borrow().is_none());
+        assert!(ctl.diff_editor_for_thread("thr-b").is_none());
+
+        // Attempting to save thread A's editor while thread B is active MUST be rejected!
+        assert!(!ctl.save_diff_editor(&cx, "thr-a"));
+        assert!(dispatched.borrow().is_empty());
+
+        // Switching to archived mode on thread A MUST also reject save!
+        {
+            let mut m = cx.store.model.borrow_mut();
+            m.active_thread_id = Some("thr-a".to_owned());
+            m.viewing_archived_thread = Some(make_basic_thread("thr-arch", "ws-a", "归档会话"));
+        }
+        assert!(!ctl.save_diff_editor(&cx, "thr-a"));
+
+        // Clearing archived mode and saving on active thread A succeeds cleanly!
+        cx.store.model.borrow_mut().viewing_archived_thread = None;
+        assert!(ctl.save_diff_editor(&cx, "thr-a"));
+        assert_eq!(dispatched.borrow().len(), 1);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn pending_rejection_note_isolates_by_target_approval_omits_note_and_blocks_double_submit() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(WorkbenchStore::empty_state(), aux, cards);
+        let ctl = controller_for_store(&cx.store);
+
+        let key_a = PendingTarget {
+            remote: false,
+            host: "本机".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-a".to_owned(),
+            interaction: "int-a".to_owned(),
+        };
+        let key_b = PendingTarget {
+            remote: false,
+            host: "本机".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-b".to_owned(),
+            interaction: "int-b".to_owned(),
+        };
+        let req_a = PendingRequest {
+            key: key_a.clone(),
+            name: "本机 · ws-1".to_owned(),
+            title: "会话 A".to_owned(),
+            subtitle: "本机 · ws-1".to_owned(),
+            summary: "命令 A".to_owned(),
+            kind: PendingInteractionKind::Approval,
+        };
+        let req_b = PendingRequest {
+            key: key_b.clone(),
+            name: "本机 · ws-1".to_owned(),
+            title: "会话 B".to_owned(),
+            subtitle: "本机 · ws-1".to_owned(),
+            summary: "命令 B".to_owned(),
+            kind: PendingInteractionKind::Approval,
+        };
+
+        // Draft typed on A must NOT leak to B!
+        ctl.select_pending_request(req_a.clone());
+        ctl.set_pending_reason_draft_for(key_a.clone(), "拒绝理由 A".to_owned());
+        ctl.select_pending_request(req_b.clone());
+        assert_eq!(ctl.pending_reason_draft_for(&key_b), "");
+        assert_eq!(ctl.take_pending_reason_note_for(&key_b), None);
+        assert_eq!(ctl.pending_reason_draft_for(&key_a), "拒绝理由 A");
+
+        // Double-submit guard blocks duplicate submit for same target.
+        assert!(ctl.begin_pending_submit(key_b.clone()));
+        assert!(!ctl.begin_pending_submit(key_b.clone()));
+
+        // Selecting a pinned compare target as primary deduplicates `pinned_compare` (`P2-9`).
+        let mut cmp = PendingCompareState {
+            primary: Some(req_a.clone()),
+            pinned_compare: Some(req_b.clone()),
+        };
+        cmp.select_primary(req_b.clone());
+        assert_eq!(cmp.primary.as_ref().map(|r| &r.key), Some(&key_b));
+        assert!(cmp.pinned_compare.is_none());
+    });
+    owner.dispose();
+}
+
+#[test]
+fn html_preview_validates_workspace_bounds_bounds_skeleton_read_and_never_caches_failure() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let base = std::env::temp_dir().join(format!("sb-wo211-html-test-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.html");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).expect("create ws");
+
+        let ok_html = ws.join("report.html");
+        let mut big_html = String::from(
+            "<html><head><title>测试报告</title></head><body><h1>摘要</h1><p>核心结论</p>",
+        );
+        big_html.push_str(&"x".repeat(MAX_HTML_SKELETON_READ_BYTES * 2));
+        big_html.push_str("</body></html>");
+        std::fs::write(&ok_html, &big_html).expect("write ok html");
+        std::fs::write(&outside, "<html><title>Secret</title></html>").expect("write outside");
+
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. Path traversal `../outside.html` and outside absolute path MUST be rejected!
+        assert!(validate_html_preview_path(Some(&ws_str), "../outside.html", None).is_err());
+        assert!(
+            validate_html_preview_path(Some(&ws_str), &outside.to_string_lossy(), Some(&outside),)
+                .is_err()
+        );
+
+        // 2. Valid in-workspace HTML path passes and bounded skeleton reads cleanly.
+        let canon = validate_html_preview_path(Some(&ws_str), "report.html", Some(&ok_html))
+            .expect("valid workspace html");
+        let skel = read_html_skeleton_bounded(&canon, "report.html").expect("bounded skeleton");
+        assert_eq!(skel.title, "测试报告");
+        assert_eq!(skel.headings, vec!["摘要"]);
+
+        // 3. Opening HTML detail in headless test degrades to skeleton and NEVER caches failure!
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(WorkbenchStore::empty_state(), aux, cards);
+        let ctl = controller_for_store(&cx.store);
+
+        assert!(!ctl.open_html_detail(
+            &cx,
+            "bad".to_owned(),
+            "outside.html".to_owned(),
+            Some(ws_str.clone()),
+            "../outside.html".to_owned(),
+            None,
+        ));
+        assert!(ctl.html_detail_state.borrow().is_none());
+
+        assert!(ctl.open_html_detail(
+            &cx,
+            "report.html".to_owned(),
+            "report.html".to_owned(),
+            Some(ws_str),
+            "report.html".to_owned(),
+            Some(ok_html),
+        ));
+        let st = ctl
+            .html_detail_state
+            .borrow()
+            .clone()
+            .expect("html detail state");
+        assert!(!st.loading);
+        assert_eq!(
+            st.skeleton.as_ref().map(|s| s.title.as_str()),
+            Some("测试报告")
+        );
+        assert!(ctl.html_snapshot_cache.borrow().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn remote_root_non_403_error_stops_infinite_retry_until_manual_refresh() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.active_remote_thread = Some(make_remote_thread_state("peer-r", "sw-r", "rthr-r"));
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // First render triggers exactly 1 root dir load.
+        let _ = render_workspace_tree_subtab(cx.clone(), Rc::clone(&ctl));
+        assert_eq!(dispatched.borrow().len(), 1);
+
+        // Non-403 RPC error arrives (e.g. network timeout).
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::Error {
+                operation: "LoadRemoteWorkspaceDir(peer-r/sw-r)".to_owned(),
+                message: "rpc timeout".to_owned(),
+            },
+        );
+        assert_eq!(
+            ctl.remote_files.borrow().dir_error.as_deref(),
+            Some("rpc timeout")
+        );
+
+        // Subsequent re-renders MUST NOT retry infinitely!
+        let _ = render_workspace_tree_subtab(cx.clone(), Rc::clone(&ctl));
+        let _ = render_workspace_tree_subtab(cx.clone(), Rc::clone(&ctl));
+        assert_eq!(dispatched.borrow().len(), 1);
+
+        // Manual refresh explicitly clears error and dispatches exactly 1 retry.
+        ctl.refresh_remote_dir(&cx, "peer-r".to_owned(), "sw-r".to_owned(), String::new());
+        assert_eq!(dispatched.borrow().len(), 2);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn first_time_local_file_preview_is_not_wiped_when_workspace_tree_renders() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let ws = std::env::temp_dir().join(format!("sb-wo211-preview-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("src")).expect("create src");
+        std::fs::write(ws.join("src/hello.rs"), "fn main() {}\n").expect("write file");
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let mut model = WorkbenchStore::empty_state();
+        model.workspaces.push(WorkspaceProject {
+            id: "ws-prev".to_owned(),
+            name: "PrevRepo".to_owned(),
+            path: ws_str,
+            short_badge: "PR".to_owned(),
+            last_active_label: "刚刚".to_owned(),
+            worktree_policy: WorktreePolicy::default(),
+            is_unity_project: false,
+        });
+        model
+            .threads
+            .push(make_basic_thread("thr-prev", "ws-prev", "预览会话"));
+        model.active_thread_id = Some("thr-prev".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, _) = make_test_ctx(model, aux, cards);
+        let ctl = controller_for_store(&cx.store);
+
+        // Controller has NEVER opened WorkspaceTree yet (`local_workspace_root == None`).
+        assert!(ctl.local_workspace_root.borrow().is_none());
+
+        // Open preview from Library / `preview_artifact`, then render WorkspaceTree!
+        ctl.open_local_file_preview(&cx, "src/hello.rs".to_owned());
+        assert!(ctl.local_preview.borrow().is_some());
+
+        let _ = render_workspace_tree_subtab(cx.clone(), Rc::clone(&ctl));
+        assert_eq!(
+            ctl.local_preview
+                .borrow()
+                .as_ref()
+                .map(|d| d.relative_path.as_str()),
+            Some("src/hello.rs")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    });
+    owner.dispose();
+}
+
+#[test]
+fn controller_registry_evicts_on_owner_dispose_and_history_pagination_is_single_flight() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let before_count = CONTROLLERS.with(|reg| reg.borrow().len());
+
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut t = make_basic_thread("thr-sf", "ws-1", "单飞分页会话");
+        t.earliest_loaded_seq = Some(20);
+        t.has_unread_changes = true;
+        model.threads.push(t);
+        model.active_thread_id = Some("thr-sf".to_owned());
+
+        let aux = Rc::new(RecordingAuxPort::new());
+        let cards = Rc::new(RecordingCardPort::new());
+        let (cx, dispatched) = make_test_ctx(model, aux, cards);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        // Single-flight history pagination: second click while in-flight is ignored.
+        assert!(request_library_older_history(&cx, &ctl));
+        assert!(!request_library_older_history(&cx, &ctl));
+        assert_eq!(dispatched.borrow().len(), 1);
+
+        // Error clears single-flight lock cleanly.
+        cx.ports.event_observers.notify(
+            &cx.store,
+            &CoreEvent::Error {
+                operation: "LoadOlderTranscriptPage".to_owned(),
+                message: "db busy".to_owned(),
+            },
+        );
+        assert!(!ctl.is_library_history_loading());
+        assert!(request_library_older_history(&cx, &ctl));
+        assert_eq!(dispatched.borrow().len(), 2);
+
+        // `maybe_mark_changes_read` clears `has_unread_changes` in memory AND dispatches command.
+        cx.store.signals.right_panel_open.set(true);
+        cx.store
+            .signals
+            .right_panel_route
+            .set(RightPanelRoute::Review(ReviewSubTab::Diff));
+        cx.store.signals.workbench_window_active.set(true);
+        assert!(ctl.maybe_mark_changes_read(&cx));
+        assert!(!cx.store.model.borrow().threads[0].has_unread_changes);
+    });
+    owner.dispose();
+
+    // Registry entry MUST have been evicted automatically on `app_owner` disposal (`P2-14`)!
+    let after_count = CONTROLLERS.with(|reg| reg.borrow().len());
+    assert_eq!(after_count, before_count);
 }

@@ -4,10 +4,11 @@
 //! - Constructs exact per-request [`CardTargetContext`] (`local(thread_id)` or
 //!   `remote(host_id, Some(shared_workspace_id), thread_id)`) and delegates rendering of live
 //!   interaction cards to `cx.ports.cards.render_interaction_card` without cross-thread mixing.
-//! - Supports 4-tuple binding verification (`host`, `workspace`, `thread`, `interaction`),
-//!   evidence display, optional rejection reason, and read-only Compare View swapping without
-//!   mutating `active_thread_id` or touching composer drafts.
-//! - Strictly respects the `>= 15px` UI typography floor (`>= 13px` for diff/command code).
+//! - Isolates rejection reason drafts strictly per [`PendingTarget`] (`P1-7`), attaches notes
+//!   exclusively to rejections (never approvals, `P2-9`), and guards against double-submit via
+//!   `pending_submitting`.
+//! - Uses `ui_font` (`>= 15px`) for all UI metadata including 4-tuple verification (`P2-12`),
+//!   and `code_font` (`>= 13px`) strictly for command/diff code blocks.
 
 use nsh_base::input;
 use nsh_core::prelude::*;
@@ -20,8 +21,8 @@ use workbench_core::theme::SignalPriority;
 use crate::contracts::{ApprovalDecision, CardTargetContext, FeatureCtx, UiIntent};
 use crate::theme::{NshTheme, ToastTone, current_theme, with_neutral_focus};
 
-use super::WorkspaceController;
 use super::review_diff::render_unified_diff_readonly;
+use super::{WorkspaceController, show_workspace_toast};
 
 /// Exact 4-tuple coordinate binding one pending approval or question across local & remote hosts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,8 +173,7 @@ pub fn collect_pending_requests(store: &WorkbenchStore) -> Vec<PendingRequest> {
     result
 }
 
-/// Resolves the resident [`InteractionCard`] for `target` from `store` (strictly matching
-/// `(host, workspace, thread, interaction)`).
+/// Resolves the resident [`InteractionCard`] for `target` from `store`.
 pub fn resolve_pending_interaction_card<'a>(
     store: &'a WorkbenchStore,
     target: &PendingTarget,
@@ -224,6 +224,18 @@ pub struct PendingCompareState {
 }
 
 impl PendingCompareState {
+    /// Selects `req` as primary and clears `pinned_compare` if it matches the same key (`P2-9`).
+    pub fn select_primary(&mut self, req: PendingRequest) {
+        if self
+            .pinned_compare
+            .as_ref()
+            .is_some_and(|p| p.key == req.key)
+        {
+            self.pinned_compare = None;
+        }
+        self.primary = Some(req);
+    }
+
     /// Pins `req` as the read-only comparison reference (if distinct from primary).
     pub fn pin_compare(&mut self, req: PendingRequest) {
         if self.primary.as_ref().is_some_and(|p| p.key == req.key) {
@@ -254,17 +266,24 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
     let code_font = px(theme.typo.code_size.max(13.));
 
-    let (all_requests, compare_state, expanded_reason, reason_draft, copied_key) = {
+    let (all_requests, compare_state, expanded_reason, submitting_target, copied_key) = {
         let model = cx.store.model.borrow();
         let reqs = collect_pending_requests(&model);
         let cmp = ctl.pending_compare.borrow().clone();
         let exp = ctl.pending_expanded_reason.borrow().clone();
-        let reason = ctl.pending_reason_draft.borrow().clone();
+        let sub = ctl.pending_submitting.borrow().clone();
         let copied = ctl.copied_key.borrow().clone();
-        (reqs, cmp, exp, reason, copied)
+        (reqs, cmp, exp, sub, copied)
     };
 
-    if let Some(selected) = compare_state.primary.clone() {
+    if let Some(selected_snap) = compare_state.primary.clone() {
+        // Refresh title/summary from the live request list if still present (`P2-9`).
+        let selected = all_requests
+            .iter()
+            .find(|r| r.key == selected_snap.key)
+            .cloned()
+            .unwrap_or(selected_snap);
+        let reason_draft = ctl.pending_reason_draft_for(&selected.key);
         return render_pending_detail_view(
             cx,
             ctl,
@@ -276,11 +295,11 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
             all_requests,
             expanded_reason,
             reason_draft,
+            submitting_target,
             copied_key,
         );
     }
 
-    // List overview of all cross-session pending approvals & questions.
     let mut list = scroll()
         .test_id("workspace-pending-list-scroll")
         .flex_1()
@@ -290,6 +309,47 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
         .flex()
         .flex_col()
         .gap(px(10.));
+
+    if let Some(ref pinned) = compare_state.pinned_compare {
+        let ctl_unpin = std::rc::Rc::clone(&ctl);
+        let hover_bg = theme.hover;
+        list = list.child(
+            view()
+                .test_id("workspace-pending-pinned-banner")
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.brand.opacity(0.4))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    view().flex_1().min_w(px(0.)).child(
+                        text(SharedString::from(format!("已钉选对照：{}", pinned.title)))
+                            .text_size(ui_font)
+                            .text_color(theme.brand)
+                            .truncate(),
+                    ),
+                )
+                .child(with_neutral_focus(
+                    view()
+                        .test_id("btn-pending-banner-clear-pin")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(theme.r_chip)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_press(move || ctl_unpin.clear_compare_request())
+                        .child(text("取消").text_size(ui_font).text_color(theme.text_muted)),
+                    &theme,
+                )),
+        );
+    }
 
     if all_requests.is_empty() {
         return list
@@ -410,8 +470,6 @@ pub fn render_pending_subtab(cx: FeatureCtx, ctl: std::rc::Rc<WorkspaceControlle
                     .whitespace_normal(),
             );
 
-        // Delegate live interaction card rendering to `209` (`CardRenderPort`) with the
-        // exact per-request `CardTargetContext` (never the currently active unrelated thread!).
         if let Some(card) = resident_card.as_ref() {
             let delegated = cx
                 .ports
@@ -519,12 +577,14 @@ fn render_pending_detail_view(
     all_requests: Vec<PendingRequest>,
     expanded_reason: Option<PendingTarget>,
     reason_draft: String,
+    submitting_target: Option<PendingTarget>,
     copied_key: Option<String>,
 ) -> AnyElement {
     let key = &selected.key;
     let live = all_requests
         .iter()
         .any(|r| r.key == *key && r.kind == selected.kind);
+    let busy = submitting_target.as_ref() == Some(key);
     let (detail, resident_card) = {
         let model = cx.store.model.borrow();
         (
@@ -625,7 +685,6 @@ fn render_pending_detail_view(
         .flex_col()
         .gap(px(10.));
 
-    // Read-only Compare View summary banner when another item is pinned for comparison.
     if let Some(ref cmp) = pinned_compare {
         let cmp_detail = {
             let model = cx.store.model.borrow();
@@ -677,7 +736,23 @@ fn render_pending_detail_view(
         );
     }
 
-    if !live {
+    if busy {
+        body = body.child(
+            view()
+                .test_id("workspace-pending-submitting")
+                .w_full()
+                .p(px(12.))
+                .rounded(theme.r_shell)
+                .bg(theme.raised)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    text("正在提交审批结果 · 等待回执…")
+                        .text_size(ui_font)
+                        .text_color(theme.text),
+                ),
+        );
+    } else if !live {
         let ctl_ret = std::rc::Rc::clone(&ctl);
         body = body.child(
             view()
@@ -766,7 +841,6 @@ fn render_pending_detail_view(
         ));
         body = body.child(q_box);
     } else {
-        // Approval evidence card + 4-tuple verification + action bar.
         let mut evidence = view()
             .test_id("workspace-pending-approval-evidence")
             .w_full()
@@ -891,6 +965,7 @@ fn render_pending_detail_view(
             );
         }
 
+        // P2-12: 4-tuple verification metadata is UI text, strictly `>= 15px` (`ui_font`).
         body = body.child(evidence).child(
             view()
                 .test_id("workspace-pending-quad-verify")
@@ -915,7 +990,7 @@ fn render_pending_detail_view(
                         key.host, key.workspace, key.thread, key.interaction
                     )))
                     .font_family(theme.fonts.mono_stack.clone())
-                    .text_size(code_font)
+                    .text_size(ui_font)
                     .text_color(theme.text_muted)
                     .whitespace_normal(),
                 )
@@ -926,7 +1001,6 @@ fn render_pending_detail_view(
                 ),
         );
 
-        // Append other pending requests for quick switching or pinning into Compare View.
         for (ix, other) in all_requests
             .into_iter()
             .filter(|r| r.key != *key)
@@ -982,11 +1056,11 @@ fn render_pending_detail_view(
             );
         }
 
-        // Bottom decision action bar.
         let show_reason = expanded_reason.as_ref() == Some(key);
         let ctl_reason_toggle = std::rc::Rc::clone(&ctl);
         let key_reason = key.clone();
         let ctl_reason_edit = std::rc::Rc::clone(&ctl);
+        let key_reason_edit = key.clone();
         let cx_reject = cx.clone();
         let ctl_reject = std::rc::Rc::clone(&ctl);
         let key_reject = key.clone();
@@ -1028,14 +1102,16 @@ fn render_pending_detail_view(
                     .text_size(ui_font)
                     .text_color(theme.text)
                     .multiline(true)
-                    .placeholder("可选：填写拒绝或审批备注…")
-                    .value(reason_draft.clone())
+                    .placeholder("可选：填写拒绝理由…")
+                    .value(reason_draft)
                     .on_change(move |text: &str| {
-                        ctl_reason_edit.set_pending_reason_draft(text.to_owned());
+                        ctl_reason_edit
+                            .set_pending_reason_draft_for(key_reason_edit.clone(), text.to_owned());
                     }),
             );
         }
 
+        let can_submit = submitting_target.is_none();
         let mut controls = view()
             .w_full()
             .flex()
@@ -1050,22 +1126,34 @@ fn render_pending_detail_view(
                     .rounded(theme.r_control)
                     .border_1()
                     .border_color(theme.bad.opacity(0.45))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_press(move || {
-                        let note = ctl_reject.take_pending_reason_note();
-                        cx_reject.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
-                            host_id: key_reject.remote.then(|| key_reject.host.clone()),
-                            shared_workspace_id: key_reject
-                                .remote
-                                .then(|| key_reject.workspace.clone()),
-                            thread_id: key_reject.thread.clone(),
-                            interaction_id: key_reject.interaction.clone(),
-                            approved: false,
-                            for_session: false,
-                            note,
-                        }));
-                        ctl_reject.clear_selected_pending();
+                    .when(can_submit, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_press(move || {
+                                if !ctl_reject.begin_pending_submit(key_reject.clone()) {
+                                    return;
+                                }
+                                let note = ctl_reject.take_pending_reason_note_for(&key_reject);
+                                cx_reject.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
+                                    host_id: key_reject.remote.then(|| key_reject.host.clone()),
+                                    shared_workspace_id: key_reject
+                                        .remote
+                                        .then(|| key_reject.workspace.clone()),
+                                    thread_id: key_reject.thread.clone(),
+                                    interaction_id: key_reject.interaction.clone(),
+                                    approved: false,
+                                    for_session: false,
+                                    note,
+                                }));
+                                show_workspace_toast(
+                                    &cx_reject.store,
+                                    ToastTone::Info,
+                                    "已提交拒绝决定",
+                                );
+                                if !key_reject.remote {
+                                    ctl_reject.clear_selected_pending();
+                                }
+                            })
                     })
                     .child(text("拒绝").text_size(ui_font).text_color(theme.bad)),
                 theme,
@@ -1094,7 +1182,7 @@ fn render_pending_detail_view(
             ))
             .child(view().flex_1());
 
-        if detail.is_some() && is_live_approval {
+        if detail.is_some() && is_live_approval && can_submit {
             controls = controls.child(with_neutral_focus(
                 view()
                     .test_id("btn-pending-approve")
@@ -1104,7 +1192,10 @@ fn render_pending_detail_view(
                     .bg(theme.text)
                     .cursor_pointer()
                     .on_press(move || {
-                        let note = ctl_approve.take_pending_reason_note();
+                        if !ctl_approve.begin_pending_submit(key_approve.clone()) {
+                            return;
+                        }
+                        // P2-9: approval NEVER carries a rejection reason note.
                         cx_approve.dispatch(UiIntent::ResolveApproval(ApprovalDecision {
                             host_id: key_approve.remote.then(|| key_approve.host.clone()),
                             shared_workspace_id: key_approve
@@ -1114,14 +1205,16 @@ fn render_pending_detail_view(
                             interaction_id: key_approve.interaction.clone(),
                             approved: true,
                             for_session: false,
-                            note,
+                            note: None,
                         }));
-                        let _ = cx_approve
-                            .store
-                            .toast
-                            .borrow_mut()
-                            .show(ToastTone::Success, "已提交批准请求");
-                        ctl_approve.clear_selected_pending();
+                        show_workspace_toast(
+                            &cx_approve.store,
+                            ToastTone::Success,
+                            "已提交批准请求",
+                        );
+                        if !key_approve.remote {
+                            ctl_approve.clear_selected_pending();
+                        }
                     })
                     .child(
                         text(SharedString::from(format!(
