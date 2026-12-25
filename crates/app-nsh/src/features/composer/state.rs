@@ -309,7 +309,10 @@ impl ComposerRuntime {
     }
 
     pub fn bump_local(&self) {
-        self.state.borrow_mut().local_version = self.state.borrow().local_version.saturating_add(1);
+        {
+            let mut st = self.state.borrow_mut();
+            st.local_version = st.local_version.saturating_add(1);
+        }
         if let Some(sigs) = *self.mounted_signals.borrow() {
             let next = sigs.local_rev.get_untracked().saturating_add(1);
             sigs.local_rev.set(next);
