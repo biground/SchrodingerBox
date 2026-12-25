@@ -843,7 +843,8 @@ fn render_git_diff_with_annotations(
     let (is_remote, is_archived, active_tid, file_annotations) = {
         let model = cx.store.model.borrow();
         let is_remote = model.active_remote_thread().is_some();
-        let is_archived = model.is_viewing_archived_thread();
+        let is_archived =
+            model.is_viewing_archived_thread() || model.viewing_archived_thread.is_some();
         let active_tid = model.active_thread_id.clone();
         let anns: Vec<(String, DiffAnchor, String, bool, Option<DiffAnchor>)> = active_tid
             .as_deref()

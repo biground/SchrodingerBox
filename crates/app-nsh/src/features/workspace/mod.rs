@@ -79,6 +79,10 @@ pub fn show_workspace_toast(ui: &UiStore, tone: ToastTone, message: impl Into<St
     id
 }
 
+fn is_archived_view_active(model: &workbench_core::model::WorkbenchStore) -> bool {
+    model.is_viewing_archived_thread() || model.viewing_archived_thread.is_some()
+}
+
 /// Parses a `CoreEvent::Error` operation formatted as `"<prefix><first>/<second>)"` into
 /// `(first, second)` (`P1-4`, `P2-3`). Returns `None` when malformed or missing either side.
 pub fn parse_remote_op_pair(operation: &str, prefix: &str) -> Option<(String, String)> {
@@ -471,7 +475,7 @@ impl WorkspaceController {
         }
         let tid = {
             let mut model = cx.store.model.borrow_mut();
-            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+            if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return false;
             }
             let Some(tid) = model.active_thread_id.clone() else {
@@ -556,7 +560,7 @@ impl WorkspaceController {
 
     pub fn resolve_local_git_dir(&self, ui: &UiStore) -> Option<String> {
         let model = ui.model.borrow();
-        if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+        if model.is_remote_composer_target() || is_archived_view_active(&model) {
             return None;
         }
         if let Some(tid) = model.active_thread_id.as_deref()
@@ -577,7 +581,7 @@ impl WorkspaceController {
         let dir = self.resolve_local_git_dir(ui)?;
         let tid = {
             let model = ui.model.borrow();
-            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+            if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return None;
             }
             model.active_thread_id.clone()?
@@ -743,7 +747,7 @@ impl WorkspaceController {
     ) -> usize {
         let (tid, annotations) = {
             let model = cx.store.model.borrow();
-            if model.is_remote_composer_target() || model.is_viewing_archived_thread() {
+            if model.is_remote_composer_target() || is_archived_view_active(&model) {
                 return 0;
             }
             let Some(tid) = model.active_thread_id.clone() else {
@@ -800,8 +804,11 @@ impl WorkspaceController {
         let can_write = {
             let model = cx.store.model.borrow();
             !model.is_remote_composer_target()
-                && !model.is_viewing_archived_thread()
+                && !is_archived_view_active(&model)
                 && model.active_thread_id.as_deref() == Some(thread_id)
+                && model
+                    .active_display_thread()
+                    .is_some_and(|t| t.id == thread_id)
         };
         if !can_write {
             return false;

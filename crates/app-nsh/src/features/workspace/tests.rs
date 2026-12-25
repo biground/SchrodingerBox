@@ -1707,7 +1707,8 @@ fn git_snapshot_and_diff_editor_isolate_strictly_across_threads_remote_and_archi
         assert!(!ctl.save_diff_editor(&cx, "thr-a"));
         assert!(dispatched.borrow().is_empty());
 
-        // Switching to archived mode on thread A MUST also reject save!
+        // Switching to archived mode on thread A MUST also reject save (both when active_thread_id
+        // still points to thr-a and when active_thread_id points to the archived thread)!
         {
             let mut m = cx.store.model.borrow_mut();
             m.active_thread_id = Some("thr-a".to_owned());
@@ -1715,8 +1716,16 @@ fn git_snapshot_and_diff_editor_isolate_strictly_across_threads_remote_and_archi
         }
         assert!(!ctl.save_diff_editor(&cx, "thr-a"));
 
-        // Clearing archived mode and saving on active thread A succeeds cleanly!
-        cx.store.model.borrow_mut().viewing_archived_thread = None;
+        // Switching to a remote thread while local active_thread_id is still thr-a MUST also reject!
+        {
+            let mut m = cx.store.model.borrow_mut();
+            m.viewing_archived_thread = None;
+            m.active_remote_thread = Some(make_remote_thread_state("peer-a", "sw-a", "rthr-a"));
+        }
+        assert!(!ctl.save_diff_editor(&cx, "thr-a"));
+
+        // Clearing remote/archived mode and saving on active thread A succeeds cleanly!
+        cx.store.model.borrow_mut().active_remote_thread = None;
         assert!(ctl.save_diff_editor(&cx, "thr-a"));
         assert_eq!(dispatched.borrow().len(), 1);
     });
