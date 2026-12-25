@@ -1324,12 +1324,13 @@ fn p1_3_import_outcome_auto_closes_and_selects_first_thread_only_when_user_staye
             h.ui.overlays.borrow().import_sessions_open,
             "modal must NOT auto-close when user switched away"
         );
-        let new_intents = &h.emitted_intents.borrow()[intents_before..];
         assert!(
-            !new_intents.iter().any(|i| matches!(
-                i,
-                UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-imported-late"
-            )),
+            !h.emitted_intents.borrow()[intents_before..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-imported-late"
+                )),
             "late import outcome must NEVER hijack active thread after user switched away"
         );
     });
@@ -1402,15 +1403,16 @@ fn p2_scroll_follow_active_import_esc_lock_focus_ports_and_standard_custom_entry
         execute_builtin_command(&h.cx, &state, PaletteCommandKind::FocusComposer);
         assert!(sidebar_focused.get());
         assert!(composer_focused.get());
-        let emitted_after = &h.emitted_intents.borrow()[intents_before..];
         assert!(
-            !emitted_after.iter().any(|i| matches!(
-                i,
-                UiIntent::Custom {
-                    domain: "sidebar" | "composer",
-                    ..
-                }
-            )),
+            !h.emitted_intents.borrow()[intents_before..]
+                .iter()
+                .any(|i| matches!(
+                    i,
+                    UiIntent::Custom {
+                        domain: "sidebar" | "composer",
+                        ..
+                    }
+                )),
             "registered focus_consumers must avoid redundant Custom intents"
         );
 

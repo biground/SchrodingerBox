@@ -455,7 +455,8 @@ pub fn install(cx: &FeatureCtx) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    if ui.overlays.borrow().palette_open {
+                    let palette_open = ui.overlays.borrow().palette_open;
+                    if palette_open {
                         (emit_handler)(UiIntent::ClosePalette);
                     }
                     (emit_handler)(UiIntent::OpenImportModal);
@@ -469,10 +470,13 @@ pub fn install(cx: &FeatureCtx) {
                         .as_deref()
                         .and_then(palette::Scope::from_key)
                         .unwrap_or(palette::Scope::All);
-                    if ui.overlays.borrow().import_sessions_open {
+                    let import_open = ui.overlays.borrow().import_sessions_open;
+                    if import_open {
                         (emit_handler)(UiIntent::CloseImportModal);
                     }
-                    if ui.overlays.borrow().palette_open && state.palette.borrow().open {
+                    let palette_already_open =
+                        ui.overlays.borrow().palette_open && state.palette.borrow().open;
+                    if palette_already_open {
                         *state.pending_palette_scope.borrow_mut() = None;
                         let exited_cmd = state.palette.borrow_mut().set_scope(scope);
                         if exited_cmd {

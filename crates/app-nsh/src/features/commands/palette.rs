@@ -2364,7 +2364,8 @@ pub fn render_command_palette_overlay(
                 .right(px(0.))
                 .bg(theme.scrim)
                 .on_press(move || {
-                    if !state_backdrop.palette.borrow().is_composing {
+                    let composing = state_backdrop.palette.borrow().is_composing;
+                    if !composing {
                         cx_backdrop.dispatch(UiIntent::ClosePalette);
                     }
                 }),
