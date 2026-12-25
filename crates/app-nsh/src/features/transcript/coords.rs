@@ -894,6 +894,23 @@ pub fn plain_utf16_range_from_raw(
     }
 }
 
+/// One selection span frozen at the exact moment [`super::stream::TranscriptController::parse_selection_event`]
+/// captures a live NSH [`TextSelectionEvent`] (`B07`).
+///
+/// Binds the selection strictly to a stable message [`RowKey`], its capture-time `content_version`
+/// (`RowSlot::content_rev`), a deterministic raw-Markdown content fingerprint, and (when inside an
+/// expanded `TurnProcess`) the `turn_process_state_key` so subsequent pagination prepends, row
+/// re-indexing, message revisions, or fold/unfold toggles can NEVER silently rebind `Q`/`A`/`B`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenSelectionSpan {
+    pub row_key: RowKey,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+    pub content_version: u64,
+    pub raw_content_fingerprint: u64,
+    pub turn_process_state_key: Option<String>,
+}
+
 /// Normalized outer text selection state captured from the virtualized transcript list container
 /// and exported for `210` (`features/message_extras`) and unfocused `Ctrl+C`/`Q`/`A`/`B` actions.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -907,6 +924,12 @@ pub struct OuterTranscriptSelection {
     pub dragging: bool,
     pub row_key: Option<RowKey>,
     pub display_row_index: Option<usize>,
+    /// True when captured via `TranscriptController::parse_selection_event` so `Q`/`A`/`B` MUST
+    /// strictly validate against `frozen_spans` and NEVER re-resolve numeric row indices (`B07`).
+    pub frozen_from_live_event: bool,
+    pub frozen_origin: Option<Origin>,
+    pub frozen_thread_id: Option<String>,
+    pub frozen_spans: Vec<FrozenSelectionSpan>,
 }
 
 impl OuterTranscriptSelection {
@@ -937,6 +960,10 @@ impl OuterTranscriptSelection {
             dragging: event.dragging,
             row_key,
             display_row_index,
+            frozen_from_live_event: false,
+            frozen_origin: None,
+            frozen_thread_id: None,
+            frozen_spans: Vec::new(),
         }
     }
 

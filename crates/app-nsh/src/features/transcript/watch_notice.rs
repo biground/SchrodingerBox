@@ -815,6 +815,23 @@ pub fn dispatch_watch_branch_click(cx: &FeatureCtx, branch: &WatchBranch) -> Wat
         }
         WatchTargetAction::Warn(msg) => {
             show_watch_warning_toast(cx, msg);
+            // N04: when clicking an already-expired/resolved Watch approval `Y`, still notify
+            // `211` via `ACTION_DOMAIN_WORKSPACE / ACTION_INSPECT_APPROVAL` with `Y`'s 4-tuple so
+            // any previously selected valid approval `X` in the Pending pane is cleared instead of
+            // staying stale on screen!
+            if inspect_approval {
+                let payload = InspectApprovalPayload {
+                    host_id: target.host.clone(),
+                    shared_workspace_id: target.workspace.clone(),
+                    thread_id: target.thread.clone(),
+                    interaction_id: target.interaction.clone().unwrap_or_default(),
+                };
+                cx.dispatch(UiIntent::Custom {
+                    domain: ACTION_DOMAIN_WORKSPACE,
+                    action: ACTION_INSPECT_APPROVAL.to_owned(),
+                    payload: payload.encode(),
+                });
+            }
         }
     }
     action

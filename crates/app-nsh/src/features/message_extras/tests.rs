@@ -2491,7 +2491,8 @@ fn wo213d_p1_04_popover_send_to_btw_emits_structured_payload_without_redundant_r
         reveal_cancelled: signal(false),
     };
     let pop = AnnotationPopoverState {
-        row_key: rk_old,
+        row_key: rk_old.clone(),
+        primary_row_key: rk_old,
         annotation_id: None,
         source_range: 6..13,
         extra_ranges: Vec::new(),
@@ -3380,7 +3381,8 @@ fn wo213d_r2_p2_4_popover_send_to_btw_refuses_without_plain_range_or_sourcemap()
         reveal_cancelled: signal(false),
     };
     let pop = AnnotationPopoverState {
-        row_key: rk,
+        row_key: rk.clone(),
+        primary_row_key: rk,
         annotation_id: None,
         source_range: 0..8,
         extra_ranges: Vec::new(),
@@ -3558,4 +3560,961 @@ fn wo213d_r3_p2_1_p2_2_p2_3_concurrent_error_isolation_inspector_zero_and_focus_
         ctrl.last_precise_reveal.borrow().get(&rk_b).copied(),
         Some((707, TextViewRange::new(7, 13)))
     );
+}
+
+fn make_real_dispatch_ctx(model: WorkbenchStore) -> FeatureCtx {
+    let store = Rc::new(UiStore::new(
+        model,
+        None,
+        UiPreferences::default(),
+        ThemeMode::Dark,
+        WindowChromeMode::Native,
+        1440.0,
+        900.0,
+        false,
+        None,
+        false,
+        false,
+    ));
+    let ports = Rc::new(build_feature_ports(
+        Rc::clone(&store.event_observers),
+        Rc::clone(&store.intent_handlers),
+        store.preflight_review.borrow().clone(),
+        Rc::clone(&store.settings_close_interceptors),
+        Rc::clone(&store.focus_consumers),
+    ));
+    let store_emit = Rc::clone(&store);
+    let cx = FeatureCtx {
+        store,
+        emit: Rc::new(move |intent| {
+            crate::bridge::dispatch::handle_intent(&store_emit, intent);
+        }),
+        ports,
+        window_scope: WindowScope::Workbench,
+    };
+    install(&cx);
+    crate::features::transcript::install(&cx);
+    cx
+}
+
+#[test]
+fn wo213g_b01_real_pipeline_concurrent_preflight_fifo_error_isolation_inspector_and_remote_dedup() {
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    for (tid, item_id) in [("thr-a", "a-50"), ("thr-b", "b-50"), ("thr-c", "c-50")] {
+        model.threads.push(make_thread(
+            tid,
+            vec![TranscriptItem::assistant(
+                item_id,
+                "最新页正文",
+                "10:00",
+                false,
+            )],
+            Some(50),
+            true,
+        ));
+    }
+    model.active_thread_id = Some("thr-a".to_owned());
+
+    let cx = make_real_dispatch_ctx(model);
+    let ui = Rc::clone(&cx.store);
+    let ctrl = ensure_controller(&ui);
+    let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let sent_cb = Rc::clone(&sent_cmds);
+    *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+        sent_cb.borrow_mut().push(cmd);
+        Ok(SendDisposition::Queued)
+    }));
+
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_208_b01", move |_, n| {
+        notices_cb.borrow_mut().push(n.clone());
+    });
+    let reviewer = ui.preflight_review.borrow().clone();
+
+    // 1. Concurrent local preflight requests A (in-flight), B (queued head), C (FIFO overflow).
+    let req_a = PreflightReviewRequest {
+        request_id: 701,
+        draft_key: "thr-a".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-a".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-a", "a-42", 0..6, "旧文", "查 A")],
+    };
+    let req_b = PreflightReviewRequest {
+        request_id: 702,
+        draft_key: "thr-b".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-b".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-b", "b-42", 0..6, "旧文", "查 B")],
+    };
+    let req_c = PreflightReviewRequest {
+        request_id: 703,
+        draft_key: "thr-c".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-c".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-c", "c-42", 0..6, "旧文", "查 C")],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&ui, &req_a),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(matches!(
+        reviewer.review_before_submit(&ui, &req_b),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(matches!(
+        reviewer.review_before_submit(&ui, &req_c),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        1,
+        "only A is dispatched immediately"
+    );
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 3);
+
+    // 2. A's older page lands through real PumpDriver -> MUST land despite B/C queued, emit
+    //    PreflightRevalidateNotice(701), converge A to Ready, and auto-promote B!
+    let mut drv = crate::bridge::pump::PumpDriver::new();
+    let out_a = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 1,
+            event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                thread_id: "thr-a".to_owned(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 42,
+                    item: TranscriptItem::assistant("a-42", "旧文", "09:42", false),
+                }],
+                earliest_seq: Some(42),
+                latest_seq: Some(42),
+                total_items: 2,
+                has_more: true,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            }),
+        })],
+        1,
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 701);
+    assert_eq!(
+        reviewer.review_before_submit(&ui, &req_a),
+        PreflightReviewOutcome::Ready
+    );
+    assert_eq!(out_a.commands.len(), 1);
+    let meta_b = out_a.command_read_metas[0]
+        .clone()
+        .expect("promoted B read meta");
+    assert!(
+        crate::bridge::dispatch::dispatch_tracked_read_command(
+            &ui,
+            out_a.commands[0].clone(),
+            meta_b
+        )
+        .is_ok()
+    );
+
+    // 3. Untargeted `CoreEvent::Error("LoadOlderTranscriptPage")` while B is in-flight and C is
+    //    queued -> MUST fail ONLY B (702) and NEVER misattribute failure to queued C (703),
+    //    while automatically promoting C so C still lands Ready!
+    notices.borrow_mut().clear();
+    let out_err_b = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 2,
+            event: CoreEvent::Error {
+                operation: "LoadOlderTranscriptPage".to_owned(),
+                message: "sqlite busy".to_owned(),
+            },
+        })],
+        2,
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 702);
+    assert!(
+        matches!(
+            reviewer.review_before_submit(&ui, &req_b),
+            PreflightReviewOutcome::Blocked { ref reason } if reason.contains("sqlite busy")
+        ),
+        "failed B must converge to Blocked with error reason"
+    );
+    assert_eq!(
+        ctrl.pending_preflights.borrow().len(),
+        1,
+        "queued C must stay untouched when B fails"
+    );
+    assert_eq!(ctrl.pending_preflights.borrow()[0].request_id, 703);
+
+    // 4. LibraryInspector failure on the SAME thread `thr-c` MUST NOT touch `210`'s pending C!
+    notices.borrow_mut().clear();
+    let meta_c = out_err_b.command_read_metas[0]
+        .clone()
+        .expect("promoted C read meta");
+    // Park C in queued state while LibraryInspector holds in_flight, then fail LibraryInspector.
+    {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        let c_req = coord
+            .older_pending_dispatch
+            .take()
+            .expect("C pending dispatch");
+        let _ = coord.push_queued_request(c_req);
+        let gen_insp = coord.bump_generation(PageConsumer::LibraryInspector, PageDirection::Older);
+        coord.older_in_flight = Some(ActivePageRequest {
+            consumer: PageConsumer::LibraryInspector,
+            host_id: None,
+            thread_id: "thr-c".to_owned(),
+            direction: PageDirection::Older,
+            cursor_seq: 50,
+            limit: 10,
+            until_seq: None,
+            generation: gen_insp,
+        });
+    }
+    let out_insp = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 3,
+            event: CoreEvent::Error {
+                operation: "LoadOlderTranscriptPage".to_owned(),
+                message: "inspector io err".to_owned(),
+            },
+        })],
+        3,
+    );
+    assert!(
+        notices.borrow().is_empty(),
+        "LibraryInspector error MUST NEVER trigger 210 PreflightRevalidateNotice"
+    );
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+    assert_eq!(ctrl.pending_preflights.borrow()[0].request_id, 703);
+    assert_eq!(out_insp.commands.len(), 1);
+    let promoted_c_meta = out_insp.command_read_metas[0].clone().unwrap_or(meta_c);
+    assert!(
+        crate::bridge::dispatch::dispatch_tracked_read_command(
+            &ui,
+            out_insp.commands[0].clone(),
+            promoted_c_meta
+        )
+        .is_ok()
+    );
+
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 4,
+            event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                thread_id: "thr-c".to_owned(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 42,
+                    item: TranscriptItem::assistant("c-42", "旧文", "09:42", false),
+                }],
+                earliest_seq: Some(42),
+                latest_seq: Some(42),
+                total_items: 2,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            }),
+        })],
+        4,
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 703);
+    assert_eq!(
+        reviewer.review_before_submit(&ui, &req_c),
+        PreflightReviewOutcome::Ready
+    );
+
+    // 5. Remote same-cursor two concurrent preflight requests share ONE in-flight remote RPC and
+    //    NEVER prune the first valid waiter!
+    sent_cmds.borrow_mut().clear();
+    notices.borrow_mut().clear();
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-r".to_owned(),
+        shared_workspace_id: "sws-r".to_owned(),
+        thread_id: "rthr-1".to_owned(),
+        title: "Remote".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 2,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let remote_tail = TranscriptPage {
+        thread_id: "rthr-1".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 60,
+            item: TranscriptItem::assistant("r-60", "远端最新", "10:00", false),
+        }],
+        earliest_seq: Some(60),
+        latest_seq: Some(60),
+        total_items: 2,
+        has_more: true,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    ui.model.borrow_mut().active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-r".to_owned(),
+        "Peer R".to_owned(),
+        remote_summary,
+        remote_tail,
+        1,
+    ));
+    let rkey = WorkbenchStore::remote_draft_key("peer-r", "rthr-1");
+    let rreq_1 = PreflightReviewRequest {
+        request_id: 810,
+        draft_key: rkey.clone(),
+        draft_version: 1,
+        host_id: Some("peer-r".to_owned()),
+        thread_id: Some("rthr-1".to_owned()),
+        annotations: vec![DraftAnnotation::new("rann-1", "r-50", 0..6, "远端", "查1")],
+    };
+    let rreq_2 = PreflightReviewRequest {
+        request_id: 811,
+        draft_key: rkey,
+        draft_version: 2,
+        host_id: Some("peer-r".to_owned()),
+        thread_id: Some("rthr-1".to_owned()),
+        annotations: vec![DraftAnnotation::new("rann-2", "r-50", 0..6, "远端", "查2")],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&ui, &rreq_1),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(matches!(
+        reviewer.review_before_submit(&ui, &rreq_2),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(
+        sent_cmds.borrow().len(),
+        1,
+        "same-cursor remote preflight must dispatch exactly one LoadRemoteTranscriptPage"
+    );
+    assert_eq!(
+        ctrl.pending_preflights.borrow().len(),
+        2,
+        "second remote preflight MUST NOT prune the first valid waiter"
+    );
+
+    let _ = drv.process_frames(
+        &ui,
+        vec![SubscriberFrame::Event(SequencedEvent {
+            seq: 5,
+            event: CoreEvent::RemoteThreadResynced {
+                host_id: "peer-r".to_owned(),
+                thread_id: "rthr-1".to_owned(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 50,
+                    item: TranscriptItem::assistant("r-50", "远端", "09:50", false),
+                }],
+                latest_seq: Some(60),
+                thread: None,
+                pending_interactions: Vec::new(),
+                reason: RemoteResyncReason::OlderHistoryPage { has_more: false },
+            },
+        })],
+        5,
+    );
+    let notified_ids: Vec<u64> = notices.borrow().iter().map(|n| n.request_id).collect();
+    assert_eq!(notified_ids, vec![810, 811]);
+    assert_eq!(
+        reviewer.review_before_submit(&ui, &rreq_1),
+        PreflightReviewOutcome::Ready
+    );
+    assert_eq!(
+        reviewer.review_before_submit(&ui, &rreq_2),
+        PreflightReviewOutcome::Ready
+    );
+}
+
+#[test]
+fn wo213g_b02_sync_disconnect_backpressure_exhausted_async_disconnect_and_lagged_unblock_preflight()
+{
+    use workbench_core::command::{CommandSendError, SendDisposition};
+    use workbench_core::control::SubscriberFrame;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_req = |req_id: u64| PreflightReviewRequest {
+        request_id: req_id,
+        draft_key: "thr-b02".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-b02".to_owned()),
+        annotations: vec![DraftAnnotation::new(
+            "ann-b02",
+            "old-10",
+            0..6,
+            "旧文",
+            "查",
+        )],
+    };
+
+    // (a) No command transport / synchronous Disconnected -> MUST return Blocked immediately
+    //     (never NeedPage!) and allow manual retry once transport is restored.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-b02",
+            vec![TranscriptItem::assistant(
+                "cur-50",
+                "最新页",
+                "10:00",
+                false,
+            )],
+            Some(50),
+            true,
+        ));
+        model.active_thread_id = Some("thr-b02".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        let reviewer = ui.preflight_review.borrow().clone();
+
+        let out = reviewer.review_before_submit(&ui, &make_req(901));
+        assert!(
+            matches!(out, PreflightReviewOutcome::Blocked { .. }),
+            "synchronous no-transport failure must immediately return Blocked, got {out:?}"
+        );
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+
+        // Restore transport -> manual retry dispatches cleanly!
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &make_req(902)),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+    }
+
+    // (b) Backpressure 5-attempt exhaustion (zero CoreEvent) -> drains pending_preflights,
+    //     notifies 208, converges to Blocked, and allows manual retry!
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-b02",
+            vec![TranscriptItem::assistant(
+                "cur-50",
+                "最新页",
+                "10:00",
+                false,
+            )],
+            Some(50),
+            true,
+        ));
+        model.active_thread_id = Some("thr-b02".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        }));
+        let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let n_cb = Rc::clone(&notices);
+        cx.register_preflight_revalidate_listener("test_208_bp", move |_, n| {
+            n_cb.borrow_mut().push(n.clone());
+        });
+        let reviewer = ui.preflight_review.borrow().clone();
+
+        let req = make_req(910);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        for _ in 0..8 {
+            let _ = crate::bridge::dispatch::retry_backpressured_commands(&ui);
+        }
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+        assert_eq!(notices.borrow().len(), 1);
+        assert_eq!(notices.borrow()[0].request_id, 910);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &make_req(911)),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+    }
+
+    // (c) Async disconnect (zero CoreEvent) -> clears pending_preflights & notifies 208.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-b02",
+            vec![TranscriptItem::assistant(
+                "cur-50",
+                "最新页",
+                "10:00",
+                false,
+            )],
+            Some(50),
+            true,
+        ));
+        model.active_thread_id = Some("thr-b02".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let n_cb = Rc::clone(&notices);
+        cx.register_preflight_revalidate_listener("test_208_dc", move |_, n| {
+            n_cb.borrow_mut().push(n.clone());
+        });
+        let reviewer = ui.preflight_review.borrow().clone();
+
+        let req = make_req(920);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        crate::bridge::dispatch::fail_all_reads_on_disconnect(&ui, "pipe broken");
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+        assert_eq!(notices.borrow().len(), 1);
+        assert_eq!(notices.borrow()[0].request_id, 920);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+    }
+
+    // (d) SubscriberFrame::Lagged (zero Core page event) -> clears pending_preflights & notifies 208.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-b02",
+            vec![TranscriptItem::assistant(
+                "cur-50",
+                "最新页",
+                "10:00",
+                false,
+            )],
+            Some(50),
+            true,
+        ));
+        model.active_thread_id = Some("thr-b02".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let n_cb = Rc::clone(&notices);
+        cx.register_preflight_revalidate_listener("test_208_lag", move |_, n| {
+            n_cb.borrow_mut().push(n.clone());
+        });
+        let reviewer = ui.preflight_review.borrow().clone();
+
+        let req = make_req(930);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        let mut drv = crate::bridge::pump::PumpDriver::new();
+        let _ = drv.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 1 }], 1);
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+        assert_eq!(notices.borrow().len(), 1);
+        assert_eq!(notices.borrow()[0].request_id, 930);
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::Blocked { .. }
+        ));
+    }
+}
+
+#[test]
+fn wo213g_b06_secondary_span_highlight_and_chip_edit_quote_only_and_btw_preserve_primary_anchor() {
+    use super::annotations::{
+        commit_popover_annotation_upsert, open_popover_from_chip_click,
+        open_popover_from_highlight_click,
+    };
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let item_a = TranscriptItem::assistant("a-msg", "left", "10:00", false);
+    let item_b = TranscriptItem::assistant("b-msg", "right", "10:01", false);
+    model.threads.push(make_thread(
+        "thr-b06",
+        vec![item_a.clone(), item_b.clone()],
+        Some(1),
+        false,
+    ));
+    model.active_thread_id = Some("thr-b06".to_owned());
+    let initial_ann =
+        DraftAnnotation::new("ann-cross", "a-msg", 0..4, "left\nright", "initial note")
+            .with_extra_ranges(vec![AnnotationSourceSpan {
+                target_item_id: "b-msg".to_owned(),
+                source_start: 0,
+                source_end: 5,
+            }]);
+    let _ = model.upsert_draft_annotation(Some("thr-b06"), initial_ann);
+
+    let cx = make_real_dispatch_ctx(model);
+    let ui = Rc::clone(&cx.store);
+    let ctrl = ensure_controller(&ui);
+    let rk_a = RowKey::local("thr-b06", "a-msg");
+    let rk_b = RowKey::local("thr-b06", "b-msg");
+    ctrl.register_test_source_map(rk_a.clone(), build_test_sourcemap_with_links("left"));
+    ctrl.register_test_source_map(rk_b.clone(), build_test_sourcemap_with_links("right"));
+
+    let host_b = MessageHostContext {
+        row_key: rk_b.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: signal(false),
+    };
+
+    let captured_btw: Rc<RefCell<Vec<BtwSelectionPayload>>> = Rc::new(RefCell::new(Vec::new()));
+    let btw_cb = Rc::clone(&captured_btw);
+    cx.register_intent_handler("test_b06_btw", move |_, intent| {
+        if let UiIntent::Custom {
+            domain,
+            action,
+            payload: Some(raw),
+        } = intent
+            && *domain == ACTION_DOMAIN_AUXILIARY
+            && action == ACTION_ENQUEUE_BTW_SELECTION
+            && let Some(decoded) = BtwSelectionPayload::decode(raw)
+        {
+            btw_cb.borrow_mut().push(decoded);
+            return true;
+        }
+        false
+    });
+
+    let reviewer = ui.preflight_review.borrow().clone();
+
+    for entry_mode in ["highlight", "chip"] {
+        // Open popover strictly from secondary span row `B`.
+        if entry_mode == "highlight" {
+            assert!(open_popover_from_highlight_click(
+                &ui,
+                &ctrl,
+                &rk_b,
+                "ann-cross",
+                None
+            ));
+        } else {
+            let live = ui
+                .model
+                .borrow()
+                .draft_annotations_for(Some("thr-b06"))
+                .iter()
+                .find(|a| a.id == "ann-cross")
+                .cloned()
+                .expect("live cross annotation");
+            open_popover_from_chip_click(&ui, &ctrl, &rk_b, &live, false, None);
+        }
+
+        let pop = ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover opened on B");
+        assert_eq!(pop.row_key, rk_b, "popover stays mounted on clicked row B");
+        assert_eq!(
+            pop.primary_row_key, rk_a,
+            "primary_row_key MUST remain anchored to row A ({entry_mode})"
+        );
+
+        // (a) Save modified note -> byte-exact target A (0..4) + extra B (0..5) preserved & Ready!
+        let new_note = format!("edited via {entry_mode}");
+        assert!(commit_popover_annotation_upsert(
+            &cx,
+            &ctrl,
+            &pop,
+            new_note.clone(),
+            false
+        ));
+        let saved = ui
+            .model
+            .borrow()
+            .draft_annotations_for(Some("thr-b06"))
+            .iter()
+            .find(|a| a.id == "ann-cross")
+            .cloned()
+            .expect("annotation still present");
+        assert_eq!(saved.target_item_id, "a-msg");
+        assert_eq!(saved.source_start, 0);
+        assert_eq!(saved.source_end, 4);
+        assert_eq!(
+            saved.extra_ranges,
+            vec![AnnotationSourceSpan {
+                target_item_id: "b-msg".to_owned(),
+                source_start: 0,
+                source_end: 5,
+            }]
+        );
+        assert_eq!(saved.quote, "left\nright");
+        assert_eq!(saved.note, new_note);
+        assert_eq!(
+            reviewer.review_before_submit(
+                &ui,
+                &PreflightReviewRequest {
+                    request_id: 950,
+                    draft_key: "thr-b06".to_owned(),
+                    draft_version: ui.model.borrow().draft_version_for(Some("thr-b06")),
+                    host_id: None,
+                    thread_id: Some("thr-b06".to_owned()),
+                    annotations: vec![saved.clone()],
+                }
+            ),
+            PreflightReviewOutcome::Ready
+        );
+
+        // (b) Re-open from B and click "Quote only (Q)" -> clears note ONLY, keeps A+B intact!
+        if entry_mode == "highlight" {
+            assert!(open_popover_from_highlight_click(
+                &ui,
+                &ctrl,
+                &rk_b,
+                "ann-cross",
+                None
+            ));
+        } else {
+            open_popover_from_chip_click(&ui, &ctrl, &rk_b, &saved, false, None);
+        }
+        let pop_q = ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover reopened");
+        assert!(commit_popover_annotation_upsert(
+            &cx,
+            &ctrl,
+            &pop_q,
+            String::new(),
+            true
+        ));
+        let quote_only = ui
+            .model
+            .borrow()
+            .draft_annotations_for(Some("thr-b06"))
+            .iter()
+            .find(|a| a.id == "ann-cross")
+            .cloned()
+            .expect("quote-only annotation present");
+        assert_eq!(quote_only.target_item_id, "a-msg");
+        assert_eq!(quote_only.source_start, 0);
+        assert_eq!(quote_only.source_end, 4);
+        assert_eq!(quote_only.extra_ranges, saved.extra_ranges);
+        assert_eq!(quote_only.quote, "left\nright");
+        assert!(quote_only.note.is_empty());
+
+        // (c) Re-open from B and click "/btw explain" -> payload points to primary row A (`0..4`)!
+        captured_btw.borrow_mut().clear();
+        if entry_mode == "highlight" {
+            assert!(open_popover_from_highlight_click(
+                &ui,
+                &ctrl,
+                &rk_b,
+                "ann-cross",
+                None
+            ));
+        } else {
+            open_popover_from_chip_click(&ui, &ctrl, &rk_b, &quote_only, false, None);
+        }
+        let pop_btw = ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("popover reopened for btw");
+        assert!(dispatch_popover_send_to_btw(
+            &cx, &ctrl, &host_b, &item_b, &pop_btw
+        ));
+        assert_eq!(captured_btw.borrow().len(), 1);
+        let btw = &captured_btw.borrow()[0];
+        assert_eq!(btw.item_id, "a-msg");
+        assert_eq!(btw.start_utf16, 0);
+        assert_eq!(btw.end_utf16, 4);
+        assert_eq!(btw.selected_text, "left\nright");
+    }
+}
+
+#[test]
+fn wo213g_n01_and_n03_preflight_cancel_stops_continuation_and_html_entities_align_with_sourcemap() {
+    use crate::store::PreflightRequestContext;
+    use workbench_core::command::{SendDisposition, SequencedEvent};
+    use workbench_core::control::SubscriberFrame;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    // N01: `ui.remove_preflight_context(req_id)` immediately clears `pending_preflights` &
+    // `preflight_budgets` via `ui.preflight_cancelled` so subsequent page arrivals do NOT
+    // continue paginating or emit stale revalidate notices.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-n01",
+            vec![TranscriptItem::assistant("m-50", "最新页", "10:00", false)],
+            Some(50),
+            true,
+        ));
+        model.active_thread_id = Some("thr-n01".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        let sent_cmds: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        let s_cb = Rc::clone(&sent_cmds);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+            s_cb.borrow_mut().push(cmd);
+            Ok(SendDisposition::Queued)
+        }));
+        let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let n_cb = Rc::clone(&notices);
+        cx.register_preflight_revalidate_listener("test_n01", move |_, n| {
+            n_cb.borrow_mut().push(n.clone());
+        });
+
+        ui.register_preflight_context(PreflightRequestContext {
+            request_id: 991,
+            draft_key: "thr-n01".to_owned(),
+            draft_version: 1,
+            queue_item_id: None,
+            annotations_fingerprint: String::new(),
+        });
+        let reviewer = ui.preflight_review.borrow().clone();
+        let req = PreflightReviewRequest {
+            request_id: 991,
+            draft_key: "thr-n01".to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some("thr-n01".to_owned()),
+            annotations: vec![DraftAnnotation::new("ann-n01", "m-10", 0..6, "更早", "查")],
+        };
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+        assert_eq!(sent_cmds.borrow().len(), 1);
+
+        // Cancel via UiStore -> 210 immediately clears tracking!
+        assert!(ui.remove_preflight_context(991).is_some());
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+        assert!(ctrl.preflight_budgets.borrow().is_empty());
+
+        // Older page arrives without `m-10` -> MUST NOT dispatch a second page or emit revalidate!
+        let mut drv = crate::bridge::pump::PumpDriver::new();
+        let _ = drv.process_frames(
+            &ui,
+            vec![SubscriberFrame::Event(SequencedEvent {
+                seq: 1,
+                event: CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                    thread_id: "thr-n01".to_owned(),
+                    items: vec![SequencedTranscriptItem {
+                        item_seq: 40,
+                        item: TranscriptItem::assistant("m-40", "中间页", "09:40", false),
+                    }],
+                    earliest_seq: Some(40),
+                    latest_seq: Some(40),
+                    total_items: 2,
+                    has_more: true,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                }),
+            })],
+            1,
+        );
+        assert_eq!(
+            sent_cmds.borrow().len(),
+            1,
+            "cancelled preflight must not continue fetching older pages"
+        );
+        assert!(notices.borrow().is_empty());
+    }
+
+    // N03: Raw Markdown containing HTML entities (`a &amp; b`, `&lt;`, `&#39;`, `&#x26;`) passes
+    // preflight as `Ready`, while true source edits (`a | b`) still strictly return `StaleLocked`.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-n03",
+            vec![TranscriptItem::assistant(
+                "m-ent",
+                "a &amp; b &lt;c&gt; &#39;d&#39; &#x26; e",
+                "10:00",
+                false,
+            )],
+            Some(1),
+            false,
+        ));
+        model.active_thread_id = Some("thr-n03".to_owned());
+        let (cx, _) = make_ctx(model);
+        let reviewer = cx.store.preflight_review.borrow().clone();
+
+        // Single entity `&amp;` selected as `"&"`.
+        let req_amp = PreflightReviewRequest {
+            request_id: 992,
+            draft_key: "thr-n03".to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some("thr-n03".to_owned()),
+            annotations: vec![DraftAnnotation::new("ann-amp", "m-ent", 2..7, "&", "")],
+        };
+        assert_eq!(
+            reviewer.review_before_submit(&cx.store, &req_amp),
+            PreflightReviewOutcome::Ready
+        );
+
+        // Full expression with named, decimal, and hex entities.
+        let req_full = PreflightReviewRequest {
+            request_id: 993,
+            draft_key: "thr-n03".to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some("thr-n03".to_owned()),
+            annotations: vec![DraftAnnotation::new(
+                "ann-full",
+                "m-ent",
+                0..40,
+                "a & b <c> 'd' & e",
+                "",
+            )],
+        };
+        assert_eq!(
+            reviewer.review_before_submit(&cx.store, &req_full),
+            PreflightReviewOutcome::Ready
+        );
+
+        // Mutate raw source to `a | b` -> MUST still strictly latch `StaleLocked`!
+        cx.store.model.borrow_mut().threads[0].transcript[0] =
+            TranscriptItem::assistant("m-ent", "a | b  ", "10:00", false);
+        assert!(matches!(
+            reviewer.review_before_submit(&cx.store, &req_amp),
+            PreflightReviewOutcome::StaleLocked { .. }
+        ));
+    }
 }
