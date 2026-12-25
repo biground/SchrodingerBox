@@ -4982,7 +4982,7 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
     let _ = drv.borrow_mut().process_frames(
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
-            seq: 15,
+            seq: 13,
             event: CoreEvent::RemoteInteractionResolved {
                 host_id: "peer-g04".to_owned(),
                 thread_id: "thr-g04".to_owned(),
@@ -4994,7 +4994,7 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
                 pending_interactions: vec![both_pending[1].clone()],
             },
         })],
-        15,
+        13,
     );
     assert!(store.interaction_submission_state(&key_a).is_none());
     assert_eq!(
@@ -5039,13 +5039,13 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
     let _ = drv.borrow_mut().process_frames(
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
-            seq: 35,
+            seq: 33,
             event: CoreEvent::Error {
                 operation: "ResolveRemoteInteraction(peer-g04/thr-g04)".to_owned(),
                 message: "late A network error".to_owned(),
             },
         })],
-        35,
+        33,
     );
     assert!(
         matches!(
@@ -5143,16 +5143,16 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
     let _ = drv.borrow_mut().process_frames(
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
-            seq: 55,
+            seq: 53,
             event: CoreEvent::RemoteThreadOpened {
                 host_id: "peer-g04".to_owned(),
                 thread: rem_summary,
                 snapshot: empty_page,
                 pending_interactions: both_pending,
-                subscription_id: 55,
+                subscription_id: 53,
             },
         })],
-        55,
+        53,
     );
     assert!(matches!(
         store.interaction_submission_state(&key_a),
@@ -5166,13 +5166,13 @@ fn g04_and_h09_h11_h12_lagged_remote_slow_write_protection_and_question_channel_
     let _ = drv.borrow_mut().process_frames(
         &store,
         vec![SubscriberFrame::Event(SequencedEvent {
-            seq: 56,
+            seq: 54,
             event: CoreEvent::Error {
                 operation: "ResolveRemoteInteraction(peer-g04/thr-g04)".to_owned(),
                 message: "super slow A error".to_owned(),
             },
         })],
-        56,
+        54,
     );
     assert_eq!(
         store.interaction_submission_state(&key_q),

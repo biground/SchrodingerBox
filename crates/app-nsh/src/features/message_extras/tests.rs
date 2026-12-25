@@ -5495,7 +5495,13 @@ fn g02_same_batch_isolated_error_before_partial_page_keeps_207_208_210_rail_cont
         1,
     ));
     let remote_draft_key = WorkbenchStore::remote_draft_key("peer-g02", "thr-g02");
-    let ann = DraftAnnotation::new("ann-g02", "m-15", 0..15, "深层目标正文", "核对");
+    let ann = DraftAnnotation::new(
+        "ann-g02",
+        "m-15",
+        0.."深层目标正文".len(),
+        "深层目标正文",
+        "核对",
+    );
     let _ = model.upsert_draft_annotation(Some(&remote_draft_key), ann.clone());
     let draft_version = model.draft_version_for(Some(&remote_draft_key));
 
