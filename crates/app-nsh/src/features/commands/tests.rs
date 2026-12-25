@@ -48,6 +48,26 @@ use super::palette::{
 };
 use super::{install, mount, state_for_store, sync_overlay_transitions};
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 struct TestHarness {
     ui: Rc<UiStore>,
     cx: FeatureCtx,
@@ -700,6 +720,7 @@ fn import_modal_filters_multiselect_deduplication_and_state_transitions() {
 
 #[test]
 fn import_modal_overlay_rev_observer_and_archived_guard_integration() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     let mut store = WorkbenchStore::empty_state();
     store
         .workspaces
@@ -1166,6 +1187,7 @@ fn p1_2_search_threads_error_isolation_across_sidebar_stale_and_palette_requests
 
 #[test]
 fn p1_3_import_outcome_auto_closes_and_selects_first_thread_only_when_user_stayed() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     let mut store = WorkbenchStore::empty_state();
     store
         .workspaces
@@ -1452,6 +1474,7 @@ fn p2_scroll_follow_active_import_esc_lock_focus_ports_and_standard_custom_entry
 
 #[test]
 fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_target_rev() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::model::SequencedTranscriptItem;
     use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
 
@@ -1974,6 +1997,7 @@ fn p1_14_palette_a_b_a_single_consumption_and_sidebar_error_zero_crosstalk() {
 
 #[test]
 fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font_floor() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
     use workbench_core::model::{ActiveRemoteThreadState, TranscriptPage};
     use workbench_core::peer::RemoteThreadSummary;
@@ -2221,6 +2245,7 @@ fn p1_13_p2_04_p2_06_import_disconnect_backpressure_origin_isolation_and_ui_font
 
 #[test]
 fn p1_2_import_backpressure_disconnect_atomic_removal_batch_isolation_and_error_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
 
     use crate::bridge::{MAX_MUTATING_BACKPRESSURE_RETRIES, retry_backpressured_commands};
@@ -2542,6 +2567,7 @@ fn p2_4_and_p2_6_palette_disconnect_error_consumption_and_close_focus_restore() 
 
 #[test]
 fn b04_queued_import_behind_manual_blocked_write_head_can_withdraw_after_toast_expires() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::CommandSendError;
     use workbench_core::model::DraftPayload;
 
@@ -2705,6 +2731,7 @@ fn b04_queued_import_behind_manual_blocked_write_head_can_withdraw_after_toast_e
 
 #[test]
 fn b05_accepted_import_uncertain_outcome_across_lagged_and_channel_closed() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::control::SubscriberFrame;
     use workbench_core::model::InitialStoreSnapshot;
@@ -2868,6 +2895,7 @@ fn b05_accepted_import_uncertain_outcome_across_lagged_and_channel_closed() {
 
 #[test]
 fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::model::{RemoteNewThreadDraft, ThinkingLevel};
 
     use super::import_modal::ImportOriginTarget;
@@ -2968,6 +2996,7 @@ fn n09_import_origin_strictly_distinguishes_local_blank_from_remote_new_draft() 
 #[test]
 fn c07_accepted_import_unlocks_on_recovery_abort_error_timeout_and_exhaustion_with_late_idempotency()
  {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::time::{Duration, Instant};
     use workbench_core::command::{CommandSendError, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
@@ -3155,6 +3184,7 @@ fn c07_accepted_import_unlocks_on_recovery_abort_error_timeout_and_exhaustion_wi
 
 #[test]
 fn d12_event_channel_closed_blocks_dead_rescan_on_import_uncertain_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use crate::bridge::pump::PumpDriver;
 
     let mut store = WorkbenchStore::empty_state();
@@ -3222,6 +3252,7 @@ fn d12_event_channel_closed_blocks_dead_rescan_on_import_uncertain_unlock() {
 
 #[test]
 fn e07_late_uncertain_import_batch_a_never_settles_or_steals_focus_from_active_batch_b() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::SequencedEvent;
     use workbench_core::control::SubscriberFrame;
 

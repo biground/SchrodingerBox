@@ -50,6 +50,26 @@ fn deliver_core_event(ui: &UiStore, event: CoreEvent) {
     }
 }
 
+struct LocalPrefsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: crate::theme::UiPreferences,
+}
+
+impl LocalPrefsTestGuard {
+    fn acquire() -> Self {
+        let lock = crate::theme::preferences::test_preferences_lock();
+        let saved = crate::theme::current_ui_preferences();
+        crate::theme::preferences::reset_test_ui_preferences(crate::theme::UiPreferences::default());
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for LocalPrefsTestGuard {
+    fn drop(&mut self) {
+        crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+    }
+}
+
 fn make_test_theme(mode: ThemeMode) -> NshTheme {
     NshTheme::with_preferences_and_backdrop(
         mode,
@@ -1719,6 +1739,7 @@ fn p1_1_approval_backpressure_disconnect_atomic_removal_exhausted_cancel_and_rem
 
 #[test]
 fn b03_accepted_approval_error_never_unlocks_queued_approval_and_verifies_token_before_send() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
     use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
@@ -1998,6 +2019,7 @@ fn b03_accepted_approval_error_never_unlocks_queued_approval_and_verifies_token_
 
 #[test]
 fn b04_and_b05_queued_approval_behind_manual_head_withdraw_and_lagged_channel_close_recovery() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use workbench_core::command::{CommandSendError, SendDisposition, UiCommand};
@@ -2202,6 +2224,7 @@ fn b04_and_b05_queued_approval_behind_manual_head_withdraw_and_lagged_channel_cl
 
 #[test]
 fn c03_stale_local_thread_selected_with_in_flight_remote_approval_never_panics() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
     use workbench_core::model::TranscriptPage;
@@ -2328,6 +2351,7 @@ fn c03_stale_local_thread_selected_with_in_flight_remote_approval_never_panics()
 
 #[test]
 fn c04_ambiguous_local_approvals_reconcile_via_protected_hydrate_through_real_pump() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -2561,6 +2585,7 @@ fn c04_ambiguous_local_approvals_reconcile_via_protected_hydrate_through_real_pu
 
 #[test]
 fn c05_remote_approval_and_question_shared_error_strictly_attributed_without_cross_unlock() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -2791,6 +2816,7 @@ fn c05_remote_approval_and_question_shared_error_strictly_attributed_without_cro
 
 #[test]
 fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritative_reopen() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -3092,6 +3118,7 @@ fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritati
 
 #[test]
 fn e01_lagged_recovery_active_thread_reload_no_refcell_panic() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
@@ -3522,6 +3549,7 @@ fn e01_lagged_recovery_active_thread_reload_no_refcell_panic() {
 
 #[test]
 fn e04_unsolicited_delegated_child_hydrate_never_steals_reconcile_permit_or_recovery() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::collections::BTreeMap;
     use workbench_core::command::{SendDisposition, SequencedEvent};
     use workbench_core::control::SubscriberFrame;
@@ -3777,6 +3805,7 @@ fn e04_unsolicited_delegated_child_hydrate_never_steals_reconcile_permit_or_reco
 
 #[test]
 fn e05_background_remote_reconcile_never_closes_active_remote_b_until_user_returns_to_a() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use std::cell::Cell;
     use workbench_core::command::{CommandSendError, SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
@@ -4021,6 +4050,7 @@ fn e05_background_remote_reconcile_never_closes_active_remote_b_until_user_retur
 
 #[test]
 fn e06_remote_interactions_serialize_single_flight_and_protect_in_flight_writes() {
+    let _prefs_guard = LocalPrefsTestGuard::acquire();
     use workbench_core::command::{SendDisposition, SequencedEvent, UiCommand};
     use workbench_core::control::SubscriberFrame;
     use workbench_core::model::{

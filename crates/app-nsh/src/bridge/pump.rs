@@ -3050,8 +3050,31 @@ mod wave2b_r2_tests {
         ))
     }
 
+    struct LocalPrefsTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: crate::theme::UiPreferences,
+    }
+
+    impl LocalPrefsTestGuard {
+        fn acquire() -> Self {
+            let lock = crate::theme::preferences::test_preferences_lock();
+            let saved = crate::theme::current_ui_preferences();
+            crate::theme::preferences::reset_test_ui_preferences(
+                crate::theme::UiPreferences::default(),
+            );
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for LocalPrefsTestGuard {
+        fn drop(&mut self) {
+            crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
+        }
+    }
+
     #[test]
     fn b01_concurrent_multi_thread_pages_land_in_fifo_order_without_generation_clobber() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -3241,6 +3264,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn b01_error_attribution_targets_exact_in_flight_thread_and_consumer() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -3340,6 +3364,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn b01_remote_page_deduplication_landed_and_error_outcomes() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -3482,6 +3507,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn b02_sync_disconnect_exhaustion_async_disconnect_channel_close_and_lagged_emit_failed() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -3722,6 +3748,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn p1_1_remote_page_backpressure_then_lagged_fails_cleanly_and_allows_retry_same_cursor() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use std::collections::BTreeMap;
         use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
         use workbench_core::peer::PairedPeerRecord;
@@ -3996,6 +4023,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn p2_1_p2_2_window_replace_satisfies_queued_b_emits_outcome_and_promotes_extra_queued_c() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -4196,6 +4224,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn c01_remote_page_view_switch_and_reopen_drains_and_retries_cleanly() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use workbench_core::peer::PairedPeerRecord;
 
         let rt = Runtime::default();
@@ -4380,6 +4409,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn c01_remote_page_single_flight_and_late_error_reply_disambiguation() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {
@@ -4697,6 +4727,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn c02_lagged_preserves_queued_inspector_generation_and_lands_exact_id() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use std::collections::BTreeMap;
         use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
 
@@ -4862,6 +4893,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn c02_workspace_root_migration_blocks_cross_root_dedup_and_invalidates_old_root() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use workbench_core::model::{ThreadWorktreeInfo, WorkspaceProject};
 
         let rt = Runtime::default();
@@ -5026,6 +5058,7 @@ mod wave2b_r2_tests {
     #[test]
     fn e02a_remote_confirmation_read_backpressure_exhaustion_emits_single_failed_and_unblocks_retry()
      {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use std::cell::Cell;
         use workbench_core::model::ActiveRemoteThreadState;
         use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
@@ -5207,6 +5240,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn e02b_remote_duplicate_confirmation_reply_never_steals_queued_successor_p2() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use workbench_core::model::ActiveRemoteThreadState;
         use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
 
@@ -5398,6 +5432,7 @@ mod wave2b_r2_tests {
 
     #[test]
     fn f15_and_f14_lagged_invalidates_only_lost_generation_preserving_c3_and_pruning_aux_tables() {
+        let _prefs_guard = LocalPrefsTestGuard::acquire();
         use std::collections::BTreeMap;
         use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
 
