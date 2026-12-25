@@ -7,6 +7,7 @@ mod automation;
 mod compose;
 mod events;
 mod files;
+mod handoff;
 pub mod import_sessions;
 mod navigation;
 pub(crate) use navigation::PendingLibraryAssetJump;
@@ -1354,6 +1355,14 @@ pub struct WorkbenchShell {
     /// Expanded state keys (`{item_id}:{idx}`) for collapsible quoted excerpts in sent user bubbles.
     expanded_sent_annotation_quotes: BTreeSet<String>,
     composer_menu: Option<ComposerPopupMenu>,
+    model_search_input: Entity<InputState>,
+    staged_handoff: Option<crate::composer::StagedHandoffTarget>,
+    return_dual_choice: Option<crate::composer::ReturnDualChoiceState>,
+    expanded_handoff_dividers: BTreeSet<String>,
+    rate_limit_backup_dropdown_open: bool,
+    rate_limit_handoff_dispatching: bool,
+    handoff_native_highlight_until: Option<Instant>,
+    handoff_native_highlight_task: Option<Task<()>>,
     pending_agy_mode_switch: Option<(String, String)>,
     slash_menu_manual_open: bool,
     slash_menu_dismissed_text: Option<String>,
@@ -1673,6 +1682,11 @@ impl WorkbenchShell {
                 .placeholder("搜索已打开的标签…")
                 .clean_on_escape()
         });
+        let model_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入模型名或提供商搜索…")
+                .clean_on_escape()
+        });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("粘贴对端 sbpair1:... 桌面配对码")
@@ -1779,6 +1793,17 @@ impl WorkbenchShell {
                     this.on_search_query_changed(query, cx);
                 }
             }),
+            cx.subscribe_in(
+                &model_search_input,
+                window,
+                |this, _state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && this.composer_menu == Some(ComposerPopupMenu::Model)
+                    {
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &library_search_input,
                 window,
@@ -2381,6 +2406,14 @@ impl WorkbenchShell {
             annotation_shelf_collapsed: BTreeSet::new(),
             expanded_sent_annotation_quotes: BTreeSet::new(),
             composer_menu: None,
+            model_search_input,
+            staged_handoff: None,
+            return_dual_choice: None,
+            expanded_handoff_dividers: BTreeSet::new(),
+            rate_limit_backup_dropdown_open: false,
+            rate_limit_handoff_dispatching: false,
+            handoff_native_highlight_until: None,
+            handoff_native_highlight_task: None,
             pending_agy_mode_switch: None,
             slash_menu_manual_open: false,
             slash_menu_dismissed_text: None,
@@ -2761,6 +2794,7 @@ impl WorkbenchShell {
             || self.workspace_path_input.read(cx).is_composing()
             || self.rename_thread_input.read(cx).is_composing()
             || self.all_tabs_search_input.read(cx).is_composing()
+            || self.model_search_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
             || self.annotation_input.read(cx).is_composing()

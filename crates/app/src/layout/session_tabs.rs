@@ -112,6 +112,11 @@ pub struct SessionTabModel {
     pub children: Vec<SessionTabChildItem>,
     pub completed_descendants: usize,
     pub latest_activity_ms: i64,
+    /// Compact cross-engine handoff route badge (`Codex→Pi` or `⇄ N`) when this tab represents
+    /// a multi-engine handoff chain (`WO-154`).
+    pub handoff_route_badge: Option<String>,
+    /// Full human-readable route tooltip (`Codex → Pi → Codex`) for hover audit (`WO-154`).
+    pub handoff_tooltip: Option<String>,
 }
 
 impl SessionTabModel {
@@ -145,7 +150,10 @@ pub fn resolve_tab_root_key(
     detached_threads: &BTreeSet<String>,
 ) -> String {
     if let Some(local_id) = key.strip_prefix("local:") {
-        let mut cursor = local_id.to_string();
+        let mut cursor = store
+            .handoff_chain_for_thread(local_id)
+            .map(|c| c.head_thread_id.clone())
+            .unwrap_or_else(|| local_id.to_string());
         let mut visited = BTreeSet::new();
         visited.insert(cursor.clone());
         loop {
@@ -156,7 +164,7 @@ pub fn resolve_tab_root_key(
             let Some(thread) = store.threads.iter().find(|t| t.id == cursor) else {
                 return cur_key;
             };
-            let Some(pid) = thread
+            let Some(raw_pid) = thread
                 .parent_thread_id
                 .as_deref()
                 .map(str::trim)
@@ -164,10 +172,17 @@ pub fn resolve_tab_root_key(
             else {
                 return cur_key;
             };
-            if !store.threads.iter().any(|t| t.id == pid) || !visited.insert(pid.to_string()) {
+            let resolved_pid = store
+                .handoff_chain_for_thread(raw_pid)
+                .map(|c| c.head_thread_id.as_str())
+                .unwrap_or(raw_pid);
+            if resolved_pid == cursor.as_str()
+                || !store.threads.iter().any(|t| t.id == resolved_pid)
+                || !visited.insert(resolved_pid.to_string())
+            {
                 return cur_key;
             }
-            cursor = pid.to_string();
+            cursor = resolved_pid.to_string();
         }
     }
 
@@ -404,13 +419,19 @@ pub fn build_session_tab_models(
         {
             continue;
         }
-        if let Some(pid) = t
+        if let Some(raw_pid) = t
             .parent_thread_id
             .as_deref()
             .map(str::trim)
-            .filter(|p| !p.is_empty() && *p != t.id.as_str() && local_present.contains(p))
+            .filter(|p| !p.is_empty() && *p != t.id.as_str())
         {
-            local_children.entry(pid).or_default().push(t);
+            let pid = store
+                .handoff_chain_for_thread(raw_pid)
+                .map(|c| c.head_thread_id.as_str())
+                .unwrap_or(raw_pid);
+            if pid != t.id.as_str() && local_present.contains(pid) {
+                local_children.entry(pid).or_default().push(t);
+            }
         }
     }
     for kids in local_children.values_mut() {
@@ -455,6 +476,8 @@ pub fn build_session_tab_models(
                 children: Vec::new(),
                 completed_descendants: 0,
                 latest_activity_ms: i64::MAX,
+                handoff_route_badge: None,
+                handoff_tooltip: None,
             },
         ));
     }
@@ -646,6 +669,11 @@ pub fn build_session_tab_models(
                 ChipTier::Single,
             );
 
+            let (handoff_route_badge, handoff_tooltip) = store
+                .handoff_chain_for_thread(&root.id)
+                .and_then(|c| c.compact_route_label().map(|label| (Some(label), Some(c.route_tooltip()))))
+                .unwrap_or((None, None));
+
             models.push((
                 stored_idx + 1,
                 SessionTabModel {
@@ -673,6 +701,8 @@ pub fn build_session_tab_models(
                     children,
                     completed_descendants: completed_cnt,
                     latest_activity_ms: latest_ms,
+                    handoff_route_badge,
+                    handoff_tooltip,
                 },
             ));
         } else if let Some(rest) = resolved_key.strip_prefix("remote:")
@@ -936,6 +966,8 @@ pub fn build_session_tab_models(
                         children,
                         completed_descendants: completed_cnt,
                         latest_activity_ms: latest_ms,
+                        handoff_route_badge: None,
+                        handoff_tooltip: None,
                         key: resolved_key,
                     },
                 ));
@@ -964,6 +996,8 @@ pub fn build_session_tab_models(
                         children: Vec::new(),
                         completed_descendants: 0,
                         latest_activity_ms: 0,
+                        handoff_route_badge: None,
+                        handoff_tooltip: None,
                         key: resolved_key,
                     },
                 ));
@@ -1228,6 +1262,9 @@ fn render_single_session_tab(
                 tip = format!("工作区：{}\n{tip}", tab.workspace_name);
             }
         }
+        if let Some(ref h_tip) = tab.handoff_tooltip {
+            tip = format!("{tip}\n接力链：{h_tip}");
+        }
         tip
     };
 
@@ -1443,6 +1480,34 @@ fn render_single_session_tab(
                             ),
                     )
                 }),
+        )
+        // Compact cross-engine handoff chain badge (`WO-154`, >= 15px)
+        .when_some(
+            (!viewing_child)
+                .then(|| tab.handoff_route_badge.clone())
+                .flatten(),
+            |row, badge| {
+                row.child(
+                    div()
+                        .px(px(6.))
+                        .h(px(22.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .line_height(px(18.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child(badge),
+                        ),
+                )
+            },
         )
         // Child count pill trigger when not currently viewing a child
         .when_some(
@@ -2797,6 +2862,123 @@ mod tests {
     fn wo_100_tab_strip_open_right_panel_button_matches_panel_collapsed_state() {
         assert!(should_show_tab_strip_open_right_panel_button(false));
         assert!(!should_show_tab_strip_open_right_panel_button(true));
+    }
+
+    #[test]
+    fn wo_154_session_tabs_in_place_replace_chain_root_and_child_aggregation() {
+        use workbench_core::model::{
+            HandoffChainSnapshot, HandoffEpisodeSlice, HandoffSegmentSummary,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", "/tmp/w1")];
+        store.active_workspace_id = "ws-1".into();
+
+        let mut t2 = make_local_thread("t2", None, 20_000, ThreadRunState::Idle);
+        t2.harness = HarnessKind::Pi;
+        let c1 = make_local_thread("c1", Some("t1"), 21_000, ThreadRunState::Completed);
+        let c2 = make_local_thread(
+            "c2",
+            Some("t2"),
+            22_000,
+            ThreadRunState::Running {
+                action_summary: "运行中".into(),
+            },
+        );
+        let other = make_local_thread("other", None, 10_000, ThreadRunState::Idle);
+        store.threads = vec![t2, c1, c2, other];
+        store.active_thread_id = Some("t2".into());
+        store.handoff_chains.insert(
+            "ch-tab".into(),
+            HandoffChainSnapshot {
+                chain_id: "ch-tab".into(),
+                head_thread_id: "t2".into(),
+                title: "Tab Chain".into(),
+                segments: vec![
+                    HandoffSegmentSummary {
+                        thread_id: "t1".into(),
+                        harness: HarnessKind::Codex,
+                        model_id: None,
+                        thinking_level: None,
+                        has_native_session: true,
+                        is_head: false,
+                        turn_count: 1,
+                        updated_at_ms: 15_000,
+                    },
+                    HandoffSegmentSummary {
+                        thread_id: "t2".into(),
+                        harness: HarnessKind::Pi,
+                        model_id: None,
+                        thinking_level: None,
+                        has_native_session: true,
+                        is_head: true,
+                        turn_count: 1,
+                        updated_at_ms: 20_000,
+                    },
+                ],
+                edges: Vec::new(),
+                episodes: vec![
+                    HandoffEpisodeSlice {
+                        episode_index: 0,
+                        thread_id: "t1".into(),
+                        harness: HarnessKind::Codex,
+                        model_id: None,
+                        thinking_level: None,
+                        seq_start: 1,
+                        seq_end_inclusive: Some(2),
+                        incoming_edge: None,
+                    },
+                    HandoffEpisodeSlice {
+                        episode_index: 1,
+                        thread_id: "t2".into(),
+                        harness: HarnessKind::Pi,
+                        model_id: None,
+                        thinking_level: None,
+                        seq_start: 1,
+                        seq_end_inclusive: None,
+                        incoming_edge: None,
+                    },
+                ],
+            },
+        );
+
+        let mut prefs = UiPreferences::default();
+        prefs.open_session_tab("local:other".into(), None);
+        prefs.open_session_tab("local:t1".into(), None);
+        prefs.set_session_tab_active(Some("local:t1".into()));
+
+        // In-place tab swap keeps exact slot count and updates active key without opening a 2nd tab.
+        assert!(prefs.replace_session_tab("local:t1", "local:t2".into()));
+        assert_eq!(prefs.session_tabs, vec!["local:other", "local:t2"]);
+        assert_eq!(prefs.session_tab_active.as_deref(), Some("local:t2"));
+
+        // Chain members and children of earlier segments all resolve to `local:t2`.
+        assert_eq!(
+            resolve_tab_root_key(&store, "local:t1", &prefs.detached_threads),
+            "local:t2"
+        );
+        assert_eq!(
+            resolve_tab_root_key(&store, "local:c1", &prefs.detached_threads),
+            "local:t2"
+        );
+        assert_eq!(
+            resolve_tab_root_key(&store, "local:c2", &prefs.detached_threads),
+            "local:t2"
+        );
+
+        let models = build_session_tab_models(&store, &prefs, &BTreeMap::new(), false);
+        assert_eq!(models.len(), 2);
+        let chain_tab = models
+            .iter()
+            .find(|m| m.root_thread_id == "t2")
+            .expect("chain head tab");
+        assert_eq!(chain_tab.harness, HarnessKind::Pi);
+        assert_eq!(chain_tab.handoff_route_badge.as_deref(), Some("Codex→Pi"));
+        assert_eq!(
+            chain_tab.handoff_tooltip.as_deref(),
+            Some("第 1 段：Codex\n第 2 段：Pi · 当前活跃")
+        );
+        assert_eq!(chain_tab.children.len(), 2);
     }
 
     #[test]

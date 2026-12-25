@@ -2,11 +2,16 @@
 //! All actions operate on the live shell. The tray is a single row of summaries,
 //! with the full editing controls in a bounded popover above the editor.
 
+pub mod handoff;
 pub mod mention;
 pub(crate) mod prediction;
 pub mod slash;
 pub mod usage_bar;
 
+pub use handoff::{
+    ComposerHandoffState, ReturnDualChoiceState, StagedHandoffTarget,
+    evaluate_switch_availability_gate,
+};
 pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerLongSessionState,
     ComposerUsageMetricsState, UsagePopoverKind,
@@ -31,7 +36,7 @@ use gpui::{
     ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{Input, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{MAIN_CONTENT_COMPOSER_EXTRA, MAIN_CONTENT_DEFAULT_WIDTH};
@@ -1807,7 +1812,30 @@ pub fn render_composer_card(
         ComposerPlacement::CenteredEmpty => "btn-composer-plus-empty",
         ComposerPlacement::BottomDock => "btn-composer-plus-dock",
     };
-    let harness_btn_id = "btn-composer-harness-empty";
+    let handoff_state = cx
+        .try_global::<ComposerHandoffState>()
+        .cloned()
+        .unwrap_or_default();
+    let show_dock_harness_switcher = !is_empty_placement
+        && !props.is_remote
+        && handoff_state.active_thread_id.is_some();
+    let show_harness_switcher = is_empty_placement || show_dock_harness_switcher;
+    let harness_btn_id = if is_empty_placement {
+        "btn-composer-harness-empty"
+    } else {
+        "btn-composer-harness-dock"
+    };
+    let effective_harness = if show_dock_harness_switcher {
+        handoff_state
+            .staged_target
+            .as_ref()
+            .map(|s| s.target_harness)
+            .unwrap_or(props.active_harness)
+    } else {
+        props.active_harness
+    };
+    let native_controls_highlighted =
+        show_dock_harness_switcher && handoff_state.native_controls_highlighted;
     let slash_overlay = cx
         .try_global::<slash::SlashMenuOverlayState>()
         .cloned()
@@ -1821,16 +1849,28 @@ pub fn render_composer_card(
         .and_then(|st| st.active.clone());
     let mention_open = mention_overlay.open && props.open_menu.is_none();
     let slash_open = slash_overlay.open && !mention_open && props.open_menu.is_none();
-    let model_label = props
-        .selected_model
-        .map(|m| m.label.as_str())
-        .unwrap_or_else(|| props.active_harness.label());
+    let model_label = if show_dock_harness_switcher
+        && let Some(ref staged) = handoff_state.staged_target
+    {
+        staged.model_label.as_str()
+    } else {
+        props
+            .selected_model
+            .map(|m| m.label.as_str())
+            .unwrap_or_else(|| effective_harness.label())
+    };
     let model_harness_icon = crate::sidebar::SidebarHarnessIcon::from_harness_and_model(
-        props.active_harness,
-        props.selected_model.map(|m| m.id.as_str()),
+        effective_harness,
+        if show_dock_harness_switcher
+            && let Some(ref staged) = handoff_state.staged_target
+        {
+            staged.model_id.as_deref()
+        } else {
+            props.selected_model.map(|m| m.id.as_str())
+        },
     );
     let plus_open = props.open_menu == Some(ComposerPopupMenu::Plus);
-    let harness_open = is_empty_placement && props.open_menu == Some(ComposerPopupMenu::Harness);
+    let harness_open = show_harness_switcher && props.open_menu == Some(ComposerPopupMenu::Harness);
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
     let agy_mode_open =
@@ -1893,7 +1933,7 @@ pub fn render_composer_card(
         props.placement,
     );
     let model_popover_bounds = clamp_composer_popover_horizontal(
-        if is_empty_placement { 122.0 } else { 44.0 },
+        if show_harness_switcher { 122.0 } else { 44.0 },
         COMPOSER_MODEL_POPOVER_WIDTH,
         COMPOSER_MODEL_POPOVER_MAX_WIDTH,
         host_width,
@@ -1904,7 +1944,7 @@ pub fn render_composer_card(
         props.placement,
     );
     let thinking_popover_bounds = clamp_composer_popover_horizontal(
-        if is_empty_placement { 226.0 } else { 148.0 },
+        if show_harness_switcher { 226.0 } else { 148.0 },
         COMPOSER_THINKING_POPOVER_WIDTH,
         COMPOSER_THINKING_POPOVER_MAX_WIDTH,
         host_width,
@@ -1915,7 +1955,7 @@ pub fn render_composer_card(
         props.placement,
     );
     let agy_mode_popover_bounds = clamp_composer_popover_horizontal(
-        if is_empty_placement { 306.0 } else { 228.0 },
+        if show_harness_switcher { 306.0 } else { 228.0 },
         COMPOSER_AGY_MODE_POPOVER_WIDTH,
         COMPOSER_AGY_MODE_POPOVER_MAX_WIDTH,
         host_width,
@@ -1925,7 +1965,7 @@ pub fn render_composer_card(
         popover_viewport.viewport_height,
         props.placement,
     );
-    let harness_label = props.active_harness.label();
+    let harness_label = effective_harness.label();
     let target_name = if is_empty_placement {
         harness_label
     } else if queue_state.target.is_empty() {
@@ -1933,7 +1973,14 @@ pub fn render_composer_card(
     } else {
         &queue_state.target
     };
-    let thinking = format!("思考 · {}", props.thinking_level.label());
+    let effective_thinking_level = if show_dock_harness_switcher
+        && let Some(ref staged) = handoff_state.staged_target
+    {
+        staged.thinking_level
+    } else {
+        props.thinking_level
+    };
+    let thinking = format!("思考 · {}", effective_thinking_level.label());
     let mode = agy_mode_state.as_ref().map(|state| {
         if state.pending_mode_id.is_some() {
             format!("{} · 切换中", state.current_label())
@@ -1988,7 +2035,7 @@ pub fn render_composer_card(
         !show_go_pending || show_stop,
         0.0,
     ) + COMPOSER_SCRATCHPAD_BUTTONS_EXTRA_WIDTH;
-    let harness_w = if is_empty_placement {
+    let harness_w = if show_harness_switcher {
         measure_control(theme, window, harness_label, 156.)
     } else {
         0.0
@@ -2119,20 +2166,37 @@ pub fn render_composer_card(
                 theme,
                 harness_popover_bounds,
                 harness_list_max_h,
-                props.active_harness,
+                effective_harness,
                 motion_snap.composer_menu_gen,
                 window,
                 cx,
             ))
         })
+        .when_some(
+            (!is_empty_placement)
+                .then_some(handoff_state.return_dual_choice.as_ref())
+                .flatten(),
+            |wrap, dual| {
+                wrap.child(handoff::render_return_dual_choice_popover(
+                    theme, dual, host_width, cx,
+                ))
+            },
+        )
         .when(model_open, |wrap| {
+            let active_selected_model_id = if show_dock_harness_switcher
+                && let Some(ref staged) = handoff_state.staged_target
+            {
+                staged.model_id.as_deref()
+            } else {
+                props.selected_model.map(|m| m.id.as_str())
+            };
             wrap.child(render_model_popover(
                 theme,
                 model_popover_bounds,
                 model_list_max_h,
-                props.active_harness,
+                effective_harness,
                 props.available_models,
-                props.selected_model.map(|m| m.id.as_str()),
+                active_selected_model_id,
                 motion_snap.composer_menu_gen,
                 window,
                 cx,
@@ -2143,7 +2207,7 @@ pub fn render_composer_card(
                 theme,
                 thinking_popover_bounds,
                 thinking_list_max_h,
-                props.thinking_level,
+                effective_thinking_level,
                 props.available_thinking_levels,
                 motion_snap.composer_menu_gen,
                 window,
@@ -2487,6 +2551,24 @@ pub fn render_composer_card(
                         cx,
                     ))
                 })
+                // Contract D: QuotaRecoveredBanner in Band 1 top cap when idle and earlier engine recovered
+                .when_some(
+                    (!is_empty_placement && dock_cap.kind == DockCapKind::Hidden)
+                        .then_some(handoff_state.quota_recovered_banner.as_ref())
+                        .flatten(),
+                    |card, banner| {
+                        card.child(handoff::render_quota_recovered_banner(theme, banner, cx))
+                    },
+                )
+                // Contract A: StagedHandoffTray in Band 2 when Commit-on-Send target is staged
+                .when_some(
+                    show_dock_harness_switcher
+                        .then_some(handoff_state.staged_target.as_ref())
+                        .flatten(),
+                    |card, staged| {
+                        card.child(handoff::render_staged_handoff_tray(theme, staged, cx))
+                    },
+                )
                 // Scheme A Band 2: Embedded Collapsible Queue Drawer (flush inset band, no second border)
                 .when(show_queued_drawer && queue_drawer_expanded, |card| {
                     card.child(render_queued_messages_tray(theme, &queue_state, cx))
@@ -2950,13 +3032,20 @@ pub fn render_composer_card(
                             )
                         })
                         .child({
-                            let has_harness_seg = is_empty_placement && layout.harness > 0.;
+                            let has_harness_seg = show_harness_switcher && layout.harness > 0.;
                             let has_model_seg = layout.model > 0.;
                             let has_thinking_seg = layout.thinking > 0.;
                             let has_engine_pill = has_harness_seg
                                 || layout.compact_config
                                 || has_model_seg
                                 || has_thinking_seg;
+                            let has_staged_handoff = show_dock_harness_switcher
+                                && handoff_state.staged_target.is_some();
+                            let dock_switch_disabled_tip = if show_dock_harness_switcher {
+                                handoff_state.switch_gate.disabled_tooltip()
+                            } else {
+                                None
+                            };
                             div()
                                 .h(px(40.))
                                 .flex_shrink_0()
@@ -2989,20 +3078,60 @@ pub fn render_composer_card(
                                                     .flex_shrink_0()
                                                     .rounded(px(8.))
                                                     .border_1()
-                                                    .border_color(theme.line)
+                                                    .border_color(if has_staged_handoff {
+                                                        theme.brand
+                                                    } else {
+                                                        theme.line
+                                                    })
                                                     .overflow_hidden()
                                                     .flex()
                                                     .items_center()
                                                     .when(has_harness_seg, |pill| {
-                                                        pill.child(menu_button(
-                                                            theme,
-                                                            harness_btn_id,
-                                                            harness_label,
-                                                            layout.harness,
-                                                            ComposerPopupMenu::Harness,
-                                                            harness_open,
-                                                            cx,
-                                                        ))
+                                                        if let Some(disabled_tip) =
+                                                            dock_switch_disabled_tip
+                                                        {
+                                                            pill.child(
+                                                                div()
+                                                                    .id(harness_btn_id)
+                                                                    .h(px(32.))
+                                                                    .w(px(layout.harness))
+                                                                    .flex_shrink_0()
+                                                                    .overflow_hidden()
+                                                                    .rounded(theme.r_control)
+                                                                    .opacity(0.52)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .tooltip(move |window, cx| {
+                                                                        Tooltip::new(disabled_tip)
+                                                                            .build(window, cx)
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(
+                                                                                theme
+                                                                                    .typo
+                                                                                    .ui_sm_size
+                                                                                    .max(15.0),
+                                                                            ))
+                                                                            .text_color(
+                                                                                theme.text_ghost,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(harness_label),
+                                                                    ),
+                                                            )
+                                                        } else {
+                                                            pill.child(menu_button(
+                                                                theme,
+                                                                harness_btn_id,
+                                                                harness_label,
+                                                                layout.harness,
+                                                                ComposerPopupMenu::Harness,
+                                                                harness_open,
+                                                                cx,
+                                                            ))
+                                                        }
                                                     })
                                                     .when(
                                                         has_harness_seg
@@ -3037,6 +3166,17 @@ pub fn render_composer_card(
                                                                 .max_w(px(COMPOSER_MODEL_CAPSULE_MAX_WIDTH))
                                                                 .flex_shrink_0()
                                                                 .overflow_hidden()
+                                                                .when(
+                                                                    native_controls_highlighted,
+                                                                    |wrap| {
+                                                                        wrap.rounded(
+                                                                            theme.r_control,
+                                                                        )
+                                                                        .bg(theme.beacon)
+                                                                        .border_1()
+                                                                        .border_color(theme.brand)
+                                                                    },
+                                                                )
                                                                 .child(model_menu_button(
                                                                     theme,
                                                                     model_btn_id,
@@ -3058,15 +3198,30 @@ pub fn render_composer_card(
                                                         )
                                                     })
                                                     .when(has_thinking_seg, |pill| {
-                                                        pill.child(menu_button(
-                                                            theme,
-                                                            thinking_btn_id,
-                                                            &thinking,
-                                                            layout.thinking,
-                                                            ComposerPopupMenu::Thinking,
-                                                            thinking_open,
-                                                            cx,
-                                                        ))
+                                                        pill.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .when(
+                                                                    native_controls_highlighted,
+                                                                    |wrap| {
+                                                                        wrap.rounded(
+                                                                            theme.r_control,
+                                                                        )
+                                                                        .bg(theme.beacon)
+                                                                        .border_1()
+                                                                        .border_color(theme.brand)
+                                                                    },
+                                                                )
+                                                                .child(menu_button(
+                                                                    theme,
+                                                                    thinking_btn_id,
+                                                                    &thinking,
+                                                                    layout.thinking,
+                                                                    ComposerPopupMenu::Thinking,
+                                                                    thinking_open,
+                                                                    cx,
+                                                                )),
+                                                        )
                                                     }),
                                             )
                                         })
@@ -5292,6 +5447,12 @@ fn render_harness_popover(
         window,
         cx,
     );
+    let handoff = cx
+        .try_global::<ComposerHandoffState>()
+        .cloned()
+        .unwrap_or_default();
+    let is_active_thread = handoff.active_thread_id.is_some();
+    let font_px = theme.typo.ui_sm_size.max(handoff::HANDOFF_COMPOSER_MIN_FONT_PX);
     let items = [
         (HarnessKind::Codex, "Codex App Server"),
         (HarnessKind::Pi, "Pi RPC"),
@@ -5304,173 +5465,8 @@ fn render_harness_popover(
         .left(px(left_px))
         .mb(px(6.0 - 4.0 * (1.0 - pulse)))
         .opacity(0.88 + 0.12 * pulse)
-        .w(px(width_px))
-        .max_w(px(COMPOSER_HARNESS_POPOVER_MAX_WIDTH))
-        .p(px(6.))
-        .rounded(theme.r_shell)
-        .bg(theme.floating)
-        .border_1()
-        .border_color(theme.line_strong)
-        .shadow(theme.sh_floating.clone())
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .flex_shrink_0()
-                .px(px(8.))
-                .py(px(4.))
-                .text_size(px(theme.typo.caption_size))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_faint)
-                .truncate()
-                .child("选择新会话引擎"),
-        )
-        .child(
-            div()
-                .id("composer-harness-popover-list")
-                .w_full()
-                .min_w(px(0.))
-                .max_h(px(list_max_h))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(items.into_iter().map(|(harness, subtitle)| {
-                    let is_selected = harness == active_harness;
-                    div()
-                        .id(SharedString::from(format!(
-                            "btn-composer-harness-opt-{}",
-                            harness.code()
-                        )))
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .when(is_selected, |row| row.bg(theme.active))
-                        .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
-                        .active(|s| s.bg(theme.active))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_new_thread_harness(harness, cx);
-                        }))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    svg()
-                                        .path(IconName::Bot.path())
-                                        .size(px(13.))
-                                        .flex_shrink_0()
-                                        .text_color(if is_selected {
-                                            theme.text
-                                        } else {
-                                            theme.text_muted
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .font_weight(if is_selected {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .text_color(theme.text)
-                                                .truncate()
-                                                .child(harness.label()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .font(theme.fonts.mono_font.clone())
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text_faint)
-                                                .truncate()
-                                                .child(subtitle),
-                                        ),
-                                ),
-                        )
-                        .when(is_selected, |row| {
-                            row.child(
-                                svg()
-                                    .path(IconName::Check.path())
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(theme.text),
-                            )
-                        })
-                })),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_model_popover(
-    theme: &GpuiTheme,
-    (left_px, width_px): (f32, f32),
-    list_max_h: f32,
-    active_harness: HarnessKind,
-    models: &[ModelOption],
-    selected_id: Option<&str>,
-    pulse_gen: u64,
-    window: &mut Window,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let pulse = crate::theme::motion::sample_popover_pulse(
-        "popover-pulse-composer-model",
-        pulse_gen,
-        window,
-        cx,
-    );
-    let harness_label = active_harness.label();
-    let is_syncing = cx
-        .try_global::<ComposerModelSyncState>()
-        .is_some_and(|st| st.syncing_harness == Some(active_harness));
-    let refresh_label = if is_syncing {
-        format!("同步 {harness_label} 中…")
-    } else {
-        format!("同步 {harness_label}")
-    };
-    div()
-        .id("composer-model-popover")
-        .absolute()
-        .bottom_full()
-        .left(px(left_px))
-        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
-        .opacity(0.88 + 0.12 * pulse)
-        .w(px(width_px))
-        .max_w(px(COMPOSER_MODEL_POPOVER_MAX_WIDTH))
+        .w(px(width_px.max(if is_active_thread { 312.0 } else { width_px })))
+        .max_w(px(COMPOSER_HARNESS_POPOVER_MAX_WIDTH.max(340.0)))
         .p(px(6.))
         .rounded(theme.r_shell)
         .bg(theme.floating)
@@ -5499,17 +5495,274 @@ fn render_model_popover(
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(px(font_px))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
                         .truncate()
-                        .child(format!("选择 {harness_label} 模型")),
+                        .child(if is_active_thread {
+                            "切换本会话后续引擎"
+                        } else {
+                            "选择新会话引擎"
+                        }),
+                )
+                .when(is_active_thread, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .font(theme.fonts.mono_font.clone())
+                            .text_size(px(font_px))
+                            .text_color(theme.text_faint)
+                            .child("Ctrl+Alt+H"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("composer-harness-popover-list")
+                .w_full()
+                .min_w(px(0.))
+                .max_h(px(list_max_h))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(items.into_iter().map(|(harness, subtitle)| {
+                    let is_selected = harness == active_harness;
+                    let is_committed = is_active_thread && harness == handoff.committed_harness;
+                    let is_staged = is_active_thread
+                        && handoff
+                            .staged_target
+                            .as_ref()
+                            .is_some_and(|s| s.target_harness == harness);
+                    let has_earlier =
+                        is_active_thread && handoff.earlier_harnesses.contains(&harness);
+                    let sub_line = if is_active_thread {
+                        let def_label = handoff
+                            .default_model_labels
+                            .get(&harness)
+                            .map(String::as_str)
+                            .unwrap_or(subtitle);
+                        if is_committed && handoff.staged_target.is_some() {
+                            "点击切回原引擎（清除待接力）".to_string()
+                        } else if has_earlier {
+                            format!("{def_label} · 可恢复原会话")
+                        } else {
+                            def_label.to_string()
+                        }
+                    } else {
+                        subtitle.to_string()
+                    };
+                    div()
+                        .id(SharedString::from(format!(
+                            "btn-composer-harness-opt-{}",
+                            harness.code()
+                        )))
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(7.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .when(is_staged, |row| {
+                            row.bg(theme.beacon)
+                                .border_1()
+                                .border_color(theme.brand)
+                        })
+                        .when(!is_staged && is_selected, |row| row.bg(theme.active))
+                        .when(!is_staged && !is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_active_thread {
+                                this.pick_active_thread_handoff_harness(harness, cx);
+                            } else {
+                                this.select_new_thread_harness(harness, cx);
+                            }
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(crate::sidebar::render_engine_badge(theme, harness))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .text_size(px(font_px))
+                                                .font_weight(if is_selected || is_staged {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(theme.text)
+                                                .truncate()
+                                                .child(harness.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .text_size(px(font_px))
+                                                .text_color(theme.text_faint)
+                                                .truncate()
+                                                .child(sub_line),
+                                        ),
+                                ),
+                        )
+                        .when(is_staged, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(theme.accent_soft)
+                                    .text_size(px(font_px))
+                                    .text_color(theme.accent_ink)
+                                    .child("待接力"),
+                            )
+                        })
+                        .when(!is_staged && is_selected, |row| {
+                            row.child(
+                                svg()
+                                    .path(IconName::Check.path())
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text),
+                            )
+                        })
+                })),
+        )
+        .when(is_active_thread, |pop| {
+            pop.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .pt(px(5.))
+                    .px(px(8.))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .text_size(px(font_px))
+                    .text_color(theme.text_faint)
+                    .truncate()
+                    .child("切引擎后自动联动底部模型与思考选择器"),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_popover(
+    theme: &GpuiTheme,
+    (left_px, width_px): (f32, f32),
+    list_max_h: f32,
+    active_harness: HarnessKind,
+    models: &[ModelOption],
+    selected_id: Option<&str>,
+    pulse_gen: u64,
+    window: &mut Window,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-model",
+        pulse_gen,
+        window,
+        cx,
+    );
+    let harness_label = active_harness.label();
+    let is_syncing = cx
+        .try_global::<ComposerModelSyncState>()
+        .is_some_and(|st| st.syncing_harness == Some(active_harness));
+    let handoff = cx
+        .try_global::<ComposerHandoffState>()
+        .cloned()
+        .unwrap_or_default();
+    let filtered_models = handoff::filter_searchable_models(models, &handoff.model_search_query);
+    let font_px = theme.typo.ui_sm_size.max(handoff::HANDOFF_COMPOSER_MIN_FONT_PX);
+    let refresh_label = if is_syncing {
+        format!("同步 {harness_label} 中…")
+    } else {
+        format!("同步 {harness_label}")
+    };
+    div()
+        .id("composer-model-popover")
+        .absolute()
+        .bottom_full()
+        .left(px(left_px))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
+        .w(px(width_px.max(320.0)))
+        .max_w(px(COMPOSER_MODEL_POPOVER_MAX_WIDTH.max(380.0)))
+        .p(px(6.))
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_size(px(font_px))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .child(format!(
+                            "选择 {harness_label} 模型 ({})",
+                            filtered_models.len()
+                        )),
                 )
                 .child(
                     div()
                         .id("btn-refresh-harness-models")
                         .px(px(6.))
-                        .h(px(26.))
+                        .h(px(28.))
                         .rounded(theme.r_chip)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
@@ -5520,23 +5773,57 @@ fn render_model_popover(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(3.))
+                        .gap(px(4.))
                         .flex_shrink_0()
                         .child(
                             svg()
                                 .path(IconName::RotateCcw.path())
-                                .size(px(11.))
+                                .size(px(13.))
                                 .flex_shrink_0()
                                 .text_color(theme.text_faint),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(px(font_px))
                                 .text_color(theme.text_faint)
                                 .child(refresh_label),
                         ),
                 ),
         )
+        .when_some(handoff.model_search_input.as_ref(), |pop, search_input| {
+            pop.child(
+                div()
+                    .id("composer-model-search-box")
+                    .w_full()
+                    .min_w(px(0.))
+                    .h(px(36.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        svg()
+                            .path(IconName::Search.path())
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(theme.text_faint),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Input::new(search_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(px(font_px)),
+                        ),
+                    ),
+            )
+        })
         .child(
             div()
                 .id("composer-model-popover-list")
@@ -5547,7 +5834,18 @@ fn render_model_popover(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children(models.iter().map(|opt| {
+                .when(filtered_models.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .w_full()
+                            .py(px(14.))
+                            .px(px(8.))
+                            .text_size(px(font_px))
+                            .text_color(theme.text_faint)
+                            .child("无匹配模型"),
+                    )
+                })
+                .children(filtered_models.into_iter().map(|opt| {
                     let is_selected = selected_id == Some(opt.id.as_str());
                     let model_id = opt.id.clone();
                     let meta = match opt.context_window_tokens {
@@ -5590,7 +5888,7 @@ fn render_model_popover(
                                         .w_full()
                                         .min_w(px(0.))
                                         .overflow_hidden()
-                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_size(px(font_px))
                                         .font_weight(if is_selected {
                                             gpui::FontWeight::SEMIBOLD
                                         } else {
@@ -5606,7 +5904,7 @@ fn render_model_popover(
                                         .min_w(px(0.))
                                         .overflow_hidden()
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(px(font_px))
                                         .text_color(theme.text_faint)
                                         .truncate()
                                         .child(meta),
@@ -5616,7 +5914,7 @@ fn render_model_popover(
                             row.child(
                                 svg()
                                     .path(IconName::Check.path())
-                                    .size(px(13.))
+                                    .size(px(14.))
                                     .flex_shrink_0()
                                     .text_color(theme.text),
                             )

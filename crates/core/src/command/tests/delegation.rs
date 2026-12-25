@@ -1979,6 +1979,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         long_session_policy: Default::default(),
         long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
+        handoff_state: handoff::HandoffRuntimeState::default(),
         thread_mailbox: long_session::ThreadMailbox::new(),
         mcp_bridge_config: crate::mcp_bridge::McpBridgeConfig::default(),
         mcp_bridge_shared: Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(

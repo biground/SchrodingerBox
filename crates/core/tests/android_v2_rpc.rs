@@ -251,9 +251,9 @@ fn wo_142a_schema_v19_idempotent_migration_and_historical_backfill() {
         .unwrap();
     }
     {
-        let db = WorkbenchDb::open(&v1_path).expect("upgrade v1 -> v19");
+        let db = WorkbenchDb::open(&v1_path).expect("upgrade v1 -> latest");
         assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 19);
+        assert!(CURRENT_SCHEMA_VERSION >= 19);
         assert_eq!(
             db.get_thread_creation_origin("thr-v1-plain").unwrap(),
             Some(ThreadCreationOrigin::Unknown)
@@ -268,7 +268,7 @@ fn wo_142a_schema_v19_idempotent_migration_and_historical_backfill() {
         // Apply migrations up to v19 first, then reset creation_origin/version to verify
         // idempotent column checks + backfill behavior.
         let migrated = workbench_core::store::schema::migrate(&mut conn, t0).expect("migrate");
-        assert_eq!(migrated, 19);
+        assert_eq!(migrated, CURRENT_SCHEMA_VERSION);
 
         conn.execute(
             "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)

@@ -4,6 +4,7 @@
 //! selection, whole-message copy, and bottom floating dock).
 
 pub mod annotations;
+pub mod handoff;
 pub mod prompt_rail;
 pub mod table;
 pub mod watch_notice;
@@ -496,6 +497,19 @@ fn push_live_slice_rows(
 ///   message form the initial turn).
 /// - While a turn has not started its final assistant reply, emits live rows with consecutive runs
 ///   of `>= 2` [`TranscriptItem::ToolCall`] items grouped into [`TranscriptDisplayRow::ToolGroup`].
+/// Extracts the stitched handoff episode prefix (`"hoff-ep0"`, `"hoff-ep1"`, ...) from a
+/// historical item ID, or returns `None` for items belonging to the live tail episode (`WO-154`).
+///
+/// Adjacent items with different tags MUST NEVER be merged into the same `TurnProcess` or
+/// `ToolGroup` row so cross-engine handoff divider capsules (especially `ContinueFromPartial`)
+/// always anchor cleanly on a row start boundary.
+fn handoff_episode_tag(item_id: &str) -> Option<&str> {
+    item_id
+        .starts_with("hoff-ep")
+        .then(|| item_id.split_once("::").map(|(tag, _)| tag))
+        .flatten()
+}
+
 /// - Once a turn's final assistant reply appears (streaming or finished) and has preceding process
 ///   items, folds those process items into [`TranscriptDisplayRow::TurnProcess`] above the isolated
 ///   final reply row.
@@ -508,6 +522,7 @@ pub fn build_transcript_display_projection(
 
     let mut turn_start = 0usize;
     while turn_start < items.len() {
+        let segment_tag = handoff_episode_tag(items[turn_start].id());
         let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
             let row_idx = rows.len();
             rows.push(TranscriptDisplayRow::Single {
@@ -523,6 +538,7 @@ pub fn build_transcript_display_projection(
         let mut turn_end = body_start;
         while turn_end < items.len()
             && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+            && handoff_episode_tag(items[turn_end].id()) == segment_tag
         {
             turn_end += 1;
         }
@@ -799,6 +815,7 @@ fn projection_matches_transcript(
     let mut row_cursor = 0usize;
     let mut turn_start = 0usize;
     while turn_start < items.len() {
+        let segment_tag = handoff_episode_tag(items[turn_start].id());
         let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
             let Some(TranscriptDisplayRow::Single { transcript_index }) =
                 projection.rows.get(row_cursor)
@@ -819,6 +836,7 @@ fn projection_matches_transcript(
         let mut turn_end = body_start;
         while turn_end < items.len()
             && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+            && handoff_episode_tag(items[turn_end].id()) == segment_tag
         {
             turn_end += 1;
         }
@@ -2283,10 +2301,39 @@ pub fn render_thread_sheet(
         .unwrap_or_else(|| "未选择工作区".to_string());
     let workspace_name = workspace_name_owned.as_str();
     let active_harness = store.active_harness();
-    let active_models = store.active_available_models();
+    let staged_handoff_target = if active_remote.is_none() {
+        cx.try_global::<crate::composer::ComposerHandoffState>()
+            .and_then(|st| st.staged_target.clone())
+    } else {
+        None
+    };
+    let active_models = if let Some(ref staged) = staged_handoff_target {
+        let mut list: Vec<workbench_core::model::ModelOption> = store
+            .available_models
+            .iter()
+            .filter(|m| m.harness == staged.target_harness)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            list = workbench_core::model::ModelOption::default_catalog()
+                .into_iter()
+                .filter(|m| m.harness == staged.target_harness)
+                .collect();
+        }
+        list
+    } else {
+        store.active_available_models()
+    };
     let active_selected_model = store.active_selected_model();
     let active_thinking_level = store.active_thinking_level();
-    let active_thinking_levels = store.active_thinking_levels();
+    let active_thinking_levels = if let Some(ref staged) = staged_handoff_target {
+        store.available_thinking_levels_for_model(
+            staged.target_harness,
+            staged.model_id.as_deref(),
+        )
+    } else {
+        store.active_thinking_levels()
+    };
     let active_agy_bg = store
         .active_thread()
         .filter(|t| t.harness == HarnessKind::Agy)
@@ -4812,6 +4859,16 @@ fn render_thread_transcript_body(
                     Option<watchdog::WatchdogRecoveredNotice>,
                     String,
                 )> = None;
+                let mut leading_handoff_divider: Option<(
+                    workbench_core::model::ThreadHandoffEdge,
+                    bool,
+                )> = None;
+                let mut trailing_handoff_dividers: Vec<(
+                    workbench_core::model::ThreadHandoffEdge,
+                    bool,
+                )> = Vec::new();
+                let mut tail_rate_limit: Option<(handoff::RateLimitCardProjection, bool, bool)> =
+                    None;
                 let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
@@ -4829,6 +4886,18 @@ fn render_thread_transcript_body(
                         });
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
+                    if let Some(first_item) = active_thread
+                        .transcript
+                        .get(display_row.first_transcript_index())
+                        && let Some(edge) = shell_ref
+                            .store()
+                            .stitched_divider_before_item
+                            .get(first_item.id())
+                            .cloned()
+                    {
+                        let expanded = shell_ref.is_handoff_divider_expanded(&edge.id);
+                        leading_handoff_divider = Some((edge, expanded));
+                    }
                     let thread_is_active = is_thread_turn_active(active_thread);
                     let thread_waiting_user = is_thread_waiting_user(active_thread);
                     // Only inspect the current turn for the tail or a wake row.
@@ -4847,6 +4916,29 @@ fn render_thread_transcript_body(
                             shell_ref.active_watchdog_recovered_notice(),
                             active_thread.id.clone(),
                         ));
+                        for edge in &shell_ref.store().stitched_trailing_dividers {
+                            let expanded = shell_ref.is_handoff_divider_expanded(&edge.id);
+                            trailing_handoff_dividers.push((edge.clone(), expanded));
+                        }
+                        if shell_ref.store().active_remote_thread.is_none()
+                            && let Some(rl_notice) =
+                                shell_ref.store().rate_limit_notice_for(&active_thread.id)
+                        {
+                            let proj = handoff::build_rate_limit_card_projection(
+                                rl_notice,
+                                shell_ref
+                                    .store()
+                                    .handoff_chain_for_thread(&active_thread.id),
+                                &shell_ref.store().available_models,
+                                &shell_ref.store().harness_defaults,
+                                workbench_core::store::unix_epoch_ms(),
+                            );
+                            tail_rate_limit = Some((
+                                proj,
+                                shell_ref.is_rate_limit_backup_dropdown_open(),
+                                shell_ref.is_rate_limit_handoff_dispatching(),
+                            ));
+                        }
                     }
                     match display_row {
                         TranscriptDisplayRow::Single { transcript_index } => {
@@ -4950,15 +5042,23 @@ fn render_thread_transcript_body(
                                 }
                                 _ => None,
                             };
-                            let model_label = active_thread
-                                .model_id
-                                .as_deref()
+                            let stitched_origin = shell_ref
+                                .store()
+                                .stitched_item_origins
+                                .get(item.id());
+                            let row_harness = stitched_origin
+                                .map(|o| o.harness)
+                                .unwrap_or(active_thread.harness);
+                            let row_model_id = stitched_origin
+                                .and_then(|o| o.model_id.as_deref())
+                                .or(active_thread.model_id.as_deref());
+                            let model_label = row_model_id
                                 .and_then(|mid| {
                                     shell_ref
                                         .store()
                                         .available_models
                                         .iter()
-                                        .find(|m| m.harness == active_thread.harness && m.id == mid)
+                                        .find(|m| m.harness == row_harness && m.id == mid)
                                         .or_else(|| {
                                             shell_ref
                                                 .store()
@@ -4976,10 +5076,10 @@ fn render_thread_transcript_body(
                                     shell_ref
                                         .store()
                                         .selected_model()
-                                        .filter(|m| m.harness == active_thread.harness)
+                                        .filter(|m| m.harness == row_harness)
                                         .map(|m| m.label.clone())
                                 })
-                                .unwrap_or_else(|| active_thread.harness.label().to_string());
+                                .unwrap_or_else(|| row_harness.label().to_string());
                             let waiting_user = thread_waiting_user
                                 && is_process_range_in_live_turn(
                                     thread_is_active,
@@ -4988,7 +5088,7 @@ fn render_thread_transcript_body(
                                 );
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
-                                harness: active_thread.harness,
+                                harness: row_harness,
                                 model_label,
                                 item: snapshot(item),
                                 waiting_user,
@@ -5618,10 +5718,37 @@ fn render_thread_transcript_body(
                         )
                     },
                 );
-                if live_branches.is_empty() && watchdog_tail.is_none() {
+                if live_branches.is_empty()
+                    && watchdog_tail.is_none()
+                    && leading_handoff_divider.is_none()
+                    && trailing_handoff_dividers.is_empty()
+                    && tail_rate_limit.is_none()
+                {
                     return row;
                 }
-                let mut col = div().w_full().flex().flex_col().child(row);
+                let mut col = div().w_full().flex().flex_col();
+                if let Some((ref edge, expanded)) = leading_handoff_divider {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .py(px(6.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_handoff_divider_card(
+                                        &theme,
+                                        edge,
+                                        expanded,
+                                        list_shell.clone(),
+                                    )),
+                            ),
+                    );
+                }
+                col = col.child(row);
                 if !live_branches.is_empty() {
                     let live = WatchNoticeRenderState {
                         branches: live_branches,
@@ -5658,6 +5785,50 @@ fn render_thread_transcript_body(
                                     .w_full()
                                     .max_w(px(content_width))
                                     .child(watchdog_el),
+                            ),
+                    );
+                }
+                for (edge, expanded) in trailing_handoff_dividers {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .py(px(6.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_handoff_divider_card(
+                                        &theme,
+                                        &edge,
+                                        expanded,
+                                        list_shell.clone(),
+                                    )),
+                            ),
+                    );
+                }
+                if let Some((proj, dropdown_open, dispatching)) = tail_rate_limit {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .pb(px(14.))
+                            .pt(px(4.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(handoff::render_rate_limit_notice_card(
+                                        &theme,
+                                        &proj,
+                                        dropdown_open,
+                                        dispatching,
+                                        list_shell.clone(),
+                                    )),
                             ),
                     );
                 }
@@ -9002,6 +9173,82 @@ mod tests {
                 new_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn wo_154_p1_1_continue_from_partial_handoff_splits_turn_process_and_exposes_divider_anchor() {
+        use workbench_core::model::stitched_prior_item_id;
+
+        // Episode 0 (Codex) hit rate limit mid-turn after partial assistant output + tool call;
+        // Episode 1 (Pi, ContinueFromPartial) appends NO duplicate UserMessage and finishes with
+        // two tool calls + final assistant reply.
+        let ep0_u = stitched_prior_item_id(0, "thr-codex", "u-1");
+        let ep0_partial_a = stitched_prior_item_id(0, "thr-codex", "a-partial");
+        let ep0_partial_tool = stitched_prior_item_id(0, "thr-codex", "tool-partial");
+        let items = vec![
+            TranscriptItem::user(&ep0_u, "排查并修复构建脚本", "10:00"),
+            TranscriptItem::assistant(&ep0_partial_a, "我先检查了 Makefile…", "10:01", false),
+            make_tool(&ep0_partial_tool, ToolCategory::Read, "read_file"),
+            // Handoff boundary: live tail Episode 1 starts at index 3 (`tool-pi-1`).
+            make_tool("tool-pi-1", ToolCategory::Read, "read_file"),
+            make_tool("tool-pi-2", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("asst-pi-final", "已修复完成。", "10:03", false),
+        ];
+
+        let proj = build_transcript_display_projection(&items);
+        assert!(
+            projection_matches_transcript(&proj, &items),
+            "fast-path structural check must stay isomorphic with episode-segmented projection"
+        );
+
+        // Episode 1's anchor item (`tool-pi-1`, index 3) MUST be the exact `first_transcript_index()`
+        // of its display row so `stitched_divider_before_item.get(first_item.id())` ALWAYS renders!
+        let anchor_row_idx = proj.item_to_row[3];
+        assert_ne!(anchor_row_idx, usize::MAX);
+        let anchor_row = &proj.rows[anchor_row_idx];
+        assert_eq!(
+            anchor_row.first_transcript_index(),
+            3,
+            "ContinueFromPartial handoff anchor must never be swallowed inside a prior episode TurnProcess"
+        );
+        assert_eq!(
+            *anchor_row,
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:tool-pi-1".to_string(),
+                range: 3..5,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "tool-pi-1".to_string(),
+                    range: 3..5,
+                }],
+            }
+        );
+
+        // Episode 0's partial items stay strictly before the handoff boundary (indices 0..3).
+        for prev_row in &proj.rows[..anchor_row_idx] {
+            assert!(prev_row.first_transcript_index() < 3);
+            if let TranscriptDisplayRow::TurnProcess { range, .. }
+            | TranscriptDisplayRow::ToolGroup { range, .. } = prev_row
+            {
+                assert!(range.end <= 3);
+            }
+        }
+        assert_eq!(
+            proj.rows[anchor_row_idx + 1],
+            TranscriptDisplayRow::Single {
+                transcript_index: 5,
+            }
+        );
+
+        // ReplayCleanTurn (Ep0 ends directly at UserMessage, Ep1 starts with tool + final reply)
+        // must also keep Ep1's first item (`tool-clean-1`) at its row start boundary.
+        let clean_items = vec![
+            TranscriptItem::user(&ep0_u, "请帮我写测试", "10:00"),
+            make_tool("tool-clean-1", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("asst-clean-final", "测试已补充。", "10:01", false),
+        ];
+        let clean_proj = build_transcript_display_projection(&clean_items);
+        assert!(projection_matches_transcript(&clean_proj, &clean_items));
+        assert_eq!(clean_proj.rows[clean_proj.item_to_row[1]].first_transcript_index(), 1);
     }
 
     #[test]

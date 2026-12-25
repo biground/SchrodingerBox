@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 19;
+pub const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -671,6 +671,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 19;
     }
 
+    if current < 20 {
+        let tx = conn.transaction()?;
+        apply_migration_020_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![20_i64, "020_cross_harness_handoff_chain", now_ms],
+        )?;
+        tx.commit()?;
+        current = 20;
+    }
+
     Ok(current)
 }
 
@@ -860,4 +871,49 @@ pub fn backfill_thread_creation_origins_in_tx(tx: &Transaction<'_>) -> rusqlite:
     }
 
     Ok(updated)
+}
+
+/// Applies Schema v20 cross-harness handoff chain columns, indexes, and `thread_handoffs` table
+/// idempotently inside `tx` (`WO-154`).
+pub fn apply_migration_020_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !table_has_column(tx, "threads", "handoff_chain_id")? {
+        tx.execute_batch("ALTER TABLE threads ADD COLUMN handoff_chain_id TEXT;")?;
+    }
+    if !table_has_column(tx, "threads", "is_handoff_head")? {
+        tx.execute_batch(
+            "ALTER TABLE threads ADD COLUMN is_handoff_head INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_threads_handoff_chain
+            ON threads (handoff_chain_id, is_handoff_head, updated_at_ms DESC)
+            WHERE handoff_chain_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS thread_handoffs (
+            id                  TEXT PRIMARY KEY,
+            chain_id            TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            ordinal             INTEGER NOT NULL,
+            from_thread_id      TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            from_item_seq       INTEGER NOT NULL,
+            to_thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            to_start_item_seq   INTEGER NOT NULL,
+            trigger_kind        TEXT NOT NULL,
+            handoff_mode        TEXT NOT NULL,
+            source_user_item_id TEXT,
+            from_cwd            TEXT,
+            from_git_branch     TEXT,
+            from_git_head_sha   TEXT,
+            carried_bytes       INTEGER NOT NULL DEFAULT 0,
+            omitted_turns       INTEGER NOT NULL DEFAULT 0,
+            drift_summary       TEXT,
+            carried_preview     TEXT,
+            created_at_ms       INTEGER NOT NULL,
+            UNIQUE (chain_id, ordinal)
+        );
+        CREATE INDEX IF NOT EXISTS idx_thread_handoffs_to
+            ON thread_handoffs (to_thread_id, ordinal DESC);
+        CREATE INDEX IF NOT EXISTS idx_thread_handoffs_from
+            ON thread_handoffs (from_thread_id, ordinal DESC);",
+    )?;
+    Ok(())
 }
