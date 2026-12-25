@@ -2604,6 +2604,48 @@ pub struct TransientPayloads {
     pub last_submit_dispatch_receipt: Option<SubmitDispatchReceipt>,
 }
 
+impl TransientPayloads {
+    /// Enforces exact per-`(host_id, thread_id)` remote write counter conservation (`E06`):
+    /// - When zero accepted remote interactions remain, clears both `remote_unsettled_write_counts`
+    ///   and `remote_unattributed_error_counts`.
+    /// - Otherwise clamps `remote_unattributed_error_counts <= remaining_accepted` and bounds
+    ///   `remote_unsettled_write_counts <= remaining_accepted.saturating_sub(unattributed_errors)`
+    ///   while preserving post-`Lagged` `0` state so `Lagged` recovery is never blocked.
+    pub(crate) fn reconcile_remote_write_counters_for(&mut self, host_id: &str, thread_id: &str) {
+        let rt_key = (host_id.to_owned(), thread_id.to_owned());
+        let remaining_accepted = self
+            .accepted_interaction_attempts
+            .keys()
+            .filter(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id)
+            .count();
+        if remaining_accepted == 0 {
+            self.remote_unsettled_write_counts.remove(&rt_key);
+            self.remote_unattributed_error_counts.remove(&rt_key);
+            return;
+        }
+        let mut unattributed_errors = self
+            .remote_unattributed_error_counts
+            .get(&rt_key)
+            .copied()
+            .unwrap_or(0);
+        if unattributed_errors > remaining_accepted {
+            unattributed_errors = remaining_accepted;
+            self.remote_unattributed_error_counts
+                .insert(rt_key.clone(), unattributed_errors);
+        }
+        let max_in_flight = remaining_accepted.saturating_sub(unattributed_errors);
+        if let Some(cur) = self.remote_unsettled_write_counts.get(&rt_key).copied() {
+            let next_in_flight = cur.min(max_in_flight);
+            if next_in_flight == 0 {
+                self.remote_unsettled_write_counts.remove(&rt_key);
+            } else {
+                self.remote_unsettled_write_counts
+                    .insert(rt_key, next_in_flight);
+            }
+        }
+    }
+}
+
 /// Queued command retained after [`workbench_core::command::CommandSendError::Backpressure`].
 #[derive(Debug, Clone)]
 pub struct BackpressuredCommand {
@@ -4176,8 +4218,12 @@ impl UiStore {
                 .insert(key, attempt_seq)
                 .is_none();
             if newly_accepted && let Some(rt) = remote_target {
-                let entry = tr.remote_unsettled_write_counts.entry(rt).or_insert(0);
+                let entry = tr
+                    .remote_unsettled_write_counts
+                    .entry(rt.clone())
+                    .or_insert(0);
                 *entry = entry.saturating_add(1);
+                tr.reconcile_remote_write_counters_for(&rt.0, &rt.1);
             }
         }
     }
@@ -4247,6 +4293,9 @@ impl UiStore {
                 .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            if let Some(ref h) = key.host_id {
+                tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+            }
             true
         } else {
             false
@@ -4287,6 +4336,9 @@ impl UiStore {
             tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
                 .insert(key.clone(), SharedSubmissionState::Failed(reason));
+            if let Some(ref h) = key.host_id {
+                tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+            }
             true
         } else {
             false
@@ -4301,7 +4353,11 @@ impl UiStore {
         tr.uncertain_accepted_interactions.remove(key);
         tr.shared_interaction_kinds.remove(key);
         tr.queued_approval_attempts.retain(|(k, _)| k != key);
-        tr.shared_interaction_submissions.remove(key).is_some()
+        let removed = tr.shared_interaction_submissions.remove(key).is_some();
+        if let Some(ref h) = key.host_id {
+            tr.reconcile_remote_write_counters_for(h, &key.thread_id);
+        }
+        removed
     }
 
     /// Marks all currently Core-accepted interaction attempts as outcome-uncertain with a fresh
@@ -4567,16 +4623,9 @@ impl UiStore {
         }
         let changed = self.apply_interaction_reconcile_decisions(to_clear, to_fail);
         if changed > 0 {
-            let mut tr = self.transient.borrow_mut();
-            let has_remaining = tr
-                .accepted_interaction_attempts
-                .keys()
-                .any(|k| k.host_id.as_deref() == Some(host_id) && k.thread_id == thread_id);
-            if !has_remaining {
-                let rt_key = (host_id.to_owned(), thread_id.to_owned());
-                tr.remote_unsettled_write_counts.remove(&rt_key);
-                tr.remote_unattributed_error_counts.remove(&rt_key);
-            }
+            self.transient
+                .borrow_mut()
+                .reconcile_remote_write_counters_for(host_id, thread_id);
         }
         changed
     }
@@ -4641,8 +4690,13 @@ impl UiStore {
             return 0;
         }
         let mut changed = 0usize;
+        let mut touched_remotes: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut failed_remote_counts: HashMap<(String, String), usize> = HashMap::new();
         let mut tr = self.transient.borrow_mut();
         for key in to_clear {
+            if let Some(ref h) = key.host_id {
+                touched_remotes.insert((h.clone(), key.thread_id.clone()));
+            }
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -4652,6 +4706,10 @@ impl UiStore {
             }
         }
         for key in to_fail {
+            let remote_target = key.host_id.clone().map(|h| (h, key.thread_id.clone()));
+            if let Some(ref rt) = remote_target {
+                touched_remotes.insert(rt.clone());
+            }
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -4666,8 +4724,22 @@ impl UiStore {
                         "状态核对后确认该交互仍待处理，请手动重新提交".to_owned(),
                     ),
                 );
+                if let Some(rt) = remote_target {
+                    *failed_remote_counts.entry(rt).or_insert(0) += 1;
+                }
                 changed += 1;
             }
+        }
+        for (rt_key, failed_n) in failed_remote_counts {
+            if let Some(cnt) = tr.remote_unattributed_error_counts.get_mut(&rt_key) {
+                *cnt = cnt.saturating_sub(failed_n);
+                if *cnt == 0 {
+                    tr.remote_unattributed_error_counts.remove(&rt_key);
+                }
+            }
+        }
+        for (h, t) in touched_remotes {
+            tr.reconcile_remote_write_counters_for(&h, &t);
         }
         changed
     }
@@ -4792,6 +4864,7 @@ impl UiStore {
                     tr.remote_unsettled_write_counts.remove(&rt_key);
                 }
             }
+            tr.reconcile_remote_write_counters_for(hid, thread_id);
             let remaining_accepted: Vec<SharedInteractionKey> = tr
                 .accepted_interaction_attempts
                 .keys()
@@ -4811,10 +4884,10 @@ impl UiStore {
             // E06 pigeonhole exact settlement: once all wire writes for `(hid, thread_id)` have
             // settled (`in_flight_writes == 0`) and `unattributed_errors >= remaining_accepted.len()`,
             // every remaining accepted candidate is provably a failed write -> unlock immediately!
-            if remaining_accepted.is_empty() {
-                tr.remote_unsettled_write_counts.remove(&rt_key);
-                tr.remote_unattributed_error_counts.remove(&rt_key);
-            } else if in_flight_writes == 0 && unattributed_errors >= remaining_accepted.len() {
+            if !remaining_accepted.is_empty()
+                && in_flight_writes == 0
+                && unattributed_errors >= remaining_accepted.len()
+            {
                 for rem_key in remaining_accepted {
                     tr.shared_interaction_attempt_tokens.remove(&rem_key);
                     tr.accepted_interaction_attempts.remove(&rem_key);
@@ -4833,7 +4906,7 @@ impl UiStore {
                         removed += 1;
                     }
                 }
-                tr.remote_unattributed_error_counts.remove(&rt_key);
+                tr.reconcile_remote_write_counters_for(hid, thread_id);
             }
         }
         removed
@@ -4936,8 +5009,7 @@ impl UiStore {
                 SharedSubmissionState::Failed(message.to_owned()),
             );
             if let Some(ref rt_key) = remote_err_key {
-                tr.remote_unsettled_write_counts.remove(rt_key);
-                tr.remote_unattributed_error_counts.remove(rt_key);
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
             }
             InteractionErrorAttribution {
                 unlocked: 1,
@@ -4951,6 +5023,7 @@ impl UiStore {
                     .or_insert(0);
                 *err_cnt = err_cnt.saturating_add(1);
                 let total_errs = *err_cnt;
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
                 let remaining_in_flight = tr
                     .remote_unsettled_write_counts
                     .get(rt_key)
@@ -4969,7 +5042,7 @@ impl UiStore {
                         tr.shared_interaction_submissions
                             .insert(key, SharedSubmissionState::Failed(message.to_owned()));
                     }
-                    tr.remote_unattributed_error_counts.remove(rt_key);
+                    tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
                     return InteractionErrorAttribution {
                         unlocked: count,
                         ..Default::default()

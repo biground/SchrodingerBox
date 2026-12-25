@@ -4094,7 +4094,7 @@ pub fn reduce(
                         let mut coord = ui.page_coordinator.borrow_mut();
                         let has_abandoned = coord.abandoned_remote_count(err_host, err_tid) > 0;
                         let has_twin = coord.remote_duplicate_twin_count(err_host, err_tid) > 0;
-                        if let Some((p_req, p_sw)) =
+                        if let Some((p_req, _p_sw)) =
                             coord.peek_remote_in_flight(err_host, err_tid).cloned()
                         {
                             let disambig_key = (

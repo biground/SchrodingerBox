@@ -2801,10 +2801,9 @@ fn c06_remote_uncertain_stays_locked_against_unrelated_updates_until_authoritati
     use workbench_core::peer::{PairedPeerRecord, RemoteResyncReason, RemoteThreadSummary};
 
     use crate::bridge::dispatch::{
-        dispatch_core_command, dispatch_solicited_interaction_reconcile, handle_intent,
+        dispatch_core_command, dispatch_solicited_interaction_reconcile,
     };
     use crate::bridge::pump::{PumpDriver, install_driver_recovery_hooks};
-    use crate::contracts::ApprovalDecision;
     use crate::store::{SharedInteractionKey, SharedSubmissionState};
 
     let rt = Runtime::default();
