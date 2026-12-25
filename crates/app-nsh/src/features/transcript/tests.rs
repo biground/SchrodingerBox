@@ -912,22 +912,110 @@ fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
             let ctrl = ensure_controller(&cx);
 
             let rev_before = ui.signals.overlay_rev.get_untracked();
+            ui.signals
+                .active_focus_region
+                .set(Some(ShellFocusRegion::Transcript));
             assert!(ctrl.begin_inline_edit(
                 &ui,
                 "thr-agy".to_owned(),
                 "u-1".to_owned(),
                 "旧提问".to_owned(),
             ));
+            if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
+                sess.draft_text.set("未提交修改".to_owned());
+            }
             assert!(ui.overlays.borrow().editing_user_message);
             assert!(ui.signals.overlay_rev.get_untracked() > rev_before);
 
-            // DismissOverlay cancels inline edit cleanly.
+            // P1-04: broadcasting DismissOverlay for unrelated overlays MUST preserve the inline
+            // edit session, unsaved text, and focus restore target completely intact!
+            for target in [
+                OverlayDismissTarget::NarrowSidebarDrawer,
+                OverlayDismissTarget::ComposerMenu,
+                OverlayDismissTarget::SlashMenu,
+                OverlayDismissTarget::MentionMenu,
+            ] {
+                let edit_rev_before = ctrl.edit_rev.get_untracked();
+                assert!(
+                    !ui.intent_handlers
+                        .dispatch(&ui, &UiIntent::DismissOverlay(target)),
+                    "transcript-207 must not consume unrelated DismissOverlay({target:?})"
+                );
+                crate::bridge::dispatch::handle_intent(&ui, UiIntent::DismissOverlay(target));
+                assert!(ui.overlays.borrow().editing_user_message);
+                assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before);
+                assert_eq!(
+                    ui.signals.active_focus_region.get_untracked(),
+                    Some(ShellFocusRegion::Transcript)
+                );
+                let sess = ctrl.edit_session.borrow();
+                let sess = sess
+                    .as_ref()
+                    .expect("inline edit session must survive unrelated DismissOverlay");
+                assert_eq!(sess.thread_id, "thr-agy");
+                assert_eq!(sess.item_id, "u-1");
+                assert_eq!(sess.draft_text.get_untracked(), "未提交修改");
+            }
+
+            // Explicit `transcript/cancel_inline_edit` cancels cleanly ONCE (idempotent on repeat).
+            let edit_rev_before_cancel = ctrl.edit_rev.get_untracked();
             assert!(ui.intent_handlers.dispatch(
                 &ui,
-                &UiIntent::DismissOverlay(OverlayDismissTarget::ComposerMenu)
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "cancel_inline_edit".to_owned(),
+                    payload: None,
+                }
             ));
             assert!(!ui.overlays.borrow().editing_user_message);
             assert!(ctrl.edit_session.borrow().is_none());
+            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
+            assert!(!ui.intent_handlers.dispatch(
+                &ui,
+                &UiIntent::Custom {
+                    domain: "transcript",
+                    action: "cancel_inline_edit".to_owned(),
+                    payload: None,
+                }
+            ));
+            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_cancel + 1);
+
+            // Real session switch (`ThreadSelected` to another thread) also cancels cleanly ONCE.
+            assert!(ctrl.begin_inline_edit(
+                &ui,
+                "thr-agy".to_owned(),
+                "u-1".to_owned(),
+                "旧提问".to_owned(),
+            ));
+            let edit_rev_before_sw = ctrl.edit_rev.get_untracked();
+            ui.event_observers.notify(
+                &ui,
+                &CoreEvent::ThreadSelected {
+                    thread: make_thread(
+                        "thr-other",
+                        HarnessKind::Codex,
+                        ThreadRunState::Idle,
+                        Vec::new(),
+                    ),
+                    tail_page: TranscriptPage {
+                        thread_id: "thr-other".to_owned(),
+                        items: Vec::new(),
+                        earliest_seq: None,
+                        latest_seq: None,
+                        total_items: 0,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    draft: None,
+                    usage: None,
+                },
+            );
+            assert!(!ui.overlays.borrow().editing_user_message);
+            assert!(ctrl.edit_session.borrow().is_none());
+            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
+            assert!(!ctrl.cancel_inline_edit(&ui));
+            assert_eq!(ctrl.edit_rev.get_untracked(), edit_rev_before_sw + 1);
 
             // Start again, modify draft, and submit -> dispatches `SubmitRollbackEdit`.
             assert!(ctrl.begin_inline_edit(

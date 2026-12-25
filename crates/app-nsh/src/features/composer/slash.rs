@@ -612,7 +612,6 @@ pub fn render_slash_popover(
     }
 
     let ui_font = px(theme.typo.ui_sm_size.max(15.));
-    let code_font = px(theme.typo.code_size.max(13.));
     let query = proj.query.as_str();
     let header_title = if query.is_empty() {
         match proj.active_harness {
@@ -750,7 +749,7 @@ pub fn render_slash_popover(
                                     .when_some(summary, |row, cfg| {
                                         row.child(
                                             text(SharedString::from(cfg))
-                                                .text_size(code_font)
+                                                .text_size(ui_font)
                                                 .text_color(theme.text_muted),
                                         )
                                     }),

@@ -48,7 +48,7 @@ pub use usage_bar::{
     format_local_reset_with_today, format_quota_countdown,
 };
 
-use self::popovers::close_composer_popover;
+use self::popovers::{ComposerPopoverKind, close_composer_popover};
 use self::preflight::handle_preflight_revalidate_notice;
 use self::queue::{
     enqueue_draft_for_composer, handle_steer_or_queue_intent, process_pending_thread_transitions,
@@ -160,13 +160,21 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             | CoreEvent::ThreadCreated { .. }
             | CoreEvent::RemoteThreadOpened { .. }
             | CoreEvent::RemoteThreadClosed { .. } => {
-                // P1-4 & P2-R2-1: synchronously invalidate stale ghost plan/tracker AND close
-                // slash/mention overlays + sync `store.overlays` so Shell EscStack stays clean.
+                // P1-4, P2-R2-1 & WO-209b P0-01: synchronously invalidate stale ghost plan/tracker,
+                // close slash/mention/permission overlays, clear pending dangerous permission
+                // confirmation & staged local Codex permission, and reset IME composing state.
                 st.invalidate_ghost_on_owner_or_draft_change();
                 st.slash_overlay.open = false;
                 st.slash_overlay.trigger = None;
                 st.mention_overlay.open = false;
                 st.mention_overlay.trigger = None;
+                st.pending_dangerous_permission = None;
+                st.composing = false;
+                st.composing_text.clear();
+                if matches!(st.open_popover, Some(ComposerPopoverKind::Permission)) {
+                    st.open_popover = None;
+                }
+                let _ = ui.clear_staged_local_codex_permission();
                 needs_ghost_bump = true;
                 needs_overlay_bump = true;
                 needs_local_bump = true;

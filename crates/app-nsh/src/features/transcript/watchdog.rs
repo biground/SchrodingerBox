@@ -595,7 +595,7 @@ fn render_single_alert_timeline(
                 theme,
                 "静默时长",
                 &format!("{}s", alert.stalled_secs),
-                true,
+                false,
                 ui_font,
                 code_font,
             ));

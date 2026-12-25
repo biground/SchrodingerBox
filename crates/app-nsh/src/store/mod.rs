@@ -977,6 +977,44 @@ pub struct MonitorDisplayDigest {
     pub reclaim_message: String,
 }
 
+/// Scoped local Codex new-thread permission staged strictly for one `(workspace_id, draft_key,
+/// draft_generation)` and consumed at most once during local creation dispatch (`WO-209b`, `P0-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedNewCodexPermission {
+    pub workspace_id: String,
+    pub draft_key: String,
+    pub draft_generation: u64,
+    pub mode_id: String,
+}
+
+/// Authoritative parent-layer dispatch outcome for `UiIntent::SendDraft` (`WO-209b`, `P1-05`).
+///
+/// Explicitly separates reliable parent handoff (`Accepted`, `QueuedBackpressure`) from non-handoff
+/// outcomes (`PendingPreflight`, `Rejected`) so `features/composer` never discards confirmed slash
+/// commands, scoped config overrides, or queued items when the parent layer rejects or defers a send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitDispatchOutcome {
+    Accepted,
+    QueuedBackpressure,
+    PendingPreflight,
+    Rejected(String),
+}
+
+impl SubmitDispatchOutcome {
+    /// Returns `true` strictly when parent-layer ownership has been transferred (`Accepted` or
+    /// `QueuedBackpressure`).
+    pub fn is_handed_off(&self) -> bool {
+        matches!(self, Self::Accepted | Self::QueuedBackpressure)
+    }
+}
+
+/// Monotonic receipt written at every exit of `bridge::dispatch::handle_submit_draft` (`WO-209b`, `P1-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitDispatchReceipt {
+    pub dispatch_seq: u64,
+    pub outcome: SubmitDispatchOutcome,
+}
+
 /// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`, `F2`, `F4`)
 /// so `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
@@ -1014,6 +1052,17 @@ pub struct TransientPayloads {
     pub thread_transitions: Vec<ThreadTransitionRecord>,
     /// Explicit startup failure / initial-snapshot timeout / shutdown failure reason (`F4`, `R2-01`).
     pub startup_error: Option<String>,
+    /// Scoped local Codex new-thread permission awaiting atomic single-use consumption on local
+    /// creation dispatch (`WO-209b`, `P0-01`). Never read or sent for remote targets.
+    pub staged_local_codex_permission: Option<ScopedNewCodexPermission>,
+    /// Monotonic generation for local new-thread drafts (`WO-209b`, `P0-01`), incremented on every
+    /// `NewThread`, `SelectThread`, `OpenRemoteThread`, `CloseRemoteThread`, or workspace switch
+    /// while clearing `staged_local_codex_permission`.
+    pub local_new_draft_generation: u64,
+    /// Monotonic counter incremented at every exit of `handle_submit_draft` (`WO-209b`, `P1-05`).
+    pub submit_dispatch_seq: u64,
+    /// Latest authoritative submit dispatch receipt written by `handle_submit_draft` (`WO-209b`, `P1-05`).
+    pub last_submit_dispatch_receipt: Option<SubmitDispatchReceipt>,
 }
 
 /// Queued command retained after [`workbench_core::command::CommandSendError::Backpressure`].
@@ -1685,6 +1734,44 @@ impl UiStore {
             .pending_preflight_review
             .take()
             .is_some()
+    }
+
+    /// Advances `local_new_draft_generation` and clears any staged local Codex new-thread
+    /// permission (`WO-209b`, `P0-01`).
+    pub fn invalidate_local_new_draft_permission(&self) -> u64 {
+        let mut tr = self.transient.borrow_mut();
+        tr.local_new_draft_generation = tr.local_new_draft_generation.saturating_add(1);
+        tr.staged_local_codex_permission = None;
+        tr.local_new_draft_generation
+    }
+
+    /// Returns the current monotonic `local_new_draft_generation` (`WO-209b`, `P0-01`).
+    pub fn local_new_draft_generation(&self) -> u64 {
+        self.transient.borrow().local_new_draft_generation
+    }
+
+    /// Clears `staged_local_codex_permission` without advancing generation (`WO-209b`, `P0-01`).
+    pub fn clear_staged_local_codex_permission(&self) -> bool {
+        self.transient
+            .borrow_mut()
+            .staged_local_codex_permission
+            .take()
+            .is_some()
+    }
+
+    /// Records an authoritative `handle_submit_draft` dispatch outcome receipt (`WO-209b`, `P1-05`).
+    pub fn record_submit_dispatch_receipt(
+        &self,
+        outcome: SubmitDispatchOutcome,
+    ) -> SubmitDispatchReceipt {
+        let mut tr = self.transient.borrow_mut();
+        tr.submit_dispatch_seq = tr.submit_dispatch_seq.saturating_add(1);
+        let receipt = SubmitDispatchReceipt {
+            dispatch_seq: tr.submit_dispatch_seq,
+            outcome,
+        };
+        tr.last_submit_dispatch_receipt = Some(receipt.clone());
+        receipt
     }
 
     /// Sets `session_tab_active` authoritatively in `UiPreferences` and synchronizes memory

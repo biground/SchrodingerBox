@@ -85,12 +85,29 @@ pub struct ComposerFocusHandle {
     pub input_ref: Option<ElementRef>,
 }
 
+/// Scoped pending dangerous permission confirmation (`WO-209b`, `P0-01`).
+///
+/// Captures `(thread_id, workspace_id, draft_key, draft_generation, harness, mode_id)` so a
+/// delayed confirm click after switching workspaces, threads, remote drafts, or harnesses is
+/// immediately invalidated and rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDangerousPermission {
+    pub thread_id: Option<String>,
+    pub workspace_id: String,
+    pub draft_key: String,
+    pub draft_generation: u64,
+    pub harness: HarnessKind,
+    pub mode_id: String,
+}
+
 /// Mutable interior state of one composer runtime bound to a single [`UiStore`].
 pub struct ComposerState {
     /// Active text input focus flag (mirrored with `store.overlays.composer_focused`).
     pub focused: bool,
     /// Active IME composition flag (mirrored with `store.overlays.is_composing`).
     pub composing: bool,
+    /// Active IME preedit text currently being composed (`WO-209b`, `P1-03`).
+    pub composing_text: String,
     /// Current UTF-16 selection reported by native `Input::on_selection_change`.
     pub selection: Selection,
     /// Last caret bounds in the input's border-box coordinates (`on_caret_move`).
@@ -142,8 +159,9 @@ pub struct ComposerState {
     pub running_started_at: HashMap<String, Instant>,
     /// Threads currently waiting for `StopTurn` / `StopRemoteThread` completion.
     pub stop_pending_threads: BTreeSet<String>,
-    /// Pending dangerous permission confirmation modal (e.g. `--dangerously-skip-permissions`).
-    pub pending_dangerous_permission: Option<(Option<String>, HarnessKind, String)>,
+    /// Pending dangerous permission confirmation modal (e.g. `--dangerously-skip-permissions`
+    /// or Codex Full Access), strictly scoped to `(workspace_id, draft_key, draft_generation)`.
+    pub pending_dangerous_permission: Option<PendingDangerousPermission>,
     /// Mounted native `<Input>` handle for F6 focus & atomic `insert_text`.
     pub focus_handle: ComposerFocusHandle,
     /// Optional local feedback banner inside the composer (cleared on edit or next send).
@@ -166,6 +184,7 @@ impl Default for ComposerState {
         Self {
             focused: false,
             composing: false,
+            composing_text: String::new(),
             selection: Selection::default(),
             caret_bounds: Bounds {
                 origin: point(px(0.), px(0.)),

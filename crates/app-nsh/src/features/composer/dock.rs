@@ -40,8 +40,8 @@ use super::mention::{
     update_mention_trigger_from_draft,
 };
 use super::popovers::{
-    ComposerPopoverKind, render_active_toolbar_popover, render_dangerous_permission_confirm,
-    toggle_composer_popover,
+    ComposerPopoverKind, active_staged_local_codex_permission_mode, render_active_toolbar_popover,
+    render_dangerous_permission_confirm, toggle_composer_popover,
 };
 use super::prediction::{
     PredictionInput, accept_ghost_tab_with, begin_ghost_present_frame, build_ghost_canvas_painter,
@@ -533,16 +533,12 @@ pub fn trigger_composer_submit_with_mode(
     };
 
     if should_queue {
-        // Queue handoff captures the composed slash text inside `payload.content`, so clear chip
-        // and scoped overrides once handed off to the queue.
-        let dk = payload.draft_key.clone();
+        // P1-03 / P1-05: `enqueue_draft_for_composer` captures the confirmed slash chip and scoped
+        // overrides into the `QueuedDraftItem` snapshot and clears them ONLY after enqueue succeeds.
         cx.dispatch(UiIntent::QueueDraft(payload));
-        let mut st = runtime.state.borrow_mut();
-        st.confirmed_slash_by_draft.remove(&dk);
-        st.clear_draft_config_overrides(&dk);
     } else {
-        // P2-10: `submit_with_preflight` clears `confirmed_slash_by_draft` and scoped overrides
-        // strictly upon `Dispatched`; `Blocked`/`StaleLocked`/`Awaiting*` preserve the chip!
+        // P2-10 / P1-05: `submit_with_preflight` clears `confirmed_slash_by_draft` and scoped
+        // overrides strictly AFTER parent-layer handoff (`Accepted | QueuedBackpressure`)!
         let _ = submit_with_preflight(&cx.store, runtime, payload, None);
     }
 }
@@ -976,6 +972,11 @@ pub fn mount(cx: FeatureCtx) -> AnyElement {
             {
                 let mut st = rt_comp.state.borrow_mut();
                 st.composing = comp.composing;
+                st.composing_text = if comp.composing {
+                    comp.text.clone()
+                } else {
+                    String::new()
+                };
                 if comp.composing {
                     st.active_ghost_plan = None;
                     st.pending_ghost_frame = None;
@@ -2069,37 +2070,49 @@ fn render_bottom_toolbar(
         .thinking_level
         .map(workbench_core::model::ThinkingLevel::label)
         .unwrap_or("高");
-    let perm_pill = agy_mode.mode_view.as_ref().map(|mv| {
-        let open = runtime.state.borrow().open_popover == Some(ComposerPopoverKind::Permission);
-        let (bg, border, fg) = theme.agy_mode_badge_colors(&mv.mode_id, open);
-        let label = agy_mode_label(&mv.mode_id).to_owned();
-        with_neutral_focus(
-            view()
-                .test_id("btn-composer-permission")
-                .h(px(COMPOSER_ICON_BTN_SIZE))
-                .px(px(10.))
-                .rounded(theme.r_control)
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .on_press(move || {
-                    let _ = toggle_composer_popover(
-                        &store_perm,
-                        &rt_perm,
-                        ComposerPopoverKind::Permission,
-                    );
-                })
-                .child(
-                    text(SharedString::from(label))
-                        .text_size(ui_font)
-                        .text_color(fg),
-                ),
-            theme,
-        )
-    });
+    // P0-01: NEVER mount the local permission switcher pill for remote threads or remote new-thread drafts!
+    let is_remote_target = target.is_remote || target.remote_host_id.is_some();
+    let perm_pill = if is_remote_target {
+        None
+    } else {
+        agy_mode.mode_view.as_ref().map(|mv| {
+            let effective_mode_id =
+                if mv.thread_id.is_none() && agy_mode.harness == HarnessKind::Codex {
+                    active_staged_local_codex_permission_mode(&cx.store).unwrap_or_default()
+                } else {
+                    mv.mode_id.clone()
+                };
+            let open = runtime.state.borrow().open_popover == Some(ComposerPopoverKind::Permission);
+            let (bg, border, fg) = theme.agy_mode_badge_colors(&effective_mode_id, open);
+            let label = agy_mode_label(&effective_mode_id).to_owned();
+            with_neutral_focus(
+                view()
+                    .test_id("btn-composer-permission")
+                    .h(px(COMPOSER_ICON_BTN_SIZE))
+                    .px(px(10.))
+                    .rounded(theme.r_control)
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .on_press(move || {
+                        let _ = toggle_composer_popover(
+                            &store_perm,
+                            &rt_perm,
+                            ComposerPopoverKind::Permission,
+                        );
+                    })
+                    .child(
+                        text(SharedString::from(label))
+                            .text_size(ui_font)
+                            .text_color(fg),
+                    ),
+                theme,
+            )
+        })
+    };
 
     let cx_primary = cx.clone();
     let rt_primary = Rc::clone(runtime);
