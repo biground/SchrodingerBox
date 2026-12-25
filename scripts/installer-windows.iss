@@ -11,7 +11,7 @@
   #define OutputDir RepoRoot + "\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "sb-windows-x64-" + AppVersion + "-setup"
+  #define OutputBaseFilename "p4d-windows-x64-" + AppVersion + "-setup"
 #endif
 
 ; Keep the tag for display, but use four unsigned 16-bit fields for Windows.
@@ -21,14 +21,15 @@
 #define NumericVersion NextPart(Parts) + "." + NextPart(Parts) + "." + NextPart(Parts) + "." + NextPart(Parts)
 
 [Setup]
+; Preserve AppId so existing SchrodingerBox installs upgrade in place cleanly (WO-155).
 AppId={{8F6C2E4A-3B7D-4C19-9A5E-2D4B8E7F6A10}}
-AppName=SchrodingerBox
-AppVerName=SchrodingerBox {#AppVersion}
+AppName=Pocket4D
+AppVerName=Pocket4D {#AppVersion}
 AppVersion={#NumericVersion}
 VersionInfoVersion={#NumericVersion}
-AppPublisher=SchrodingerBox
-DefaultDirName={autopf}\SchrodingerBox
-DefaultGroupName=SchrodingerBox
+AppPublisher=Pocket4D
+DefaultDirName={autopf}\Pocket4D
+DefaultGroupName=Pocket4D
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
@@ -38,9 +39,9 @@ OutputBaseFilename={#OutputBaseFilename}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-SetupIconFile={#RepoRoot}\crates\app\assets\sb.ico
-UninstallDisplayIcon={app}\sb.exe
-UninstallDisplayName=SchrodingerBox (SB)
+SetupIconFile={#RepoRoot}\crates\app\assets\p4d.ico
+UninstallDisplayIcon={app}\p4d.exe
+UninstallDisplayName=Pocket4D (p4d)
 CloseApplications=yes
 RestartApplications=yes
 DisableProgramGroupPage=yes
@@ -55,18 +56,23 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Type: files; Name: "{app}\workbench.exe"
 Type: files; Name: "{app}\workbench-cli.exe"
 Type: files; Name: "{app}\workbench-relay.exe"
+Type: files; Name: "{app}\sb.exe"
+Type: files; Name: "{app}\sb-cli.exe"
+Type: files; Name: "{app}\sb-relay.exe"
+Type: files; Name: "{app}\assets\sb-icon.svg"
+Type: files; Name: "{app}\assets\sb-icon-512.png"
 
 [Files]
-Source: "{#SourceDir}\sb.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\sb-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\sb-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\p4d.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\p4d-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\p4d-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\SchrodingerBox"; Filename: "{app}\sb.exe"
-Name: "{autodesktop}\SchrodingerBox"; Filename: "{app}\sb.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Pocket4D"; Filename: "{app}\p4d.exe"
+Name: "{autodesktop}\Pocket4D"; Filename: "{app}\p4d.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\sb.exe"; Description: "{cm:LaunchProgram,SchrodingerBox}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\p4d.exe"; Description: "{cm:LaunchProgram,Pocket4D}"; Flags: nowait postinstall skipifsilent
 ; The updater exits before files are replaced, so Restart Manager has no running app to relaunch.
-Filename: "{app}\sb.exe"; Flags: nowait runasoriginaluser skipifnotsilent
+Filename: "{app}\p4d.exe"; Flags: nowait runasoriginaluser skipifnotsilent

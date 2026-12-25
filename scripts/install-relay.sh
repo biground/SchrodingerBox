@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# SchrodingerBox 自建中继 (sb-relay) Linux VPS systemd 一键安装 / 升级 / 卸载脚本
-# License: MITNC-1.0 (Original implementation for SchrodingerBox)
+# Pocket4D 自建中继 (p4d-relay) Linux VPS systemd 一键安装 / 升级 / 卸载脚本
+# License: MITNC-1.0 (Original implementation for Pocket4D)
 #
 # 用法示例：
 #   安装（直接终止 TLS，监听 443）：
@@ -18,20 +18,20 @@
 #   打印当前接入链接：
 #     sudo bash scripts/install-relay.sh link
 #
-#   卸载（默认保留 /etc/sb-relay 配置，加 --purge 彻底清理）：
+#   卸载（默认保留 /etc/p4d-relay 配置，加 --purge 彻底清理）：
 #     sudo bash scripts/install-relay.sh uninstall [--purge]
 
 set -euo pipefail
 
-SERVICE_NAME="sb-relay"
-SERVICE_USER="sbrelay"
-SERVICE_GROUP="sbrelay"
-BIN_PATH="/usr/local/bin/sb-relay"
-CONFIG_DIR="/etc/sb-relay"
+SERVICE_NAME="p4d-relay"
+SERVICE_USER="p4drelay"
+SERVICE_GROUP="p4drelay"
+BIN_PATH="/usr/local/bin/p4d-relay"
+CONFIG_DIR="/etc/p4d-relay"
 ENV_FILE="${CONFIG_DIR}/relay.env"
-DATA_DIR="/var/lib/sb-relay"
+DATA_DIR="/var/lib/p4d-relay"
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-DEFAULT_REPO="biground/gpui-harness-workbench"
+DEFAULT_REPO="biground/SchrodingerBox"
 
 # Runtime options
 ACTION=""
@@ -47,7 +47,7 @@ REQUIRE_DIAL_AUTH=0
 LOCAL_BINARY=""
 FROM_SOURCE=0
 RELEASE_VERSION="latest"
-GITHUB_REPO="${SB_RELAY_REPO:-${DEFAULT_REPO}}"
+GITHUB_REPO="${P4D_RELAY_REPO:-${SB_RELAY_REPO:-${DEFAULT_REPO}}}"
 NO_START=0
 PURGE=0
 ASSUME_YES=0
@@ -73,15 +73,15 @@ cleanup_temp_paths() {
 trap cleanup_temp_paths EXIT
 
 log_info() {
-    printf '[sb-relay] %s\n' "$*"
+    printf '[p4d-relay] %s\n' "$*"
 }
 
 log_warn() {
-    printf '[sb-relay] WARNING: %s\n' "$*" >&2
+    printf '[p4d-relay] WARNING: %s\n' "$*" >&2
 }
 
 log_err() {
-    printf '[sb-relay] ERROR: %s\n' "$*" >&2
+    printf '[p4d-relay] ERROR: %s\n' "$*" >&2
 }
 
 die() {
@@ -91,16 +91,16 @@ die() {
 
 usage() {
     cat <<'EOF'
-SchrodingerBox sb-relay Linux systemd 一键安装/升级/卸载脚本
+Pocket4D p4d-relay Linux systemd 一键安装/升级/卸载脚本
 
 用法:
   install-relay.sh [install|upgrade|uninstall|link|status] [选项]
 
 子命令:
-  install             安装 sb-relay、生成随机鉴权 Token、配置 systemd 服务并打印 sbrelay:// 链接（默认）
-  upgrade             保留 /etc/sb-relay/relay.env，仅更新二进制并重启服务，结束后打印链接
+  install             安装 p4d-relay、生成随机鉴权 Token、配置 systemd 服务并打印 p4d-relay:// 链接（默认）
+  upgrade             保留 /etc/p4d-relay/relay.env，仅更新二进制并重启服务，结束后打印链接
   uninstall           停止并禁用 systemd 服务、删除单元文件与二进制（加 --purge 同时删除配置与用户）
-  link                直接打印当前服务器对应的 sbrelay:// 接入链接
+  link                直接打印当前服务器对应的 p4d-relay:// 接入链接
   status              查看 systemd 服务状态并执行本地 healthcheck
 
 安装/升级选项:
@@ -112,13 +112,13 @@ SchrodingerBox sb-relay Linux systemd 一键安装/升级/卸载脚本
   --reverse-proxy          前方使用 Caddy/Nginx 终止 TLS，本机仅绑定回环明文 WS（严禁暴露 0.0.0.0）
   --token <TOKEN>          指定鉴权 Token（安装省略时自动生成 256-bit 随机值；升级传入时替换为指定值）
   --rotate-token           强制重新生成新的随机鉴权 Token（不可与 --token 同时使用）
-  --require-dial-auth      同时要求 /dial 请求携带 Token（默认关闭以兼容移动端 sbpair2 扫码）
-  --binary <PATH>          使用本地已编译的 sb-relay 二进制，不从 GitHub 下载
-  --from-source            在当前仓库目录通过 cargo 编译 sb-relay
+  --require-dial-auth      同时要求 /dial 请求携带 Token（默认关闭以兼容移动端 p4dpair2 扫码）
+  --binary <PATH>          使用本地已编译的 p4d-relay 二进制，不从 GitHub 下载
+  --from-source            在当前仓库目录通过 cargo 编译 p4d-relay
   --version <TAG>          指定 GitHub Release 版本标签（默认 latest）
-  --repo <OWNER/REPO>      自定义 GitHub 仓库（默认 biground/gpui-harness-workbench）
+  --repo <OWNER/REPO>      自定义 GitHub 仓库（默认 biground/SchrodingerBox）
   --no-start               仅写入配置与 systemd 单元，暂不启动服务
-  --purge                  仅用于 uninstall：连同 /etc/sb-relay、/var/lib/sb-relay 与系统用户一起删除
+  --purge                  仅用于 uninstall：连同 /etc/p4d-relay、/var/lib/p4d-relay 与系统用户一起删除
   -y, --yes                非交互模式，不弹出终端输入提示
   -h, --help               显示帮助信息
 EOF
@@ -264,6 +264,18 @@ read_env_value() {
     ' "$file"
 }
 
+read_relay_env_value() {
+    local file="$1"
+    local suffix="$2"
+    local val
+    val="$(read_env_value "$file" "P4D_RELAY_${suffix}")"
+    if [[ -n "$val" ]]; then
+        printf '%s\n' "$val"
+        return 0
+    fi
+    read_env_value "$file" "SB_RELAY_${suffix}"
+}
+
 validate_no_newlines_or_ctrl() {
     local label="$1"
     local val="$2"
@@ -383,7 +395,7 @@ generate_token() {
         printf '\n'
         return 0
     fi
-    die "无法生成随机鉴权 Token（缺少 sb-relay / openssl / /dev/urandom）"
+    die "无法生成随机鉴权 Token（缺少 p4d-relay / openssl / /dev/urandom）"
 }
 
 download_file() {
@@ -425,7 +437,7 @@ install_binary_atomic() {
     bin_dir="$(dirname -- "${BIN_PATH}")"
     mkdir -p -- "${bin_dir}"
     local staged_bin
-    staged_bin="$(mktemp "${bin_dir}/.sb-relay.new.XXXXXX")"
+    staged_bin="$(mktemp "${bin_dir}/.p4d-relay.new.XXXXXX")"
     register_cleanup "${staged_bin}"
     install -m 0755 -- "${src_bin}" "${staged_bin}"
     mv -f -- "${staged_bin}" "${BIN_PATH}"
@@ -447,9 +459,9 @@ install_binary() {
         local repo_root
         repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
         [[ -f "${repo_root}/crates/relay/Cargo.toml" ]] || die "未在 ${repo_root} 找到 crates/relay/Cargo.toml"
-        log_info "从源码编译 sb-relay（release）..."
-        (cd "${repo_root}" && cargo build --release -p workbench-relay --bin sb-relay)
-        install_binary_atomic "${repo_root}/target/release/sb-relay"
+        log_info "从源码编译 p4d-relay（release）..."
+        (cd "${repo_root}" && cargo build --release -p workbench-relay --bin p4d-relay)
+        install_binary_atomic "${repo_root}/target/release/p4d-relay"
         return 0
     fi
 
@@ -469,7 +481,7 @@ install_binary() {
 
     local tag
     tag="$(resolve_release_tag)"
-    local asset="sb-linux-x64-${tag}.tar.gz"
+    local asset="p4d-linux-x64-${tag}.tar.gz"
     local base_url="https://github.com/${GITHUB_REPO}/releases/download/${tag}"
     log_info "下载 ${asset} (${GITHUB_REPO} ${tag})..."
     download_file "${base_url}/${asset}" "${tmp_dir}/${asset}"
@@ -494,8 +506,8 @@ install_binary() {
 
     tar -xzf "${tmp_dir}/${asset}" -C "${tmp_dir}"
     local extracted
-    extracted="$(find "${tmp_dir}" -maxdepth 3 -type f -name sb-relay | head -n 1)"
-    [[ -n "$extracted" ]] || die "压缩包 ${asset} 中未找到 sb-relay 二进制"
+    extracted="$(find "${tmp_dir}" -maxdepth 3 -type f -name p4d-relay | head -n 1)"
+    [[ -n "$extracted" ]] || die "压缩包 ${asset} 中未找到 p4d-relay 二进制"
 
     install_binary_atomic "${extracted}"
     rm -rf -- "${tmp_dir}"
@@ -529,21 +541,21 @@ write_env_file() {
     register_cleanup "${tmp_env}"
     chmod 0640 "${tmp_env}"
     cat > "${tmp_env}" <<EOF
-# SchrodingerBox sb-relay runtime configuration
+# Pocket4D p4d-relay runtime configuration
 # Managed by scripts/install-relay.sh (permissions: 0640 root:${SERVICE_GROUP})
-SB_RELAY_HOST=${domain}
-SB_RELAY_LISTEN=${listen}
-SB_RELAY_PUBLIC_URL=${public_url}
-SB_RELAY_AUTH_TOKEN=${token}
-SB_RELAY_TLS_CERT=${tls_cert}
-SB_RELAY_TLS_KEY=${tls_key}
-SB_RELAY_ALLOW_PLAINTEXT_WS=${allow_plain}
-SB_RELAY_REQUIRE_DIAL_AUTH=${req_dial_auth}
-SB_RELAY_MAX_GLOBAL_CONNS=1024
-SB_RELAY_MAX_TUNNELS_PER_SLOT=32
-SB_RELAY_RATE_LIMIT_BYTES_PER_SEC=10485760
-SB_RELAY_IDLE_TIMEOUT_SECS=120
-SB_RELAY_HEARTBEAT_INTERVAL_SECS=25
+P4D_RELAY_HOST=${domain}
+P4D_RELAY_LISTEN=${listen}
+P4D_RELAY_PUBLIC_URL=${public_url}
+P4D_RELAY_AUTH_TOKEN=${token}
+P4D_RELAY_TLS_CERT=${tls_cert}
+P4D_RELAY_TLS_KEY=${tls_key}
+P4D_RELAY_ALLOW_PLAINTEXT_WS=${allow_plain}
+P4D_RELAY_REQUIRE_DIAL_AUTH=${req_dial_auth}
+P4D_RELAY_MAX_GLOBAL_CONNS=1024
+P4D_RELAY_MAX_TUNNELS_PER_SLOT=32
+P4D_RELAY_RATE_LIMIT_BYTES_PER_SEC=10485760
+P4D_RELAY_IDLE_TIMEOUT_SECS=120
+P4D_RELAY_HEARTBEAT_INTERVAL_SECS=25
 EOF
     chown "root:${SERVICE_GROUP}" "${tmp_env}"
     mv -f -- "${tmp_env}" "${ENV_FILE}"
@@ -557,9 +569,12 @@ update_env_token_atomic() {
     register_cleanup "${tmp_env}"
     awk -v tok="${new_token}" '
         BEGIN { replaced = 0 }
-        /^SB_RELAY_AUTH_TOKEN=/ { print "SB_RELAY_AUTH_TOKEN=" tok; replaced = 1; next }
+        /^(P4D_RELAY_AUTH_TOKEN|SB_RELAY_AUTH_TOKEN)=/ {
+            if (!replaced) { print "P4D_RELAY_AUTH_TOKEN=" tok; replaced = 1 }
+            next
+        }
         { print }
-        END { if (!replaced) print "SB_RELAY_AUTH_TOKEN=" tok }
+        END { if (!replaced) print "P4D_RELAY_AUTH_TOKEN=" tok }
     ' "${ENV_FILE}" > "${tmp_env}"
     chmod 0640 "${tmp_env}"
     chown "root:${SERVICE_GROUP}" "${tmp_env}"
@@ -578,7 +593,7 @@ write_systemd_unit() {
 
     cat > "${UNIT_FILE}" <<EOF
 [Unit]
-Description=SchrodingerBox Self-Hosted Opaque WSS Relay (sb-relay)
+Description=Pocket4D Self-Hosted Opaque WSS Relay (p4d-relay)
 Documentation=https://github.com/${GITHUB_REPO}
 After=network-online.target
 Wants=network-online.target
@@ -613,22 +628,22 @@ print_connection_link() {
     local link_uri
     link_uri="$("${BIN_PATH}" link --env-file "${ENV_FILE}")"
     local relay_url
-    relay_url="$(read_env_value "${ENV_FILE}" "SB_RELAY_PUBLIC_URL")"
+    relay_url="$(read_relay_env_value "${ENV_FILE}" "PUBLIC_URL")"
     if [[ -z "${relay_url}" ]]; then
         local host
-        host="$(read_env_value "${ENV_FILE}" "SB_RELAY_HOST")"
+        host="$(read_relay_env_value "${ENV_FILE}" "HOST")"
         relay_url="wss://${host}"
     fi
 
     printf '\n====================================================================\n'
-    printf '  SchrodingerBox 自建中继接入链接（一键复制到桌面设置页导入）\n'
+    printf '  Pocket4D 自建中继接入链接（一键复制到桌面设置页导入）\n'
     printf '====================================================================\n'
     printf '  接入链接: %s\n' "${link_uri}"
     printf '  中继地址: %s\n' "${relay_url}"
     printf '  配置文件: %s\n' "${ENV_FILE}"
     printf '--------------------------------------------------------------------\n'
     printf '  在桌面端打开：设置 -> 远程访问 -> 自建加密中转 -> 一键粘贴导入中继链接\n'
-    printf '  随时重新打印链接：sudo sb-relay link --env-file %s\n' "${ENV_FILE}"
+    printf '  随时重新打印链接：sudo p4d-relay link --env-file %s\n' "${ENV_FILE}"
     printf '====================================================================\n\n'
 }
 
@@ -638,7 +653,7 @@ wait_for_service_ready() {
     local i
     for (( i = 1; i <= tries; i++ )); do
         if systemctl is-active --quiet "${SERVICE_NAME}.service" \
-            && SB_RELAY_LISTEN="${listen}" "${BIN_PATH}" healthcheck --timeout-secs 2 >/dev/null 2>&1; then
+            && P4D_RELAY_LISTEN="${listen}" "${BIN_PATH}" healthcheck --timeout-secs 2 >/dev/null 2>&1; then
             log_info "服务健康检查通过（${listen}）"
             return 0
         fi
@@ -674,9 +689,9 @@ cmd_install() {
 
     # 若已有配置则读取旧值作为默认，避免重复安装误丢配置
     local existing_domain existing_token existing_public_url
-    existing_domain="$(read_env_value "${ENV_FILE}" "SB_RELAY_HOST")"
-    existing_token="$(read_env_value "${ENV_FILE}" "SB_RELAY_AUTH_TOKEN")"
-    existing_public_url="$(read_env_value "${ENV_FILE}" "SB_RELAY_PUBLIC_URL")"
+    existing_domain="$(read_relay_env_value "${ENV_FILE}" "HOST")"
+    existing_token="$(read_relay_env_value "${ENV_FILE}" "AUTH_TOKEN")"
+    existing_public_url="$(read_relay_env_value "${ENV_FILE}" "PUBLIC_URL")"
 
     if [[ -z "${DOMAIN}" ]]; then
         if [[ -n "${existing_domain}" ]]; then
@@ -783,8 +798,8 @@ cmd_install() {
 
     if [[ "${REVERSE_PROXY}" -eq 1 ]]; then
         cat <<EOF
-[sb-relay] 反代提示：请在 Caddy 或 Nginx 中将 wss://${DOMAIN} 的 /register、/dial*、/tunnel* 转发到 http://${LISTEN_ADDR}，
-           并保留 Upgrade / Connection / Authorization / x-sb-relay-token / x-workbench-tunnel-token 请求头。
+[p4d-relay] 反代提示：请在 Caddy 或 Nginx 中将 wss://${DOMAIN} 的 /register、/dial*、/tunnel* 转发到 http://${LISTEN_ADDR}，
+            并保留 Upgrade / Connection / Authorization / x-p4d-relay-token / x-sb-relay-token / x-workbench-tunnel-token 请求头。
 EOF
     fi
 
@@ -819,7 +834,7 @@ cmd_upgrade() {
     if [[ "${NO_START}" -eq 0 ]]; then
         systemctl restart "${SERVICE_NAME}.service"
         local listen
-        listen="$(read_env_value "${ENV_FILE}" "SB_RELAY_LISTEN")"
+        listen="$(read_relay_env_value "${ENV_FILE}" "LISTEN")"
         wait_for_service_ready "${listen:-0.0.0.0:443}"
     fi
 
@@ -868,8 +883,8 @@ cmd_status() {
     systemctl status "${SERVICE_NAME}.service" --no-pager || true
     if [[ -x "${BIN_PATH}" && -f "${ENV_FILE}" ]]; then
         local listen
-        listen="$(read_env_value "${ENV_FILE}" "SB_RELAY_LISTEN")"
-        if SB_RELAY_LISTEN="${listen:-0.0.0.0:443}" "${BIN_PATH}" healthcheck --timeout-secs 3; then
+        listen="$(read_relay_env_value "${ENV_FILE}" "LISTEN")"
+        if P4D_RELAY_LISTEN="${listen:-0.0.0.0:443}" "${BIN_PATH}" healthcheck --timeout-secs 3; then
             log_info "healthcheck: OK (${listen:-0.0.0.0:443})"
         else
             log_err "healthcheck: FAILED (${listen:-0.0.0.0:443})"

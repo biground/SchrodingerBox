@@ -2,6 +2,14 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [Unreleased]
+
+| 简体中文 | English |
+| --- | --- |
+| **全仓更名为「哆啦A梦的四次元口袋 / Pocket4D (`p4d`)」** — 桌面端、CLI 与中继二进制分别更名为 `p4d`、`p4d-cli` 与 `p4d-relay`（macOS 为 `Pocket4D.app`），协议与配置统一升级至 `p4d://`、`p4dpair2:`、`p4d-relay://`、`p4d-notify://`、`P4D_*` 环境变量及 `p4d_*` / `p4d.*` MCP 网关命名，并保持对旧版 `SB_*`、`WORKBENCH_*`、`sb://`、`sbpair2:`、`sbrelay://`、`sb-relay://`、`sb-notify://`、`sb_*` / `sb.*` 的向后兼容。 | **Full rebrand to Pocket4D (`p4d`)** — Renamed desktop, CLI, and relay binaries to `p4d`, `p4d-cli`, and `p4d-relay` (`Pocket4D.app` on macOS), migrated URIs, pairing codes, relay/notify schemes, env vars, and MCP tools/events to `p4d://`, `p4dpair2:`, `p4d-relay://`, `p4d-notify://`, `P4D_*`, `p4d_*`, and `p4d.*` with full backward compatibility for legacy `SB_*` / `WORKBENCH_*` / `sb*` prefixes. |
+| **平滑数据迁移与原地升级保护** — 桌面端默认用户数据目录升级至 `~/.p4d/` 与平台目录 `p4d/`，首次启动时通过临时暂存与 SQLite `VACUUM INTO` 原子迁移旧版数据库、`peer_identity/`、附件与偏好设置；Windows 安装包保留原 `AppId`，Android 端保留原 `applicationId` 并自动迁移 `SharedPreferences`，老用户原地升级零数据丢失。 | **Seamless data migration & in-place upgrades** — Moved desktop default data paths to `~/.p4d/` and platform `p4d/` with atomic WAL-safe `VACUUM INTO` migration preserving `peer_identity/`, attachments, and preferences. Preserved Windows Inno `AppId` and Android `applicationId` with idempotent `SharedPreferences` migration for zero-data-loss in-place upgrades. |
+| **复古像素风透明背景全平台图标** — 以四角外部泛洪抠图与像素保真缩放重构全平台应用图标（透明 1024px/512px PNG、像素 SVG、Windows 6 帧 `.ico`、macOS 11 规格 `.icns`、Android Adaptive Icon 与全套 mipmap 图标）。 | **Retro pixel-art transparent App Icon across all platforms** — Extracted the retro pixel icon with exterior-only flood-fill transparency and crisp pixel-preserving scaling across desktop (1024/512 PNG, pixel SVG, 6-frame Windows `.ico`, 11-chunk macOS `.icns`) and Android adaptive + mipmap launcher icons. |
+
 ## [0.1.11] - 2026-12-24
 
 | 简体中文 | English |

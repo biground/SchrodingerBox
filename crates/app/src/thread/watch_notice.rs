@@ -1537,7 +1537,7 @@ fn render_watch_branch_row(
 mod tests {
     use super::{WatchNoticeOutcome, WatchWakeNotice, parse_watch_wake_notice};
 
-    const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `sb-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
+    const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `p4d-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
 
     #[test]
     fn wo081_stall_check_extracts_single_title_and_uri() {

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Package SchrodingerBox for Windows x64 as a portable ZIP and, when available, an Inno Setup installer.
+    Package Pocket4D for Windows x64 as a portable ZIP and, when available, an Inno Setup installer.
 
 .EXAMPLE
     ./scripts/package-windows.ps1 -Version v0.1.0 -TargetDir target/release -OutDir dist
@@ -74,9 +74,9 @@ $resolvedTargetDir = Resolve-RepoPath -PathValue $TargetDir
 $resolvedOutDir = Resolve-RepoPath -PathValue $OutDir
 
 $binaries = @(
-    "sb.exe",
-    "sb-cli.exe",
-    "sb-relay.exe"
+    "p4d.exe",
+    "p4d-cli.exe",
+    "p4d-relay.exe"
 )
 
 foreach ($bin in $binaries) {
@@ -88,9 +88,9 @@ foreach ($bin in $binaries) {
 
 New-Item -ItemType Directory -Path $resolvedOutDir -Force | Out-Null
 
-$packageName = "sb-windows-x64-$Version"
+$packageName = "p4d-windows-x64-$Version"
 $zipPath = Join-Path $resolvedOutDir "$packageName.zip"
-$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sb-win-pkg-" + [System.Guid]::NewGuid().ToString("N"))
+$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("p4d-win-pkg-" + [System.Guid]::NewGuid().ToString("N"))
 
 try {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
@@ -100,8 +100,8 @@ try {
     }
 
     $optionalIcons = @(
-        "crates/app/assets/sb-icon.svg",
-        "crates/app/assets/sb-icon-512.png"
+        "crates/app/assets/p4d-icon.svg",
+        "crates/app/assets/p4d-icon-512.png"
     )
     foreach ($iconRel in $optionalIcons) {
         $iconPath = Join-Path $repoRoot $iconRel

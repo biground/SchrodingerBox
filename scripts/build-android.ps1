@@ -98,14 +98,18 @@ $CargoTargetRoot = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR))
 } else {
     Join-Path $RepoRoot "mobile\peer-client\target"
 }
-$SoSource = Join-Path $CargoTargetRoot "aarch64-linux-android\$RustProfileDir\libsb_mobile_peer_client.so"
+$SoSource = Join-Path $CargoTargetRoot "aarch64-linux-android\$RustProfileDir\libp4d_mobile_peer_client.so"
 if (-not (Test-Path $SoSource)) {
     throw "Expected JNI shared library not found at $SoSource"
 }
 
-Write-Host "[2/3] Copying libsb_mobile_peer_client.so into jniLibs/arm64-v8a..." -ForegroundColor Cyan
+Write-Host "[2/3] Copying libp4d_mobile_peer_client.so into jniLibs/arm64-v8a..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $JniLibsDir | Out-Null
-Copy-Item -Force $SoSource (Join-Path $JniLibsDir "libsb_mobile_peer_client.so")
+$LegacySo = Join-Path $JniLibsDir "libsb_mobile_peer_client.so"
+if (Test-Path $LegacySo) {
+    Remove-Item -Force $LegacySo
+}
+Copy-Item -Force $SoSource (Join-Path $JniLibsDir "libp4d_mobile_peer_client.so")
 
 # Forward HTTP(S)_PROXY to Gradle via GRADLE_OPTS when present
 $ProxyOpts = @()
