@@ -1512,8 +1512,13 @@ fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_tar
             payload_blobs: Vec::new(),
         };
 
-        // 1. Local A -> Remote B (same thread_id!) via RemoteThreadOpened
-        h.ui.record_accepted_remote_open("peer-b".to_owned(), "thr-shared-id".to_owned());
+        // 1. Local A -> Remote B (same thread_id!) via SelectThread + RemoteThreadOpened
+        h.cx.dispatch(UiIntent::SelectThread {
+            host_id: Some("peer-b".to_owned()),
+            shared_workspace_id: Some("sw-1".to_owned()),
+            thread_id: "thr-shared-id".to_owned(),
+            target_seq: None,
+        });
         let target_rev_0 = h.ui.signals.active_target_rev.get_untracked();
         let rail_rev_0 = h.ui.signals.prompt_rail_rev.get_untracked();
         let mut dirty_open = DirtyFlags::default();
@@ -1538,8 +1543,47 @@ fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_tar
         h.ui.commit_dirty(&dirty_open);
         assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_0);
         assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_0);
+        assert!(
+            h.ui.model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .is_some_and(|v| v.host_id == "peer-b" && v.summary.thread_id == "thr-shared-id")
+        );
 
-        // 2. Remote B resynced -> must ALSO mark dirty.prompt_rail & bump active_target_rev
+        // 1b. Remote B -> Remote C (two remote hosts sharing identical thread_id!)
+        h.cx.dispatch(UiIntent::SelectThread {
+            host_id: Some("peer-c".to_owned()),
+            shared_workspace_id: Some("sw-1".to_owned()),
+            thread_id: "thr-shared-id".to_owned(),
+            target_seq: None,
+        });
+        let target_rev_0b = h.ui.signals.active_target_rev.get_untracked();
+        let rail_rev_0b = h.ui.signals.prompt_rail_rev.get_untracked();
+        let mut dirty_open_c = DirtyFlags::default();
+        let mut effects_c = Vec::new();
+        reduce(
+            &h.ui,
+            CoreEvent::RemoteThreadOpened {
+                host_id: "peer-c".to_owned(),
+                thread: make_summary("peer-c", "thr-shared-id"),
+                snapshot: make_page("thr-shared-id", "u-rem-c1"),
+                pending_interactions: Vec::new(),
+                subscription_id: 2,
+            },
+            &mut dirty_open_c,
+            &mut effects_c,
+        );
+        assert!(
+            dirty_open_c.prompt_rail,
+            "switching between two remote hosts with identical thread_id must mark dirty.prompt_rail"
+        );
+        assert!(dirty_open_c.active_thread_changed);
+        h.ui.commit_dirty(&dirty_open_c);
+        assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_0b);
+        assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_0b);
+
+        // 2. Remote C resynced -> must ALSO mark dirty.prompt_rail & bump active_target_rev
         let target_rev_1 = h.ui.signals.active_target_rev.get_untracked();
         let rail_rev_1 = h.ui.signals.prompt_rail_rev.get_untracked();
         let mut dirty_resync = DirtyFlags::default();
@@ -1547,14 +1591,14 @@ fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_tar
         reduce(
             &h.ui,
             CoreEvent::RemoteThreadResynced {
-                host_id: "peer-b".to_owned(),
+                host_id: "peer-c".to_owned(),
                 thread_id: "thr-shared-id".to_owned(),
                 items: vec![SequencedTranscriptItem {
                     item_seq: 2,
                     item: TranscriptItem::user("u-rem-2", "重同步提问", "10:01"),
                 }],
                 latest_seq: Some(2),
-                thread: Some(make_summary("peer-b", "thr-shared-id")),
+                thread: Some(make_summary("peer-c", "thr-shared-id")),
                 pending_interactions: Vec::new(),
                 reason: RemoteResyncReason::Reconnected,
             },
@@ -1569,7 +1613,7 @@ fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_tar
         assert!(h.ui.signals.active_target_rev.get_untracked() > target_rev_1);
         assert!(h.ui.signals.prompt_rail_rev.get_untracked() > rail_rev_1);
 
-        // 3. Remote B closed -> must mark dirty.prompt_rail & bump active_target_rev
+        // 3. Remote C closed -> must mark dirty.prompt_rail & bump active_target_rev
         let target_rev_2 = h.ui.signals.active_target_rev.get_untracked();
         let rail_rev_2 = h.ui.signals.prompt_rail_rev.get_untracked();
         let mut dirty_close = DirtyFlags::default();
@@ -1577,7 +1621,7 @@ fn p1_05_remote_open_resync_and_close_invalidate_prompt_rail_and_bump_active_tar
         reduce(
             &h.ui,
             CoreEvent::RemoteThreadClosed {
-                host_id: "peer-b".to_owned(),
+                host_id: "peer-c".to_owned(),
                 thread_id: "thr-shared-id".to_owned(),
             },
             &mut dirty_close,

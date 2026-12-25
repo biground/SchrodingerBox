@@ -38,7 +38,7 @@ use workbench_core::model::{
 use workbench_core::theme::SignalPriority;
 
 use crate::contracts::{CardRenderPort, CardTargetContext, FeatureCtx};
-use crate::store::UiStore;
+use crate::store::{SharedInteractionKey, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 pub use approval::{
@@ -410,6 +410,15 @@ impl InteractionSubmissionKey {
             interaction_id: interaction_id.to_owned(),
         }
     }
+
+    pub fn to_shared_key(&self) -> SharedInteractionKey {
+        SharedInteractionKey {
+            host_id: self.host_id.clone(),
+            shared_workspace_id: self.shared_workspace_id.clone(),
+            thread_id: self.thread_id.clone(),
+            interaction_id: self.interaction_id.clone(),
+        }
+    }
 }
 
 /// Distinguishes approval vs question in-flight submissions for scoped error recovery.
@@ -459,6 +468,7 @@ pub const MAX_CARD_UI_CACHE_ENTRIES: usize = 1024;
 /// diff full-expand toggles, tool-call expand toggles, output budgets).
 pub struct CardDomainStore {
     pub rev: Signal<u64>,
+    store: Weak<UiStore>,
     submissions: RefCell<BTreeMap<InteractionSubmissionKey, SubmissionRecord>>,
     submission_order: RefCell<VecDeque<InteractionSubmissionKey>>,
     approval_notes: RefCell<BTreeMap<InteractionSubmissionKey, String>>,
@@ -472,9 +482,10 @@ pub struct CardDomainStore {
 }
 
 impl CardDomainStore {
-    fn new() -> Self {
+    fn new(store: Weak<UiStore>) -> Self {
         Self {
             rev: signal(0),
+            store,
             submissions: RefCell::new(BTreeMap::new()),
             submission_order: RefCell::new(VecDeque::new()),
             approval_notes: RefCell::new(BTreeMap::new()),
@@ -653,6 +664,17 @@ impl CardDomainStore {
             drafts.retain(|k, _| !key_matches_cleanup(k));
             changed |= drafts.len() != before;
         }
+        if let Some(ui) = self.store.upgrade() {
+            for k in &matched_keys {
+                let _ = ui.clear_interaction_submission(&k.to_shared_key());
+            }
+            let _ = ui.clear_interaction_submissions_matching(
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                interaction_id,
+            );
+        }
         if changed {
             self.bump();
         }
@@ -667,9 +689,12 @@ impl CardDomainStore {
             if let Some(rec) = map.get_mut(key)
                 && matches!(rec.status, SubmissionStatus::Submitting)
             {
-                rec.status = SubmissionStatus::Failed(reason);
+                rec.status = SubmissionStatus::Failed(reason.clone());
                 changed = true;
             }
+        }
+        if let Some(ui) = self.store.upgrade() {
+            let _ = ui.fail_interaction_submission(&key.to_shared_key(), reason);
         }
         if changed {
             self.bump();
@@ -689,6 +714,7 @@ impl CardDomainStore {
     pub fn handle_core_error(&self, ui: &UiStore, operation: &str, message: &str) -> usize {
         let (base_op, target_arg) = parse_operation_and_target(operation);
         let mut unlocked = 0usize;
+        let mut unlocked_key: Option<InteractionSubmissionKey> = None;
         {
             let mut map = self.submissions.borrow_mut();
             let candidates: Vec<InteractionSubmissionKey> = match base_op {
@@ -734,7 +760,11 @@ impl CardDomainStore {
             {
                 rec.status = SubmissionStatus::Failed(message.to_owned());
                 unlocked = 1;
+                unlocked_key = Some(candidates[0].clone());
             }
+        }
+        if let Some(ref key) = unlocked_key {
+            let _ = ui.fail_interaction_submission(&key.to_shared_key(), message.to_owned());
         }
         if unlocked > 0 {
             self.bump();
@@ -932,7 +962,7 @@ pub fn card_domain_store(store: &Rc<UiStore>) -> Rc<CardDomainStore> {
         {
             return Rc::clone(existing);
         }
-        let created = Rc::new(CardDomainStore::new());
+        let created = Rc::new(CardDomainStore::new(Rc::downgrade(store)));
         list.push((Rc::downgrade(store), Rc::clone(&created)));
         created
     })
