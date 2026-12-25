@@ -978,7 +978,7 @@ fn wo_065_cold_start_interrupts_watches_before_resetting_running_threads() {
     let handle = CoreRuntime::spawn_file(path.clone(), CoreRuntimeConfig::default());
     for id in watch_ids {
         let watch = handle.control().get_watch(id).unwrap().unwrap();
-        assert_eq!(watch.state, WatchState::Cancelled);
+        assert_eq!(watch.state, WatchState::PendingDelivery);
         assert_eq!(
             watch.terminal_outcome,
             Some(WatchTerminalOutcome::Interrupted)

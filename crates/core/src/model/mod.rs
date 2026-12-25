@@ -887,6 +887,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted local thread IDs with long-session auto-maintenance enabled (`WO-127`).
     #[serde(default)]
     pub long_session_enabled_threads: Vec<String>,
+    /// Active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
+    #[serde(default)]
+    pub active_watch_counts: BTreeMap<String, usize>,
     /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
@@ -2434,6 +2437,8 @@ pub struct WorkbenchStore {
     pub harness_reclaim_reports: BTreeMap<HarnessKind, ProcessReclaimReport>,
     /// Per-thread agy detached background task / subagent / wake-observer keepalive telemetry (`M3-03` / `M3-04`).
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
+    /// Per-thread active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
+    pub active_watch_counts: BTreeMap<String, usize>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
     /// Last real prompt, retained even while its plan panel is empty.
@@ -2597,6 +2602,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -2684,6 +2690,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -3392,6 +3399,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -4686,6 +4694,11 @@ impl WorkbenchStore {
             .filter(|id| !id.is_empty())
             .collect();
         self.long_session_phases.clear();
+        self.active_watch_counts = snapshot
+            .active_watch_counts
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .collect();
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
@@ -4700,6 +4713,30 @@ impl WorkbenchStore {
         self.harness_defaults = snapshot.harness_defaults;
         self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Updates the live active Watch count (`Armed` / `PendingDelivery`) for `thread_id` (`WO-151`).
+    pub fn apply_thread_watch_count_updated(
+        &mut self,
+        thread_id: String,
+        active_watch_count: usize,
+    ) {
+        if active_watch_count == 0 {
+            self.active_watch_counts.remove(&thread_id);
+        } else {
+            self.active_watch_counts
+                .insert(thread_id, active_watch_count);
+        }
+    }
+
+    /// Returns the number of active Watches (`Armed` / `PendingDelivery`) held by `thread_id` (`WO-151`).
+    pub fn active_watch_count_for(&self, thread_id: &str) -> usize {
+        self.active_watch_counts.get(thread_id).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` when `thread_id` holds at least one active Watch (`WO-151`).
+    pub fn has_active_watches_for(&self, thread_id: &str) -> bool {
+        self.active_watch_count_for(thread_id) > 0
     }
 
     /// Replaces the cached per-harness default model & thinking map after Core persistence (`WO-012`).
@@ -7530,6 +7567,7 @@ impl WorkbenchStore {
         self.search_results_by_thread.remove(id);
         self.disconnect_banners.remove(id);
         self.agy_background_statuses.remove(id);
+        self.active_watch_counts.remove(id);
         self.agy_plans.remove(id);
         self.agy_plan_prompt_seqs.remove(id);
         self.stopped_thread_ids.remove(id);
@@ -11369,6 +11407,7 @@ mod tests {
             harness_defaults: BTreeMap::new(),
             long_session_policy: LongSessionPolicyConfig::default(),
             long_session_enabled_threads: Vec::new(),
+            active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
         };
 

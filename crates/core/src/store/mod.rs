@@ -6210,6 +6210,8 @@ impl WorkbenchDb {
         let harness_defaults = self.load_harness_defaults()?;
         let long_session_policy = self.get_long_session_policy()?;
         let long_session_enabled_threads = self.get_long_session_enabled_threads()?;
+        let active_watch_counts =
+            crate::watch::list_active_watch_counts_by_notify_thread(self).unwrap_or_default();
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -6228,6 +6230,7 @@ impl WorkbenchDb {
             harness_defaults,
             long_session_policy,
             long_session_enabled_threads,
+            active_watch_counts,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
         })
     }

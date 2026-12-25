@@ -999,19 +999,18 @@ impl CoreWorker {
         self.pending_pi_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
 
+        let pre_disconnect_meta = self.db.get_thread_metadata(&local_tid, now).ok().flatten();
+        let pre_disconnect_completed = pre_disconnect_meta
+            .as_ref()
+            .is_some_and(|m| m.state == ThreadRunState::Completed && !m.has_pending_interactions());
+
         let settled_ids =
             self.settle_thread_pending_interactions(&local_tid, "已随 Pi 进程断开结清", now);
         self.settle_running_tools_for_thread(&local_tid, now);
 
         let metrics = turn_opt
             .map(|t| t.turn_metrics)
-            .or_else(|| {
-                self.db
-                    .get_thread_metadata(&local_tid, now)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.turn_metrics)
-            })
+            .or_else(|| pre_disconnect_meta.map(|t| t.turn_metrics))
             .unwrap_or_else(TurnMetrics::empty);
         let _ = self.db.update_thread_state_and_metrics(
             &local_tid,
@@ -1051,6 +1050,8 @@ impl CoreWorker {
             format!("Pi RPC 进程已退出：{reason}{suffix}{settled_note}"),
             now,
         );
+        let has_unresolved_delegation = self.resolve_active_delegation_id(&local_tid).is_some();
+        let has_target_watch = self.has_any_target_watch(&local_tid);
         if had_active_pi_turn {
             self.record_delegation_terminal_for_child(
                 &local_tid,
@@ -1064,6 +1065,35 @@ impl CoreWorker {
                 Some(&reason),
                 now,
             );
+        } else if has_unresolved_delegation || has_target_watch {
+            if pre_disconnect_completed {
+                self.record_delegation_terminal_for_child(
+                    &local_tid,
+                    DelegationPhase::Succeeded,
+                    None,
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &local_tid,
+                    WatchTerminalOutcome::Succeeded,
+                    None,
+                    now,
+                );
+            } else {
+                let exit_reason = format!("Pi 进程异常退出：{reason}");
+                self.record_delegation_terminal_for_child(
+                    &local_tid,
+                    DelegationPhase::Failed,
+                    Some(&exit_reason),
+                    now,
+                );
+                self.settle_target_watches_unconditionally(
+                    &local_tid,
+                    WatchTerminalOutcome::Interrupted,
+                    Some(&exit_reason),
+                    now,
+                );
+            }
         }
         self.sample_and_emit_memory();
         self.emit_pi_reclaim_report(

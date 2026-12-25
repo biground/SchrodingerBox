@@ -28,8 +28,8 @@ use crate::sidebar::{
     ActiveSessionBadge, ChipTier, ParentChipModel, SidebarHarnessIcon, SidebarRowStatus,
     TREE_MAX_FULL_DEPTH, classify_descendant_progress, classify_local_thread_activity,
     classify_remote_thread_activity, format_short_host_tag, render_harness_icon,
-    render_parent_child_chip, render_status_slot, resolve_row_status, row_title_needs_attention,
-    v7_blue_tint,
+    render_parent_child_chip, render_status_slot, resolve_row_status,
+    resolve_row_status_with_watching, row_title_needs_attention, v7_blue_tint,
 };
 use crate::theme::{
     GpuiTheme, TurnOutcome, UiPreferences, local_thread_pref_key, remote_thread_pref_key,
@@ -297,6 +297,7 @@ pub fn seed_initial_session_tabs(store: &WorkbenchStore, prefs: &UiPreferences) 
         let is_active_work = thread.state.is_running()
             || thread.has_pending_interactions()
             || thread.state == ThreadRunState::NeedsAttention
+            || store.has_active_watches_for(&thread.id)
             || store
                 .agy_background_statuses
                 .get(&thread.id)
@@ -477,10 +478,11 @@ pub fn build_session_tab_models(
             let own_last_outcome = last_turn_outcomes.get(&resolved_key).copied();
             let own_act = classify_local_thread_activity(root, store, &prefs.unread_threads);
             let own_pending = own_act == Some(ActiveSessionBadge::PendingApproval);
-            let own_status = resolve_row_status(
+            let own_status = resolve_row_status_with_watching(
                 own_pending,
                 root.pending_interactions.len().max(1),
                 own_act == Some(ActiveSessionBadge::Running),
+                store.active_watch_count_for(&root.id),
                 own_unread,
                 own_last_outcome == Some(TurnOutcome::Failed)
                     || root.delegation_phase == Some(DelegationPhase::Failed),
@@ -549,10 +551,11 @@ pub fn build_session_tab_models(
                     }
                     let clast = last_turn_outcomes.get(&ckey).copied();
                     let cact = classify_local_thread_activity(child, store, &prefs.unread_threads);
-                    let cstatus = resolve_row_status(
+                    let cstatus = resolve_row_status_with_watching(
                         cact == Some(ActiveSessionBadge::PendingApproval),
                         child.pending_interactions.len().max(1),
                         cact == Some(ActiveSessionBadge::Running),
+                        store.active_watch_count_for(&child.id),
                         cunread,
                         clast == Some(TurnOutcome::Failed)
                             || child.delegation_phase == Some(DelegationPhase::Failed),
@@ -2794,5 +2797,66 @@ mod tests {
     fn wo_100_tab_strip_open_right_panel_button_matches_panel_collapsed_state() {
         assert!(should_show_tab_strip_open_right_panel_button(false));
         assert!(!should_show_tab_strip_open_right_panel_button(true));
+    }
+
+    #[test]
+    fn wo_151_session_tabs_project_and_seed_watching_supervisor() {
+        let mut store = WorkbenchStore::empty_state();
+        let ws = workbench_core::model::WorkspaceProject::from_local_path("ws-tabs-151", r"D:\tabs-151");
+        store.workspaces = vec![ws.clone()];
+        store.active_workspace_id = ws.id.clone();
+
+        let parent = ThreadSummary {
+            id: "thr-watch-parent".into(),
+            workspace_id: ws.id.clone(),
+            title: "主监督".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 10_000,
+            state: ThreadRunState::Completed,
+            turn_metrics: Default::default(),
+            transcript: Vec::new(),
+            transcript_loaded: false,
+            transcript_total_items: 0,
+            transcript_oldest_seq: None,
+            transcript_has_more: false,
+            pending_interactions: Vec::new(),
+            turn_changes: Vec::new(),
+            turn_changes_confirmed: false,
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        };
+        let child = ThreadSummary {
+            id: "thr-watch-child".into(),
+            parent_thread_id: Some("thr-watch-parent".into()),
+            title: "子任务".into(),
+            state: ThreadRunState::Running {
+                action_summary: "running".into(),
+            },
+            updated_at_ms: 10_001,
+            ..parent.clone()
+        };
+        store.threads = vec![parent.clone(), child];
+        store.apply_thread_watch_count_updated("thr-watch-parent".into(), 1);
+
+        let mut prefs = UiPreferences::default();
+        let seeded = seed_initial_session_tabs(&store, &prefs);
+        assert!(seeded.contains(&local_thread_pref_key("thr-watch-parent")));
+
+        prefs.open_session_tab(local_thread_pref_key("thr-watch-parent"), None);
+        let tabs = build_session_tab_models(&store, &prefs, &BTreeMap::new(), false);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].own_status, SidebarRowStatus::Watching { count: 1 });
+
+        // Dropping active watch count transitions tab cleanly back to Idle.
+        store.apply_thread_watch_count_updated("thr-watch-parent".into(), 0);
+        let tabs_after = build_session_tab_models(&store, &prefs, &BTreeMap::new(), false);
+        assert_eq!(tabs_after[0].own_status, SidebarRowStatus::Idle);
     }
 }

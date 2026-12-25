@@ -948,6 +948,14 @@ impl WorkbenchShell {
                     .apply_agy_background_status_updated(thread_id, status);
                 true
             }
+            CoreEvent::ThreadWatchCountUpdated {
+                thread_id,
+                active_watch_count,
+            } => {
+                self.store
+                    .apply_thread_watch_count_updated(thread_id, active_watch_count);
+                true
+            }
             CoreEvent::AgyPlanUpdated { thread_id, plan } => {
                 self.store.apply_agy_plan_updated(thread_id, plan)
             }

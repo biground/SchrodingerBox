@@ -37,7 +37,8 @@ use crate::delegation::{
     mark_terminal, mark_unknown_dispatch, parse_delegate_model_and_thinking,
     parse_delegate_watch_option, parse_delegate_worktree_spec, parse_thread_read_pin_args,
     parse_thread_reference_target, provision_managed_worktree, reconcile_in_flight_delegations,
-    register_delegation, resolve_thread_target_with_optional_host, set_delegation_worktree_path,
+    reconcile_unknown_dispatch_from_native_evidence, register_delegation,
+    resolve_thread_target_with_optional_host, set_delegation_worktree_path,
     validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
@@ -153,20 +154,21 @@ use crate::store::{
 };
 use crate::watch::{
     InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
-    TargetSettlementContext, WatchListFilter, WatchState, WatchTerminalOutcome,
-    can_settle_watch_for_target, cancel_undelivered_watches_for_target,
-    claim_pending_watches_for_parent, count_undelivered_watches_for_notify_thread,
-    expire_timed_out_watches, format_watch_wake_message,
-    get_watch, get_watch_delivery_retry_state, has_active_or_pending_watches,
-    has_armed_watch_for_target,
-    list_ready_pending_notify_thread_ids, list_watches, mark_watches_delivered,
-    mark_watches_undeliverable, normalize_watch_timeout_ms, reconcile_watches_on_startup,
+    TargetSettlementContext, WATCH_TIMEOUT_DEPRECATION_WARNING, WatchListFilter, WatchState,
+    WatchTerminalOutcome, can_settle_watch_for_target, cancel_undelivered_watches_for_target,
+    claim_pending_watches_for_parent, count_active_watches_for_notify_thread,
+    count_undelivered_watches_for_notify_thread, format_child_stall_check_batch_message,
+    format_watch_wake_message, get_watch, get_watch_delivery_retry_state,
+    has_active_or_pending_watches, has_armed_watch_for_target,
+    list_armed_watch_notify_thread_ids_for_target, list_ready_pending_notify_thread_ids,
+    list_watches, mark_watches_delivered, mark_watches_undeliverable,
+    mark_watches_undeliverable_for_notify_thread, reconcile_watches_on_startup,
     record_watch_delivery_failure, register_watch, settle_armed_watches_for_remote_target,
     settle_armed_watches_for_target,
 };
 use self::watch::Watchdog;
 #[cfg(test)]
-use self::watch::WatchdogObservationState;
+use self::watch::{WatchdogJudgeVerdict, WatchdogObservationState};
 
 /// Default bounded capacity for UI -> Core commands.
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -1452,7 +1454,8 @@ enum WorkerAsyncResult {
         target_host_id: String,
         caller_thread_id: String,
         caller_principal: String,
-        watch_opt: Option<Option<i64>>,
+        watch_enabled: bool,
+        watch_warning: Option<&'static str>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
     },
@@ -1550,7 +1553,7 @@ struct RemoteWatchLocalRegistration {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    timeout_ms: Option<i64>,
+    warning: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1559,7 +1562,6 @@ struct RemoteWatchSubscriber {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    expires_at_ms: i64,
 }
 
 enum WorkerInput {
