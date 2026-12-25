@@ -1158,6 +1158,58 @@ pub fn scroll_target<V>(
         .find(|v| (!any_along || along(v)) && takes(v))
 }
 
+/// Decision returned by [`horizontal_wheel`] for a horizontal-only scroll
+/// viewport marked with `horizontal_wheel` (such as a Markdown table).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WheelDecision {
+    /// Do not intercept: leave the original wheel deltas for normal routing.
+    Pass,
+    /// Scroll the horizontal viewport to this clamped horizontal offset.
+    MoveTo(Points),
+    /// Horizontal scrolling was selected on an overflowing viewport already at
+    /// its boundary: consume the event cleanly without falling through.
+    ConsumeEdge,
+}
+
+/// Pure axis-selection and boundary-consumption decision for a horizontal
+/// viewport marked `horizontal_wheel` (`dx` right-positive, `dy` down-positive,
+/// in logical points).
+///
+/// - Non-finite inputs, horizontal overflow `<= 0.5` points, or negligible
+///   deltas return [`WheelDecision::Pass`].
+/// - `shift` with `|dx| < 0.01` and `|dy| >= 0.01` swaps axes once (`effective = dy`),
+///   for both discrete mouse wheels and precise touchpads.
+/// - `|dx| >= 0.01` and `|dx| >= |dy|` (including equal diagonal motion) uses
+///   `effective = dx` without adding `dy`.
+/// - Vertically dominant motion without a pure-vertical `shift` returns
+///   [`WheelDecision::Pass`].
+/// - Otherwise `next = (x + effective).clamp(0.0, max_x)`: returns
+///   [`WheelDecision::ConsumeEdge`] when `|next - x| < 0.01`, else
+///   [`WheelDecision::MoveTo`].
+pub fn horizontal_wheel(dx: f32, dy: f32, shift: bool, max_x: f32, x: f32) -> WheelDecision {
+    const EPS: f32 = 0.01;
+    if !dx.is_finite() || !dy.is_finite() || !max_x.is_finite() || !x.is_finite() {
+        return WheelDecision::Pass;
+    }
+    if max_x <= 0.5 {
+        return WheelDecision::Pass;
+    }
+    let effective = if shift && dx.abs() < EPS && dy.abs() >= EPS {
+        dy
+    } else if dx.abs() >= EPS && dx.abs() >= dy.abs() {
+        dx
+    } else {
+        return WheelDecision::Pass;
+    };
+    let clamped_x = x.clamp(0.0, max_x);
+    let next = (clamped_x + effective).clamp(0.0, max_x);
+    if (next - clamped_x).abs() < EPS {
+        WheelDecision::ConsumeEdge
+    } else {
+        WheelDecision::MoveTo(Points(next))
+    }
+}
+
 /// The view of `views` (innermost first: the one under the pointer, then
 /// the views around it) that hears a wheel (`onWheel`): the nearest that
 /// `listens`, and whether it takes the wheel (`true`: nothing scrolls or
@@ -2652,5 +2704,66 @@ mod tests {
             vec![11, 10, 1]
         );
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn horizontal_wheel_routes_shift_once_passes_no_overflow_and_consumes_edges() {
+        // Non-finite or non-overflowing (<= 0.5 DIP) passes unmodified.
+        assert_eq!(
+            horizontal_wheel(f32::NAN, 16.0, false, 120.0, 0.0),
+            WheelDecision::Pass
+        );
+        assert_eq!(
+            horizontal_wheel(0.0, 16.0, true, 0.5, 0.0),
+            WheelDecision::Pass
+        );
+        assert_eq!(
+            horizontal_wheel(16.0, 0.0, false, 0.0, 0.0),
+            WheelDecision::Pass
+        );
+
+        // Pure vertical without Shift passes to outer vertical scroll.
+        assert_eq!(
+            horizontal_wheel(0.0, 32.0, false, 200.0, 40.0),
+            WheelDecision::Pass
+        );
+        // Vertically dominant diagonal passes even when Shift is held.
+        assert_eq!(
+            horizontal_wheel(4.0, 32.0, true, 200.0, 40.0),
+            WheelDecision::Pass
+        );
+
+        // Shift + pure vertical swaps once to horizontal.
+        assert_eq!(
+            horizontal_wheel(0.0, 32.0, true, 200.0, 40.0),
+            WheelDecision::MoveTo(Points(72.0))
+        );
+        // Equal diagonal uses dx only (never adds dy or double-swaps).
+        assert_eq!(
+            horizontal_wheel(20.0, 20.0, false, 200.0, 40.0),
+            WheelDecision::MoveTo(Points(60.0))
+        );
+        assert_eq!(
+            horizontal_wheel(20.0, 20.0, true, 200.0, 40.0),
+            WheelDecision::MoveTo(Points(60.0))
+        );
+
+        // Clamps to boundary and cleanly consumes at edges.
+        assert_eq!(
+            horizontal_wheel(80.0, 0.0, false, 100.0, 60.0),
+            WheelDecision::MoveTo(Points(100.0))
+        );
+        assert_eq!(
+            horizontal_wheel(16.0, 0.0, false, 100.0, 100.0),
+            WheelDecision::ConsumeEdge
+        );
+        assert_eq!(
+            horizontal_wheel(0.0, 16.0, true, 100.0, 100.0),
+            WheelDecision::ConsumeEdge
+        );
+        assert_eq!(
+            horizontal_wheel(0.0, -16.0, true, 100.0, 0.0),
+            WheelDecision::ConsumeEdge
+        );
     }
 }

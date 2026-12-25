@@ -4343,6 +4343,9 @@ pub enum Prop {
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
     SheetScrollHandoff(bool),
+    /// Marks a horizontal scroll viewport for single-swap `Shift + wheel` and
+    /// boundary consumption when horizontally overflowing (`Scroll::horizontal_wheel`).
+    HorizontalWheel(bool),
     /// Internal (components): the view is `nsh-base`'s `ContextMenu`
     /// trigger. The web gives it the context menu of a link inside it,
     /// which a plain view's `onContextMenu` leaves to the browser.

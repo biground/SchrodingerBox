@@ -1595,8 +1595,15 @@ fn scroll_event(
     {
         return glib::Propagation::Stop;
     }
-    if shifted {
-        (dx, dy) = (dy, dx);
+    let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+    match horizontal_wheel_scroll(surface, x, y, dx, dy, shift, time, kind) {
+        HorizontalWheelRoute::Consumed => return glib::Propagation::Stop,
+        HorizontalWheelRoute::PassOriginal => {}
+        HorizontalWheelRoute::NotTargeted => {
+            if shifted {
+                (dx, dy) = (dy, dx);
+            }
+        }
     }
     if wheel_input(surface, x, y, dx, dy, time, kind) {
         glib::Propagation::Stop
@@ -1764,7 +1771,12 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             };
             if !wheel_event(surface, x, y, false, dx, dy, held, step) {
                 let step = WheelInput::Step { notches: false };
-                wheel_input(surface, x, y, dx, dy, time, step);
+                let shift = held.contains(gdk::ModifierType::SHIFT_MASK);
+                if horizontal_wheel_scroll(surface, x, y, dx, dy, shift, time, step)
+                    != HorizontalWheelRoute::Consumed
+                {
+                    wheel_input(surface, x, y, dx, dy, time, step);
+                }
             }
         }
         Simulated::Hover(x, y) => {
@@ -3996,6 +4008,273 @@ fn scroll_target(surface: &Surface, x: f32, y: f32, dx: f32, dy: f32) -> Option<
 /// GtkScrolledWindow does.
 fn notch(extent: f32) -> f32 {
     extent.max(1.0).powf(2.0 / 3.0)
+}
+
+/// Outcome of evaluating a wheel event against a view marked `horizontal_wheel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HorizontalWheelRoute {
+    /// No `horizontal_wheel` viewport handled or evaluated this event.
+    NotTargeted,
+    /// A `horizontal_wheel` viewport returned `Pass`; keep original `(dx, dy)`
+    /// without running the default Shift axis-swap.
+    PassOriginal,
+    /// A `horizontal_wheel` viewport moved or cleanly consumed a boundary delta.
+    Consumed,
+}
+
+fn shown_in_root(root: &NshView, view: &NshView) -> bool {
+    if !view.is_mapped() {
+        return false;
+    }
+    let root_w = root.upcast_ref::<gtk::Widget>();
+    let mut current: Option<gtk::Widget> = Some(view.clone().upcast());
+    while let Some(w) = current {
+        if &w == root_w {
+            return true;
+        }
+        current = w.parent();
+    }
+    false
+}
+
+fn horizontal_wheel_metrics(view: &NshView) -> Option<(f32, f32, bool, f32, f32, f32)> {
+    let state = view.state();
+    if state.kind != ViewKind::Scroll || !state.props.horizontal_wheel {
+        return None;
+    }
+    let s = state.scroll.as_deref()?;
+    if !s.horizontal || !s.behavior.enabled {
+        return None;
+    }
+    let max_x = s.max(state.frame.size).x.0;
+    Some((
+        s.x.0,
+        max_x,
+        s.mirrored,
+        s.behavior.wheel_line_height.0,
+        state.frame.size.width.0,
+        state.frame.size.height.0,
+    ))
+}
+
+fn horizontal_wheel_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
+    let hit = pick(&event_root(surface), x, y)?;
+    if hit.native.as_ref().is_some_and(scrolls_itself) {
+        return None;
+    }
+    for v in chain(&hit.view) {
+        if v.kind() == ViewKind::Scroll {
+            return horizontal_wheel_metrics(&v).map(|_| v);
+        }
+    }
+    None
+}
+
+fn horizontal_wheel_points(
+    dx: f32,
+    dy: f32,
+    notches: bool,
+    wheel_line_h: f32,
+    width: f32,
+    height: f32,
+) -> (f32, f32) {
+    if !notches {
+        return (dx, dy);
+    }
+    let lx = if wheel_line_h > 0.0 {
+        wheel_line_h
+    } else {
+        notch(width)
+    };
+    let ly = if wheel_line_h > 0.0 {
+        wheel_line_h
+    } else {
+        notch(height)
+    };
+    (dx * lx, dy * ly)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horizontal_wheel_scroll(
+    surface: &Rc<Surface>,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    shift: bool,
+    time: f64,
+    kind: WheelInput,
+) -> HorizontalWheelRoute {
+    if dx == 0.0 && dy == 0.0 {
+        return HorizontalWheelRoute::NotTargeted;
+    }
+    let input = &surface.input;
+    let root = event_root(surface);
+    match kind {
+        WheelInput::Stop => HorizontalWheelRoute::NotTargeted,
+        WheelInput::Touchpad => {
+            let stale = {
+                let mut wheel = input.wheel.borrow_mut();
+                if wheel
+                    .as_ref()
+                    .is_some_and(|w| !shown_in_root(&root, &w.view))
+                {
+                    wheel.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = stale {
+                crate::scroll::wheel_end(surface, &w.view, 0.0, 0.0);
+            }
+            let existing = input
+                .wheel
+                .borrow()
+                .as_ref()
+                .map(|w| (w.view.clone(), w.held));
+            if let Some((view, false)) = existing {
+                let Some((x_off, max_x, mirrored, _, _, _)) = horizontal_wheel_metrics(&view)
+                else {
+                    return HorizontalWheelRoute::NotTargeted;
+                };
+                if max_x <= 0.5 {
+                    let _ = input.wheel.borrow_mut().take();
+                    crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+                    return HorizontalWheelRoute::PassOriginal;
+                }
+                if let input::WheelDecision::MoveTo(next) =
+                    input::horizontal_wheel(dx, dy, shift, max_x, x_off)
+                {
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                        w.total.0 += step_x;
+                        w.velocity
+                            .add(time, point(Points(w.total.0), Points(w.total.1)));
+                        w.moved = time;
+                    }
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                } else if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.moved = time;
+                }
+                return HorizontalWheelRoute::Consumed;
+            }
+            let Some(view) = horizontal_wheel_target(surface, x, y) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let Some((x_off, max_x, mirrored, _, _, _)) = horizontal_wheel_metrics(&view) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            match input::horizontal_wheel(dx, dy, shift, max_x, x_off) {
+                input::WheelDecision::Pass => HorizontalWheelRoute::PassOriginal,
+                input::WheelDecision::MoveTo(next) => {
+                    if let Some((held_view, true)) = existing {
+                        if held_view == view {
+                            *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                        } else {
+                            let _ = input.wheel.borrow_mut().take();
+                            crate::scroll::wheel_end(surface, &held_view, 0.0, 0.0);
+                            *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                            crate::scroll::wheel_begin(surface, &view);
+                        }
+                    } else {
+                        *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                        crate::scroll::wheel_begin(surface, &view);
+                    }
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                        w.total.0 += step_x;
+                        w.velocity
+                            .add(time, point(Points(w.total.0), Points(w.total.1)));
+                        w.moved = time;
+                    }
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                    HorizontalWheelRoute::Consumed
+                }
+                input::WheelDecision::ConsumeEdge => {
+                    if let Some((held_view, true)) = existing {
+                        if held_view == view {
+                            *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                        } else {
+                            let _ = input.wheel.borrow_mut().take();
+                            crate::scroll::wheel_end(surface, &held_view, 0.0, 0.0);
+                            *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                            crate::scroll::wheel_begin(surface, &view);
+                        }
+                    } else {
+                        *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                        crate::scroll::wheel_begin(surface, &view);
+                    }
+                    HorizontalWheelRoute::Consumed
+                }
+            }
+        }
+        WheelInput::Step { notches } => {
+            let latched = input.latch.borrow().clone();
+            if let Some((view, latched_h, last)) = latched
+                && shown_in_root(&root, &view)
+            {
+                if let Some((x_off, max_x, mirrored, wheel_line_h, w, h)) =
+                    horizontal_wheel_metrics(&view)
+                {
+                    if latched_h && latch_holds(true, last, true, time) {
+                        let (dx_pt, dy_pt) =
+                            horizontal_wheel_points(dx, dy, notches, wheel_line_h, w, h);
+                        match input::horizontal_wheel(dx_pt, dy_pt, shift, max_x, x_off) {
+                            input::WheelDecision::Pass => {
+                                input.latch.borrow_mut().take();
+                                return HorizontalWheelRoute::PassOriginal;
+                            }
+                            input::WheelDecision::MoveTo(next) => {
+                                *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                                let delta_x = next.0 - x_off;
+                                let step_x = if mirrored { -delta_x } else { delta_x };
+                                crate::scroll::wheel(surface, &view, step_x, 0.0);
+                                return HorizontalWheelRoute::Consumed;
+                            }
+                            input::WheelDecision::ConsumeEdge => {
+                                *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                                return HorizontalWheelRoute::Consumed;
+                            }
+                        }
+                    }
+                } else {
+                    let default_h = if notches && dx == 0.0 && shift {
+                        dy != 0.0
+                    } else {
+                        dx.abs() > dy.abs()
+                    };
+                    if latch_holds(latched_h, last, default_h, time) {
+                        return HorizontalWheelRoute::NotTargeted;
+                    }
+                }
+            }
+            let Some(view) = horizontal_wheel_target(surface, x, y) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let Some((x_off, max_x, mirrored, wheel_line_h, w, h)) =
+                horizontal_wheel_metrics(&view)
+            else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let (dx_pt, dy_pt) = horizontal_wheel_points(dx, dy, notches, wheel_line_h, w, h);
+            match input::horizontal_wheel(dx_pt, dy_pt, shift, max_x, x_off) {
+                input::WheelDecision::Pass => HorizontalWheelRoute::PassOriginal,
+                input::WheelDecision::MoveTo(next) => {
+                    *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                    HorizontalWheelRoute::Consumed
+                }
+                input::WheelDecision::ConsumeEdge => {
+                    *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                    HorizontalWheelRoute::Consumed
+                }
+            }
+        }
+    }
 }
 
 /// A scroll event at `(x, y)`; returns whether a scroll view took it.

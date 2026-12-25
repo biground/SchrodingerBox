@@ -538,6 +538,10 @@ pub struct ViewProps {
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
     pub sheet_scroll_handoff: bool,
+    /// A horizontal scroll viewport that handles horizontal wheels and
+    /// single-swap `Shift + wheel`, consuming boundary deltas when overflowing
+    /// and passing through when there is no horizontal overflow.
+    pub horizontal_wheel: bool,
     /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
     /// which takes the context menu of a link inside it on the web.
     #[doc(hidden)]

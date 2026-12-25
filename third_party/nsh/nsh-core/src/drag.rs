@@ -27,17 +27,38 @@ use crate::{
 /// to it reaches JS's listeners); Rust reads its own back with
 /// [`DragValue::downcast_ref`]. Clones share it.
 #[derive(Clone)]
-pub struct DragValue(Arc<dyn Any + Send + Sync>);
+pub struct DragValue {
+    value: Arc<dyn Any + Send + Sync>,
+    slop: Option<Points>,
+}
 
 impl DragValue {
     /// A drag of `value`.
     pub fn new<T: Any + Send + Sync>(value: T) -> Self {
-        Self(Arc::new(value))
+        Self {
+            value: Arc::new(value),
+            slop: None,
+        }
+    }
+
+    /// Overrides how far a pointer must move before dragging this value starts.
+    ///
+    /// Non-finite or negative values clear the override and fall back to the
+    /// framework default (`4` points).
+    pub fn with_slop(mut self, slop: Points) -> Self {
+        self.slop = (slop.0.is_finite() && slop.0 >= 0.0).then_some(slop);
+        self
+    }
+
+    /// Custom drag initiation threshold for this value, or `None` for the
+    /// framework default.
+    pub fn slop(&self) -> Option<Points> {
+        self.slop
     }
 
     /// The value, when it is a `T`.
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+        self.value.downcast_ref()
     }
 
     /// The value a JS app dragged, as JSON.
@@ -56,7 +77,7 @@ impl Default for DragValue {
 /// Two values are the same value, not equal ones.
 impl PartialEq for DragValue {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.value, &other.value) && self.slop == other.slop
     }
 }
 
@@ -187,5 +208,35 @@ impl DragEvent {
         self.position = position;
         self.size = size;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::px;
+
+    #[test]
+    fn drag_value_slop_preserves_downcast_json_and_identity_equality() {
+        let base = DragValue::new(42_u32);
+        assert_eq!(base.slop(), None);
+        assert_eq!(base.downcast_ref::<u32>(), Some(&42));
+
+        let with_six = base.clone().with_slop(px(6.0));
+        assert_eq!(with_six.slop(), Some(px(6.0)));
+        assert_eq!(with_six.downcast_ref::<u32>(), Some(&42));
+        // Same inner Arc with different slop compares unequal.
+        assert_ne!(base, with_six);
+        assert_eq!(with_six, base.clone().with_slop(px(6.0)));
+
+        // Non-finite or negative slop clears back to framework default.
+        assert_eq!(with_six.clone().with_slop(px(-1.0)).slop(), None);
+        assert_eq!(with_six.clone().with_slop(px(f32::NAN)).slop(), None);
+        assert_eq!(with_six.clone().with_slop(px(f32::INFINITY)).slop(), None);
+
+        // JSON payload semantics stay intact with custom slop.
+        let json_drag = DragValue::new(JsonValue::Bool(true)).with_slop(px(6.0));
+        assert_eq!(json_drag.json(), Some(&JsonValue::Bool(true)));
+        assert_eq!(json_drag.slop(), Some(px(6.0)));
     }
 }

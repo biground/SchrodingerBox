@@ -1864,6 +1864,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::HorizontalWheel(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.horizontal_wheel != value {
+                    props.horizontal_wheel = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::ContextMenuTrigger(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.context_menu_trigger != value {

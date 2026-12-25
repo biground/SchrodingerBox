@@ -2110,15 +2110,22 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     if event.modifiers.ctrl && dy != 0.0 && wheel_zoom(surface, x, y, dy) {
         return;
     }
-    if !event.precise && dx == 0.0 && event.modifiers.shift {
-        (dx, dy) = (dy, dx);
-    }
     let kind = if event.precise {
         WheelInput::Touchpad
     } else {
         WheelInput::Step
     };
-    wheel_input(surface, x, y, dx, dy, event.time * 1000.0, kind);
+    let time = event.time * 1000.0;
+    match horizontal_wheel_scroll(surface, x, y, dx, dy, event.modifiers.shift, time, kind) {
+        HorizontalWheelRoute::Consumed => return,
+        HorizontalWheelRoute::PassOriginal => {}
+        HorizontalWheelRoute::NotTargeted => {
+            if !event.precise && dx == 0.0 && event.modifiers.shift {
+                (dx, dy) = (dy, dx);
+            }
+        }
+    }
+    wheel_input(surface, x, y, dx, dy, time, kind);
 }
 
 /// A key from the window; true when handled.
@@ -4567,6 +4574,202 @@ fn wheel_latched_in(input: &Input, root: &NshView, horizontal: bool, time: f64) 
             .is_some_and(|(view, h, last)| {
                 latch_holds(*h, *last, horizontal, time) && shown_in(root, view)
             })
+}
+
+/// Outcome of evaluating a wheel event against a view marked `horizontal_wheel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HorizontalWheelRoute {
+    /// No `horizontal_wheel` viewport handled or evaluated this event.
+    NotTargeted,
+    /// A `horizontal_wheel` viewport returned `Pass`; keep original `(dx, dy)`
+    /// without running the default Shift axis-swap.
+    PassOriginal,
+    /// A `horizontal_wheel` viewport moved or cleanly consumed a boundary delta.
+    Consumed,
+}
+
+fn horizontal_wheel_metrics(view: &NshView) -> Option<(f32, f32, bool, f32)> {
+    let state = view.state();
+    if state.kind != ViewKind::Scroll || !state.props.horizontal_wheel {
+        return None;
+    }
+    let s = state.scroll.as_ref()?;
+    if !s.horizontal || !s.behavior.enabled {
+        return None;
+    }
+    let max_x = s.max(state.frame.size).x.0;
+    Some((s.x.0, max_x, s.mirrored, s.behavior.wheel_line_height.0))
+}
+
+fn horizontal_wheel_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
+    let hit = pick(&surface.input_root(), x, y, true)?;
+    for v in chain(&hit.view) {
+        if crate::text_input::scrolls_text(&v) {
+            return None;
+        }
+        if v.kind() == ViewKind::Scroll {
+            return horizontal_wheel_metrics(&v).map(|_| v);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horizontal_wheel_scroll(
+    surface: &Rc<Surface>,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    shift: bool,
+    time: f64,
+    kind: WheelInput,
+) -> HorizontalWheelRoute {
+    if dx == 0.0 && dy == 0.0 {
+        return HorizontalWheelRoute::NotTargeted;
+    }
+    let input = &surface.input;
+    let root = surface.input_root();
+    match kind {
+        WheelInput::Stop => HorizontalWheelRoute::NotTargeted,
+        WheelInput::Touchpad => {
+            let stale = {
+                let mut wheel = input.wheel.borrow_mut();
+                if wheel.as_ref().is_some_and(|w| !shown_in(&root, &w.view)) {
+                    wheel.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = stale
+                && w.view.kind() == ViewKind::Scroll
+            {
+                crate::scroll::wheel_settle(surface, &w.view);
+            }
+            let active = input.wheel.borrow().as_ref().map(|w| w.view.clone());
+            if let Some(view) = active {
+                let Some((x_off, max_x, mirrored, _)) = horizontal_wheel_metrics(&view) else {
+                    return HorizontalWheelRoute::NotTargeted;
+                };
+                if max_x <= 0.5 {
+                    let _ = input.wheel.borrow_mut().take();
+                    crate::scroll::wheel_settle(surface, &view);
+                    return HorizontalWheelRoute::PassOriginal;
+                }
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.last = time;
+                }
+                if let input::WheelDecision::MoveTo(next) =
+                    input::horizontal_wheel(dx, dy, shift, max_x, x_off)
+                {
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                }
+                return HorizontalWheelRoute::Consumed;
+            }
+            let Some(view) = horizontal_wheel_target(surface, x, y) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let Some((x_off, max_x, mirrored, _)) = horizontal_wheel_metrics(&view) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            match input::horizontal_wheel(dx, dy, shift, max_x, x_off) {
+                input::WheelDecision::Pass => HorizontalWheelRoute::PassOriginal,
+                input::WheelDecision::MoveTo(next) => {
+                    *input.wheel.borrow_mut() = Some(Wheel {
+                        view: view.clone(),
+                        last: time,
+                    });
+                    crate::scroll::wheel_begin(surface, &view);
+                    watch_touchpad(surface);
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                    HorizontalWheelRoute::Consumed
+                }
+                input::WheelDecision::ConsumeEdge => {
+                    *input.wheel.borrow_mut() = Some(Wheel {
+                        view: view.clone(),
+                        last: time,
+                    });
+                    crate::scroll::wheel_begin(surface, &view);
+                    watch_touchpad(surface);
+                    HorizontalWheelRoute::Consumed
+                }
+            }
+        }
+        WheelInput::Step => {
+            let latched = input.latch.borrow().clone();
+            if let Some((view, latched_h, last)) = latched
+                && shown_in(&root, &view)
+            {
+                if let Some((x_off, max_x, mirrored, wheel_line_h)) =
+                    horizontal_wheel_metrics(&view)
+                {
+                    if latched_h && latch_holds(true, last, true, time) {
+                        let scale = if wheel_line_h > 0.0 {
+                            wheel_line_h / 16.0
+                        } else {
+                            1.0
+                        };
+                        match input::horizontal_wheel(dx * scale, dy * scale, shift, max_x, x_off) {
+                            input::WheelDecision::Pass => {
+                                input.latch.borrow_mut().take();
+                                return HorizontalWheelRoute::PassOriginal;
+                            }
+                            input::WheelDecision::MoveTo(next) => {
+                                *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                                let delta_x = next.0 - x_off;
+                                let step_x = if mirrored { -delta_x } else { delta_x };
+                                crate::scroll::wheel(surface, &view, step_x, 0.0);
+                                return HorizontalWheelRoute::Consumed;
+                            }
+                            input::WheelDecision::ConsumeEdge => {
+                                *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                                return HorizontalWheelRoute::Consumed;
+                            }
+                        }
+                    }
+                } else {
+                    let default_h = if dx == 0.0 && shift {
+                        true
+                    } else {
+                        dx.abs() > dy.abs()
+                    };
+                    if latch_holds(latched_h, last, default_h, time) {
+                        return HorizontalWheelRoute::NotTargeted;
+                    }
+                }
+            }
+            let Some(view) = horizontal_wheel_target(surface, x, y) else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let Some((x_off, max_x, mirrored, wheel_line_h)) = horizontal_wheel_metrics(&view)
+            else {
+                return HorizontalWheelRoute::NotTargeted;
+            };
+            let scale = if wheel_line_h > 0.0 {
+                wheel_line_h / 16.0
+            } else {
+                1.0
+            };
+            match input::horizontal_wheel(dx * scale, dy * scale, shift, max_x, x_off) {
+                input::WheelDecision::Pass => HorizontalWheelRoute::PassOriginal,
+                input::WheelDecision::MoveTo(next) => {
+                    *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    crate::scroll::wheel(surface, &view, step_x, 0.0);
+                    HorizontalWheelRoute::Consumed
+                }
+                input::WheelDecision::ConsumeEdge => {
+                    *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                    HorizontalWheelRoute::Consumed
+                }
+            }
+        }
+    }
 }
 
 /// A scroll event at `(x, y)` (`time` in ms); returns whether a scroll
@@ -10842,6 +11045,110 @@ mod tests {
         assert_eq!(
             summary(),
             vec![(NativeKind::Down, None), (NativeKind::Cancel, None)]
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn horizontal_wheel_table_shifts_once_passes_no_overflow_and_consumes_edges() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.root.set_invalidate(Rc::new(|_| {}));
+
+        let outer = view(
+            &surface.root,
+            10,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 400.0, 400.0),
+        );
+        crate::scroll::content(
+            &surface,
+            &outer,
+            nsh_core::Size::new(Points(400.0), Points(1600.0)),
+        );
+
+        let table = view(&outer, 11, ViewKind::Scroll, rect(0.0, 0.0, 300.0, 180.0));
+        {
+            let mut st = table.state_mut();
+            st.scroll.as_mut().unwrap().horizontal = true;
+            st.props.horizontal_wheel = true;
+        }
+        // 1. No horizontal overflow (content width == viewport width): Shift+Wheel must pass
+        //    original vertical delta straight to the outer vertical scroll view.
+        crate::scroll::content(
+            &surface,
+            &table,
+            nsh_core::Size::new(Points(300.0), Points(180.0)),
+        );
+        let send = |dx: f32, dy: f32, shift: bool, precise: bool, time: f64| {
+            wheel(
+                &surface,
+                WheelEvent {
+                    x: 80.0,
+                    y: 80.0,
+                    dx,
+                    dy,
+                    precise,
+                    modifiers: Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                    time,
+                },
+            );
+        };
+        let outer_y = || outer.state().scroll.as_ref().unwrap().y.0;
+        let table_x = || table.state().scroll.as_ref().unwrap().x.0;
+
+        send(0.0, 48.0, true, false, 1.0);
+        assert_eq!(table_x(), 0.0, "non-overflowing table must not scroll");
+        assert!(
+            outer_y() > 0.0,
+            "non-overflowing table Shift+Wheel must pass through to outer vertical scroll"
+        );
+
+        // 2. Overflowing table (max_x = 200): Shift+Wheel swaps once (both discrete and precise),
+        //    leaves outer vertical scroll untouched, and consumes cleanly at both boundaries.
+        crate::scroll::content(
+            &surface,
+            &table,
+            nsh_core::Size::new(Points(500.0), Points(180.0)),
+        );
+        let outer_before = outer_y();
+
+        send(0.0, 48.0, true, false, 2.0);
+        assert!((table_x() - 48.0).abs() < 0.01);
+        assert_eq!(outer_y(), outer_before);
+
+        // Precise touchpad Shift+Wheel also performs single-swap horizontal scrolling.
+        send(0.0, 52.0, true, true, 2.5);
+        wheel_input(&surface, 0.0, 0.0, 0.0, 0.0, 2900.0, WheelInput::Stop);
+        assert!((table_x() - 100.0).abs() < 0.01);
+        assert_eq!(outer_y(), outer_before);
+
+        // Scroll to right edge (200) and push past edge: cleanly consumed, outer_y unchanged.
+        send(0.0, 150.0, true, false, 3.5);
+        assert!((table_x() - 200.0).abs() < 0.01);
+        assert_eq!(outer_y(), outer_before);
+
+        send(0.0, 48.0, true, false, 3.6);
+        assert!((table_x() - 200.0).abs() < 0.01);
+        assert_eq!(
+            outer_y(),
+            outer_before,
+            "right-edge Shift+Wheel must consume cleanly without falling through"
+        );
+
+        // Pure vertical wheel (no Shift) passes through to outer vertical scroll.
+        send(0.0, 48.0, false, false, 4.5);
+        assert!((table_x() - 200.0).abs() < 0.01);
+        assert!(
+            outer_y() > outer_before,
+            "plain vertical wheel over overflowing table must scroll outer vertical view"
         );
 
         reset(&surface);

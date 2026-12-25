@@ -12,10 +12,11 @@ VERSION=""
 TARGET_DIR="target/release"
 OUT_DIR="dist"
 ARCH=""
+INCLUDE_NSH=0
 
 usage() {
     cat >&2 <<'EOF'
-Usage: package-macos.sh [--version TAG] [--target-dir DIR] [--out-dir DIR] [--arch arm64|x64]
+Usage: package-macos.sh [--version TAG] [--target-dir DIR] [--out-dir DIR] [--arch arm64|x64] [--include-nsh]
 EOF
 }
 
@@ -36,6 +37,10 @@ while (( $# > 0 )); do
         --arch)
             ARCH="${2:-}"
             shift 2
+            ;;
+        --include-nsh)
+            INCLUDE_NSH=1
+            shift
             ;;
         -h|--help)
             usage
@@ -84,6 +89,10 @@ for bin in sb sb-cli sb-relay; do
         exit 1
     fi
 done
+if (( INCLUDE_NSH )) && [[ ! -f "${TARGET_DIR}/sb-nsh" ]]; then
+    echo "Optional NSH binary requested via --include-nsh but not found: ${TARGET_DIR}/sb-nsh" >&2
+    exit 1
+fi
 
 mkdir -p -- "${OUT_DIR}"
 
@@ -105,6 +114,9 @@ mkdir -p -- \
 for bin in sb sb-cli sb-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${app_dir}/Contents/MacOS/${bin}"
 done
+if (( INCLUDE_NSH )); then
+    install -m 0755 -- "${TARGET_DIR}/sb-nsh" "${app_dir}/Contents/MacOS/sb-nsh"
+fi
 
 icon_png="${REPO_ROOT}/crates/app/assets/sb-icon-512.png"
 icon_svg="${REPO_ROOT}/crates/app/assets/sb-icon.svg"
@@ -198,6 +210,9 @@ mkdir -p -- "${tar_stage}"
 for bin in sb sb-cli sb-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${tar_stage}/${bin}"
 done
+if (( INCLUDE_NSH )); then
+    install -m 0755 -- "${TARGET_DIR}/sb-nsh" "${tar_stage}/sb-nsh"
+fi
 if [ -f "${icon_svg}" ]; then
     install -m 0644 -- "${icon_svg}" "${tar_stage}/sb-icon.svg"
 fi

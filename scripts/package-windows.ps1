@@ -11,7 +11,8 @@ param(
     [string]$TargetDir = "target/release",
     [string]$OutDir = "dist",
     [switch]$SkipInstaller,
-    [switch]$RequireInstaller
+    [switch]$RequireInstaller,
+    [switch]$IncludeNsh
 )
 
 Set-StrictMode -Version Latest
@@ -78,6 +79,9 @@ $binaries = @(
     "sb-cli.exe",
     "sb-relay.exe"
 )
+if ($IncludeNsh) {
+    $binaries += "sb-nsh.exe"
+}
 
 foreach ($bin in $binaries) {
     $binPath = Join-Path $resolvedTargetDir $bin

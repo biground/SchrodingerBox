@@ -60,6 +60,7 @@ Type: files; Name: "{app}\workbench-relay.exe"
 Source: "{#SourceDir}\sb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\sb-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\sb-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\sb-nsh.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]

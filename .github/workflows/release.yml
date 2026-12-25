@@ -149,6 +149,7 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libvulkan-dev libssl-dev libx11-dev libxi-dev \
             libx11-xcb-dev libxcb-xkb-dev libxkbfile-dev libzstd-dev \
+            libgtk-4-dev libpango1.0-dev libcairo2-dev \
             xdg-utils
 
       - name: Install Rust toolchain (${{ matrix.label }})
@@ -170,6 +171,16 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: cargo build --release --workspace --bins --locked
+
+      - name: Verify sb-nsh release binary pre-adaptation
+        shell: bash
+        run: |
+          if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
+            test -f "target/release/sb-nsh.exe"
+          else
+            test -x "target/release/sb-nsh"
+          fi
+          echo "Verified NSH preview binary alongside primary sb release binary."
 
       - name: Package Windows x64 (.zip + setup .exe)
         if: ${{ matrix.platform == 'windows-x64' }}
@@ -330,7 +341,7 @@ jobs:
           Maintainer: biground <noreply@users.noreply.github.com>
           Homepage: https://github.com/biground/gpui-harness-workbench
           Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
-          Recommends: mesa-vulkan-drivers, fonts-noto-cjk
+          Recommends: mesa-vulkan-drivers, fonts-noto-cjk, libgtk-4-1
           Description: SchrodingerBox (SB)
            你永远不知道，你的下一个token会变成什么。
            跨平台多智能体并行工作台（包含 sb、sb-cli 与 sb-relay）。

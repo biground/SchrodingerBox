@@ -1000,6 +1000,13 @@ impl Scroll {
         self.set(Prop::Horizontal(true))
     }
 
+    /// Marks this horizontal scroll viewport to consume horizontal wheels and
+    /// single-swap `Shift + wheel` deltas (including at its scroll boundaries
+    /// when horizontally overflowing), passing through when it does not overflow.
+    pub fn horizontal_wheel(self, on: bool) -> Self {
+        self.set(Prop::HorizontalWheel(on))
+    }
+
     /// Whether the scroll indicator shows (default yes); or a built-in bar
     /// of this view's own theme (TS `scrollbar={theme}`:
     /// `nsh_base::ScrollbarTheme` converts into a setting).

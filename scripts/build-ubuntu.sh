@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Ubuntu x86_64: ./scripts/build-ubuntu.sh [--deps-only]
+# Ubuntu x86_64: ./scripts/build-ubuntu.sh [--deps-only] [--include-nsh]
 # Run sb from the resulting directory under Wayland or X11. A Vulkan
 # driver is recommended. Install fonts-noto-cjk for Chinese and fonts-jetbrains-mono for code.
+# GTK 4.14+ (libgtk-4-dev) is checked for the NSH desktop binary (`sb-nsh`) pre-adaptation
+# while keeping `sb` as the primary installed binary until WO-218 switchover.
 # The Rust test fixtures also use Node.js. To run Cargo directly with rustup, first
 # export RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu in your shell.
 # Shift-click the workspace folder action to launch x-terminal-emulator there.
@@ -12,10 +14,18 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
     echo "This package requires x86_64 Linux." >&2
     exit 1
 fi
-if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --deps-only ]]; then
-    echo "Usage: $0 [--deps-only]" >&2
-    exit 2
-fi
+DEPS_ONLY=0
+INCLUDE_NSH=0
+for arg in "$@"; do
+    case "$arg" in
+        --deps-only) DEPS_ONLY=1 ;;
+        --include-nsh) INCLUDE_NSH=1 ;;
+        *)
+            echo "Usage: $0 [--deps-only] [--include-nsh]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 packages=(
     build-essential git pkg-config cmake clang libclang-dev
@@ -23,6 +33,7 @@ packages=(
     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
     libfontconfig1-dev libvulkan-dev libssl-dev libx11-dev libxi-dev
     libx11-xcb-dev libxcb-xkb-dev libxkbfile-dev libzstd-dev
+    libgtk-4-dev libpango1.0-dev libcairo2-dev
     xdg-utils
 )
 missing=()
@@ -43,8 +54,8 @@ if ! command -v cargo >/dev/null || ! rustc -vV | grep -qx 'host: x86_64-unknown
     echo "Install Rust via https://rustup.rs and run: rustup toolchain install $RUSTUP_TOOLCHAIN" >&2
     exit 1
 fi
-if [[ ${1:-} == --deps-only ]]; then
-    echo "Ubuntu prerequisites found."
+if (( DEPS_ONLY )); then
+    echo "Ubuntu prerequisites found (including GTK4/Pango/Cairo for sb-nsh)."
     exit 0
 fi
 
@@ -57,6 +68,9 @@ mkdir -p -- "$out"
 for binary in sb sb-cli sb-relay; do
     install -m 0755 -- "$CARGO_TARGET_DIR/release/$binary" "$out/$binary"
 done
+if (( INCLUDE_NSH )) && [ -f "$CARGO_TARGET_DIR/release/sb-nsh" ]; then
+    install -m 0755 -- "$CARGO_TARGET_DIR/release/sb-nsh" "$out/sb-nsh"
+fi
 
 if [ -f "crates/app/assets/sb-icon.svg" ]; then
     install -m 0644 -- "crates/app/assets/sb-icon.svg" "$out/sb-icon.svg"
@@ -97,6 +111,9 @@ mkdir -p -- "${BIN_DIR}" "${SHARE_DIR}/applications"
 for binary in sb sb-cli sb-relay; do
     install -m 0755 -- "${SCRIPT_DIR}/${binary}" "${BIN_DIR}/${binary}"
 done
+if [ -f "${SCRIPT_DIR}/sb-nsh" ]; then
+    install -m 0755 -- "${SCRIPT_DIR}/sb-nsh" "${BIN_DIR}/sb-nsh"
+fi
 
 if [ -f "${SCRIPT_DIR}/sb-icon.svg" ]; then
     mkdir -p -- "${SHARE_DIR}/icons/hicolor/scalable/apps"

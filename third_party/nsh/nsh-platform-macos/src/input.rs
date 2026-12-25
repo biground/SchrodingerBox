@@ -4658,7 +4658,114 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
     let root = event_root(surface);
     let (x, y) = wheel_point(&root, ns_event);
     let time = event_time(surface, ns_event);
-    gesture_event(surface, NSEventPhase::Began, x, y, 0.0, 0.0, time);
+    gesture_event(surface, NSEventPhase::Began, x, y, 0.0, 0.0, false, time);
+}
+
+fn horizontal_wheel_metrics(view: &NshView) -> Option<(f32, f32, bool, f32)> {
+    let state = view.state();
+    if state.kind != ViewKind::Scroll || !state.props().horizontal_wheel {
+        return None;
+    }
+    let s = state.scroll.as_ref()?;
+    if !s.horizontal || !s.behavior.enabled {
+        return None;
+    }
+    let (max_x, _) = s.max((state.frame.size.width.0, state.frame.size.height.0));
+    Some((s.x, max_x, s.mirrored, s.behavior.wheel_line_height.0))
+}
+
+fn horizontal_wheel_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
+    let hit = pick(&event_root(surface), x, y)?;
+    for v in chain(&hit.view) {
+        if v.kind() == ViewKind::Scroll {
+            return horizontal_wheel_metrics(&v).map(|_| v);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horizontal_wheel_step(
+    surface: &Rc<Surface>,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    notched: bool,
+    shift: bool,
+    time: f64,
+) -> bool {
+    if dx == 0.0 && dy == 0.0 {
+        return false;
+    }
+    let input = &surface.input;
+    let root = event_root(surface);
+    let latched = input.latch.borrow().clone();
+    if let Some((view, latched_h, last)) = latched
+        && view.is_within(root.ns())
+    {
+        if let Some((x_off, max_x, mirrored, wheel_line_h)) = horizontal_wheel_metrics(&view) {
+            if latched_h && latch_holds(true, last, true, time) {
+                let scale = if notched {
+                    if wheel_line_h > 0.0 {
+                        wheel_line_h
+                    } else {
+                        WHEEL_LINE
+                    }
+                } else {
+                    1.0
+                };
+                match input::horizontal_wheel(dx * scale, dy * scale, shift, max_x, x_off) {
+                    input::WheelDecision::Pass => {
+                        input.latch.borrow_mut().take();
+                        return false;
+                    }
+                    input::WheelDecision::MoveTo(next) => {
+                        *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                        let delta_x = next.0 - x_off;
+                        let step_x = if mirrored { -delta_x } else { delta_x };
+                        crate::scroll::wheel(surface, &view, step_x, 0.0, false, time);
+                        return true;
+                    }
+                    input::WheelDecision::ConsumeEdge => {
+                        *input.latch.borrow_mut() = Some((view.clone(), true, time));
+                        return true;
+                    }
+                }
+            }
+        } else if latch_holds(latched_h, last, dx.abs() > dy.abs(), time) {
+            return false;
+        }
+    }
+    let Some(view) = horizontal_wheel_target(surface, x, y) else {
+        return false;
+    };
+    let Some((x_off, max_x, mirrored, wheel_line_h)) = horizontal_wheel_metrics(&view) else {
+        return false;
+    };
+    let scale = if notched {
+        if wheel_line_h > 0.0 {
+            wheel_line_h
+        } else {
+            WHEEL_LINE
+        }
+    } else {
+        1.0
+    };
+    match input::horizontal_wheel(dx * scale, dy * scale, shift, max_x, x_off) {
+        input::WheelDecision::Pass => false,
+        input::WheelDecision::MoveTo(next) => {
+            *input.latch.borrow_mut() = Some((view.clone(), true, time));
+            let delta_x = next.0 - x_off;
+            let step_x = if mirrored { -delta_x } else { delta_x };
+            crate::scroll::wheel(surface, &view, step_x, 0.0, false, time);
+            true
+        }
+        input::WheelDecision::ConsumeEdge => {
+            *input.latch.borrow_mut() = Some((view.clone(), true, time));
+            true
+        }
+    }
 }
 
 /// A `scrollWheel:` event at `(x, y)`.
@@ -4672,12 +4779,13 @@ fn scroll_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
     );
     let phase = event.phase();
     let momentum = event.momentumPhase();
+    let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
     // A view listening to `onWheel` nearer than the scroll views under the
     // pointer takes the wheel, Control + wheel and momentum included (a
     // canvas zooming or panning); a gesture going on still ends.
     if wheel_event(surface, event, x, y, precise, dx, dy, time) {
         if phase.contains(NSEventPhase::Ended) || phase.contains(NSEventPhase::Cancelled) {
-            gesture_event(surface, phase, x, y, 0.0, 0.0, time);
+            gesture_event(surface, phase, x, y, 0.0, 0.0, false, time);
         }
         return;
     }
@@ -4696,13 +4804,18 @@ fn scroll_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
             {
                 return;
             }
+        }
+        if horizontal_wheel_step(surface, x, y, dx, dy, !precise, shift, time) {
+            return;
+        }
+        if !precise {
             dx *= WHEEL_LINE;
             dy *= WHEEL_LINE;
         }
         wheel_step(surface, x, y, dx, dy, !precise, time);
         return;
     }
-    gesture_event(surface, phase, x, y, dx, dy, time);
+    gesture_event(surface, phase, x, y, dx, dy, shift, time);
 }
 
 /// A mouse wheel step (`notched`) or a precise scroll outside a gesture of
@@ -4736,6 +4849,7 @@ fn new_wheel(view: Option<NshView>, time: f64) -> Wheel {
 }
 
 /// A trackpad scroll gesture's event (`phase` is not empty).
+#[allow(clippy::too_many_arguments)]
 fn gesture_event(
     surface: &Rc<Surface>,
     phase: NSEventPhase,
@@ -4743,6 +4857,7 @@ fn gesture_event(
     y: f32,
     dx: f32,
     dy: f32,
+    shift: bool,
     time: f64,
 ) {
     let input = &surface.input;
@@ -4787,7 +4902,9 @@ fn gesture_event(
     if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) {
         if input.wheel.borrow().is_none() {
             // Changes without a begin (synthesized events): steps.
-            wheel_step(surface, x, y, dx, dy, false, time);
+            if !horizontal_wheel_step(surface, x, y, dx, dy, false, shift, time) {
+                wheel_step(surface, x, y, dx, dy, false, time);
+            }
             return;
         }
         if phase.contains(NSEventPhase::Changed)
@@ -4799,12 +4916,114 @@ fn gesture_event(
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        let root = event_root(surface);
+        // Active locked horizontal_wheel table keeps its gesture until Ended/Cancelled
+        // or detachment/window switch.
+        let locked_table = input
+            .wheel
+            .borrow()
+            .as_ref()
+            .filter(|w| !w.held)
+            .and_then(|w| w.view.clone())
+            .filter(|v| v.state().props().horizontal_wheel);
+        if let Some(view) = locked_table {
+            if !view.is_within(root.ns()) {
+                let _ = input.wheel.borrow_mut().take();
+                crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
+                return;
+            }
+            if let Some((x_off, max_x, mirrored, _)) = horizontal_wheel_metrics(&view) {
+                if max_x <= 0.5 {
+                    let _ = input.wheel.borrow_mut().take();
+                    crate::scroll::wheel_end(
+                        surface,
+                        &view,
+                        crate::scroll::Offset::default(),
+                        time,
+                    );
+                } else {
+                    if let input::WheelDecision::MoveTo(next) =
+                        input::horizontal_wheel(dx, dy, shift, max_x, x_off)
+                    {
+                        let delta_x = next.0 - x_off;
+                        let step_x = if mirrored { -delta_x } else { delta_x };
+                        crate::scroll::wheel(surface, &view, step_x, 0.0, false, time);
+                    }
+                    return;
+                }
+            }
+        }
         // After resting fingers the scroll goes where it points: the held
         // view keeps it only if it scrolls that way.
         let held = match &*input.wheel.borrow() {
             Some(w) if w.held => w.view.clone(),
             _ => None,
         };
+        let undecided = held.is_some()
+            || input
+                .wheel
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w.view.is_none());
+        if undecided
+            && let Some(table) = horizontal_wheel_target(surface, x, y)
+            && let Some((x_off, max_x, mirrored, _)) = horizontal_wheel_metrics(&table)
+        {
+            match input::horizontal_wheel(dx, dy, shift, max_x, x_off) {
+                input::WheelDecision::Pass => {}
+                input::WheelDecision::MoveTo(next) => {
+                    if let Some(held_view) = held {
+                        if held_view == table {
+                            if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                                w.held = false;
+                            }
+                        } else {
+                            crate::scroll::wheel_end(
+                                surface,
+                                &held_view,
+                                crate::scroll::Offset::default(),
+                                time,
+                            );
+                            crate::scroll::wheel_begin(surface, &table);
+                            *input.wheel.borrow_mut() = Some(new_wheel(Some(table.clone()), time));
+                        }
+                    } else {
+                        crate::scroll::wheel_begin(surface, &table);
+                        if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                            w.view = Some(table.clone());
+                        }
+                    }
+                    let delta_x = next.0 - x_off;
+                    let step_x = if mirrored { -delta_x } else { delta_x };
+                    crate::scroll::wheel(surface, &table, step_x, 0.0, false, time);
+                    return;
+                }
+                input::WheelDecision::ConsumeEdge => {
+                    if let Some(held_view) = held {
+                        if held_view == table {
+                            if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                                w.held = false;
+                            }
+                        } else {
+                            crate::scroll::wheel_end(
+                                surface,
+                                &held_view,
+                                crate::scroll::Offset::default(),
+                                time,
+                            );
+                            crate::scroll::wheel_begin(surface, &table);
+                            *input.wheel.borrow_mut() = Some(new_wheel(Some(table.clone()), time));
+                        }
+                    } else {
+                        crate::scroll::wheel_begin(surface, &table);
+                        if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                            w.view = Some(table.clone());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(held) = held {
             let target = gesture_target(surface, x, y, dx, dy);
             if target.as_ref() == Some(&held) {

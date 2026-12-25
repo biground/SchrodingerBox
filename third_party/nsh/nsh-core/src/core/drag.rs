@@ -241,10 +241,16 @@ impl<M: TextEngine> Core<M> {
                 let Some(p) = touch.points.iter().find(|p| p.id == pending.finger) else {
                     return;
                 };
+                let slop = self
+                    .drag
+                    .sources
+                    .get(&pending.source)
+                    .and_then(DragValue::slop)
+                    .map_or(DRAG_SLOP, |s| s.0);
                 let moved = (p.page.x - pending.from.x)
                     .0
                     .hypot((p.page.y - pending.from.y).0);
-                if moved < DRAG_SLOP {
+                if moved < slop {
                     return;
                 }
                 let pending = self.drag.pending.take().expect("pending");

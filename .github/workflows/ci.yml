@@ -56,6 +56,7 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libvulkan-dev libssl-dev libx11-dev libxi-dev \
             libx11-xcb-dev libxcb-xkb-dev libxkbfile-dev libzstd-dev \
+            libgtk-4-dev libpango1.0-dev libcairo2-dev \
             xdg-utils
 
       - name: Install Rust toolchain (Linux x64)
@@ -76,11 +77,19 @@ jobs:
       - name: Check workspace and tests
         run: cargo check --workspace --tests --locked
 
+      - name: Test workbench-app-nsh library (macOS NSH pre-adaptation)
+        run: cargo test -p workbench-app-nsh --lib --locked
+
       - name: Test workbench-core library
         run: cargo test -p workbench-core --lib --locked
 
       - name: Test workbench-cli
         run: cargo test -p workbench-cli --locked
+
+      - name: Check and test workbench-app-nsh (NSH pre-adaptation)
+        run: |
+          cargo check -p workbench-app-nsh --bin sb-nsh --locked
+          cargo test -p workbench-app-nsh --lib --locked
 
   windows-x64:
     name: Windows x64 (workspace tests)
@@ -139,3 +148,6 @@ jobs:
 
       - name: Check workspace and tests
         run: cargo check --workspace --tests --locked
+
+      - name: Test workbench-app-nsh library (macOS NSH pre-adaptation)
+        run: cargo test -p workbench-app-nsh --lib --locked
