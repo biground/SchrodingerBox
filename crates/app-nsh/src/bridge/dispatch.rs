@@ -27,8 +27,8 @@ use crate::shell::layout::{
 use crate::shell::shortcuts::{collect_visible_f6_regions, cycle_f6_region};
 use crate::store::{
     ActivePageRequest, ActiveSearchRequest, BackpressuredCommand, DirtyFlags,
-    LatestSelectionTarget, PageDirection, PendingCreateOrigin, PendingThreadCreate, ShutdownReport,
-    UiStore,
+    LatestSelectionTarget, PageDirection, PendingCreateLifecycle, PendingCreateOrigin,
+    PendingPreflightReview, PendingThreadCreate, ReadTrackMeta, ShutdownReport, UiStore,
 };
 use crate::theme::{
     TOAST_ACTION_DURATION, TOAST_DEFAULT_DURATION, ToastAction, ToastTone, apply_theme_mode,
@@ -139,6 +139,34 @@ pub fn dispatch_recovery_command(
     dispatch_recovery_command_with(ui, rcmd, |c| try_send_to_transport(ui, c))
 }
 
+/// Dispatches a tracked single-flight read command (`SearchThreads` / transcript pagination),
+/// preserving [`ReadTrackMeta`] across backpressure retries so exhaustion, disconnect, or
+/// cancellation cleanly releases the slot and advances valid successors (`R2-04`).
+pub(crate) fn dispatch_tracked_read_command(
+    ui: &UiStore,
+    cmd: UiCommand,
+    read_track: ReadTrackMeta,
+) -> Result<SendDisposition, CommandSendError> {
+    if !has_live_command_transport(ui) {
+        on_read_track_accepted(ui, &read_track);
+        return Err(CommandSendError::Disconnected);
+    }
+    dispatch_tracked_read_command_with(ui, cmd, read_track, |c| try_send_to_transport(ui, c))
+}
+
+/// Parameterized tracked read dispatch preserving [`ReadTrackMeta`] (testable, `R2-04`).
+pub(crate) fn dispatch_tracked_read_command_with<F>(
+    ui: &UiStore,
+    cmd: UiCommand,
+    read_track: ReadTrackMeta,
+    try_send: F,
+) -> Result<SendDisposition, CommandSendError>
+where
+    F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
+{
+    dispatch_core_command_with_tracking(ui, cmd, None, Some(read_track), None, try_send)
+}
+
 /// Parameterized recovery command dispatch preserving [`RecoveryCommandMeta`] (testable, `R2-05`).
 pub(crate) fn dispatch_recovery_command_with<F>(
     ui: &UiStore,
@@ -149,7 +177,7 @@ where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
 {
     let meta = rcmd.meta();
-    dispatch_core_command_with_meta(ui, rcmd.command, Some(meta), try_send)
+    dispatch_core_command_with_tracking(ui, rcmd.command, Some(meta), None, None, try_send)
 }
 
 /// Parameterized core command dispatch preserving causal order under backpressure (testable).
@@ -161,7 +189,7 @@ pub(crate) fn dispatch_core_command_with<F>(
 where
     F: FnMut(UiCommand) -> Result<SendDisposition, CommandSendError>,
 {
-    dispatch_core_command_with_meta(ui, cmd, None, try_send)
+    dispatch_core_command_with_tracking(ui, cmd, None, None, None, try_send)
 }
 
 fn is_recovery_meta_valid(ui: &UiStore, meta: &RecoveryCommandMeta) -> bool {
@@ -169,6 +197,344 @@ fn is_recovery_meta_valid(ui: &UiStore, meta: &RecoveryCommandMeta) -> bool {
         .borrow()
         .clone()
         .is_none_or(|validate| validate(meta))
+}
+
+fn is_read_track_valid(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
+    match meta {
+        ReadTrackMeta::Search {
+            consumer,
+            generation,
+        } => ui.search_coordinator.borrow().current_generation(*consumer) == *generation,
+        ReadTrackMeta::Page {
+            consumer,
+            direction,
+            generation,
+        } => {
+            ui.page_coordinator
+                .borrow()
+                .current_generation(*consumer, *direction)
+                == *generation
+        }
+    }
+}
+
+fn on_read_track_accepted(ui: &UiStore, meta: &ReadTrackMeta) {
+    match meta {
+        ReadTrackMeta::Search {
+            consumer,
+            generation,
+        } => {
+            let mut coord = ui.search_coordinator.borrow_mut();
+            if coord
+                .pending_dispatch
+                .as_ref()
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+            {
+                let req = coord
+                    .pending_dispatch
+                    .take()
+                    .expect("checked pending_dispatch");
+                coord.in_flight = Some(req.clone());
+                coord.last_error = None;
+                *ui.active_search.borrow_mut() = Some(req);
+            }
+        }
+        ReadTrackMeta::Page {
+            consumer,
+            direction,
+            generation,
+        } => {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            let (pending_slot, inflight_slot) = match direction {
+                PageDirection::Older => (
+                    &mut coord.older_pending_dispatch,
+                    &mut coord.older_in_flight,
+                ),
+                PageDirection::Newer => (
+                    &mut coord.newer_pending_dispatch,
+                    &mut coord.newer_in_flight,
+                ),
+            };
+            if pending_slot
+                .as_ref()
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+            {
+                let req = pending_slot.take().expect("checked pending_slot");
+                *inflight_slot = Some(req.clone());
+                coord.last_error = None;
+                *ui.active_page_request.borrow_mut() = Some(req);
+            }
+        }
+    }
+}
+
+fn on_read_track_released(
+    ui: &UiStore,
+    meta: &ReadTrackMeta,
+    reason: Option<&str>,
+    allow_promote_queued: bool,
+) -> Option<(UiCommand, ReadTrackMeta)> {
+    match meta {
+        ReadTrackMeta::Search {
+            consumer,
+            generation,
+        } => {
+            let mut coord = ui.search_coordinator.borrow_mut();
+            if coord
+                .pending_dispatch
+                .as_ref()
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+            {
+                coord.pending_dispatch = None;
+            } else if coord
+                .in_flight
+                .as_ref()
+                .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+            {
+                coord.in_flight = None;
+            }
+            if let Some(msg) = reason {
+                coord.last_error = Some(msg.to_owned());
+            }
+            if allow_promote_queued
+                && !coord.is_busy()
+                && let Some(next) = coord.take_next_queued()
+            {
+                let next_meta = ReadTrackMeta::Search {
+                    consumer: next.consumer,
+                    generation: next.generation,
+                };
+                let cmd = UiCommand::SearchThreads {
+                    query: next.query.clone(),
+                    inbox_only: next.inbox_only,
+                    page: next.page,
+                    page_size: next.page_size,
+                };
+                coord.pending_dispatch = Some(next.clone());
+                *ui.active_search.borrow_mut() = Some(next);
+                return Some((cmd, next_meta));
+            }
+            if !coord.is_busy() {
+                *ui.active_search.borrow_mut() = None;
+            }
+            None
+        }
+        ReadTrackMeta::Page {
+            consumer,
+            direction,
+            generation,
+        } => {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            match direction {
+                PageDirection::Older => {
+                    if coord
+                        .older_pending_dispatch
+                        .as_ref()
+                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+                    {
+                        coord.older_pending_dispatch = None;
+                    } else if coord
+                        .older_in_flight
+                        .as_ref()
+                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+                    {
+                        coord.older_in_flight = None;
+                    }
+                }
+                PageDirection::Newer => {
+                    if coord
+                        .newer_pending_dispatch
+                        .as_ref()
+                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+                    {
+                        coord.newer_pending_dispatch = None;
+                    } else if coord
+                        .newer_in_flight
+                        .as_ref()
+                        .is_some_and(|r| r.consumer == *consumer && r.generation == *generation)
+                    {
+                        coord.newer_in_flight = None;
+                    }
+                }
+            }
+            if let Some(msg) = reason {
+                coord.last_error = Some(msg.to_owned());
+            }
+            let dir_busy = match direction {
+                PageDirection::Older => {
+                    coord.older_in_flight.is_some() || coord.older_pending_dispatch.is_some()
+                }
+                PageDirection::Newer => {
+                    coord.newer_in_flight.is_some() || coord.newer_pending_dispatch.is_some()
+                }
+            };
+            if allow_promote_queued
+                && !dir_busy
+                && let Some(next) = coord.take_next_queued(*direction)
+            {
+                let next_meta = ReadTrackMeta::Page {
+                    consumer: next.consumer,
+                    direction: next.direction,
+                    generation: next.generation,
+                };
+                let cmd = build_page_command(&next);
+                match direction {
+                    PageDirection::Older => coord.older_pending_dispatch = Some(next.clone()),
+                    PageDirection::Newer => coord.newer_pending_dispatch = Some(next.clone()),
+                }
+                *ui.active_page_request.borrow_mut() = Some(next);
+                return Some((cmd, next_meta));
+            }
+            *ui.active_page_request.borrow_mut() = coord
+                .older_in_flight
+                .clone()
+                .or_else(|| coord.older_pending_dispatch.clone())
+                .or_else(|| coord.newer_in_flight.clone())
+                .or_else(|| coord.newer_pending_dispatch.clone());
+            None
+        }
+    }
+}
+
+fn invalidate_search_consumer_and_pump(ui: &UiStore, consumer: SearchConsumer) {
+    let (cancelled_gen, promoted) = {
+        let mut coord = ui.search_coordinator.borrow_mut();
+        coord.invalidate_consumer(consumer);
+        let cancelled = if coord
+            .pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == consumer)
+        {
+            coord.pending_dispatch.take().map(|r| r.generation)
+        } else {
+            None
+        };
+        let promoted = if !coord.is_busy() {
+            coord.take_next_queued().map(|next| {
+                let meta = ReadTrackMeta::Search {
+                    consumer: next.consumer,
+                    generation: next.generation,
+                };
+                let cmd = UiCommand::SearchThreads {
+                    query: next.query.clone(),
+                    inbox_only: next.inbox_only,
+                    page: next.page,
+                    page_size: next.page_size,
+                };
+                coord.pending_dispatch = Some(next.clone());
+                *ui.active_search.borrow_mut() = Some(next);
+                (cmd, meta)
+            })
+        } else {
+            None
+        };
+        if !coord.is_busy() {
+            *ui.active_search.borrow_mut() = None;
+        }
+        (cancelled, promoted)
+    };
+    if let Some(gen_id) = cancelled_gen {
+        ui.pending_backpressure.borrow_mut().retain(|entry| {
+            !matches!(
+                entry.read_track,
+                Some(ReadTrackMeta::Search {
+                    consumer: c,
+                    generation: g,
+                }) if c == consumer && g == gen_id
+            )
+        });
+    }
+    if let Some((cmd, meta)) = promoted {
+        let _ = dispatch_tracked_read_command(ui, cmd, meta);
+    }
+}
+
+fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
+    let (cancelled, promoted) = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        coord.invalidate_consumer(consumer);
+        let mut cancelled = Vec::new();
+        if coord
+            .older_pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == consumer)
+            && let Some(req) = coord.older_pending_dispatch.take()
+        {
+            cancelled.push((PageDirection::Older, req.generation));
+        }
+        if coord
+            .newer_pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == consumer)
+            && let Some(req) = coord.newer_pending_dispatch.take()
+        {
+            cancelled.push((PageDirection::Newer, req.generation));
+        }
+        let mut promoted = Vec::new();
+        if coord.older_in_flight.is_none()
+            && coord.older_pending_dispatch.is_none()
+            && let Some(next) = coord.take_next_queued(PageDirection::Older)
+        {
+            let meta = ReadTrackMeta::Page {
+                consumer: next.consumer,
+                direction: next.direction,
+                generation: next.generation,
+            };
+            let cmd = build_page_command(&next);
+            coord.older_pending_dispatch = Some(next);
+            promoted.push((cmd, meta));
+        }
+        if coord.newer_in_flight.is_none()
+            && coord.newer_pending_dispatch.is_none()
+            && let Some(next) = coord.take_next_queued(PageDirection::Newer)
+        {
+            let meta = ReadTrackMeta::Page {
+                consumer: next.consumer,
+                direction: next.direction,
+                generation: next.generation,
+            };
+            let cmd = build_page_command(&next);
+            coord.newer_pending_dispatch = Some(next);
+            promoted.push((cmd, meta));
+        }
+        *ui.active_page_request.borrow_mut() = coord
+            .older_in_flight
+            .clone()
+            .or_else(|| coord.older_pending_dispatch.clone())
+            .or_else(|| coord.newer_in_flight.clone())
+            .or_else(|| coord.newer_pending_dispatch.clone());
+        (cancelled, promoted)
+    };
+    if !cancelled.is_empty() {
+        ui.pending_backpressure.borrow_mut().retain(|entry| {
+            !matches!(
+                entry.read_track,
+                Some(ReadTrackMeta::Page {
+                    consumer: c,
+                    direction: d,
+                    generation: g,
+                }) if c == consumer && cancelled.iter().any(|(cd, cg)| *cd == d && *cg == g)
+            )
+        });
+    }
+    for (cmd, meta) in promoted {
+        let _ = dispatch_tracked_read_command(ui, cmd, meta);
+    }
+}
+
+fn on_pending_create_accepted(ui: &UiStore, command_id: u64) {
+    if let Some(ref mut pending) = *ui.pending_thread_create.borrow_mut()
+        && pending.command_id() == command_id
+    {
+        pending.mark_accepted(Instant::now());
+    }
+}
+
+fn clear_pending_create_if_matches(ui: &UiStore, command_id: u64) {
+    let mut slot = ui.pending_thread_create.borrow_mut();
+    if slot.as_ref().is_some_and(|p| p.command_id() == command_id) {
+        *slot = None;
+    }
 }
 
 /// Coalesces a newer `SaveDraft` for the same `draft_key` into an existing pending `SaveDraft`
@@ -201,10 +567,12 @@ fn try_coalesce_tail_save_draft(
     false
 }
 
-fn dispatch_core_command_with_meta<F>(
+fn dispatch_core_command_with_tracking<F>(
     ui: &UiStore,
     cmd: UiCommand,
     recovery: Option<RecoveryCommandMeta>,
+    read_track: Option<ReadTrackMeta>,
+    pending_create_id: Option<u64>,
     mut try_send: F,
 ) -> Result<SendDisposition, CommandSendError>
 where
@@ -213,6 +581,12 @@ where
     if *ui.shutdown_closing.borrow()
         && !matches!(cmd, UiCommand::SaveDraft { .. } | UiCommand::Shutdown)
     {
+        if let Some(cid) = pending_create_id {
+            clear_pending_create_if_matches(ui, cid);
+        }
+        if let Some(ref rmeta) = read_track {
+            let _ = on_read_track_released(ui, rmeta, Some("应用正在退出，已取消读请求"), false);
+        }
         return Err(CommandSendError::Disconnected);
     }
 
@@ -220,6 +594,14 @@ where
     if let Some(ref meta) = recovery
         && !is_recovery_meta_valid(ui, meta)
     {
+        return Err(CommandSendError::Disconnected);
+    }
+
+    // R2-04: reject already-superseded read command BEFORE touching the Core channel.
+    if let Some(ref rmeta) = read_track
+        && !is_read_track_valid(ui, rmeta)
+    {
+        let _ = on_read_track_released(ui, rmeta, None, false);
         return Err(CommandSendError::Disconnected);
     }
 
@@ -252,6 +634,8 @@ where
                     attempts: 0,
                     waiting_manual: false,
                     recovery: None,
+                    read_track: None,
+                    pending_create_id,
                 });
             }
         }
@@ -288,10 +672,21 @@ where
             {
                 hook(meta);
             }
+            if let Some(ref rmeta) = read_track {
+                on_read_track_accepted(ui, rmeta);
+            }
+            if let Some(cid) = pending_create_id {
+                on_pending_create_accepted(ui, cid);
+            }
         }
         Err(CommandSendError::Backpressure { command, capacity }) => {
             *ui.transport_disconnected.borrow_mut() = false;
             let kind = command.kind_name();
+            if let Some(ref meta) = recovery
+                && let Some(hook) = ui.recovery_backpressured_hook.borrow().clone()
+            {
+                hook(meta);
+            }
             ui.pending_backpressure
                 .borrow_mut()
                 .push(BackpressuredCommand {
@@ -300,6 +695,8 @@ where
                     attempts: 0,
                     waiting_manual: false,
                     recovery,
+                    read_track,
+                    pending_create_id,
                 });
             show_backpressure_toast(
                 ui,
@@ -317,6 +714,12 @@ where
         }
         Err(CommandSendError::Disconnected) => {
             *ui.transport_disconnected.borrow_mut() = true;
+            if let Some(cid) = pending_create_id {
+                clear_pending_create_if_matches(ui, cid);
+            }
+            if let Some(ref rmeta) = read_track {
+                let _ = on_read_track_released(ui, rmeta, Some("后台核心命令通道已断开"), false);
+            }
             if recovery.is_some()
                 && let Some(hook) = ui.recovery_failure_hook.borrow().clone()
             {
@@ -395,12 +798,22 @@ where
     let mut newly_exhausted: Vec<BackpressuredCommand> = Vec::new();
     let mut recovery_exhausted = false;
     let mut recovery_disconnected = false;
+    let mut stale_reads_dropped: Vec<ReadTrackMeta> = Vec::new();
+    let mut exhausted_reads: Vec<ReadTrackMeta> = Vec::new();
+    let mut disconnected_reads: Vec<ReadTrackMeta> = Vec::new();
 
     for mut entry in queued {
         // R2-05: drop stale recovery commands immediately before attempting retry.
         if let Some(ref meta) = entry.recovery
             && !is_recovery_meta_valid(ui, meta)
         {
+            continue;
+        }
+        // R2-04: drop superseded/cancelled read commands immediately without sending.
+        if let Some(ref rmeta) = entry.read_track
+            && !is_read_track_valid(ui, rmeta)
+        {
+            stale_reads_dropped.push(rmeta.clone());
             continue;
         }
         // R2-02: head-of-line block ALL mutating commands while any earlier mutating write is
@@ -424,8 +837,13 @@ where
                 newly_exhausted.push(entry);
                 manual_head_blocked = true;
                 blocked = true;
-            } else if entry.recovery.is_some() {
-                recovery_exhausted = true;
+            } else {
+                if entry.recovery.is_some() {
+                    recovery_exhausted = true;
+                }
+                if let Some(rmeta) = entry.read_track {
+                    exhausted_reads.push(rmeta);
+                }
             }
             continue;
         }
@@ -439,6 +857,12 @@ where
                 {
                     hook(meta);
                 }
+                if let Some(ref rmeta) = entry.read_track {
+                    on_read_track_accepted(ui, rmeta);
+                }
+                if let Some(cid) = entry.pending_create_id {
+                    on_pending_create_accepted(ui, cid);
+                }
             }
             Err(CommandSendError::Backpressure { command, .. }) => {
                 *ui.transport_disconnected.borrow_mut() = false;
@@ -449,8 +873,13 @@ where
                         newly_exhausted.push(entry);
                         manual_head_blocked = true;
                         blocked = true;
-                    } else if entry.recovery.is_some() {
-                        recovery_exhausted = true;
+                    } else {
+                        if entry.recovery.is_some() {
+                            recovery_exhausted = true;
+                        }
+                        if let Some(rmeta) = entry.read_track {
+                            exhausted_reads.push(rmeta);
+                        }
                     }
                 } else {
                     remaining.push(entry);
@@ -462,20 +891,39 @@ where
                 if entry.recovery.is_some() {
                     recovery_disconnected = true;
                 }
-                remaining.push(entry);
+                if entry.idempotent
+                    && let Some(rmeta) = entry.read_track.take()
+                {
+                    // R2-04: release disconnected single-flight read slots immediately instead of
+                    // leaving search/page coordinators deadlocked.
+                    disconnected_reads.push(rmeta);
+                } else {
+                    remaining.push(entry);
+                }
                 blocked = true;
                 disconnected = true;
             }
         }
     }
 
-    // P2-12: when transport disconnected, scan ALL remaining queued entries so a recovery command
-    // queued behind an earlier non-recovery entry still reports `CoreDisconnected` immediately.
+    // P2-12 + R2-04: when transport disconnected, scan ALL remaining queued entries so a recovery
+    // command reports `CoreDisconnected` and any queued single-flight read releases its slot.
     if disconnected {
         *ui.transport_disconnected.borrow_mut() = true;
         if !recovery_disconnected && remaining.iter().any(|e| e.recovery.is_some()) {
             recovery_disconnected = true;
         }
+        let mut kept = Vec::with_capacity(remaining.len());
+        for mut entry in remaining {
+            if entry.idempotent
+                && let Some(rmeta) = entry.read_track.take()
+            {
+                disconnected_reads.push(rmeta);
+            } else {
+                kept.push(entry);
+            }
+        }
+        remaining = kept;
     }
 
     if !remaining.is_empty() {
@@ -486,6 +934,41 @@ where
             recovery_disconnected = true;
         }
         *slot = remaining;
+    }
+
+    // R2-04: release dropped/exhausted/disconnected read slots and enqueue valid successors.
+    for rmeta in disconnected_reads {
+        let _ = on_read_track_released(ui, &rmeta, Some("后台核心在读重试期间断开"), false);
+    }
+    let mut promoted_reads: Vec<(UiCommand, ReadTrackMeta)> = Vec::new();
+    for rmeta in stale_reads_dropped {
+        if let Some(next) = on_read_track_released(ui, &rmeta, None, !disconnected) {
+            promoted_reads.push(next);
+        }
+    }
+    for rmeta in exhausted_reads {
+        if let Some(next) = on_read_track_released(
+            ui,
+            &rmeta,
+            Some("读请求重试次数耗尽，已释放单飞槽并推进后继"),
+            !disconnected,
+        ) {
+            promoted_reads.push(next);
+        }
+    }
+    if !promoted_reads.is_empty() {
+        let mut slot = ui.pending_backpressure.borrow_mut();
+        for (cmd, rmeta) in promoted_reads {
+            slot.push(BackpressuredCommand {
+                command: cmd,
+                idempotent: true,
+                attempts: 0,
+                waiting_manual: false,
+                recovery: None,
+                read_track: Some(rmeta),
+                pending_create_id: None,
+            });
+        }
     }
 
     if !newly_exhausted.is_empty() {
@@ -607,8 +1090,13 @@ where
             None
         }
     };
-    if removed.is_none() {
+    let Some(removed_entry) = removed else {
         return (false, 0);
+    };
+    // R2-03: cancelling an unaccepted creation in manual backpressure atomically clears its
+    // associated `PendingThreadCreate` so queue state and single-flight creation identity match.
+    if let Some(cid) = removed_entry.pending_create_id {
+        clear_pending_create_if_matches(ui, cid);
     }
     let next_ex = ui
         .signals
@@ -1113,6 +1601,22 @@ pub fn apply_draft_mutation_target(
     let owner_ref = resolved_owner.as_deref();
     let draft_key = resolved_owner.clone().unwrap_or_default();
 
+    // Shutdown seal guard: reject late business draft mutations once graceful exit has begun,
+    // without touching `model`, `dirty_draft_owners`, or dispatching new `SaveDraft` commands
+    // (internal `flush_all_dirty_drafts` and `DraftSaved` ack reception remain unaffected).
+    if *ui.shutdown_closing.borrow() {
+        let current_ver = ui.model.borrow().draft_version_for(owner_ref);
+        let result = DraftMutationResult {
+            draft_key,
+            version: current_ver,
+            applied: false,
+            error: Some("应用正在退出，已封口拒绝新的草稿编辑".to_owned()),
+        };
+        ui.transient.borrow_mut().last_draft_mutation = Some(result.clone());
+        dirty.transient = true;
+        return result;
+    }
+
     if let Some(expected) = expected_version {
         let current_ver = ui.model.borrow().draft_version_for(owner_ref);
         if current_ver != expected {
@@ -1173,6 +1677,17 @@ pub fn apply_draft_mutation_target(
         Ok(Some(payload)) => {
             let ver = payload.version;
             let key = payload.draft_key.clone();
+            // Prep-B: editing a draft invalidates any pending preflight review bound to its prior version.
+            {
+                let mut tr = ui.transient.borrow_mut();
+                if tr
+                    .pending_preflight_review
+                    .as_ref()
+                    .is_some_and(|p| p.draft_key == key && p.draft_version != ver)
+                {
+                    tr.pending_preflight_review = None;
+                }
+            }
             ui.mark_draft_dirty(key.clone(), ver);
             let _ = dispatch_core_command(ui, UiCommand::SaveDraft { payload });
             dirty.composer = true;
@@ -1212,10 +1727,41 @@ pub fn apply_draft_mutation_target(
     result
 }
 
+fn is_blocked_during_shutdown(intent: &UiIntent) -> bool {
+    match intent {
+        UiIntent::AttachReference { .. }
+        | UiIntent::CiteBtwConclusion { .. }
+        | UiIntent::SendDraft(_)
+        | UiIntent::QueueDraft(_)
+        | UiIntent::SteerDraft(_)
+        | UiIntent::SteerOrQueue(_)
+        | UiIntent::ResolveApproval(_)
+        | UiIntent::SubmitQuestion(_)
+        | UiIntent::SubmitRollbackEdit(_)
+        | UiIntent::ForkFromMessage { .. }
+        | UiIntent::SelectThread { .. }
+        | UiIntent::NewThread { .. }
+        | UiIntent::UpdatePreferencePatch(_)
+        | UiIntent::UpdatePreferences(_)
+        | UiIntent::SwitchSessionTab { .. }
+        | UiIntent::CycleSessionTab { .. }
+        | UiIntent::JumpSessionTab { .. }
+        | UiIntent::CloseSessionTab { .. }
+        | UiIntent::ReopenClosedTab => true,
+        UiIntent::DispatchCore(cmd) => {
+            !matches!(&**cmd, UiCommand::SaveDraft { .. } | UiCommand::Shutdown)
+        }
+        _ => false,
+    }
+}
+
 /// Central intent handler owned by `205` — the sole write entry point for all 11 Stage 2 features.
 pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
     if matches!(intent, UiIntent::Custom { .. }) {
         let _ = ui.intent_handlers.dispatch(ui, &intent);
+        return;
+    }
+    if *ui.shutdown_closing.borrow() && is_blocked_during_shutdown(&intent) {
         return;
     }
 
@@ -1249,6 +1795,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
             // F2: flush dirty drafts before switching target so unconfirmed edits are saved.
             let _ = flush_all_dirty_drafts(ui);
+            if ui.clear_pending_preflight_review() {
+                dirty.transient = true;
+            }
             let generation = ui.next_request_generation();
             *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
                 host_id: host_id.clone(),
@@ -1256,11 +1805,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 thread_id: thread_id.clone(),
                 generation,
             });
-            // R2-04: switching active transcript invalidates in-flight Transcript pagination
-            // without disturbing LibraryInspector pagination.
-            ui.page_coordinator
-                .borrow_mut()
-                .invalidate_consumer(PageConsumer::Transcript);
+            // R2-04: switching active transcript invalidates in-flight/queued Transcript
+            // pagination without disturbing LibraryInspector pagination.
+            invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
             // F4 / R2-05: notify recovery coordinator immediately (or buffer on borrow conflict).
             if let Some(hid) = host_id {
                 ui.notify_recovery_target(
@@ -1317,6 +1864,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             shared_workspace_id,
         } => {
             let _ = flush_all_dirty_drafts(ui);
+            if ui.clear_pending_preflight_review() {
+                dirty.transient = true;
+            }
             let generation = ui.next_request_generation();
             let clean_host = host_id
                 .as_deref()
@@ -1336,9 +1886,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             // R2-03 / R2-05: entering blank local/remote new-thread composer cancels stale thread
             // recovery reload and invalidates Transcript pagination.
             ui.notify_recovery_target(None, None);
-            ui.page_coordinator
-                .borrow_mut()
-                .invalidate_consumer(PageConsumer::Transcript);
+            invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
             {
                 let mut model = ui.model.borrow_mut();
                 if let (Some(hid), Some(sw_id)) = (clean_host, clean_sw) {
@@ -1496,9 +2044,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             if matches!(prev_route, RightPanelRoute::Files(FilesSubTab::Library))
                 && !matches!(route, RightPanelRoute::Files(FilesSubTab::Library))
             {
-                ui.page_coordinator
-                    .borrow_mut()
-                    .invalidate_consumer(PageConsumer::LibraryInspector);
+                invalidate_page_consumer_and_pump(ui, PageConsumer::LibraryInspector);
             }
             // F7 / Prep-C: preserve explicit user intent across all breakpoints (680 <-> 760 <-> 1280).
             let vw = ui.signals.viewport_width.get_untracked();
@@ -1518,9 +2064,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             dirty.workspace = true;
         }
         UiIntent::CloseRightPanel => {
-            ui.page_coordinator
-                .borrow_mut()
-                .invalidate_consumer(PageConsumer::LibraryInspector);
+            invalidate_page_consumer_and_pump(ui, PageConsumer::LibraryInspector);
             let vw = ui.signals.viewport_width.get_untracked();
             let vh = ui.signals.viewport_height.get_untracked();
             let visible = {
@@ -1537,9 +2081,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 // overlay drawer for `206` (and close overlapping right drawer when opening).
                 let next_open = !ui.signals.narrow_sidebar_drawer_open.get_untracked();
                 if next_open {
-                    ui.page_coordinator
-                        .borrow_mut()
-                        .invalidate_consumer(PageConsumer::LibraryInspector);
+                    invalidate_page_consumer_and_pump(ui, PageConsumer::LibraryInspector);
                     let vh = ui.signals.viewport_height.get_untracked();
                     let right_vis = {
                         let mut layout = ui.layout.borrow_mut();
@@ -1609,11 +2151,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 overlays.palette_open = false;
                 overlays.palette_initial_query = None;
             }
-            // R2-04: closing palette immediately invalidates its search generation so late replies
-            // from the previous open session cannot backfill after reopen.
-            ui.search_coordinator
-                .borrow_mut()
-                .invalidate_consumer(SearchConsumer::Palette);
+            // R2-04: closing palette immediately invalidates its search generation and cancels
+            // any unaccepted queued Palette search so late replies cannot backfill after reopen.
+            invalidate_search_consumer_and_pump(ui, SearchConsumer::Palette);
             ui.transient.borrow_mut().palette_search_results = None;
             dirty.overlay = true;
             dirty.transient = true;
@@ -1628,9 +2168,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
         }
         UiIntent::DismissOverlay(target) => {
             if matches!(target, OverlayDismissTarget::ResponsiveDrawer) {
-                ui.page_coordinator
-                    .borrow_mut()
-                    .invalidate_consumer(PageConsumer::LibraryInspector);
+                invalidate_page_consumer_and_pump(ui, PageConsumer::LibraryInspector);
                 let vw = ui.signals.viewport_width.get_untracked();
                 let vh = ui.signals.viewport_height.get_untracked();
                 let visible = {
@@ -1698,9 +2236,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     }
                 }
                 if closed_palette {
-                    ui.search_coordinator
-                        .borrow_mut()
-                        .invalidate_consumer(SearchConsumer::Palette);
+                    invalidate_search_consumer_and_pump(ui, SearchConsumer::Palette);
                     ui.transient.borrow_mut().palette_search_results = None;
                     dirty.transient = true;
                 }
@@ -1714,21 +2250,30 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             let _ = ui.intent_handlers.dispatch(ui, &intent);
         }
         UiIntent::SwitchSessionTab { tab_key } => {
-            switch_to_session_tab_key(ui, tab_key);
-            dirty.session_tabs = true;
+            if switch_to_session_tab_key(ui, tab_key) {
+                dirty.session_tabs = true;
+            }
         }
         UiIntent::CycleSessionTab { reverse } => {
             let next = ui.session_tabs.borrow_mut().cycle_tab(*reverse);
             if let Some(tab_key) = next {
-                switch_to_session_tab_key(ui, &tab_key);
-                dirty.session_tabs = true;
+                if switch_to_session_tab_key(ui, &tab_key) {
+                    dirty.session_tabs = true;
+                } else {
+                    let prefs = ui.preferences.get_untracked();
+                    ui.session_tabs.borrow_mut().sync_from_preferences(&prefs);
+                }
             }
         }
         UiIntent::JumpSessionTab { one_based } => {
             let next = ui.session_tabs.borrow_mut().jump_to_shortcut(*one_based);
             if let Some(tab_key) = next {
-                switch_to_session_tab_key(ui, &tab_key);
-                dirty.session_tabs = true;
+                if switch_to_session_tab_key(ui, &tab_key) {
+                    dirty.session_tabs = true;
+                } else {
+                    let prefs = ui.preferences.get_untracked();
+                    ui.session_tabs.borrow_mut().sync_from_preferences(&prefs);
+                }
             }
         }
         UiIntent::CloseSessionTab { tab_key } => {
@@ -1935,6 +2480,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                         None
                     }
                 };
+                if let Some(ref entry) = removed
+                    && let Some(cid) = entry.pending_create_id
+                {
+                    clear_pending_create_if_matches(ui, cid);
+                }
                 (removed.is_some(), 0)
             };
             if removed {
@@ -1998,6 +2548,22 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
             }
         }
         UiIntent::DispatchCore(cmd) => match &**cmd {
+            // R2-04: route raw `SearchThreads` through `SearchCoordinatorState` (never bypass).
+            UiCommand::SearchThreads {
+                query,
+                inbox_only,
+                page,
+                page_size,
+            } => {
+                enqueue_or_dispatch_search(
+                    ui,
+                    SearchConsumer::Sidebar,
+                    query.clone(),
+                    *inbox_only,
+                    *page,
+                    *page_size,
+                );
+            }
             // R2-04 / P2-07: route ALL transcript pagination commands (including raw DispatchCore
             // `LoadOlderTranscriptPage`, `LoadNewerTranscriptPage`, and `LoadTranscriptUntilSeq`)
             // through `PageCoordinatorState` so nothing can bypass single-flight consumer isolation.
@@ -2104,7 +2670,7 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         Rc::clone(&*ui.preflight_review.borrow());
     let preflight = reviewer.review_before_submit(ui, &req);
     if !preflight.is_ready() {
-        let reason = match preflight {
+        let reason = match &preflight {
             PreflightReviewOutcome::Ready => unreachable!(),
             PreflightReviewOutcome::NeedPage { thread_id, .. } => {
                 format!("批注目标消息页尚未加载（{thread_id}），请加载后再发送")
@@ -2113,9 +2679,21 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 "正在后台复核批注引用内容，请稍候再发送".to_owned()
             }
             PreflightReviewOutcome::StaleLocked { reason, .. }
-            | PreflightReviewOutcome::Blocked { reason } => reason,
+            | PreflightReviewOutcome::Blocked { reason } => reason.clone(),
         };
-        ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
+        {
+            let mut tr = ui.transient.borrow_mut();
+            tr.last_submit_rejection = Some(reason.clone());
+            tr.pending_preflight_review = Some(PendingPreflightReview {
+                request_id: req.request_id,
+                draft_key: req.draft_key,
+                draft_version: req.draft_version,
+                host_id: req.host_id,
+                thread_id: req.thread_id,
+                annotations: req.annotations,
+                outcome: preflight,
+            });
+        }
         let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
         ui.signals.toast_action.set(None);
         ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
@@ -2123,6 +2701,9 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         dirty.toast = true;
         dirty.transient = true;
         return;
+    }
+    if ui.clear_pending_preflight_review() {
+        dirty.transient = true;
     }
 
     // 2. Validate & build Core command (preserving files, remote creation validation, queued origin).
@@ -2184,13 +2765,19 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
                 }
             }
         }
+        let command_id = ui.next_request_generation();
+        let origin_draft_key = payload
+            .submit_source
+            .effective_draft_key(&payload.draft_key);
         Some(PendingThreadCreate {
             origin,
+            lifecycle: PendingCreateLifecycle::QueuedUnaccepted { command_id },
             selection_gen,
             host_id,
             shared_workspace_id,
             workspace_id: payload.workspace_id.clone(),
             draft_key: payload.draft_key.clone(),
+            origin_draft_key,
             draft_version: payload.draft_version,
             is_queued_submit: payload.submit_source.is_queued(),
             created_at: Instant::now(),
@@ -2200,18 +2787,25 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
         None
     };
 
-    // P2-09: release any timed-out pending creation before evaluating single-flight lock.
+    // P2-09 / R2-03: only release accepted creations whose reply wait exceeded 15 s; queued
+    // unaccepted creations NEVER expire while waiting behind backpressure.
     let _ = check_pending_thread_create_timeout(ui, Instant::now());
 
-    // R2-03: serialize remote creation single-flight per target so two concurrent creates can
-    // never ambiguously claim an unrelated `RemoteThreadOpened`.
-    if let Some(ref pending) = pending_create
-        && pending.origin == PendingCreateOrigin::Remote
+    // R2-03: strict single-slot serialization across ALL pending creations (local & remote,
+    // same-host & cross-host) so a concurrent create can NEVER overwrite the single slot or
+    // place a duplicate creation into the write queue!
+    if pending_create.is_some()
         && let Some(existing) = ui.pending_thread_create.borrow().as_ref()
-        && existing.origin == PendingCreateOrigin::Remote
-        && existing.host_id == pending.host_id
     {
-        let reason = "该远端主机已有创建中的新会话，请等待当前创建完成后再发送".to_owned();
+        let reason = match existing.lifecycle {
+            PendingCreateLifecycle::QueuedUnaccepted { .. } => {
+                "当前已有排队待发送的新会话创建请求，请先等待发送完成或取消队列项后再发送"
+                    .to_owned()
+            }
+            PendingCreateLifecycle::AcceptedAwaitingReply { .. } => {
+                "当前已有创建中的新会话，请等待当前创建完成后再发送".to_owned()
+            }
+        };
         ui.transient.borrow_mut().last_submit_rejection = Some(reason.clone());
         let id = ui.toast.borrow_mut().show(ToastTone::Warning, reason);
         ui.signals.toast_action.set(None);
@@ -2225,15 +2819,21 @@ fn handle_submit_draft(ui: &UiStore, payload: SendDraftPayload, dirty: &mut Dirt
     match build_submit_command(payload) {
         Ok(cmd) => {
             ui.transient.borrow_mut().last_submit_rejection = None;
+            let pending_create_id = pending_create.as_ref().map(|p| p.command_id());
             if let Some(pending) = pending_create {
                 *ui.pending_thread_create.borrow_mut() = Some(pending);
             }
-            let send_res = dispatch_core_command(ui, cmd);
-            if matches!(send_res, Err(CommandSendError::Disconnected))
-                && has_live_command_transport(ui)
-            {
-                // Live Core disconnected before accepting creation: clear pending create and keep draft.
-                *ui.pending_thread_create.borrow_mut() = None;
+            if has_live_command_transport(ui) {
+                let _ = dispatch_core_command_with_tracking(
+                    ui,
+                    cmd,
+                    None,
+                    None,
+                    pending_create_id,
+                    |c| try_send_to_transport(ui, c),
+                );
+            } else if let Some(cid) = pending_create_id {
+                on_pending_create_accepted(ui, cid);
             }
             dirty.composer = true;
         }
@@ -2303,10 +2903,10 @@ pub(crate) fn release_ambiguous_pending_create_after_recovery(
 ) -> bool {
     let stale = {
         let mut slot = ui.pending_thread_create.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.created_at <= recovery_started_at)
-        {
+        if slot.as_ref().is_some_and(|p| {
+            p.accepted_at()
+                .is_some_and(|accepted_at| accepted_at <= recovery_started_at)
+        }) {
             slot.take()
         } else {
             None
@@ -2337,8 +2937,19 @@ fn enqueue_or_dispatch_search(
     page: usize,
     page_size: usize,
 ) {
-    let to_send = {
+    let (cancelled_gen, to_send) = {
         let mut coord = ui.search_coordinator.borrow_mut();
+        // R2-04: if this same consumer already has an unaccepted request waiting for capacity,
+        // cancel it immediately so the newer query can dispatch without waiting.
+        let cancelled = if coord
+            .pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == consumer)
+        {
+            coord.pending_dispatch.take().map(|r| r.generation)
+        } else {
+            None
+        };
         let generation = coord.bump_generation(consumer);
         let req = ActiveSearchRequest {
             consumer,
@@ -2348,20 +2959,35 @@ fn enqueue_or_dispatch_search(
             page_size,
             generation,
         };
-        if coord.in_flight.is_none() {
-            coord.in_flight = Some(req.clone());
+        if !coord.is_busy() {
+            coord.pending_dispatch = Some(req.clone());
             *ui.active_search.borrow_mut() = Some(req.clone());
-            Some(req)
+            (cancelled, Some(req))
         } else {
             match consumer {
                 SearchConsumer::Sidebar => coord.queued_sidebar = Some(req),
                 SearchConsumer::Palette => coord.queued_palette = Some(req),
             }
-            None
+            (cancelled, None)
         }
     };
+    if let Some(gen_id) = cancelled_gen {
+        ui.pending_backpressure.borrow_mut().retain(|entry| {
+            !matches!(
+                entry.read_track,
+                Some(ReadTrackMeta::Search {
+                    consumer: c,
+                    generation: g,
+                }) if c == consumer && g == gen_id
+            )
+        });
+    }
     if let Some(req) = to_send {
-        let _ = dispatch_core_command(
+        let meta = ReadTrackMeta::Search {
+            consumer: req.consumer,
+            generation: req.generation,
+        };
+        let _ = dispatch_tracked_read_command(
             ui,
             UiCommand::SearchThreads {
                 query: req.query,
@@ -2369,6 +2995,7 @@ fn enqueue_or_dispatch_search(
                 page: req.page,
                 page_size: req.page_size,
             },
+            meta,
         );
     }
 }
@@ -2384,8 +3011,34 @@ fn enqueue_or_dispatch_page(
     limit: usize,
     until_seq: Option<i64>,
 ) {
-    let to_send = {
+    let (cancelled_gen, to_send) = {
         let mut coord = ui.page_coordinator.borrow_mut();
+        // R2-04: if this same (consumer, direction) already has an unaccepted request waiting for
+        // capacity, cancel it immediately so the newer page request can dispatch right away.
+        let cancelled = match direction {
+            PageDirection::Older => {
+                if coord
+                    .older_pending_dispatch
+                    .as_ref()
+                    .is_some_and(|r| r.consumer == consumer)
+                {
+                    coord.older_pending_dispatch.take().map(|r| r.generation)
+                } else {
+                    None
+                }
+            }
+            PageDirection::Newer => {
+                if coord
+                    .newer_pending_dispatch
+                    .as_ref()
+                    .is_some_and(|r| r.consumer == consumer)
+                {
+                    coord.newer_pending_dispatch.take().map(|r| r.generation)
+                } else {
+                    None
+                }
+            }
+        };
         let generation = coord.bump_generation(consumer, direction);
         let req = ActivePageRequest {
             consumer,
@@ -2397,14 +3050,20 @@ fn enqueue_or_dispatch_page(
             until_seq,
             generation,
         };
-        let in_flight_slot = match direction {
-            PageDirection::Older => &mut coord.older_in_flight,
-            PageDirection::Newer => &mut coord.newer_in_flight,
+        let (in_flight_slot, pending_slot) = match direction {
+            PageDirection::Older => (
+                &mut coord.older_in_flight,
+                &mut coord.older_pending_dispatch,
+            ),
+            PageDirection::Newer => (
+                &mut coord.newer_in_flight,
+                &mut coord.newer_pending_dispatch,
+            ),
         };
-        if in_flight_slot.is_none() {
-            *in_flight_slot = Some(req.clone());
+        if in_flight_slot.is_none() && pending_slot.is_none() {
+            *pending_slot = Some(req.clone());
             *ui.active_page_request.borrow_mut() = Some(req.clone());
-            Some(req)
+            (cancelled, Some(req))
         } else {
             match (direction, consumer) {
                 (PageDirection::Older, PageConsumer::Transcript) => {
@@ -2420,12 +3079,29 @@ fn enqueue_or_dispatch_page(
                     coord.queued_newer_inspector = Some(req);
                 }
             }
-            None
+            (cancelled, None)
         }
     };
+    if let Some(gen_id) = cancelled_gen {
+        ui.pending_backpressure.borrow_mut().retain(|entry| {
+            !matches!(
+                entry.read_track,
+                Some(ReadTrackMeta::Page {
+                    consumer: c,
+                    direction: d,
+                    generation: g,
+                }) if c == consumer && d == direction && g == gen_id
+            )
+        });
+    }
     if let Some(req) = to_send {
+        let meta = ReadTrackMeta::Page {
+            consumer: req.consumer,
+            direction: req.direction,
+            generation: req.generation,
+        };
         let cmd = build_page_command(&req);
-        let _ = dispatch_core_command(ui, cmd);
+        let _ = dispatch_tracked_read_command(ui, cmd, meta);
     }
 }
 
@@ -2576,10 +3252,31 @@ fn apply_preference_patch(ui: &UiStore, patch: UiPreferencePatch, dirty: &mut Di
     dirty.composer = true;
 }
 
-fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) {
+fn switch_to_session_tab_key(ui: &UiStore, tab_key: &str) -> bool {
+    // R2-06: evaluate remote creation single-flight guard BEFORE persisting `activate_session_tab`
+    // so a blocked switch NEVER tampers with `session_tab_active` in memory or preferences!
+    if let Some(rest) = tab_key.strip_prefix("remote:")
+        && let Some((host_id, _)) = rest.split_once(':')
+    {
+        let _ = check_pending_thread_create_timeout(ui, Instant::now());
+        if is_remote_open_blocked_by_pending_create(ui, host_id, None) {
+            let msg = "该远端主机正在创建新会话，请稍候完成后再切换其他远端标签页".to_owned();
+            let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+            ui.signals.toast_action.set(None);
+            ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+            let mut dirty = DirtyFlags::default();
+            dirty.toast = true;
+            ui.commit_dirty(&dirty);
+            return false;
+        }
+    }
     let _ = flush_all_dirty_drafts(ui);
+    let _ = ui.clear_pending_preflight_review();
     if ui.activate_session_tab(tab_key) {
         dispatch_select_for_tab_key(ui, tab_key);
+        true
+    } else {
+        false
     }
 }
 
@@ -2592,9 +3289,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             thread_id: local_id.to_owned(),
             generation,
         });
-        ui.page_coordinator
-            .borrow_mut()
-            .invalidate_consumer(PageConsumer::Transcript);
+        invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
         ui.notify_recovery_target(Some(local_id.to_owned()), None);
         let _ = dispatch_core_command(
             ui,
@@ -2624,9 +3319,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
             thread_id: thread_id.to_owned(),
             generation,
         });
-        ui.page_coordinator
-            .borrow_mut()
-            .invalidate_consumer(PageConsumer::Transcript);
+        invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
         ui.notify_recovery_target(None, Some((host_id.to_owned(), thread_id.to_owned(), None)));
         ui.in_flight_remote_opens
             .borrow_mut()

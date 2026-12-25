@@ -20,8 +20,8 @@ use workbench_core::command::{CoreHandle, UiCommand};
 use workbench_core::delegation::DelegationRecord;
 use workbench_core::layout::{LayoutState, RightPanelTab, WindowChromeMode};
 use workbench_core::model::{
-    CodexRateLimitsSnapshot, LocalSessionScanSummary, ThreadReferenceExcerpt, ThreadRunState,
-    ThreadSearchPage, TranscriptPage, WorkbenchStore,
+    CodexRateLimitsSnapshot, DraftAnnotation, LocalSessionScanSummary, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSearchPage, TranscriptPage, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, PeerPermissionGrant, RemoteDirEntry};
 use workbench_core::theme::ThemeMode;
@@ -31,8 +31,9 @@ use crate::bridge::recovery::{PumpMetrics, RecoveryCommandMeta};
 use crate::contracts::{
     CompositePreflightReviewPort, DraftMutationResult, EventObserverRegistry, FilesSubTab,
     FocusRegionConsumerRegistry, IntentHandlerRegistry, NarrowSidebarOverlayPort, PageConsumer,
-    PreflightRevalidateRegistry, PreflightReviewPort, ReviewSubTab, RightPanelRoute,
-    SearchConsumer, SessionSubTab, SettingsCloseInterceptorRegistry,
+    PreflightRevalidateNotice, PreflightRevalidateRegistry, PreflightReviewOutcome,
+    PreflightReviewPort, ReviewSubTab, RightPanelRoute, SearchConsumer, SessionSubTab,
+    SettingsCloseInterceptorRegistry,
 };
 use crate::shell::esc_stack::{BlockingModalState, EscStackState};
 use crate::shell::session_tabs::SessionTabsState;
@@ -143,15 +144,21 @@ pub struct ActiveSearchRequest {
 /// Consumer-isolated single-flight coordinator for `SearchThreads` (`R2-04`).
 ///
 /// Because `CoreEvent::SearchResults` carries no generic request ID, at most ONE accepted search
-/// stays in flight while each consumer (`Sidebar` vs `Palette`) maintains its own independent
-/// generation and queued latest request.
+/// stays `in_flight` while `pending_dispatch` tracks an unaccepted command waiting for channel
+/// capacity in `pending_backpressure`, and each consumer (`Sidebar` vs `Palette`) maintains its
+/// own independent generation and queued latest request.
 #[derive(Debug, Clone, Default)]
 pub struct SearchCoordinatorState {
     pub sidebar_generation: u64,
     pub palette_generation: u64,
+    /// Confirmed accepted by Core and currently awaiting `CoreEvent::SearchResults`.
     pub in_flight: Option<ActiveSearchRequest>,
+    /// Currently waiting in `pending_backpressure` for Core channel capacity (NOT yet accepted).
+    pub pending_dispatch: Option<ActiveSearchRequest>,
     pub queued_sidebar: Option<ActiveSearchRequest>,
     pub queued_palette: Option<ActiveSearchRequest>,
+    /// Observable error message recorded when retries exhaust or transport disconnects.
+    pub last_error: Option<String>,
 }
 
 impl SearchCoordinatorState {
@@ -177,6 +184,10 @@ impl SearchCoordinatorState {
             SearchConsumer::Sidebar => self.queued_sidebar = None,
             SearchConsumer::Palette => self.queued_palette = None,
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.is_some() || self.pending_dispatch.is_some()
     }
 
     pub fn take_next_queued(&mut self) -> Option<ActiveSearchRequest> {
@@ -226,12 +237,20 @@ pub struct PageCoordinatorState {
     pub transcript_newer_generation: u64,
     pub inspector_older_generation: u64,
     pub inspector_newer_generation: u64,
+    /// Confirmed accepted by Core and currently awaiting `OlderTranscriptPageLoaded`.
     pub older_in_flight: Option<ActivePageRequest>,
+    /// Currently waiting in `pending_backpressure` for Core channel capacity (NOT yet accepted).
+    pub older_pending_dispatch: Option<ActivePageRequest>,
+    /// Confirmed accepted by Core and currently awaiting `NewerTranscriptPageLoaded`.
     pub newer_in_flight: Option<ActivePageRequest>,
+    /// Currently waiting in `pending_backpressure` for Core channel capacity (NOT yet accepted).
+    pub newer_pending_dispatch: Option<ActivePageRequest>,
     pub queued_older_transcript: Option<ActivePageRequest>,
     pub queued_older_inspector: Option<ActivePageRequest>,
     pub queued_newer_transcript: Option<ActivePageRequest>,
     pub queued_newer_inspector: Option<ActivePageRequest>,
+    /// Observable error message recorded when retries exhaust or transport disconnects.
+    pub last_error: Option<String>,
 }
 
 impl PageCoordinatorState {
@@ -328,6 +347,21 @@ pub const MAX_QUEUED_THREAD_TRANSITIONS: usize = 256;
 /// releases its single-flight lock while keeping the user's draft intact (`R2-03`, `P2-09`).
 pub const PENDING_THREAD_CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Typed single-flight read tracking metadata carried on queued/backpressured search and
+/// transcript pagination commands (`R2-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadTrackMeta {
+    Search {
+        consumer: SearchConsumer,
+        generation: u64,
+    },
+    Page {
+        consumer: PageConsumer,
+        direction: PageDirection,
+        generation: u64,
+    },
+}
+
 /// Origin of an in-flight first-message thread creation (`R2-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingCreateOrigin {
@@ -335,15 +369,35 @@ pub enum PendingCreateOrigin {
     Remote,
 }
 
+/// Explicit 3-phase lifecycle of a single-flight thread creation (`R2-03`).
+///
+/// The 15 s [`PENDING_THREAD_CREATE_TIMEOUT`] ONLY begins once Core genuinely accepts the
+/// command (`AcceptedAwaitingReply`). While still queued behind backpressure or a waiting-manual
+/// write barrier (`QueuedUnaccepted`), it NEVER expires early so the write queue and pending
+/// identity stay atomically consistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCreateLifecycle {
+    /// Queued in `pending_backpressure` or `exhausted_backpressure`, not yet accepted by Core.
+    QueuedUnaccepted { command_id: u64 },
+    /// Confirmed accepted by Core; bounded reply timeout starts at `accepted_at`.
+    AcceptedAwaitingReply {
+        command_id: u64,
+        accepted_at: std::time::Instant,
+    },
+}
+
 /// Registered identity for an in-flight local or remote thread creation (`R2-03`, `P2-08`, `P2-09`, `R2-P2-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingThreadCreate {
     pub origin: PendingCreateOrigin,
+    pub lifecycle: PendingCreateLifecycle,
     pub selection_gen: u64,
     pub host_id: Option<String>,
     pub shared_workspace_id: Option<String>,
     pub workspace_id: String,
     pub draft_key: String,
+    /// Effective draft key placed in `SubmitOrigin::User` (may carry `QUEUED_SUBMIT_ORIGIN_PREFIX`).
+    pub origin_draft_key: String,
     pub draft_version: u64,
     pub is_queued_submit: bool,
     pub created_at: std::time::Instant,
@@ -355,9 +409,75 @@ pub struct PendingThreadCreate {
 }
 
 impl PendingThreadCreate {
-    /// Returns `true` when this pending creation has exceeded [`PENDING_THREAD_CREATE_TIMEOUT`].
+    pub const fn command_id(&self) -> u64 {
+        match self.lifecycle {
+            PendingCreateLifecycle::QueuedUnaccepted { command_id }
+            | PendingCreateLifecycle::AcceptedAwaitingReply { command_id, .. } => command_id,
+        }
+    }
+
+    pub const fn is_accepted(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            PendingCreateLifecycle::AcceptedAwaitingReply { .. }
+        )
+    }
+
+    pub fn accepted_at(&self) -> Option<std::time::Instant> {
+        match self.lifecycle {
+            PendingCreateLifecycle::QueuedUnaccepted { .. } => None,
+            PendingCreateLifecycle::AcceptedAwaitingReply { accepted_at, .. } => Some(accepted_at),
+        }
+    }
+
+    /// Transitions this creation from `QueuedUnaccepted` to `AcceptedAwaitingReply` starting the
+    /// bounded reply timeout clock at `accepted_at`.
+    pub fn mark_accepted(&mut self, accepted_at: std::time::Instant) {
+        let command_id = self.command_id();
+        self.lifecycle = PendingCreateLifecycle::AcceptedAwaitingReply {
+            command_id,
+            accepted_at,
+        };
+    }
+
+    /// Returns `true` strictly when Core has accepted this creation AND the reply wait has
+    /// exceeded [`PENDING_THREAD_CREATE_TIMEOUT`]. Unaccepted queued commands NEVER time out.
     pub fn is_timed_out(&self, now: std::time::Instant) -> bool {
-        now.saturating_duration_since(self.created_at) >= PENDING_THREAD_CREATE_TIMEOUT
+        match self.lifecycle {
+            PendingCreateLifecycle::QueuedUnaccepted { .. } => false,
+            PendingCreateLifecycle::AcceptedAwaitingReply { accepted_at, .. } => {
+                now.saturating_duration_since(accepted_at) >= PENDING_THREAD_CREATE_TIMEOUT
+            }
+        }
+    }
+}
+
+/// Snapshot of the latest non-ready preflight review produced by a real `UiIntent::SendDraft`
+/// so `208` can correlate `PreflightRevalidateNotice` against exact `request_id` and draft
+/// version without treating `Loading` as `Ready` (`Prep-B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPreflightReview {
+    pub request_id: u64,
+    pub draft_key: String,
+    pub draft_version: u64,
+    pub host_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub annotations: Vec<DraftAnnotation>,
+    pub outcome: PreflightReviewOutcome,
+}
+
+impl PendingPreflightReview {
+    /// Returns `true` strictly when `notice` matches this pending snapshot's `request_id`,
+    /// `draft_key`, and unchanged `draft_version` (`Prep-B`).
+    pub fn matches_revalidate_notice(
+        &self,
+        notice: &PreflightRevalidateNotice,
+        current_draft_version: u64,
+    ) -> bool {
+        self.request_id == notice.request_id
+            && self.draft_key == notice.draft_key
+            && self.draft_version == notice.draft_version
+            && self.draft_version == current_draft_version
     }
 }
 
@@ -500,6 +620,8 @@ pub struct TransientPayloads {
     pub last_draft_mutation: Option<DraftMutationResult>,
     /// Visible reason when preflight review or remote parameter validation blocked a send (`F2`).
     pub last_submit_rejection: Option<String>,
+    /// Active non-ready preflight review snapshot bound to the real `SendDraft` `request_id` (`Prep-B`).
+    pub pending_preflight_review: Option<PendingPreflightReview>,
     /// Latest thread run-state transition with `prev_running`, `prev_state` & `was_user_stop` (`F2`, `Prep-A`).
     pub last_thread_transition: Option<ThreadTransitionRecord>,
     /// Ordered per-event queue of all thread run-state transitions observed without overwriting
@@ -519,6 +641,10 @@ pub struct BackpressuredCommand {
     pub waiting_manual: bool,
     /// Preserved recovery generation/phase/target metadata until Core accepts the command (`R2-05`).
     pub recovery: Option<RecoveryCommandMeta>,
+    /// Preserved single-flight read ownership metadata until Core accepts or drops the command (`R2-04`).
+    pub read_track: Option<ReadTrackMeta>,
+    /// Associated unaccepted creation command ID for atomic cancellation/cleanup (`R2-03`).
+    pub pending_create_id: Option<u64>,
 }
 
 impl BackpressuredCommand {
@@ -529,6 +655,8 @@ impl BackpressuredCommand {
             attempts: 0,
             waiting_manual: false,
             recovery: None,
+            read_track: None,
+            pending_create_id: None,
         }
     }
 }
@@ -719,6 +847,7 @@ pub struct UiStore {
     pub recovery_target_hook: RefCell<Option<RecoveryTargetHook>>,
     pub recovery_validator_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta) -> bool>>>,
     pub recovery_accepted_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta)>>>,
+    pub recovery_backpressured_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta)>>>,
     pub recovery_failure_hook: RefCell<Option<Rc<dyn Fn(&str, &str)>>>,
     pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
     /// Structured observable outcome of the graceful shutdown sequence (`R2-01`).
@@ -940,6 +1069,7 @@ impl UiStore {
             recovery_target_hook: RefCell::new(None),
             recovery_validator_hook: RefCell::new(None),
             recovery_accepted_hook: RefCell::new(None),
+            recovery_backpressured_hook: RefCell::new(None),
             recovery_failure_hook: RefCell::new(None),
             toast_expiry_hook: RefCell::new(None),
             shutdown_report: RefCell::new(None),
@@ -1036,6 +1166,30 @@ impl UiStore {
             .borrow_mut()
             .sync_from_preferences(&synced);
         accepted
+    }
+
+    /// Returns the latest non-ready preflight review bound to a real `SendDraft` `request_id` (`Prep-B`).
+    pub fn pending_preflight_review(&self) -> Option<PendingPreflightReview> {
+        self.transient.borrow().pending_preflight_review.clone()
+    }
+
+    /// Clears the active pending preflight review snapshot (`Prep-B`).
+    pub fn clear_pending_preflight_review(&self) -> bool {
+        self.transient
+            .borrow_mut()
+            .pending_preflight_review
+            .take()
+            .is_some()
+    }
+
+    /// Sets `session_tab_active` authoritatively in `UiPreferences` and synchronizes memory
+    /// `session_tabs` and `model` retention sets (`R2-06`, used e.g. for honest `None` on 64-cap).
+    pub fn set_session_tab_active_authoritative(&self, active: Option<String>) {
+        update_ui_preferences_if_changed(|prefs| prefs.set_session_tab_active(active.clone()));
+        let synced = self.sync_preferences_from_authoritative();
+        self.session_tabs
+            .borrow_mut()
+            .sync_from_preferences(&synced);
     }
 
     /// Single authoritative session-tab activation (`R2-06`): activates `key` if present (or opens
@@ -1387,6 +1541,7 @@ impl UiStore {
         *self.recovery_target_hook.borrow_mut() = None;
         *self.recovery_validator_hook.borrow_mut() = None;
         *self.recovery_accepted_hook.borrow_mut() = None;
+        *self.recovery_backpressured_hook.borrow_mut() = None;
         *self.recovery_failure_hook.borrow_mut() = None;
         *self.toast_expiry_hook.borrow_mut() = None;
         *self.quit_executor.borrow_mut() = None;

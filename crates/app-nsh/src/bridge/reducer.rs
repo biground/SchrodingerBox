@@ -7,11 +7,12 @@
 //! pruning until `PinnedThreadsHydrated` (`F6`), suppressing identical memory-sample refreshes
 //! (`F6`), and never making competing `set_tray` calls (`F1`).
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult};
+use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, StreamApplyResult, SubmitOrigin};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::contracts::{PageConsumer, QUEUED_SUBMIT_ORIGIN_PREFIX, SearchConsumer};
@@ -19,7 +20,7 @@ use crate::shell::layout::should_auto_open_right_on_cold_start;
 use crate::store::{
     BtwStreamState, DirtyFlags, LatestSelectionTarget, LocalSessionsImportSummary,
     MonitorDisplayDigest, NextPromptsSnapshot, Origin, PageDirection, PendingCreateOrigin,
-    PermissionedPairingCodePayload, RemoteDelegationsReconciledSnapshot,
+    PermissionedPairingCodePayload, ReadTrackMeta, RemoteDelegationsReconciledSnapshot,
     RemoteWorkspaceDirSnapshot, RemoteWorkspaceFileSnapshot, RowKey, ThreadTransitionRecord,
     UiStore,
 };
@@ -46,6 +47,10 @@ pub enum StreamFlushOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectRequest {
     DispatchCommand(Box<UiCommand>),
+    DispatchTrackedRead {
+        command: Box<UiCommand>,
+        read_track: ReadTrackMeta,
+    },
     ShowToast {
         tone: ToastTone,
         message: String,
@@ -293,7 +298,7 @@ pub fn reduce(
                 let mut slot = ui.pending_thread_create.borrow_mut();
                 if slot
                     .as_ref()
-                    .is_some_and(|p| p.origin == PendingCreateOrigin::Local)
+                    .is_some_and(|p| p.origin == PendingCreateOrigin::Local && p.is_accepted())
                 {
                     slot.take()
                 } else {
@@ -358,7 +363,9 @@ pub fn reduce(
                 let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
                 let pref_key = local_thread_pref_key(&tid);
                 let _ = clear_thread_unread_preference(&pref_key);
-                let _ = ui.open_and_activate_session_tab(pref_key);
+                if !ui.open_and_activate_session_tab(pref_key) {
+                    ui.set_session_tab_active_authoritative(None);
+                }
                 dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
                 dirty.mark_refresh_mounted_thread(Origin::Local, tid);
                 dirty.evict_non_resident_rows = true;
@@ -406,8 +413,11 @@ pub fn reduce(
                 let _ = ui.clear_thread_needs_page_reload(&Origin::Local, &tid);
                 let pref_key = local_thread_pref_key(&tid);
                 let _ = clear_thread_unread_preference(&pref_key);
-                // F6 / R2-06: single authoritative open + activate mutation.
-                let _ = ui.open_and_activate_session_tab(pref_key);
+                // F6 / R2-06: single authoritative open + activate mutation; when full (64 cap)
+                // rejects the 65th tab, honestly clear `session_tab_active` to `None`.
+                if !ui.open_and_activate_session_tab(pref_key) {
+                    ui.set_session_tab_active_authoritative(None);
+                }
                 effects.push(EffectRequest::ClearRemoteStreamScope);
                 dirty.mark_thread_list_rebuild(Origin::Local, tid.clone());
                 dirty.mark_refresh_mounted_thread(Origin::Local, tid);
@@ -475,29 +485,50 @@ pub fn reduce(
             // page_size)` BEFORE mutating `WorkbenchStore`; Palette results NEVER touch sidebar!
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
                 let mut coord = ui.search_coordinator.borrow_mut();
-                if let Some(ref req) = coord.in_flight {
-                    let matches = req.query == page.query
+                let matches_page = |req: &crate::store::ActiveSearchRequest| {
+                    req.query == page.query
                         && req.inbox_only == page.inbox_only
                         && req.page == page.page
-                        && req.page_size == page.page_size;
-                    if matches {
-                        let req = coord.in_flight.take().expect("checked in_flight");
-                        let valid = req.generation == coord.current_generation(req.consumer);
-                        let next = coord.take_next_queued();
-                        if let Some(ref n) = next {
-                            coord.in_flight = Some(n.clone());
-                            *ui.active_search.borrow_mut() = Some(n.clone());
-                        } else {
-                            *ui.active_search.borrow_mut() = None;
-                        }
-                        (Some(req), valid, false, next)
-                    } else {
-                        (None, false, false, None)
-                    }
+                        && req.page_size == page.page_size
+                };
+                let taken_req = if coord.in_flight.as_ref().is_some_and(matches_page) {
+                    coord.in_flight.take()
+                } else if coord.in_flight.is_none()
+                    && coord.pending_dispatch.as_ref().is_some_and(|req| {
+                        matches_page(req)
+                            && !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Search {
+                                    consumer: req.consumer,
+                                    generation: req.generation,
+                                },
+                            )
+                    })
+                {
+                    coord.pending_dispatch.take()
                 } else {
+                    None
+                };
+                if let Some(req) = taken_req {
+                    let valid = req.generation == coord.current_generation(req.consumer);
+                    let next = if !coord.is_busy() {
+                        coord.take_next_queued()
+                    } else {
+                        None
+                    };
+                    if let Some(ref n) = next {
+                        coord.pending_dispatch = Some(n.clone());
+                        *ui.active_search.borrow_mut() = Some(n.clone());
+                    } else if !coord.is_busy() {
+                        *ui.active_search.borrow_mut() = None;
+                    }
+                    (Some(req), valid, false, next)
+                } else if coord.in_flight.is_none() && coord.pending_dispatch.is_none() {
                     let unsolicited =
                         coord.sidebar_generation == 0 && coord.palette_generation == 0;
                     (None, unsolicited, unsolicited, None)
+                } else {
+                    (None, false, false, None)
                 }
             };
 
@@ -525,39 +556,75 @@ pub fn reduce(
             }
 
             if let Some(next) = next_queued {
-                effects.push(EffectRequest::DispatchCommand(Box::new(
-                    UiCommand::SearchThreads {
+                let read_track = ReadTrackMeta::Search {
+                    consumer: next.consumer,
+                    generation: next.generation,
+                };
+                effects.push(EffectRequest::DispatchTrackedRead {
+                    command: Box::new(UiCommand::SearchThreads {
                         query: next.query,
                         inbox_only: next.inbox_only,
                         page: next.page,
                         page_size: next.page_size,
-                    },
-                )));
+                    }),
+                    read_track,
+                });
             }
         }
         CoreEvent::OlderTranscriptPageLoaded(page) => {
             let tid = page.thread_id.clone();
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
-                if let Some(ref req) = coord.older_in_flight {
-                    if req.thread_id == tid {
-                        let req = coord.older_in_flight.take().expect("checked older");
-                        let valid = req.generation
-                            == coord.current_generation(req.consumer, PageDirection::Older);
-                        let next = coord.take_next_queued(PageDirection::Older);
-                        if let Some(ref n) = next {
-                            coord.older_in_flight = Some(n.clone());
-                            *ui.active_page_request.borrow_mut() = Some(n.clone());
-                        } else {
-                            *ui.active_page_request.borrow_mut() = coord.newer_in_flight.clone();
-                        }
-                        (Some(req), valid, false, next)
-                    } else {
-                        (None, false, false, None)
-                    }
+                let matches_older = |req: &crate::store::ActivePageRequest| {
+                    req.thread_id == tid && page.latest_seq.is_none_or(|s| s < req.cursor_seq)
+                };
+                let taken_req = if coord.older_in_flight.as_ref().is_some_and(matches_older) {
+                    coord.older_in_flight.take()
+                } else if coord.older_in_flight.is_none()
+                    && coord.older_pending_dispatch.as_ref().is_some_and(|req| {
+                        matches_older(req)
+                            && !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Page {
+                                    consumer: req.consumer,
+                                    direction: PageDirection::Older,
+                                    generation: req.generation,
+                                },
+                            )
+                    })
+                {
+                    coord.older_pending_dispatch.take()
                 } else {
+                    None
+                };
+                if let Some(req) = taken_req {
+                    let valid = req.generation
+                        == coord.current_generation(req.consumer, PageDirection::Older);
+                    let next = if coord.older_in_flight.is_none()
+                        && coord.older_pending_dispatch.is_none()
+                    {
+                        coord.take_next_queued(PageDirection::Older)
+                    } else {
+                        None
+                    };
+                    if let Some(ref n) = next {
+                        coord.older_pending_dispatch = Some(n.clone());
+                        *ui.active_page_request.borrow_mut() = Some(n.clone());
+                    } else {
+                        *ui.active_page_request.borrow_mut() = coord
+                            .older_in_flight
+                            .clone()
+                            .or_else(|| coord.older_pending_dispatch.clone())
+                            .or_else(|| coord.newer_in_flight.clone())
+                            .or_else(|| coord.newer_pending_dispatch.clone());
+                    }
+                    (Some(req), valid, false, next)
+                } else if coord.older_in_flight.is_none() && coord.older_pending_dispatch.is_none()
+                {
                     let unsolicited = !coord.has_any_request();
                     (None, unsolicited, unsolicited, None)
+                } else {
+                    (None, false, false, None)
                 }
             };
 
@@ -587,34 +654,71 @@ pub fn reduce(
             }
 
             if let Some(next) = next_queued {
-                effects.push(EffectRequest::DispatchCommand(Box::new(
-                    build_page_command(&next),
-                )));
+                let read_track = ReadTrackMeta::Page {
+                    consumer: next.consumer,
+                    direction: next.direction,
+                    generation: next.generation,
+                };
+                effects.push(EffectRequest::DispatchTrackedRead {
+                    command: Box::new(build_page_command(&next)),
+                    read_track,
+                });
             }
         }
         CoreEvent::NewerTranscriptPageLoaded(page) => {
             let tid = page.thread_id.clone();
             let (matched_req, is_valid_gen, unsolicited_fallback, next_queued) = {
                 let mut coord = ui.page_coordinator.borrow_mut();
-                if let Some(ref req) = coord.newer_in_flight {
-                    if req.thread_id == tid {
-                        let req = coord.newer_in_flight.take().expect("checked newer");
-                        let valid = req.generation
-                            == coord.current_generation(req.consumer, PageDirection::Newer);
-                        let next = coord.take_next_queued(PageDirection::Newer);
-                        if let Some(ref n) = next {
-                            coord.newer_in_flight = Some(n.clone());
-                            *ui.active_page_request.borrow_mut() = Some(n.clone());
-                        } else {
-                            *ui.active_page_request.borrow_mut() = coord.older_in_flight.clone();
-                        }
-                        (Some(req), valid, false, next)
-                    } else {
-                        (None, false, false, None)
-                    }
+                let matches_newer = |req: &crate::store::ActivePageRequest| {
+                    req.thread_id == tid && page.earliest_seq.is_none_or(|s| s > req.cursor_seq)
+                };
+                let taken_req = if coord.newer_in_flight.as_ref().is_some_and(matches_newer) {
+                    coord.newer_in_flight.take()
+                } else if coord.newer_in_flight.is_none()
+                    && coord.newer_pending_dispatch.as_ref().is_some_and(|req| {
+                        matches_newer(req)
+                            && !has_queued_read_backpressure(
+                                ui,
+                                &ReadTrackMeta::Page {
+                                    consumer: req.consumer,
+                                    direction: PageDirection::Newer,
+                                    generation: req.generation,
+                                },
+                            )
+                    })
+                {
+                    coord.newer_pending_dispatch.take()
                 } else {
+                    None
+                };
+                if let Some(req) = taken_req {
+                    let valid = req.generation
+                        == coord.current_generation(req.consumer, PageDirection::Newer);
+                    let next = if coord.newer_in_flight.is_none()
+                        && coord.newer_pending_dispatch.is_none()
+                    {
+                        coord.take_next_queued(PageDirection::Newer)
+                    } else {
+                        None
+                    };
+                    if let Some(ref n) = next {
+                        coord.newer_pending_dispatch = Some(n.clone());
+                        *ui.active_page_request.borrow_mut() = Some(n.clone());
+                    } else {
+                        *ui.active_page_request.borrow_mut() = coord
+                            .newer_in_flight
+                            .clone()
+                            .or_else(|| coord.newer_pending_dispatch.clone())
+                            .or_else(|| coord.older_in_flight.clone())
+                            .or_else(|| coord.older_pending_dispatch.clone());
+                    }
+                    (Some(req), valid, false, next)
+                } else if coord.newer_in_flight.is_none() && coord.newer_pending_dispatch.is_none()
+                {
                     let unsolicited = !coord.has_any_request();
                     (None, unsolicited, unsolicited, None)
+                } else {
+                    (None, false, false, None)
                 }
             };
 
@@ -644,9 +748,15 @@ pub fn reduce(
             }
 
             if let Some(next) = next_queued {
-                effects.push(EffectRequest::DispatchCommand(Box::new(
-                    build_page_command(&next),
-                )));
+                let read_track = ReadTrackMeta::Page {
+                    consumer: next.consumer,
+                    direction: next.direction,
+                    generation: next.generation,
+                };
+                effects.push(EffectRequest::DispatchTrackedRead {
+                    command: Box::new(build_page_command(&next)),
+                    read_track,
+                });
             }
         }
         CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
@@ -730,90 +840,128 @@ pub fn reduce(
             origin,
         } => {
             let tid = thread.id.clone();
-            let is_queued_origin = origin
-                .user_draft_key_and_version()
-                .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX));
-            let pending = if created_new_thread {
-                let mut slot = ui.pending_thread_create.borrow_mut();
-                if slot
-                    .as_ref()
-                    .is_some_and(|p| p.origin == PendingCreateOrigin::Local)
-                {
-                    slot.take()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let switched_away_on_create = created_new_thread
-                && match ui.latest_selection.borrow().as_ref() {
-                    Some(LatestSelectionTarget::Thread {
-                        host_id, thread_id, ..
-                    }) => !(host_id.is_none() && thread_id == &tid),
-                    Some(LatestSelectionTarget::NewThread {
-                        generation,
-                        host_id,
-                        ..
-                    }) => {
-                        host_id.is_some()
-                            || pending
-                                .as_ref()
-                                .is_some_and(|p| *generation > p.selection_gen)
-                    }
-                    None => false,
-                };
 
-            if switched_away_on_create {
-                // R2-03: user switched to another session B while first local prompt was creating
-                // a new thread; preserve B as active view while updating sidebar and clearing
-                // the original new-thread draft only if its version still matches.
-                let mut model = ui.model.borrow_mut();
-                let prev_active_local = model.active_thread_id.clone();
-                let outcome =
-                    model.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
-                model.active_thread_id = prev_active_local;
-                if !is_queued_origin
-                    && outcome.cleared_matching_draft
-                    && let Some((dk, ver)) = origin.user_draft_key_and_version()
-                {
-                    ui.record_draft_saved(dk, ver, true);
-                }
-                dirty.sidebar = true;
-                dirty.composer = true;
-            } else {
+            // R2-03: non-User background submissions (`SubmitOrigin::Delegation` / `WatchWake`)
+            // MUST NEVER consume local `pending_thread_create`, NEVER mutate `latest_selection`,
+            // recovery target, or active session tab, and NEVER evict active thread caches!
+            if !origin.is_user() {
                 let outcome = ui.model.borrow_mut().apply_prompt_submitted(
                     thread,
                     user_item,
                     created_new_thread,
                     &origin,
                 );
-                if !is_queued_origin
-                    && outcome.cleared_matching_draft
-                    && let Some((dk, ver)) = origin.user_draft_key_and_version()
-                {
-                    ui.record_draft_saved(dk, ver, true);
+                if !created_new_thread && outcome.appended_index.is_some() {
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid);
                 }
-                if created_new_thread {
-                    // R2-03: transition `latest_selection` from `NewThread` -> real local `Thread`
-                    // so subsequent `ThreadTailPageLoaded` for `tid` is accepted as active!
-                    let next_gen = ui.next_request_generation();
-                    *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
-                        host_id: None,
-                        shared_workspace_id: None,
-                        thread_id: tid.clone(),
-                        generation: next_gen,
-                    });
-                    ui.notify_recovery_target(Some(tid.clone()), None);
-                    let pref_key = local_thread_pref_key(&tid);
-                    let _ = ui.open_and_activate_session_tab(pref_key);
-                }
-                dirty.mark_thread_list_rebuild(Origin::Local, tid);
                 dirty.sidebar = true;
-                dirty.session_tabs = true;
-                dirty.composer = true;
-                dirty.prompt_rail = true;
-                dirty.active_thread_changed = true;
+            } else {
+                let origin_key_ver = origin.user_draft_key_and_version();
+                let is_queued_origin = origin_key_ver
+                    .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX));
+                let pending = if created_new_thread {
+                    let mut slot = ui.pending_thread_create.borrow_mut();
+                    let matches_local_pending = slot.as_ref().is_some_and(|p| {
+                        p.origin == PendingCreateOrigin::Local
+                            && p.is_accepted()
+                            && origin_key_ver.is_some_and(|(dk, ver)| {
+                                p.origin_draft_key == dk && p.draft_version == ver
+                            })
+                    });
+                    if matches_local_pending {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let switched_away_on_create = created_new_thread
+                    && match ui.latest_selection.borrow().as_ref() {
+                        Some(LatestSelectionTarget::Thread {
+                            host_id, thread_id, ..
+                        }) => !(host_id.is_none() && thread_id == &tid),
+                        Some(LatestSelectionTarget::NewThread {
+                            generation,
+                            host_id,
+                            ..
+                        }) => {
+                            host_id.is_some()
+                                || pending
+                                    .as_ref()
+                                    .is_some_and(|p| *generation > p.selection_gen)
+                        }
+                        None => {
+                            let model = ui.model.borrow();
+                            model.active_remote_thread.is_some()
+                                || model
+                                    .active_thread_id
+                                    .as_deref()
+                                    .is_some_and(|active| active != tid.as_str())
+                        }
+                    };
+
+                if switched_away_on_create {
+                    // R2-03: user switched to another session B while first local prompt was
+                    // creating thread A. NEVER call the active-evicting User path on `model`
+                    // (which would evict B's transcript, active_thread_item_seqs, filter, and
+                    // focus!). Clear A's original draft ONLY if version matches, then register
+                    // A's sidebar summary via Core's non-evicting background path.
+                    let mut model = ui.model.borrow_mut();
+                    if !is_queued_origin && let Some((dk, ver)) = origin_key_ver {
+                        let owner = (!dk.is_empty()).then_some(dk);
+                        if model.clear_draft_if_version_matches(owner, ver) {
+                            ui.record_draft_saved(dk, ver, true);
+                        }
+                    }
+                    let background_origin = SubmitOrigin::Delegation {
+                        request_id: String::new(),
+                        parent_thread_id: String::new(),
+                    };
+                    let _ = model.apply_prompt_submitted(
+                        thread,
+                        user_item,
+                        created_new_thread,
+                        &background_origin,
+                    );
+                    dirty.sidebar = true;
+                    dirty.composer = true;
+                } else {
+                    let outcome = ui.model.borrow_mut().apply_prompt_submitted(
+                        thread,
+                        user_item,
+                        created_new_thread,
+                        &origin,
+                    );
+                    if !is_queued_origin
+                        && outcome.cleared_matching_draft
+                        && let Some((dk, ver)) = origin_key_ver
+                    {
+                        ui.record_draft_saved(dk, ver, true);
+                    }
+                    if created_new_thread {
+                        // R2-03: transition `latest_selection` from `NewThread` -> real local
+                        // `Thread` so subsequent `ThreadTailPageLoaded` for `tid` is accepted!
+                        let next_gen = ui.next_request_generation();
+                        *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                            host_id: None,
+                            shared_workspace_id: None,
+                            thread_id: tid.clone(),
+                            generation: next_gen,
+                        });
+                        ui.notify_recovery_target(Some(tid.clone()), None);
+                        let pref_key = local_thread_pref_key(&tid);
+                        if !ui.open_and_activate_session_tab(pref_key) {
+                            ui.set_session_tab_active_authoritative(None);
+                        }
+                    }
+                    dirty.mark_thread_list_rebuild(Origin::Local, tid);
+                    dirty.sidebar = true;
+                    dirty.session_tabs = true;
+                    dirty.composer = true;
+                    dirty.prompt_rail = true;
+                    dirty.active_thread_changed = true;
+                }
             }
         }
         CoreEvent::TurnStopped {
@@ -1392,9 +1540,75 @@ pub fn reduce(
                 .filter(|p| p.revoked)
                 .map(|p| p.host_id.clone())
                 .collect();
-            ui.model.borrow_mut().set_paired_peers(peers);
-            // R2-06: synchronously prune tabs belonging to revoked remote peers.
+            let (prev_workspace, affected_active, revoked_active_remote) = {
+                let model = ui.model.borrow();
+                let ws = model
+                    .active_thread()
+                    .map(|t| t.workspace_id.clone())
+                    .unwrap_or_else(|| model.active_workspace_id.clone());
+                let active_remote = model
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|v| revoked_hosts.iter().any(|h| h == &v.host_id))
+                    .map(|v| (v.host_id.clone(), v.summary.thread_id.clone()));
+                let draft_remote = model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| revoked_hosts.iter().any(|h| h == &d.host_id));
+                let sel_revoked =
+                    ui.latest_selection
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|sel| match sel {
+                            LatestSelectionTarget::Thread {
+                                host_id: Some(h), ..
+                            }
+                            | LatestSelectionTarget::NewThread {
+                                host_id: Some(h), ..
+                            } => revoked_hosts.iter().any(|rh| rh == h),
+                            _ => false,
+                        });
+                let tab_revoked = ui
+                    .session_tabs
+                    .borrow()
+                    .active_tab
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("remote:"))
+                    .and_then(|rest| rest.split_once(':'))
+                    .is_some_and(|(h, _)| revoked_hosts.iter().any(|rh| rh == h));
+                (
+                    ws,
+                    active_remote.is_some() || draft_remote || sel_revoked || tab_revoked,
+                    active_remote,
+                )
+            };
+            {
+                let mut model = ui.model.borrow_mut();
+                model.set_paired_peers(peers);
+                if model
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| revoked_hosts.iter().any(|h| h == &v.host_id))
+                {
+                    model.active_remote_thread = None;
+                }
+                if model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| revoked_hosts.iter().any(|h| h == &d.host_id))
+                {
+                    model.remote_new_thread_draft = None;
+                }
+            }
+            if let Some((host, tid)) = revoked_active_remote {
+                dirty.mark_dispose_thread(Origin::Remote { host }, tid);
+            }
+            // R2-06: synchronously prune tabs, in-flight opens, and converge active target away
+            // from revoked remote hosts so subsequent `Lagged` NEVER recovers a revoked host!
             if !revoked_hosts.is_empty() {
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .retain(|(h, _)| !revoked_hosts.iter().any(|rh| rh == h));
                 let tabs_to_remove: Vec<String> = ui
                     .session_tabs
                     .borrow()
@@ -1411,14 +1625,71 @@ pub fn reduce(
                     dirty.session_tabs = true;
                 }
             }
+            if affected_active {
+                effects.push(EffectRequest::ClearRemoteStreamScope);
+                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+            }
             dirty.peers = true;
             dirty.sidebar = true;
             dirty.settings = true;
         }
         CoreEvent::PairedPeerRemoved { host_id, peers } => {
+            let (prev_workspace, affected_active, removed_active_remote) = {
+                let model = ui.model.borrow();
+                let ws = model
+                    .active_thread()
+                    .map(|t| t.workspace_id.clone())
+                    .unwrap_or_else(|| model.active_workspace_id.clone());
+                let active_remote = model
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|v| v.host_id == host_id)
+                    .map(|v| v.summary.thread_id.clone());
+                let draft_remote = model
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .is_some_and(|d| d.host_id == host_id);
+                let sel_removed =
+                    ui.latest_selection
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|sel| match sel {
+                            LatestSelectionTarget::Thread {
+                                host_id: Some(h), ..
+                            }
+                            | LatestSelectionTarget::NewThread {
+                                host_id: Some(h), ..
+                            } => h == &host_id,
+                            _ => false,
+                        });
+                let tab_removed = ui
+                    .session_tabs
+                    .borrow()
+                    .active_tab
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("remote:"))
+                    .and_then(|rest| rest.split_once(':'))
+                    .is_some_and(|(h, _)| h == host_id.as_str());
+                (
+                    ws,
+                    active_remote.is_some() || draft_remote || sel_removed || tab_removed,
+                    active_remote,
+                )
+            };
             ui.model
                 .borrow_mut()
                 .apply_paired_peer_removed(&host_id, peers);
+            if let Some(tid) = removed_active_remote {
+                dirty.mark_dispose_thread(
+                    Origin::Remote {
+                        host: host_id.clone(),
+                    },
+                    tid,
+                );
+            }
+            ui.in_flight_remote_opens
+                .borrow_mut()
+                .retain(|(h, _)| h != &host_id);
             let prefix = format!("remote:{host_id}:");
             let tabs_to_remove: Vec<String> = ui
                 .session_tabs
@@ -1432,6 +1703,9 @@ pub fn reduce(
             let _ = clear_unread_prefix_preference(&prefix);
             let _ = ui.sync_preferences_from_authoritative();
             effects.push(EffectRequest::ClearRemoteStreamScope);
+            if affected_active {
+                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+            }
             dirty.evict_non_resident_rows = true;
             dirty.peers = true;
             dirty.sidebar = true;
@@ -1526,6 +1800,7 @@ pub fn reduce(
                 let mut slot = ui.pending_thread_create.borrow_mut();
                 let matches_target = slot.as_ref().is_some_and(|p| {
                     p.origin == PendingCreateOrigin::Remote
+                        && p.is_accepted()
                         && p.host_id.as_deref() == Some(host_id.as_str())
                         && p.shared_workspace_id.as_deref() == Some(sw_id.as_str())
                         && !p.preexisting_remote_thread_ids.contains(&tid)
@@ -1623,8 +1898,11 @@ pub fn reduce(
                 let _ = ui.clear_thread_needs_page_reload(&origin, &tid);
                 let pref_key = remote_thread_pref_key(&host_id, &tid);
                 let _ = clear_thread_unread_preference(&pref_key);
-                // F6 / R2-06: single authoritative open + activate mutation.
-                let _ = ui.open_and_activate_session_tab(pref_key);
+                // F6 / R2-06: single authoritative open + activate mutation; when 64-cap rejects
+                // the 65th tab, honestly set `session_tab_active` to `None`.
+                if !ui.open_and_activate_session_tab(pref_key) {
+                    ui.set_session_tab_active_authoritative(None);
+                }
                 effects.push(EffectRequest::RebindRemoteStreamScope {
                     host_id: host_id.clone(),
                     thread_id: tid.clone(),
@@ -1989,6 +2267,41 @@ pub fn reduce(
             archived_threads,
             ..
         } => {
+            let archived_set: BTreeSet<&str> =
+                archived_thread_ids.iter().map(String::as_str).collect();
+            let (prev_workspace, affected_active) = {
+                let model = ui.model.borrow();
+                let ws = model
+                    .active_thread()
+                    .map(|t| t.workspace_id.clone())
+                    .unwrap_or_else(|| model.active_workspace_id.clone());
+                let active_model_archived = model.active_remote_thread.is_none()
+                    && model
+                        .active_thread_id
+                        .as_deref()
+                        .is_some_and(|id| archived_set.contains(id));
+                let active_tab_archived = ui
+                    .session_tabs
+                    .borrow()
+                    .active_tab
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("local:"))
+                    .is_some_and(|id| archived_set.contains(id));
+                let sel_archived = ui.latest_selection.borrow().as_ref().is_some_and(|sel| {
+                    matches!(
+                        sel,
+                        LatestSelectionTarget::Thread {
+                            host_id: None,
+                            thread_id,
+                            ..
+                        } if archived_set.contains(thread_id.as_str())
+                    )
+                });
+                (
+                    ws,
+                    active_model_archived || active_tab_archived || sel_archived,
+                )
+            };
             let tab_keys: Vec<String> = archived_thread_ids
                 .iter()
                 .map(|tid| local_thread_pref_key(tid))
@@ -1999,8 +2312,12 @@ pub fn reduce(
             ui.model
                 .borrow_mut()
                 .apply_threads_archived(&archived_thread_ids, archived_threads);
-            // R2-06: synchronously remove archived thread tabs and advance active tab.
+            // R2-06: synchronously remove archived thread tabs and converge active tab, model,
+            // `latest_selection`, recovery target, and preferences onto ONE single successor!
             let _ = ui.remove_session_tabs_authoritative(&tab_keys);
+            if affected_active {
+                converge_active_target_after_removal(ui, &prev_workspace, dirty, effects);
+            }
             dirty.sidebar = true;
             dirty.session_tabs = true;
             dirty.settings = true;
@@ -2149,46 +2466,51 @@ pub fn reduce(
             let mut cleared = false;
             {
                 let mut slot = ui.pending_thread_create.borrow_mut();
-                let matches_pending = slot.as_ref().is_some_and(|p| match p.origin {
-                    PendingCreateOrigin::Remote => {
-                        if base_op != "CreateRemoteThread" {
-                            return false;
-                        }
-                        match target_arg {
-                            None => true,
-                            Some(arg) => {
-                                let host_match = p.host_id.as_deref().is_some_and(|h| arg == h);
-                                let pair_match = p
-                                    .host_id
-                                    .as_deref()
-                                    .zip(p.shared_workspace_id.as_deref())
-                                    .is_some_and(|(h, sw)| arg == format!("{h}/{sw}"));
-                                host_match || pair_match
+                let matches_pending = slot.as_ref().is_some_and(|p| {
+                    if !p.is_accepted() {
+                        return false;
+                    }
+                    match p.origin {
+                        PendingCreateOrigin::Remote => {
+                            if base_op != "CreateRemoteThread" {
+                                return false;
+                            }
+                            match target_arg {
+                                None => true,
+                                Some(arg) => {
+                                    let host_match = p.host_id.as_deref().is_some_and(|h| arg == h);
+                                    let pair_match = p
+                                        .host_id
+                                        .as_deref()
+                                        .zip(p.shared_workspace_id.as_deref())
+                                        .is_some_and(|(h, sw)| arg == format!("{h}/{sw}"));
+                                    host_match || pair_match
+                                }
                             }
                         }
-                    }
-                    PendingCreateOrigin::Local => {
-                        if !matches!(
-                            base_op,
-                            "CreateThread"
-                                | "SubmitPrompt"
-                                | "SubmitAnnotatedPrompt"
-                                | "SubmitMediaPrompt"
-                        ) {
-                            return false;
+                        PendingCreateOrigin::Local => {
+                            if !matches!(
+                                base_op,
+                                "CreateThread"
+                                    | "SubmitPrompt"
+                                    | "SubmitAnnotatedPrompt"
+                                    | "SubmitMediaPrompt"
+                            ) {
+                                return false;
+                            }
+                            let on_local_create =
+                                ui.latest_selection.borrow().as_ref().is_some_and(|sel| {
+                                    matches!(
+                                        sel,
+                                        LatestSelectionTarget::NewThread {
+                                            generation,
+                                            host_id: None,
+                                            ..
+                                        } if *generation == p.selection_gen
+                                    )
+                                });
+                            on_local_create && target_arg.is_none()
                         }
-                        let on_local_create =
-                            ui.latest_selection.borrow().as_ref().is_some_and(|sel| {
-                                matches!(
-                                    sel,
-                                    LatestSelectionTarget::NewThread {
-                                        generation,
-                                        host_id: None,
-                                        ..
-                                    } if *generation == p.selection_gen
-                                )
-                            });
-                        on_local_create && target_arg.is_none()
                     }
                 });
                 if matches_pending {
@@ -2202,29 +2524,40 @@ pub fn reduce(
                 dirty.composer = true;
                 dirty.transient = true;
             }
-            // R2-04: release failed single-flight search/page slot and pump next valid queued item.
+            // R2-04: release failed single-flight search/page slot and pump next valid queued item
+            // through the same tracked read dispatch path!
             if base_op == "SearchThreads" {
                 let next_search = {
                     let mut coord = ui.search_coordinator.borrow_mut();
                     coord.in_flight = None;
-                    let next = coord.take_next_queued();
-                    if let Some(ref n) = next {
-                        coord.in_flight = Some(n.clone());
-                        *ui.active_search.borrow_mut() = Some(n.clone());
+                    coord.last_error = Some(format!("{operation}: {message}"));
+                    let next = if !coord.is_busy() {
+                        coord.take_next_queued()
                     } else {
+                        None
+                    };
+                    if let Some(ref n) = next {
+                        coord.pending_dispatch = Some(n.clone());
+                        *ui.active_search.borrow_mut() = Some(n.clone());
+                    } else if !coord.is_busy() {
                         *ui.active_search.borrow_mut() = None;
                     }
                     next
                 };
                 if let Some(next) = next_search {
-                    effects.push(EffectRequest::DispatchCommand(Box::new(
-                        UiCommand::SearchThreads {
+                    let read_track = ReadTrackMeta::Search {
+                        consumer: next.consumer,
+                        generation: next.generation,
+                    };
+                    effects.push(EffectRequest::DispatchTrackedRead {
+                        command: Box::new(UiCommand::SearchThreads {
                             query: next.query,
                             inbox_only: next.inbox_only,
                             page: next.page,
                             page_size: next.page_size,
-                        },
-                    )));
+                        }),
+                        read_track,
+                    });
                 }
             } else if matches!(
                 base_op,
@@ -2233,37 +2566,73 @@ pub fn reduce(
                 let next_page = {
                     let mut coord = ui.page_coordinator.borrow_mut();
                     coord.older_in_flight = None;
-                    let next = coord.take_next_queued(PageDirection::Older);
+                    coord.last_error = Some(format!("{operation}: {message}"));
+                    let next = if coord.older_in_flight.is_none()
+                        && coord.older_pending_dispatch.is_none()
+                    {
+                        coord.take_next_queued(PageDirection::Older)
+                    } else {
+                        None
+                    };
                     if let Some(ref n) = next {
-                        coord.older_in_flight = Some(n.clone());
+                        coord.older_pending_dispatch = Some(n.clone());
                         *ui.active_page_request.borrow_mut() = Some(n.clone());
                     } else {
-                        *ui.active_page_request.borrow_mut() = coord.newer_in_flight.clone();
+                        *ui.active_page_request.borrow_mut() = coord
+                            .older_in_flight
+                            .clone()
+                            .or_else(|| coord.older_pending_dispatch.clone())
+                            .or_else(|| coord.newer_in_flight.clone())
+                            .or_else(|| coord.newer_pending_dispatch.clone());
                     }
                     next
                 };
                 if let Some(next) = next_page {
-                    effects.push(EffectRequest::DispatchCommand(Box::new(
-                        build_page_command(&next),
-                    )));
+                    let read_track = ReadTrackMeta::Page {
+                        consumer: next.consumer,
+                        direction: next.direction,
+                        generation: next.generation,
+                    };
+                    effects.push(EffectRequest::DispatchTrackedRead {
+                        command: Box::new(build_page_command(&next)),
+                        read_track,
+                    });
                 }
             } else if base_op == "LoadNewerTranscriptPage" {
                 let next_page = {
                     let mut coord = ui.page_coordinator.borrow_mut();
                     coord.newer_in_flight = None;
-                    let next = coord.take_next_queued(PageDirection::Newer);
+                    coord.last_error = Some(format!("{operation}: {message}"));
+                    let next = if coord.newer_in_flight.is_none()
+                        && coord.newer_pending_dispatch.is_none()
+                    {
+                        coord.take_next_queued(PageDirection::Newer)
+                    } else {
+                        None
+                    };
                     if let Some(ref n) = next {
-                        coord.newer_in_flight = Some(n.clone());
+                        coord.newer_pending_dispatch = Some(n.clone());
                         *ui.active_page_request.borrow_mut() = Some(n.clone());
                     } else {
-                        *ui.active_page_request.borrow_mut() = coord.older_in_flight.clone();
+                        *ui.active_page_request.borrow_mut() = coord
+                            .newer_in_flight
+                            .clone()
+                            .or_else(|| coord.newer_pending_dispatch.clone())
+                            .or_else(|| coord.older_in_flight.clone())
+                            .or_else(|| coord.older_pending_dispatch.clone());
                     }
                     next
                 };
                 if let Some(next) = next_page {
-                    effects.push(EffectRequest::DispatchCommand(Box::new(
-                        build_page_command(&next),
-                    )));
+                    let read_track = ReadTrackMeta::Page {
+                        consumer: next.consumer,
+                        direction: next.direction,
+                        generation: next.generation,
+                    };
+                    effects.push(EffectRequest::DispatchTrackedRead {
+                        command: Box::new(build_page_command(&next)),
+                        read_track,
+                    });
                 }
             }
             effects.push(EffectRequest::ShowToast {
@@ -2283,6 +2652,196 @@ pub fn reduce(
             event: Box::new(ev),
             transition: emitted_transition,
         });
+    }
+}
+
+fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
+    ui.pending_backpressure
+        .borrow()
+        .iter()
+        .any(|e| e.read_track.as_ref() == Some(meta))
+}
+
+#[derive(Debug, Clone)]
+enum ConvergedTarget {
+    Local {
+        tab_key: String,
+        thread_id: String,
+    },
+    Remote {
+        tab_key: String,
+        host_id: String,
+        thread_id: String,
+    },
+    BlankNewThread,
+}
+
+/// Converges `UiPreferences`, `SessionTabs`, `WorkbenchStore`, `latest_selection`, recovery
+/// target, and at-most-one transcript body load onto ONE single valid successor target after
+/// archiving an active local thread or revoking/removing an active remote peer (`R2-06`).
+fn converge_active_target_after_removal(
+    ui: &UiStore,
+    prev_workspace: &str,
+    dirty: &mut DirtyFlags,
+    effects: &mut Vec<EffectRequest>,
+) {
+    let candidate_keys: Vec<String> = {
+        let tabs = ui.session_tabs.borrow();
+        let mut keys = Vec::with_capacity(tabs.tabs.len() + 1);
+        if let Some(active) = tabs.active_tab.as_ref() {
+            keys.push(active.clone());
+        }
+        for key in &tabs.tabs {
+            if !keys.iter().any(|k| k == key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    };
+
+    let chosen = {
+        let model = ui.model.borrow();
+        candidate_keys
+            .into_iter()
+            .find_map(|key| {
+                if let Some(local_id) = key.strip_prefix("local:") {
+                    let exists = model
+                        .threads
+                        .iter()
+                        .any(|t| t.id == local_id && !model.is_thread_archived(&t.id));
+                    exists.then(|| ConvergedTarget::Local {
+                        tab_key: key,
+                        thread_id: local_id.to_owned(),
+                    })
+                } else if let Some(rest) = key.strip_prefix("remote:")
+                    && let Some((host_id, thread_id)) = rest.split_once(':')
+                {
+                    let peer_valid = model
+                        .paired_peers
+                        .iter()
+                        .any(|p| p.host_id == host_id && !p.revoked);
+                    peer_valid.then(|| ConvergedTarget::Remote {
+                        tab_key: key,
+                        host_id: host_id.to_owned(),
+                        thread_id: thread_id.to_owned(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(ConvergedTarget::BlankNewThread)
+    };
+
+    ui.page_coordinator
+        .borrow_mut()
+        .invalidate_consumer(PageConsumer::Transcript);
+    let _ = ui.clear_pending_preflight_review();
+
+    match chosen {
+        ConvergedTarget::Local { tab_key, thread_id } => {
+            ui.set_session_tab_active_authoritative(Some(tab_key));
+            let needs_load = {
+                let mut model = ui.model.borrow_mut();
+                let _ = model.select_thread(&thread_id, None);
+                model
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| !t.transcript_loaded)
+            };
+            let next_gen = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: thread_id.clone(),
+                generation: next_gen,
+            });
+            ui.notify_recovery_target(Some(thread_id.clone()), None);
+            effects.push(EffectRequest::ClearRemoteStreamScope);
+            if needs_load {
+                effects.push(EffectRequest::DispatchCommand(Box::new(
+                    UiCommand::SelectThread {
+                        thread_id: thread_id.clone(),
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    },
+                )));
+            }
+            dirty.mark_thread_list_rebuild(Origin::Local, thread_id);
+            dirty.evict_non_resident_rows = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.prompt_rail = true;
+            dirty.session_tabs = true;
+            dirty.active_thread_changed = true;
+        }
+        ConvergedTarget::Remote {
+            tab_key,
+            host_id,
+            thread_id,
+        } => {
+            ui.set_session_tab_active_authoritative(Some(tab_key));
+            let already_resident = {
+                let mut model = ui.model.borrow_mut();
+                let resident = model
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id);
+                if !resident {
+                    model.active_thread_id = None;
+                    model.active_remote_thread = None;
+                    model.remote_new_thread_draft = None;
+                }
+                resident
+            };
+            let next_gen = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
+                host_id: Some(host_id.clone()),
+                shared_workspace_id: None,
+                thread_id: thread_id.clone(),
+                generation: next_gen,
+            });
+            ui.notify_recovery_target(None, Some((host_id.clone(), thread_id.clone(), None)));
+            if !already_resident {
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .insert((host_id.clone(), thread_id.clone()));
+                effects.push(EffectRequest::DispatchCommand(Box::new(
+                    UiCommand::OpenRemoteThread {
+                        host_id,
+                        thread_id,
+                        shared_workspace_id: None,
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        stream_queue_capacity: None,
+                    },
+                )));
+            }
+            dirty.evict_non_resident_rows = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.session_tabs = true;
+            dirty.active_thread_changed = true;
+        }
+        ConvergedTarget::BlankNewThread => {
+            ui.set_session_tab_active_authoritative(None);
+            {
+                let mut model = ui.model.borrow_mut();
+                let ws_opt = (!prev_workspace.is_empty()).then_some(prev_workspace);
+                model.start_new_thread(ws_opt);
+            }
+            let next_gen = ui.next_request_generation();
+            *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::NewThread {
+                generation: next_gen,
+                host_id: None,
+                shared_workspace_id: None,
+            });
+            ui.notify_recovery_target(None, None);
+            effects.push(EffectRequest::ClearRemoteStreamScope);
+            dirty.evict_non_resident_rows = true;
+            dirty.composer = true;
+            dirty.workspace = true;
+            dirty.session_tabs = true;
+            dirty.active_thread_changed = true;
+        }
     }
 }
 
@@ -2420,6 +2979,12 @@ pub fn apply_ui_effect_immediate(ui: &UiStore, effect: EffectRequest) {
         }
         EffectRequest::DispatchCommand(cmd) => {
             let _ = super::dispatch::dispatch_core_command(ui, *cmd);
+        }
+        EffectRequest::DispatchTrackedRead {
+            command,
+            read_track,
+        } => {
+            let _ = super::dispatch::dispatch_tracked_read_command(ui, *command, read_track);
         }
         EffectRequest::NotifyObservers { event, transition } => {
             if let Some(rec) = transition {
