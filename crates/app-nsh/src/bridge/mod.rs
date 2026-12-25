@@ -19764,13 +19764,15 @@ mod tests {
             assert!(ui.finish_expired_pending_create_verification());
             assert_eq!(acknowledge_unresolved_remote_creates(&ui, host, sw), 1);
 
-            // Confirm all 6 UI remote-open mirrors/rings and global uncertain flag are empty/reset!
+            // Confirm all 6 UI remote-open mirrors/rings, derived in-flight set, and global
+            // uncertain flag are empty/reset!
             assert!(ui.accepted_remote_opens.borrow().is_empty());
             assert!(ui.opened_unclosed_streams.borrow().is_empty());
             assert!(ui.backpressured_remote_opens.borrow().is_empty());
             assert!(ui.pending_effect_remote_opens.borrow().is_empty());
             assert!(ui.uncertain_opened_streams.borrow().is_empty());
             assert!(ui.evicted_remote_open_keys.borrow().is_empty());
+            assert!(ui.in_flight_remote_opens.borrow().is_empty());
             assert!(!ui.remote_stream_mirror_uncertain.get());
 
             // Step 2: Filtered list without U -> submit X -> X times out -> finish(X) -> list
@@ -20152,242 +20154,303 @@ mod tests {
         let base_window: Vec<i64> = (42..=89).collect();
         let expected_ids: Vec<String> = (42..=89).map(|s| format!("msg-{s}")).collect();
 
-        // 1. All 5 R8 §3 non-empty outer-cursor jump counterexamples MUST be rejected without
-        //    creating gaps or mutating boundaries/history flags, MUST free the single-flight slot,
-        //    and MUST promote any queued follow-up page refreshed to the current boundary (42/89)!
-        for case_idx in 0..5u8 {
-            let tid = format!("thr-r8-jump-{case_idx}");
-            let ui = make_window_ui(&tid, &base_window);
-            let mut drv = PumpDriver::new();
+        // 1. All 5 R8 §3 non-empty outer-cursor jump counterexamples:
+        //    - First pass (`with_queued_followup = false`): pure single-request cases with NO
+        //      queued follow-up so `in_flight.generation == current_generation` (`is_valid_gen ==
+        //      true`), directly exercising the outer-cursor monotonic guard in `reducer.rs` and
+        //      verifying single-flight + `active_page_request` slot release.
+        //    - Second pass (`with_queued_followup = true`): queued stale follow-up behind the
+        //      in-flight jump cursor is promoted and refreshed to the current boundary (42 / 89).
+        for with_queued_followup in [false, true] {
+            for case_idx in 0..5u8 {
+                let tid = format!(
+                    "thr-r8-jump-{}-{case_idx}",
+                    usize::from(with_queued_followup)
+                );
+                let ui = make_window_ui(&tid, &base_window);
+                let mut drv = PumpDriver::new();
 
-            let is_older = case_idx < 3;
-            match case_idx {
-                0 => {
-                    // Older(30, 10) -> 20..=29
-                    handle_intent(
-                        &ui,
-                        UiIntent::LoadOlderTranscript {
-                            consumer: PageConsumer::Transcript,
-                            thread_id: tid.clone(),
-                            before_seq: 30,
-                            limit: 10,
-                        },
-                    );
+                let is_older = case_idx < 3;
+                match case_idx {
+                    0 => {
+                        // Older(30, 10) -> 20..=29
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadOlderTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                before_seq: 30,
+                                limit: 10,
+                            },
+                        );
+                    }
+                    1 => {
+                        // Older(30, 40) -> 1..=29 (has_more=false)
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadOlderTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                before_seq: 30,
+                                limit: 40,
+                            },
+                        );
+                    }
+                    2 => {
+                        // LoadTranscriptUntilSeq { target_seq: 10, before_seq: 30 } -> 10..=29
+                        handle_intent(
+                            &ui,
+                            UiIntent::DispatchCore(Box::new(UiCommand::LoadTranscriptUntilSeq {
+                                thread_id: tid.clone(),
+                                target_seq: 10,
+                                before_seq: 30,
+                            })),
+                        );
+                    }
+                    3 => {
+                        // Newer(100, 10) -> 101..=110
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadNewerTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                after_seq: 100,
+                                limit: 10,
+                            },
+                        );
+                    }
+                    _ => {
+                        // Newer(100, 40) -> 101..=140 (has_newer=false)
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadNewerTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                after_seq: 100,
+                                limit: 40,
+                            },
+                        );
+                    }
                 }
-                1 => {
-                    // Older(30, 40) -> 1..=29 (has_more=false)
-                    handle_intent(
-                        &ui,
-                        UiIntent::LoadOlderTranscript {
-                            consumer: PageConsumer::Transcript,
-                            thread_id: tid.clone(),
-                            before_seq: 30,
-                            limit: 40,
-                        },
-                    );
-                }
-                2 => {
-                    // LoadTranscriptUntilSeq { target_seq: 10, before_seq: 30 } -> 10..=29
-                    handle_intent(
-                        &ui,
-                        UiIntent::DispatchCore(Box::new(UiCommand::LoadTranscriptUntilSeq {
-                            thread_id: tid.clone(),
-                            target_seq: 10,
-                            before_seq: 30,
-                        })),
-                    );
-                }
-                3 => {
-                    // Newer(100, 10) -> 101..=110
-                    handle_intent(
-                        &ui,
-                        UiIntent::LoadNewerTranscript {
-                            consumer: PageConsumer::Transcript,
-                            thread_id: tid.clone(),
-                            after_seq: 100,
-                            limit: 10,
-                        },
-                    );
-                }
-                _ => {
-                    // Newer(100, 40) -> 101..=140 (has_newer=false)
-                    handle_intent(
-                        &ui,
-                        UiIntent::LoadNewerTranscript {
-                            consumer: PageConsumer::Transcript,
-                            thread_id: tid.clone(),
-                            after_seq: 100,
-                            limit: 40,
-                        },
-                    );
-                }
-            }
 
-            // Queue a follow-up request behind the in-flight jump cursor (with stale outer cursor
-            // 25 / 105) to confirm promotion refreshes it to the current boundary (42 / 89)!
-            if is_older {
-                handle_intent(
+                if with_queued_followup {
+                    // Queue a follow-up request behind the in-flight jump cursor (with stale outer
+                    // cursor 25 / 105) to confirm promotion refreshes it to the current boundary
+                    // (42 / 89)!
+                    if is_older {
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadOlderTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                before_seq: 25,
+                                limit: 10,
+                            },
+                        );
+                        assert!(ui.page_coordinator.borrow().older_in_flight.is_some());
+                        assert!(
+                            ui.page_coordinator
+                                .borrow()
+                                .queued_older_transcript
+                                .is_some()
+                        );
+                    } else {
+                        handle_intent(
+                            &ui,
+                            UiIntent::LoadNewerTranscript {
+                                consumer: PageConsumer::Transcript,
+                                thread_id: tid.clone(),
+                                after_seq: 105,
+                                limit: 10,
+                            },
+                        );
+                        assert!(ui.page_coordinator.borrow().newer_in_flight.is_some());
+                        assert!(
+                            ui.page_coordinator
+                                .borrow()
+                                .queued_newer_transcript
+                                .is_some()
+                        );
+                    }
+                } else {
+                    // Pure single-request pass: verify `in_flight` holds the current generation so
+                    // `is_valid_gen == true` and the outer-cursor monotonic guard MUST fire!
+                    let coord = ui.page_coordinator.borrow();
+                    if is_older {
+                        let req = coord.older_in_flight.as_ref().expect("older in flight");
+                        assert_eq!(
+                            req.generation,
+                            coord.current_generation(
+                                PageConsumer::Transcript,
+                                crate::store::PageDirection::Older
+                            ),
+                            "R8 §3 single-request case={case_idx}: in_flight must hold latest generation"
+                        );
+                        assert!(coord.queued_older_transcript.is_none());
+                    } else {
+                        let req = coord.newer_in_flight.as_ref().expect("newer in flight");
+                        assert_eq!(
+                            req.generation,
+                            coord.current_generation(
+                                PageConsumer::Transcript,
+                                crate::store::PageDirection::Newer
+                            ),
+                            "R8 §3 single-request case={case_idx}: in_flight must hold latest generation"
+                        );
+                        assert!(coord.queued_newer_transcript.is_none());
+                    }
+                }
+
+                let ev = match case_idx {
+                    0 => {
+                        let s: Vec<i64> = (20..=29).collect();
+                        CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: tid.clone(),
+                            items: mk_seq_items(&s),
+                            total_items: 300,
+                            earliest_seq: Some(20),
+                            latest_seq: Some(29),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        })
+                    }
+                    1 => {
+                        let s: Vec<i64> = (1..=29).collect();
+                        CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: tid.clone(),
+                            items: mk_seq_items(&s),
+                            total_items: 300,
+                            earliest_seq: Some(1),
+                            latest_seq: Some(29),
+                            has_more: false,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        })
+                    }
+                    2 => {
+                        let s: Vec<i64> = (10..=29).collect();
+                        CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+                            thread_id: tid.clone(),
+                            items: mk_seq_items(&s),
+                            total_items: 300,
+                            earliest_seq: Some(10),
+                            latest_seq: Some(29),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        })
+                    }
+                    3 => {
+                        let s: Vec<i64> = (101..=110).collect();
+                        CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: tid.clone(),
+                            items: mk_seq_items(&s),
+                            total_items: 300,
+                            earliest_seq: Some(101),
+                            latest_seq: Some(110),
+                            has_more: true,
+                            has_newer: true,
+                            payload_blobs: Vec::new(),
+                        })
+                    }
+                    _ => {
+                        let s: Vec<i64> = (101..=140).collect();
+                        CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
+                            thread_id: tid.clone(),
+                            items: mk_seq_items(&s),
+                            total_items: 300,
+                            earliest_seq: Some(101),
+                            latest_seq: Some(140),
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        })
+                    }
+                };
+
+                let out = drv.process_frames(
                     &ui,
-                    UiIntent::LoadOlderTranscript {
-                        consumer: PageConsumer::Transcript,
-                        thread_id: tid.clone(),
-                        before_seq: 25,
-                        limit: 10,
-                    },
+                    vec![SubscriberFrame::Event(SequencedEvent { seq: 1, event: ev })],
+                    1,
                 );
-                assert!(ui.page_coordinator.borrow().older_in_flight.is_some());
-                assert!(
-                    ui.page_coordinator
-                        .borrow()
-                        .queued_older_transcript
-                        .is_some()
+                let (ids, seqs) = extract_ids_and_seqs(&ui);
+                assert_eq!(
+                    ids, expected_ids,
+                    "R8 §3 (followup={with_queued_followup}, case={case_idx}): IDs must stay 42..=89"
                 );
-            } else {
-                handle_intent(
-                    &ui,
-                    UiIntent::LoadNewerTranscript {
-                        consumer: PageConsumer::Transcript,
-                        thread_id: tid.clone(),
-                        after_seq: 105,
-                        limit: 10,
-                    },
+                assert_eq!(
+                    seqs, base_window,
+                    "R8 §3 (followup={with_queued_followup}, case={case_idx}): seqs must stay 42..=89"
                 );
-                assert!(ui.page_coordinator.borrow().newer_in_flight.is_some());
-                assert!(
-                    ui.page_coordinator
-                        .borrow()
-                        .queued_newer_transcript
-                        .is_some()
-                );
-            }
-
-            let ev = match case_idx {
-                0 => {
-                    let s: Vec<i64> = (20..=29).collect();
-                    CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
-                        thread_id: tid.clone(),
-                        items: mk_seq_items(&s),
-                        total_items: 300,
-                        earliest_seq: Some(20),
-                        latest_seq: Some(29),
-                        has_more: true,
-                        has_newer: true,
-                        payload_blobs: Vec::new(),
-                    })
+                {
+                    let thr = &ui.model.borrow().threads[0];
+                    assert_eq!(thr.earliest_loaded_seq, Some(42));
+                    assert_eq!(thr.latest_loaded_seq, Some(89));
+                    assert!(thr.has_older_history);
+                    assert!(thr.has_newer_history);
                 }
-                1 => {
-                    let s: Vec<i64> = (1..=29).collect();
-                    CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
-                        thread_id: tid.clone(),
-                        items: mk_seq_items(&s),
-                        total_items: 300,
-                        earliest_seq: Some(1),
-                        latest_seq: Some(29),
-                        has_more: false,
-                        has_newer: true,
-                        payload_blobs: Vec::new(),
-                    })
+                if with_queued_followup {
+                    if is_older {
+                        assert!(ui.page_coordinator.borrow().older_in_flight.is_none());
+                        assert!(
+                            ui.page_coordinator
+                                .borrow()
+                                .queued_older_transcript
+                                .is_none()
+                        );
+                        assert!(
+                            out.commands.iter().any(|c| matches!(
+                                c,
+                                UiCommand::LoadOlderTranscriptPage {
+                                    thread_id,
+                                    before_seq: 42,
+                                    limit: 10,
+                                } if thread_id == &tid
+                            )),
+                            "R8 §3 case={case_idx}: promoted queued Older page must refresh cursor to 42"
+                        );
+                    } else {
+                        assert!(ui.page_coordinator.borrow().newer_in_flight.is_none());
+                        assert!(
+                            ui.page_coordinator
+                                .borrow()
+                                .queued_newer_transcript
+                                .is_none()
+                        );
+                        assert!(
+                            out.commands.iter().any(|c| matches!(
+                                c,
+                                UiCommand::LoadNewerTranscriptPage {
+                                    thread_id,
+                                    after_seq: 89,
+                                    limit: 10,
+                                } if thread_id == &tid
+                            )),
+                            "R8 §3 case={case_idx}: promoted queued Newer page must refresh cursor to 89"
+                        );
+                    }
+                } else {
+                    assert!(ui.page_coordinator.borrow().older_in_flight.is_none());
+                    assert!(
+                        ui.page_coordinator
+                            .borrow()
+                            .older_pending_dispatch
+                            .is_none()
+                    );
+                    assert!(ui.page_coordinator.borrow().newer_in_flight.is_none());
+                    assert!(
+                        ui.page_coordinator
+                            .borrow()
+                            .newer_pending_dispatch
+                            .is_none()
+                    );
+                    assert!(
+                        ui.active_page_request.borrow().is_none(),
+                        "R8 §3 single-request case={case_idx}: active_page_request must be released"
+                    );
+                    assert!(out.commands.is_empty());
                 }
-                2 => {
-                    let s: Vec<i64> = (10..=29).collect();
-                    CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
-                        thread_id: tid.clone(),
-                        items: mk_seq_items(&s),
-                        total_items: 300,
-                        earliest_seq: Some(10),
-                        latest_seq: Some(29),
-                        has_more: true,
-                        has_newer: true,
-                        payload_blobs: Vec::new(),
-                    })
-                }
-                3 => {
-                    let s: Vec<i64> = (101..=110).collect();
-                    CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
-                        thread_id: tid.clone(),
-                        items: mk_seq_items(&s),
-                        total_items: 300,
-                        earliest_seq: Some(101),
-                        latest_seq: Some(110),
-                        has_more: true,
-                        has_newer: true,
-                        payload_blobs: Vec::new(),
-                    })
-                }
-                _ => {
-                    let s: Vec<i64> = (101..=140).collect();
-                    CoreEvent::NewerTranscriptPageLoaded(TranscriptPage {
-                        thread_id: tid.clone(),
-                        items: mk_seq_items(&s),
-                        total_items: 300,
-                        earliest_seq: Some(101),
-                        latest_seq: Some(140),
-                        has_more: true,
-                        has_newer: false,
-                        payload_blobs: Vec::new(),
-                    })
-                }
-            };
-
-            let out = drv.process_frames(
-                &ui,
-                vec![SubscriberFrame::Event(SequencedEvent { seq: 1, event: ev })],
-                1,
-            );
-            let (ids, seqs) = extract_ids_and_seqs(&ui);
-            assert_eq!(
-                ids, expected_ids,
-                "R8 §3 case={case_idx}: IDs must stay 42..=89"
-            );
-            assert_eq!(
-                seqs, base_window,
-                "R8 §3 case={case_idx}: seqs must stay 42..=89"
-            );
-            {
-                let thr = &ui.model.borrow().threads[0];
-                assert_eq!(thr.earliest_loaded_seq, Some(42));
-                assert_eq!(thr.latest_loaded_seq, Some(89));
-                assert!(thr.has_older_history);
-                assert!(thr.has_newer_history);
-            }
-            if is_older {
-                assert!(ui.page_coordinator.borrow().older_in_flight.is_none());
-                assert!(
-                    ui.page_coordinator
-                        .borrow()
-                        .queued_older_transcript
-                        .is_none()
-                );
-                assert!(
-                    out.commands.iter().any(|c| matches!(
-                        c,
-                        UiCommand::LoadOlderTranscriptPage {
-                            thread_id,
-                            before_seq: 42,
-                            limit: 10,
-                        } if thread_id == &tid
-                    )),
-                    "R8 §3 case={case_idx}: promoted queued Older page must refresh cursor to 42"
-                );
-            } else {
-                assert!(ui.page_coordinator.borrow().newer_in_flight.is_none());
-                assert!(
-                    ui.page_coordinator
-                        .borrow()
-                        .queued_newer_transcript
-                        .is_none()
-                );
-                assert!(
-                    out.commands.iter().any(|c| matches!(
-                        c,
-                        UiCommand::LoadNewerTranscriptPage {
-                            thread_id,
-                            after_seq: 89,
-                            limit: 10,
-                        } if thread_id == &tid
-                    )),
-                    "R8 §3 case={case_idx}: promoted queued Newer page must refresh cursor to 89"
-                );
             }
         }
 
@@ -20672,6 +20735,10 @@ mod tests {
                         },
                         &mut dirty,
                         &mut effects,
+                    );
+                    assert!(
+                        effects.is_empty(),
+                        "R8 §5 (inv={invalidation_kind}, b={with_valid_local_b}): late opened for invalid host must emit ZERO effects"
                     );
                     assert!(
                         !effects
