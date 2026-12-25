@@ -1081,6 +1081,9 @@ impl WorkbenchShell {
 
     /// Records the finished turn outcome for `pref_key` and marks unread if the user is not
     /// actively viewing it in the foreground (`WO-029` T1/T2/T3/T4).
+    ///
+    /// Scheduled task threads (`WO-159`) stay completely silent on normal completion: never
+    /// mark unread or trigger bolding/dots.
     pub(super) fn record_turn_finished_for_unread(
         &mut self,
         pref_key: String,
@@ -1088,7 +1091,14 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.last_turn_outcomes.insert(pref_key.clone(), outcome);
-        if !self.is_currently_viewing_pref_key(&pref_key, cx) {
+        let is_scheduled = pref_key
+            .strip_prefix("local:")
+            .is_some_and(|tid| self.store.is_scheduled_task_thread(tid));
+        if crate::sidebar::should_mark_thread_unread_on_turn_finish(
+            is_scheduled,
+            outcome,
+            self.is_currently_viewing_pref_key(&pref_key, cx),
+        ) {
             crate::theme::set_thread_unread_preference(pref_key, outcome, cx);
         }
     }

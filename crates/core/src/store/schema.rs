@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 19;
+pub const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -671,8 +671,71 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 19;
     }
 
+    if current < 20 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_020_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![20_i64, "020_system_scheduled_tasks", now_ms],
+        )?;
+        tx.commit()?;
+        current = 20;
+    }
+
     Ok(current)
 }
+
+const MIGRATION_020_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model_id TEXT,
+    thinking_level TEXT,
+    permission_mode TEXT,
+    schedule_kind TEXT NOT NULL,
+    schedule_spec_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at_ms INTEGER,
+    last_run_id TEXT,
+    last_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    last_run_status TEXT,
+    last_run_at_ms INTEGER,
+    last_finished_at_ms INTEGER,
+    last_error TEXT,
+    last_result_summary TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    os_scheduler_backend TEXT NOT NULL DEFAULT 'none',
+    os_scheduler_task_id TEXT,
+    os_sync_state TEXT NOT NULL DEFAULT 'pending',
+    os_sync_error TEXT,
+    os_synced_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_enabled_next
+    ON scheduled_tasks (enabled, next_run_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_workspace
+    ON scheduled_tasks (workspace_id, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+    run_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    trigger_source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    error_summary TEXT,
+    result_summary TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task_started
+    ON scheduled_task_runs (task_id, started_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_thread
+    ON scheduled_task_runs (thread_id);
+"#;
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {
     let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;

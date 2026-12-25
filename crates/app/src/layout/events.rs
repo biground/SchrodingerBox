@@ -1046,7 +1046,7 @@ impl WorkbenchShell {
                             cx,
                         );
                     }
-                } else if state.is_running() {
+                } else if state.is_running() && !self.store.is_scheduled_task_thread(&thread_id) {
                     self.on_session_tab_background_activated(
                         &crate::theme::local_thread_pref_key(&thread_id),
                         cx,
@@ -2441,6 +2441,27 @@ impl WorkbenchShell {
                         );
                     }
                 }
+                if operation == "UpsertScheduledTask" {
+                    if let Some(modal) = self.scheduled_task_modal.as_mut() {
+                        modal.feedback = Some((false, message.clone()));
+                    } else {
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            format!("保存定时任务失败：{message}"),
+                            cx,
+                        );
+                    }
+                }
+                if matches!(
+                    operation.as_str(),
+                    "SetScheduledTaskEnabled" | "DeleteScheduledTask" | "RunScheduledTaskNow"
+                ) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("定时任务操作失败：{message}"),
+                        cx,
+                    );
+                }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
             }
@@ -2536,6 +2557,27 @@ impl WorkbenchShell {
             CoreEvent::McpBridgeStatusUpdated(status) => {
                 self.store.apply_mcp_bridge_status(status);
                 false
+            }
+            CoreEvent::ScheduledTasksUpdated { tasks } => {
+                // WO-159: Stay completely silent on normal completion (zero toast, zero unread).
+                self.store.apply_scheduled_tasks_updated(tasks);
+                true
+            }
+            CoreEvent::ScheduledTaskRunsUpdated { task_id, runs } => {
+                self.store.apply_scheduled_task_runs_updated(task_id, runs);
+                true
+            }
+            CoreEvent::ScheduledTaskSyncCompleted { report } => {
+                if !report.errors.is_empty() {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("系统定时任务同步存在异常：{}", report.errors.join("；")),
+                        cx,
+                    );
+                    true
+                } else {
+                    false
+                }
             }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }

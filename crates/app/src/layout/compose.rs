@@ -3907,6 +3907,7 @@ impl WorkbenchShell {
     ) -> SlashMenuOverlayState {
         if self.palette.open
             || self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
         {
@@ -4141,6 +4142,7 @@ impl WorkbenchShell {
     ) -> MentionMenuOverlayState {
         if self.palette.open
             || self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
         {
@@ -4332,7 +4334,10 @@ impl WorkbenchShell {
         window: &Window,
         cx: &Context<Self>,
     ) -> bool {
-        if self.slash_template_modal_open || self.peer_manager_open {
+        if self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
+            || self.peer_manager_open
+        {
             return false;
         }
         let textarea_read = self.composer_textarea.read(cx);
@@ -4597,6 +4602,11 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        if self.scheduled_task_modal.is_some() {
+            self.close_scheduled_task_modal(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.slash_template_modal_open {
             self.close_slash_template_manager(cx);
             cx.stop_propagation();
@@ -4700,7 +4710,8 @@ impl WorkbenchShell {
             .is_some_and(|tid| self.right_files.panel.editors.contains_key(tid));
         let guard = ShellShortcutGuard {
             is_composing: false,
-            slash_template_modal_open: self.slash_template_modal_open,
+            slash_template_modal_open: self.slash_template_modal_open
+                || self.scheduled_task_modal.is_some(),
             peer_manager_open: self.peer_manager_open,
             dangerous_confirm_open: self.pending_slash_template_delete_confirm.is_some(),
             palette_open: self.palette.open,
@@ -4872,7 +4883,11 @@ impl WorkbenchShell {
             return;
         }
 
-        if self.slash_template_modal_open || self.peer_manager_open || self.is_lightbox_open(cx) {
+        if self.slash_template_modal_open
+            || self.scheduled_task_modal.is_some()
+            || self.peer_manager_open
+            || self.is_lightbox_open(cx)
+        {
             return;
         }
         let textarea_read = self.composer_textarea.read(cx);

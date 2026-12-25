@@ -195,6 +195,37 @@ impl SessionCredentialRegistry {
         Ok(cred)
     }
 
+    /// Generates a dedicated 256-bit CSPRNG bearer token reserved for the local OS task
+    /// scheduler endpoint (`schedule-endpoint.json`, `WO-159`).
+    pub fn issue_system_scheduler_token(&self) -> Result<SessionCredential, PipeControlError> {
+        let token = generate_random_bearer_token_hex()?;
+        let issued_at_ms = unix_epoch_ms();
+        let cred = SessionCredential {
+            token: token.clone(),
+            local_thread_id: crate::schedule::SYSTEM_SCHEDULER_THREAD_ID.to_string(),
+            harness: HarnessKind::Codex,
+            caller_principal: crate::schedule::SYSTEM_SCHEDULER_PRINCIPAL.to_string(),
+            issued_at_ms,
+            expires_at_ms: None,
+            revoked: false,
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (
+            crate::schedule::SYSTEM_SCHEDULER_THREAD_ID.to_string(),
+            "scheduler",
+        );
+        if let Some(old_token) = guard.active_by_session.insert(key, token.clone())
+            && let Some(old_entry) = guard.by_token.get_mut(&old_token)
+        {
+            old_entry.revoked = true;
+        }
+        guard.by_token.insert(token, cred.clone());
+        Ok(cred)
+    }
+
     /// Validates `token` at `now_ms` and returns its immutable session identity binding.
     pub fn verify(&self, token: &str, now_ms: i64) -> Result<SessionCredential, TokenAuthError> {
         let trimmed = token.trim();

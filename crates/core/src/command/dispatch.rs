@@ -904,6 +904,12 @@ impl CoreWorker {
                     Some("会话回合已主动中止"),
                     now,
                 );
+                self.settle_scheduled_task_run_for_thread(
+                    &thread_id,
+                    WatchTerminalOutcome::Cancelled,
+                    Some("会话回合已主动中止"),
+                    now,
+                );
                 let _ = cancel_undelivered_watches_for_target(
                     &mut self.db,
                     &thread_id,
@@ -2941,6 +2947,30 @@ impl CoreWorker {
             }
             UiCommand::RemoveMcpBridgeSubscription { subscription_id } => {
                 self.handle_remove_mcp_bridge_subscription(&subscription_id, now);
+                Ok(None)
+            }
+            UiCommand::UpsertScheduledTask { draft } => {
+                self.handle_upsert_scheduled_task(draft, now)?;
+                Ok(None)
+            }
+            UiCommand::SetScheduledTaskEnabled { task_id, enabled } => {
+                self.handle_set_scheduled_task_enabled(&task_id, enabled, now)?;
+                Ok(None)
+            }
+            UiCommand::DeleteScheduledTask { task_id } => {
+                self.handle_delete_scheduled_task(&task_id, now)?;
+                Ok(None)
+            }
+            UiCommand::RunScheduledTaskNow { task_id } => {
+                self.trigger_scheduled_task(&task_id, "manual", None, true, now)?;
+                Ok(None)
+            }
+            UiCommand::LoadScheduledTaskRuns { task_id, limit } => {
+                self.handle_load_scheduled_task_runs(&task_id, limit);
+                Ok(None)
+            }
+            UiCommand::SyncScheduledTasksWithOs => {
+                self.sync_scheduled_tasks_with_os(now);
                 Ok(None)
             }
             UiCommand::SubmitPrompt { .. }

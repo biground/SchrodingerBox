@@ -169,6 +169,10 @@ pub struct CoreRuntimeConfig {
     pub peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints and forces outbound peer RPCs over Relay (`M7-04`).
     pub peer_disable_direct_for_test: bool,
+    /// When `true`, `CoreRuntime` synchronizes persisted scheduled tasks with the host OS native
+    /// task scheduler (`schtasks` / `launchd` / `systemd` / `crontab`, `WO-159`).
+    /// Defaults to `false` so unit/integration tests never mutate the developer's OS scheduler.
+    pub enable_os_scheduler_sync: bool,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -196,6 +200,7 @@ impl Default for CoreRuntimeConfig {
             peer_relay_url: None,
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
+            enable_os_scheduler_sync: false,
         }
     }
 }
@@ -306,6 +311,11 @@ impl CoreRuntimeConfig {
 
     pub fn with_peer_disable_direct_for_test(mut self, disable: bool) -> Self {
         self.peer_disable_direct_for_test = disable;
+        self
+    }
+
+    pub fn with_os_scheduler_sync(mut self, enabled: bool) -> Self {
+        self.enable_os_scheduler_sync = enabled;
         self
     }
 }
@@ -866,6 +876,30 @@ pub enum UiCommand {
     RemoveMcpBridgeSubscription {
         subscription_id: String,
     },
+    /// Creates or updates a system-level scheduled task in SQLite and syncs the OS scheduler (`WO-159`).
+    UpsertScheduledTask {
+        draft: crate::schedule::ScheduledTaskDraft,
+    },
+    /// Enables or disables a scheduled task and registers/removes it from the OS scheduler (`WO-159`).
+    SetScheduledTaskEnabled {
+        task_id: String,
+        enabled: bool,
+    },
+    /// Deletes a scheduled task from SQLite and removes its OS scheduler job (`WO-159`).
+    DeleteScheduledTask {
+        task_id: String,
+    },
+    /// Immediately triggers a scheduled task run in the background (`WO-159`).
+    RunScheduledTaskNow {
+        task_id: String,
+    },
+    /// Loads recent execution run history for `task_id` (`WO-159`).
+    LoadScheduledTaskRuns {
+        task_id: String,
+        limit: usize,
+    },
+    /// Reconciles all persisted scheduled tasks bidirectionally with the OS native scheduler (`WO-159`).
+    SyncScheduledTasksWithOs,
     Shutdown,
 }
 
@@ -977,6 +1011,12 @@ impl UiCommand {
             Self::ConfigureMcpBridge { .. } => "ConfigureMcpBridge",
             Self::RotateMcpBridgeToken => "RotateMcpBridgeToken",
             Self::RemoveMcpBridgeSubscription { .. } => "RemoveMcpBridgeSubscription",
+            Self::UpsertScheduledTask { .. } => "UpsertScheduledTask",
+            Self::SetScheduledTaskEnabled { .. } => "SetScheduledTaskEnabled",
+            Self::DeleteScheduledTask { .. } => "DeleteScheduledTask",
+            Self::RunScheduledTaskNow { .. } => "RunScheduledTaskNow",
+            Self::LoadScheduledTaskRuns { .. } => "LoadScheduledTaskRuns",
+            Self::SyncScheduledTasksWithOs => "SyncScheduledTasksWithOs",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -1479,6 +1519,19 @@ pub enum CoreEvent {
     },
     /// Live status snapshot of the external MCP gateway after startup or control-plane updates (`WO-137A`).
     McpBridgeStatusUpdated(crate::mcp_bridge::McpBridgeStatusSnapshot),
+    /// Full authoritative list of persisted system-level scheduled tasks (`WO-159`).
+    ScheduledTasksUpdated {
+        tasks: Vec<crate::schedule::ScheduledTaskRecord>,
+    },
+    /// Recent execution history for one scheduled task (`WO-159`).
+    ScheduledTaskRunsUpdated {
+        task_id: String,
+        runs: Vec<crate::schedule::ScheduledTaskRunRecord>,
+    },
+    /// Result of bidirectional SQLite <-> OS native task scheduler reconciliation (`WO-159`).
+    ScheduledTaskSyncCompleted {
+        report: crate::schedule::ScheduledTaskSyncReport,
+    },
     Error {
         operation: String,
         message: String,
