@@ -1,0 +1,974 @@
+//! Worktree Git status/diff primitives, line-level [`DiffAnchor`] codec, large-diff folding plan,
+//! and the independent [`PREFLIGHT_SLOT_DIFF_ANNOTATIONS`] preflight reviewer (`WO-211`).
+//!
+//! Architecture invariants:
+//! - Runs independently of whether the right inspector panel is currently mounted or closed.
+//! - Registers exclusively under [`PREFLIGHT_SLOT_DIFF_ANNOTATIONS`] without touching `210`'s
+//!   [`crate::contracts::PREFLIGHT_SLOT_MESSAGE_ANNOTATIONS`] slot.
+//! - Tracks per-`(draft_key)` request version & `request_id`: delayed async results for an older
+//!   `draft_version` or superseded `request_id` NEVER unlock or mutate a newer draft.
+//! - Returns `StaleLocked` carrying **every** mismatched `stale_annotation_ids` entry and fails
+//!   closed (`Blocked`) on malformed anchors, wrong thread ownership, or unreadable Git state.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use nsh_core::prelude::*;
+use workbench_core::model::{DraftAnnotation, UnifiedDiffFile};
+
+use crate::contracts::{
+    DIFF_ANNOTATION_TARGET_PREFIX, PREFLIGHT_SLOT_DIFF_ANNOTATIONS, PreflightRevalidateNotice,
+    PreflightReviewOutcome, PreflightReviewPort, PreflightReviewRequest,
+};
+use crate::store::UiStore;
+
+/// Default maximum rendered lines per file before large-diff folding kicks in (`A/cards/mod.rs`).
+pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 240;
+
+/// Worktree Git change classification matching `crates/app/src/right_panel/files.rs`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum GitGroup {
+    Conflict,
+    Unstaged,
+    Staged,
+    Untracked,
+}
+
+impl GitGroup {
+    pub const ALL: [Self; 4] = [
+        Self::Conflict,
+        Self::Unstaged,
+        Self::Staged,
+        Self::Untracked,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Conflict => "冲突",
+            Self::Unstaged => "未暂存",
+            Self::Staged => "已暂存",
+            Self::Untracked => "未跟踪",
+        }
+    }
+}
+
+/// One changed file row in the local worktree Git status list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitRow {
+    pub group: GitGroup,
+    pub path: String,
+    pub status: char,
+}
+
+/// Snapshot of local worktree Git status and optional selected file patch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitSnapshot {
+    pub root: String,
+    pub base: String,
+    pub rows: Vec<GitRow>,
+    pub patch: Option<Result<UnifiedDiffFile, String>>,
+}
+
+/// Render line budget plan for a [`UnifiedDiffFile`] enforcing large-diff folding protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRenderPlan {
+    /// Pairs of `(hunk_index, visible_line_count)` to paint.
+    pub visible_hunks: Vec<(usize, usize)>,
+    pub visible_lines: usize,
+    pub omitted_lines: usize,
+    pub total_lines: usize,
+}
+
+/// Plans visible hunks/lines for `file` under an optional `max_lines` folding cap.
+pub fn plan_diff_render_lines(file: &UnifiedDiffFile, max_lines: Option<usize>) -> DiffRenderPlan {
+    let total_lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let Some(limit) = max_lines else {
+        let visible_hunks = file
+            .hunks
+            .iter()
+            .enumerate()
+            .map(|(ix, h)| (ix, h.lines.len()))
+            .collect();
+        return DiffRenderPlan {
+            visible_hunks,
+            visible_lines: total_lines,
+            omitted_lines: 0,
+            total_lines,
+        };
+    };
+
+    let mut remaining = limit;
+    let mut visible_hunks = Vec::new();
+    let mut visible_lines = 0usize;
+    for (ix, hunk) in file.hunks.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let take = hunk.lines.len().min(remaining);
+        visible_hunks.push((ix, take));
+        visible_lines += take;
+        remaining -= take;
+    }
+    let omitted_lines = total_lines.saturating_sub(visible_lines);
+    DiffRenderPlan {
+        visible_hunks,
+        visible_lines,
+        omitted_lines,
+        total_lines,
+    }
+}
+
+/// Builds a stable toggle key for expanding/collapsing a large diff file.
+pub fn diff_full_expand_key(scope: &str, path: &str) -> String {
+    format!("__diff_full__:{scope}:{path}")
+}
+
+fn run_git(root: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .current_dir(root)
+        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "无法以 UTF-8 读取 Git 输出".to_owned())
+}
+
+pub fn is_safe_relative_git_path(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Parses `git status --porcelain=v1 -z --no-renames --untracked-files=all` output.
+pub fn parse_git_status(raw: &str) -> Result<Vec<GitRow>, String> {
+    use GitGroup::{Conflict, Staged, Unstaged, Untracked};
+    let mut rows = Vec::new();
+    for rec in raw.split_terminator('\0') {
+        let (xy, path) = rec.split_at_checked(3).ok_or("Git 状态记录不完整")?;
+        if !is_safe_relative_git_path(path) || !xy.ends_with(' ') {
+            return Err("Git 路径无效".to_owned());
+        }
+        let mut push = |group, status| {
+            rows.push(GitRow {
+                group,
+                status,
+                path: path.to_owned(),
+            });
+        };
+        match &xy[..2] {
+            "??" => push(Untracked, '?'),
+            "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => push(Conflict, 'U'),
+            _ => {
+                let x = xy.as_bytes()[0] as char;
+                let y = xy.as_bytes()[1] as char;
+                if y != ' ' {
+                    push(Unstaged, y);
+                }
+                if x != ' ' {
+                    push(Staged, x);
+                }
+            }
+        }
+    }
+    rows.sort_by_key(|r| r.group);
+    Ok(rows)
+}
+
+/// Resolves the current HEAD commit hash (or unborn branch label) for `root`.
+pub fn git_base(root: &str) -> Result<String, String> {
+    run_git(root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .or_else(|_| {
+            run_git(root, &["symbolic-ref", "HEAD"]).map(|s| format!("空树 · {}", s.trim()))
+        })
+}
+
+/// Reads the unified diff patch for `(root, group, path)` with strict worktree confinement.
+pub fn git_patch(root: &str, group: GitGroup, path: &str) -> Result<UnifiedDiffFile, String> {
+    if !is_safe_relative_git_path(path) {
+        return Err("无效的相对路径".to_owned());
+    }
+    let raw = if group == GitGroup::Untracked {
+        if run_git(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                path,
+            ],
+        )?
+        .trim_end_matches('\0')
+            != path
+        {
+            return Err("文件已移出未跟踪分组".to_owned());
+        }
+        let full = Path::new(root).join(path);
+        let meta = full.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file()
+            || meta.len() > 2 * 1024 * 1024
+            || !full
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(Path::new(root).canonicalize().map_err(|e| e.to_string())?)
+        {
+            return Err("仅预览工作树内不超过 2 MiB 的普通文本文件".to_owned());
+        }
+        let text = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+        if text.contains('\0') {
+            return Err("二进制文件无法按行预览".to_owned());
+        }
+        let mut raw = format!("@@ -0,0 +1,{} @@\n", text.lines().count());
+        for line in text.lines() {
+            raw.push('+');
+            raw.push_str(line);
+            raw.push('\n');
+        }
+        raw
+    } else {
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--unified=3",
+        ];
+        match group {
+            GitGroup::Staged => args.push("--cached"),
+            GitGroup::Conflict => args.push("--ours"),
+            GitGroup::Unstaged | GitGroup::Untracked => {}
+        }
+        args.extend(["--", path]);
+        let output = run_git(root, &args)?;
+        let start = output
+            .match_indices("@@ ")
+            .find(|(i, _)| *i == 0 || output.as_bytes()[i - 1] == b'\n')
+            .map(|(i, _)| i)
+            .ok_or("没有可显示的文本差异，请刷新状态")?;
+        output[start..].to_owned()
+    };
+    Ok(UnifiedDiffFile::from_unified_diff(path, &raw, false))
+}
+
+/// Captures a complete worktree Git status snapshot plus optional selected file patch.
+pub fn git_snapshot(dir: &str, selected: Option<&GitRow>) -> Result<GitSnapshot, String> {
+    let root = run_git(dir, &["rev-parse", "--show-toplevel"])?
+        .trim_end_matches(['\n', '\r'])
+        .to_owned();
+    let base = git_base(&root)?;
+    let rows = parse_git_status(&run_git(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+    )?)?;
+    let patch = selected.map(|row| {
+        if rows
+            .iter()
+            .any(|r| r.group == row.group && r.path == row.path)
+        {
+            git_patch(&root, row.group, &row.path)
+        } else {
+            Err("文件状态已改变，请返回列表".to_owned())
+        }
+    });
+    Ok(GitSnapshot {
+        root,
+        base,
+        rows,
+        patch,
+    })
+}
+
+/// Line-level Worktree Diff annotation anchor wire-compatible with GPUI `workbench-diff-v1|`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffAnchor {
+    pub thread: String,
+    pub root: String,
+    pub path: String,
+    pub base: String,
+    pub group: GitGroup,
+    pub old: bool,
+    pub number: u32,
+    pub original: String,
+    pub stale: bool,
+}
+
+impl DiffAnchor {
+    /// Human-readable short anchor header embedded in the quoted excerpt.
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {} {} · {} · {}",
+            self.path,
+            if self.old { "旧" } else { "新" },
+            self.number,
+            self.group.label(),
+            self.base.chars().take(10).collect::<String>()
+        )
+    }
+
+    /// Serializes this anchor into a [`DraftAnnotation`] carrying `workbench-diff-v1|...`.
+    pub fn annotation(&self, id: String, note: String) -> DraftAnnotation {
+        let escape = |s: &str| s.replace('%', "%25").replace('|', "%7C");
+        let target = format!(
+            "{DIFF_ANNOTATION_TARGET_PREFIX}{}|{}|{}|{}|{}|{}|{}|{}",
+            escape(&self.thread),
+            escape(&self.root),
+            escape(&self.path),
+            escape(&self.base),
+            self.group.label(),
+            self.old,
+            self.number,
+            self.stale
+        );
+        let label = self.label();
+        let quote = format!("{label}\n{}", self.original);
+        DraftAnnotation::new(id, target, label.len() + 1..quote.len(), quote, note)
+    }
+
+    /// Parses a [`DraftAnnotation`] back into a structured [`DiffAnchor`].
+    pub fn decode(ann: &DraftAnnotation) -> Option<Self> {
+        let mut parts = ann
+            .target_item_id
+            .strip_prefix(DIFF_ANNOTATION_TARGET_PREFIX)?
+            .split('|');
+        let unescape = |s: &str| s.replace("%7C", "|").replace("%25", "%");
+        let thread = unescape(parts.next()?);
+        let root = unescape(parts.next()?);
+        let path = unescape(parts.next()?);
+        let base = unescape(parts.next()?);
+        let kind = parts.next()?;
+        let group = GitGroup::ALL.into_iter().find(|g| g.label() == kind)?;
+        let old = parts.next()?.parse().ok()?;
+        let number = parts.next()?.parse().ok()?;
+        let stale = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || number == 0 {
+            return None;
+        }
+        let original = ann.quote.get(ann.primary_range())?.to_owned();
+        Some(Self {
+            thread,
+            root,
+            path,
+            base,
+            group,
+            old,
+            number,
+            original,
+            stale,
+        })
+    }
+
+    /// Resolves this anchor against the live Git worktree on disk (same `root`, `group`, `path`,
+    /// `old`/`new` side, and line `number`).
+    pub fn current_on_disk(&self) -> Result<Option<Self>, String> {
+        let base = git_base(&self.root)?;
+        let patch = git_patch(&self.root, self.group, &self.path)?;
+        let line = patch
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .find(|l| (if self.old { l.old_line } else { l.new_line }) == Some(self.number));
+        Ok(line.map(|l| Self {
+            base,
+            original: l.content.clone(),
+            stale: false,
+            ..self.clone()
+        }))
+    }
+
+    /// Latches `stale = true` in the encoded annotation target ID.
+    pub fn mark_stale(&mut self, ann: &mut DraftAnnotation) {
+        self.stale = true;
+        ann.target_item_id = self.annotation(String::new(), String::new()).target_item_id;
+    }
+
+    /// Explicitly rebinds a stale annotation to this fresh anchor snapshot.
+    pub fn rebind(&self, ann: &mut DraftAnnotation) {
+        let mut next = self.clone();
+        next.stale = false;
+        *ann = next.annotation(ann.id.clone(), ann.note.clone());
+    }
+}
+
+/// Fast synchronous owner/staleness guard suitable for UI render paths (never runs Git on paint).
+pub fn is_blocked_diff_target(ann: &DraftAnnotation, draft_owner_key: Option<&str>) -> bool {
+    ann.target_item_id
+        .starts_with(DIFF_ANNOTATION_TARGET_PREFIX)
+        && DiffAnchor::decode(ann)
+            .is_none_or(|a| a.stale || draft_owner_key != Some(a.thread.as_str()))
+}
+
+/// Result of verifying a single [`DiffAnchor`] against disk/Git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffAnchorCheckResult {
+    /// `root`, `path`, `group`, `old/new` line number, `base`, and `original` all matched exactly.
+    Matched,
+    /// Anchor no longer matches live Git diff; carries optional current line candidate for rebind.
+    Stale { current: Option<DiffAnchor> },
+    /// Worktree/Git is unreadable or inaccessible (fail-closed `Blocked`).
+    Blocked { reason: String },
+}
+
+/// Abstraction over live Git disk verification so production uses real Git while tests can inject
+/// deterministic verifiers (sync or deferred async).
+pub trait DiffAnchorVerifier: Send + Sync {
+    fn verify_anchor(&self, anchor: &DiffAnchor) -> DiffAnchorCheckResult;
+}
+
+/// Production disk verifier querying real `git_base` and `git_patch` off the UI thread.
+pub struct GitDiskDiffVerifier;
+
+impl DiffAnchorVerifier for GitDiskDiffVerifier {
+    fn verify_anchor(&self, anchor: &DiffAnchor) -> DiffAnchorCheckResult {
+        if anchor.root.trim().is_empty() || !is_safe_relative_git_path(&anchor.path) {
+            return DiffAnchorCheckResult::Blocked {
+                reason: format!("Diff 批注路径或根目录无效：{}", anchor.path),
+            };
+        }
+        let base = match git_base(&anchor.root) {
+            Ok(b) => b,
+            Err(err) => {
+                return DiffAnchorCheckResult::Blocked {
+                    reason: format!("无法读取工作区 Git 基线（{}）：{err}", anchor.root),
+                };
+            }
+        };
+        let patch = match git_patch(&anchor.root, anchor.group, &anchor.path) {
+            Ok(p) => p,
+            Err(err) => {
+                // If the file moved out of its group or diff disappeared, classify as Stale
+                // when the repository itself is readable; otherwise fail closed as Blocked.
+                if err.contains("没有可显示的文本差异")
+                    || err.contains("文件已移出未跟踪分组")
+                    || err.contains("文件状态已改变")
+                {
+                    return DiffAnchorCheckResult::Stale { current: None };
+                }
+                return DiffAnchorCheckResult::Blocked {
+                    reason: format!("读取 Diff 补丁失败（{}）：{err}", anchor.path),
+                };
+            }
+        };
+        let found =
+            patch.hunks.iter().flat_map(|h| &h.lines).find(|l| {
+                (if anchor.old { l.old_line } else { l.new_line }) == Some(anchor.number)
+            });
+        let Some(line) = found else {
+            return DiffAnchorCheckResult::Stale { current: None };
+        };
+        let current = DiffAnchor {
+            base,
+            original: line.content.clone(),
+            stale: false,
+            ..anchor.clone()
+        };
+        if current == *anchor {
+            DiffAnchorCheckResult::Matched
+        } else {
+            DiffAnchorCheckResult::Stale {
+                current: Some(current),
+            }
+        }
+    }
+}
+
+/// Batch verification output for one `(draft_key, draft_version, request_id)` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffPreflightBatchResult {
+    pub outcome: PreflightReviewOutcome,
+    /// Optional rebind candidates keyed by `annotation.id` for stale anchors.
+    pub rebind_candidates: BTreeMap<String, Option<DiffAnchor>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedPreflightEntry {
+    request_id: u64,
+    draft_version: u64,
+    fingerprint: String,
+    result: DiffPreflightBatchResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightPreflightEntry {
+    request_id: u64,
+    draft_version: u64,
+    fingerprint: String,
+}
+
+/// Execution mode for [`DiffPreflightReviewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffPreflightExecutionMode {
+    /// Production mode: returns `Loading { request_id }` and runs `verifier` asynchronously
+    /// (via NSH `spawn`/`blocking` when OS runtime exists, or awaiting manual completion in tests).
+    Async,
+    /// Immediate mode: runs `verifier` synchronously inside `review_before_submit` (useful for
+    /// deterministic unit tests asserting immediate `Ready`/`StaleLocked`/`Blocked`).
+    Sync,
+}
+
+/// Independent `PREFLIGHT_SLOT_DIFF_ANNOTATIONS` coordinator that remains alive even when the
+/// right inspector panel is closed (`WO-211`, R2 §四).
+pub struct DiffPreflightCoordinator {
+    verifier: std::sync::Arc<dyn DiffAnchorVerifier>,
+    mode: RefCell<DiffPreflightExecutionMode>,
+    /// Latest known `(draft_version, request_id)` per `draft_key` to reject delayed older results.
+    latest_version_by_draft: RefCell<BTreeMap<String, (u64, u64)>>,
+    in_flight: RefCell<BTreeMap<String, InFlightPreflightEntry>>,
+    cached: RefCell<BTreeMap<String, CachedPreflightEntry>>,
+    /// Rebind candidates surfaced to the Diff review panel when open (`annotation_id -> candidate`).
+    pub rebind_candidates: RefCell<BTreeMap<String, Option<DiffAnchor>>>,
+}
+
+impl Default for DiffPreflightCoordinator {
+    fn default() -> Self {
+        Self::new(
+            std::sync::Arc::new(GitDiskDiffVerifier),
+            DiffPreflightExecutionMode::Async,
+        )
+    }
+}
+
+impl DiffPreflightCoordinator {
+    pub fn new(
+        verifier: std::sync::Arc<dyn DiffAnchorVerifier>,
+        mode: DiffPreflightExecutionMode,
+    ) -> Self {
+        Self {
+            verifier,
+            mode: RefCell::new(mode),
+            latest_version_by_draft: RefCell::new(BTreeMap::new()),
+            in_flight: RefCell::new(BTreeMap::new()),
+            cached: RefCell::new(BTreeMap::new()),
+            rebind_candidates: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// Computes a deterministic fingerprint over all Diff annotations in a preflight request.
+    pub fn annotations_fingerprint(annotations: &[DraftAnnotation]) -> String {
+        let mut buf = String::new();
+        for ann in annotations {
+            if !ann
+                .target_item_id
+                .starts_with(DIFF_ANNOTATION_TARGET_PREFIX)
+            {
+                continue;
+            }
+            buf.push_str(&ann.id);
+            buf.push('\u{1f}');
+            buf.push_str(&ann.target_item_id);
+            buf.push('\u{1f}');
+            buf.push_str(&ann.source_start.to_string());
+            buf.push(':');
+            buf.push_str(&ann.source_end.to_string());
+            buf.push('\u{1f}');
+            buf.push_str(&ann.quote);
+            buf.push('\u{1e}');
+        }
+        buf
+    }
+
+    /// Invalidates cached/in-flight verification for `draft_key` (e.g. when a draft mutates).
+    pub fn invalidate_draft(&self, draft_key: &str) {
+        self.in_flight.borrow_mut().remove(draft_key);
+        self.cached.borrow_mut().remove(draft_key);
+    }
+
+    /// Clears all cached/in-flight state (e.g. when switching workspace or reloading Git).
+    pub fn clear_all(&self) {
+        self.in_flight.borrow_mut().clear();
+        self.cached.borrow_mut().clear();
+    }
+
+    /// Performs pure synchronous validation of Diff annotations' structure, ownership, and stale
+    /// latches before any disk/Git I/O.
+    ///
+    /// Returns `Ok(decoded_pairs)` when every Diff annotation is structurally valid, belongs to
+    /// the target draft/thread, and is not already latched `stale == true`.
+    /// Returns `Err(outcome)` with `Blocked` or `StaleLocked` otherwise.
+    pub fn validate_structural(
+        request: &PreflightReviewRequest,
+    ) -> Result<Vec<(String, DiffAnchor)>, PreflightReviewOutcome> {
+        let diff_anns: Vec<&DraftAnnotation> = request
+            .annotations
+            .iter()
+            .filter(|a| a.target_item_id.starts_with(DIFF_ANNOTATION_TARGET_PREFIX))
+            .collect();
+        if diff_anns.is_empty() {
+            return Ok(Vec::new());
+        }
+        if request.host_id.is_some() {
+            return Err(PreflightReviewOutcome::Blocked {
+                reason: "远端会话不支持携带本机工作区 Diff 批注发送，请先移除 Diff 批注".to_owned(),
+            });
+        }
+
+        let expected_thread = request
+            .thread_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!request.draft_key.trim().is_empty()).then_some(request.draft_key.as_str())
+            });
+
+        let mut decoded = Vec::with_capacity(diff_anns.len());
+        let mut latched_stale_ids = Vec::new();
+        let mut seen_stale = HashSet::new();
+
+        for ann in diff_anns {
+            let Some(anchor) = DiffAnchor::decode(ann) else {
+                return Err(PreflightReviewOutcome::Blocked {
+                    reason: format!(
+                        "Diff 批注（{}）锚点格式已损坏，已阻止发送并保留草稿",
+                        ann.id
+                    ),
+                });
+            };
+            if expected_thread != Some(anchor.thread.as_str()) {
+                return Err(PreflightReviewOutcome::Blocked {
+                    reason: format!(
+                        "Diff 批注（{}）归属会话（{}）与当前发送目标不匹配，已阻止发送",
+                        ann.id, anchor.thread
+                    ),
+                });
+            }
+            if anchor.stale {
+                if seen_stale.insert(ann.id.clone()) {
+                    latched_stale_ids.push(ann.id.clone());
+                }
+            } else {
+                decoded.push((ann.id.clone(), anchor));
+            }
+        }
+
+        if !latched_stale_ids.is_empty() {
+            return Err(PreflightReviewOutcome::StaleLocked {
+                request_id: request.request_id,
+                stale_annotation_ids: latched_stale_ids,
+                reason: "部分 Diff 批注已过期锁存，请重新绑定或移除后再发送".to_owned(),
+            });
+        }
+
+        Ok(decoded)
+    }
+
+    /// Runs `verifier` across all decoded `(annotation_id, DiffAnchor)` pairs and aggregates
+    /// priority `Blocked > StaleLocked (all mismatched IDs) > Ready`.
+    pub fn evaluate_anchors(
+        verifier: &dyn DiffAnchorVerifier,
+        request_id: u64,
+        decoded: &[(String, DiffAnchor)],
+    ) -> DiffPreflightBatchResult {
+        let mut stale_ids = Vec::new();
+        let mut stale_paths = Vec::new();
+        let mut blocked_reasons = Vec::new();
+        let mut rebind_candidates = BTreeMap::new();
+
+        for (ann_id, anchor) in decoded {
+            match verifier.verify_anchor(anchor) {
+                DiffAnchorCheckResult::Matched => {}
+                DiffAnchorCheckResult::Stale { current } => {
+                    if !stale_ids.contains(ann_id) {
+                        stale_ids.push(ann_id.clone());
+                    }
+                    if !stale_paths.contains(&anchor.path) {
+                        stale_paths.push(anchor.path.clone());
+                    }
+                    rebind_candidates.insert(ann_id.clone(), current);
+                }
+                DiffAnchorCheckResult::Blocked { reason } => {
+                    if !blocked_reasons.contains(&reason) {
+                        blocked_reasons.push(reason);
+                    }
+                }
+            }
+        }
+
+        let outcome = if !blocked_reasons.is_empty() {
+            PreflightReviewOutcome::Blocked {
+                reason: blocked_reasons.join("；"),
+            }
+        } else if !stale_ids.is_empty() {
+            PreflightReviewOutcome::StaleLocked {
+                request_id,
+                stale_annotation_ids: stale_ids.clone(),
+                reason: format!(
+                    "{} 条 Diff 批注与当前工作区差异不再匹配（{}），请重新绑定或移除后再发送",
+                    stale_ids.len(),
+                    stale_paths.join("、")
+                ),
+            }
+        } else {
+            PreflightReviewOutcome::Ready
+        };
+
+        DiffPreflightBatchResult {
+            outcome,
+            rebind_candidates,
+        }
+    }
+
+    /// Commits a completed async verification result ONLY if `(draft_version, request_id)` still
+    /// matches the latest active request for `draft_key` AND the live draft in `ui` has not moved
+    /// to a newer version (`R2 §四`: older version result NEVER unlocks a newer draft!).
+    ///
+    /// Returns `true` when accepted and [`PreflightRevalidateNotice`] was emitted to `208`.
+    pub fn complete_async_verification(
+        &self,
+        ui: &UiStore,
+        request_id: u64,
+        draft_key: &str,
+        draft_version: u64,
+        fingerprint: String,
+        batch_result: DiffPreflightBatchResult,
+    ) -> bool {
+        // 1. Reject if a newer draft_version or newer request_id has already superseded this one.
+        let version_is_latest = self
+            .latest_version_by_draft
+            .borrow()
+            .get(draft_key)
+            .is_some_and(|&(latest_ver, latest_req)| {
+                latest_ver == draft_version && latest_req == request_id
+            });
+        if !version_is_latest {
+            return false;
+        }
+
+        // 2. Reject if the live draft payload in `UiStore` has moved past `draft_version`.
+        let owner_opt = (!draft_key.is_empty()).then_some(draft_key);
+        let live_payload = ui.model.borrow().draft_payload_for(owner_opt);
+        if live_payload.version != draft_version {
+            // Draft mutated while background Git read was running -> drop stale result.
+            self.in_flight.borrow_mut().remove(draft_key);
+            return false;
+        }
+        if Self::annotations_fingerprint(&live_payload.annotations) != fingerprint {
+            self.in_flight.borrow_mut().remove(draft_key);
+            return false;
+        }
+
+        // 3. Clear matching in-flight slot, store verified cache & rebind candidates.
+        {
+            let mut in_flight = self.in_flight.borrow_mut();
+            if in_flight
+                .get(draft_key)
+                .is_some_and(|e| e.request_id == request_id && e.draft_version == draft_version)
+            {
+                in_flight.remove(draft_key);
+            }
+        }
+        {
+            let mut rebinds = self.rebind_candidates.borrow_mut();
+            for (ann_id, cand) in &batch_result.rebind_candidates {
+                rebinds.insert(ann_id.clone(), cand.clone());
+            }
+        }
+        self.cached.borrow_mut().insert(
+            draft_key.to_owned(),
+            CachedPreflightEntry {
+                request_id,
+                draft_version,
+                fingerprint,
+                result: batch_result,
+            },
+        );
+
+        // 4. Emit `PreflightRevalidateNotice` to `208` so pending send re-evaluates cleanly.
+        let notice = PreflightRevalidateNotice {
+            request_id,
+            draft_key: draft_key.to_owned(),
+            draft_version,
+            source_slot: PREFLIGHT_SLOT_DIFF_ANNOTATIONS,
+        };
+        ui.preflight_revalidate.notify(ui, &notice);
+        true
+    }
+
+    /// Runs the configured verifier synchronously for a pending async request and feeds it through
+    /// [`Self::complete_async_verification`]. Useful in tests and headless completion hooks.
+    pub fn finish_pending_with_verifier(
+        &self,
+        ui: &UiStore,
+        request: &PreflightReviewRequest,
+    ) -> bool {
+        let Ok(decoded) = Self::validate_structural(request) else {
+            return false;
+        };
+        let fingerprint = Self::annotations_fingerprint(&request.annotations);
+        let result = Self::evaluate_anchors(self.verifier.as_ref(), request.request_id, &decoded);
+        self.complete_async_verification(
+            ui,
+            request.request_id,
+            &request.draft_key,
+            request.draft_version,
+            fingerprint,
+            result,
+        )
+    }
+
+    /// Returns whether `draft_key` currently has an in-flight async verification.
+    pub fn has_in_flight(&self, draft_key: &str) -> bool {
+        self.in_flight.borrow().contains_key(draft_key)
+    }
+
+    /// Updates execution mode (`Async` vs `Sync`).
+    pub fn set_mode(&self, mode: DiffPreflightExecutionMode) {
+        *self.mode.borrow_mut() = mode;
+    }
+}
+
+/// [`PreflightReviewPort`] adapter backed by [`DiffPreflightCoordinator`].
+pub struct DiffPreflightReviewer {
+    coordinator: Rc<DiffPreflightCoordinator>,
+    ui_weak: RefCell<Option<std::rc::Weak<UiStore>>>,
+}
+
+impl DiffPreflightReviewer {
+    pub fn new(coordinator: Rc<DiffPreflightCoordinator>, ui: Option<&Rc<UiStore>>) -> Self {
+        Self {
+            coordinator,
+            ui_weak: RefCell::new(ui.map(Rc::downgrade)),
+        }
+    }
+
+    pub fn coordinator(&self) -> Rc<DiffPreflightCoordinator> {
+        Rc::clone(&self.coordinator)
+    }
+}
+
+impl PreflightReviewPort for DiffPreflightReviewer {
+    fn review_before_submit(
+        &self,
+        _ui: &UiStore,
+        request: &PreflightReviewRequest,
+    ) -> PreflightReviewOutcome {
+        let decoded = match DiffPreflightCoordinator::validate_structural(request) {
+            Ok(list) => list,
+            Err(outcome) => return outcome,
+        };
+        if decoded.is_empty() {
+            return PreflightReviewOutcome::Ready;
+        }
+
+        let fingerprint = DiffPreflightCoordinator::annotations_fingerprint(&request.annotations);
+        let draft_key = request.draft_key.clone();
+
+        // Check cached verified result strictly matching `(draft_version, fingerprint)`.
+        if let Some(entry) = self.coordinator.cached.borrow().get(&draft_key).cloned() {
+            if entry.draft_version == request.draft_version && entry.fingerprint == fingerprint {
+                // Keep request_id aligned with the current caller's request_id if StaleLocked.
+                return match entry.result.outcome {
+                    PreflightReviewOutcome::StaleLocked {
+                        stale_annotation_ids,
+                        reason,
+                        ..
+                    } => PreflightReviewOutcome::StaleLocked {
+                        request_id: request.request_id,
+                        stale_annotation_ids,
+                        reason,
+                    },
+                    other => other,
+                };
+            }
+        }
+
+        // Advance monotonic `(draft_version, request_id)` watermark for this draft key so any
+        // earlier background completion is permanently rejected.
+        {
+            let mut latest = self.coordinator.latest_version_by_draft.borrow_mut();
+            let entry = latest
+                .entry(draft_key.clone())
+                .or_insert((request.draft_version, request.request_id));
+            if request.draft_version > entry.0
+                || (request.draft_version == entry.0 && request.request_id >= entry.1)
+            {
+                *entry = (request.draft_version, request.request_id);
+            }
+        }
+
+        // Sync mode executes verifier immediately.
+        if *self.coordinator.mode.borrow() == DiffPreflightExecutionMode::Sync {
+            let batch_res = DiffPreflightCoordinator::evaluate_anchors(
+                self.coordinator.verifier.as_ref(),
+                request.request_id,
+                &decoded,
+            );
+            {
+                let mut rebinds = self.coordinator.rebind_candidates.borrow_mut();
+                for (ann_id, cand) in &batch_res.rebind_candidates {
+                    rebinds.insert(ann_id.clone(), cand.clone());
+                }
+            }
+            let outcome = batch_res.outcome.clone();
+            self.coordinator.cached.borrow_mut().insert(
+                draft_key,
+                CachedPreflightEntry {
+                    request_id: request.request_id,
+                    draft_version: request.draft_version,
+                    fingerprint,
+                    result: batch_res,
+                },
+            );
+            return outcome;
+        }
+
+        // Async mode: if an identical `(draft_version, fingerprint)` check is already in flight,
+        // coalesce onto its existing `request_id`? Always update watermark and report `Loading`
+        // with the caller's `request_id` so `PendingPreflightReview` correlates 1:1 with `notice`.
+        self.coordinator.in_flight.borrow_mut().insert(
+            draft_key.clone(),
+            InFlightPreflightEntry {
+                request_id: request.request_id,
+                draft_version: request.draft_version,
+                fingerprint: fingerprint.clone(),
+            },
+        );
+
+        // When inside a live NSH OS engine, spawn real background verification off the UI thread.
+        if nsh_core::element::try_os().is_some()
+            && let Some(ui_weak) = self.ui_weak.borrow().clone()
+        {
+            let verifier = std::sync::Arc::clone(&self.coordinator.verifier);
+            let coord = Rc::clone(&self.coordinator);
+            let req_id = request.request_id;
+            let draft_ver = request.draft_version;
+            let fp = fingerprint;
+            let dk = draft_key;
+            let _task = spawn(async move {
+                let batch_res = blocking(move || {
+                    DiffPreflightCoordinator::evaluate_anchors(verifier.as_ref(), req_id, &decoded)
+                })
+                .await;
+                if let Ok(batch_res) = batch_res
+                    && let Some(ui_rc) = ui_weak.upgrade()
+                {
+                    let _ = coord
+                        .complete_async_verification(&ui_rc, req_id, &dk, draft_ver, fp, batch_res);
+                }
+            });
+        }
+
+        PreflightReviewOutcome::Loading {
+            request_id: request.request_id,
+        }
+    }
+}
