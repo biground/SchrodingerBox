@@ -4508,10 +4508,10 @@ fn wo213j_c02_library_generation_mismatch_late_failed_isolation_and_orphan_self_
                 generation: newer_gen + 1,
                 outcome: PageOutcomeKind::Landed {
                     items_count: 1,
+                    applied_count: 1,
+                    has_more: true,
                     earliest_seq: Some(20),
                     latest_seq: Some(20),
-                    has_more: true,
-                    has_newer: true,
                 },
             },
         );

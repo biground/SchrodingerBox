@@ -4800,7 +4800,7 @@ fn wo213j_d13_prompt_rail_exits_loading_on_sync_disconnect_and_async_page_failur
 
     let make_rail_thread = || {
         let mut model = WorkbenchStore::empty_state();
-        let mut thr = make_thread(
+        let thr = make_thread(
             "thr-d13",
             vec![
                 TranscriptItem::user("u-50", "最新提问", "10:05"),
@@ -4809,24 +4809,27 @@ fn wo213j_d13_prompt_rail_exits_loading_on_sync_disconnect_and_async_page_failur
             Some(50),
             true,
         );
-        thr.prompt_anchors = vec![
-            ThreadPromptAnchor {
-                item_seq: 10,
-                item_id: "u-10".to_owned(),
-                turn_index: 1,
-                prompt_preview: "早期未常驻提问".to_owned(),
-                reply_preview: None,
-                timestamp: "09:10".to_owned(),
-            },
-            ThreadPromptAnchor {
-                item_seq: 50,
-                item_id: "u-50".to_owned(),
-                turn_index: 2,
-                prompt_preview: "最新提问".to_owned(),
-                reply_preview: None,
-                timestamp: "10:05".to_owned(),
-            },
-        ];
+        model.prompt_anchors.insert(
+            "thr-d13".to_owned(),
+            vec![
+                ThreadPromptAnchor {
+                    item_seq: 10,
+                    item_id: "u-10".to_owned(),
+                    turn_index: 1,
+                    prompt_preview: "早期未常驻提问".to_owned(),
+                    reply_preview: None,
+                    timestamp: "09:10".to_owned(),
+                },
+                ThreadPromptAnchor {
+                    item_seq: 50,
+                    item_id: "u-50".to_owned(),
+                    turn_index: 2,
+                    prompt_preview: "最新提问".to_owned(),
+                    reply_preview: None,
+                    timestamp: "10:05".to_owned(),
+                },
+            ],
+        );
         model.threads.push(thr);
         model.active_thread_id = Some("thr-d13".to_owned());
         model
