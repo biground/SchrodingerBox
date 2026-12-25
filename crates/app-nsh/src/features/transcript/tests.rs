@@ -5712,3 +5712,308 @@ fn wo213g_n04_and_n06_expired_watch_approval_notifies_workspace_and_scroll_cance
     });
     owner.dispose();
 }
+
+#[test]
+fn wo213j_d06_and_d07_superseded_failed_preserves_new_pagination_and_dedup_ages_out() {
+    use std::time::Duration;
+
+    use super::stream::RecentFailedPageOutcome;
+    use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
+    use workbench_core::command::CommandSendError;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut thr = make_thread(
+            "t-d06",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![TranscriptItem::assistant(
+                "a-40",
+                "较新正文",
+                "10:00",
+                false,
+            )],
+        );
+        thr.earliest_loaded_seq = Some(40);
+        thr.has_older_history = true;
+        model.threads.push(thr);
+        model.active_thread_id = Some("t-d06".to_owned());
+
+        let ui = make_ui_store(model);
+        let ports = Rc::new(build_feature_ports(
+            Rc::clone(&ui.event_observers),
+            Rc::clone(&ui.intent_handlers),
+            ui.preflight_review.borrow().clone(),
+            Rc::clone(&ui.settings_close_interceptors),
+            Rc::clone(&ui.focus_consumers),
+        ));
+        let ui_emit = Rc::clone(&ui);
+        let cx = FeatureCtx {
+            store: Rc::clone(&ui),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&ui_emit, intent);
+            }),
+            ports,
+            window_scope: WindowScope::Workbench,
+        };
+        install_transcript_hooks(&cx);
+        let ctrl = ensure_controller(&cx);
+
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        }));
+
+        // 1. D06: seed an older pending-dispatch request at cursor 50 for `t-d06`, then trigger
+        //    `focus_locate` + `jump_tool_item` at cursor 40 so parent layer replaces cursor 50 and
+        //    synchronously broadcasts `PageOutcomeKind::Failed` for the replaced old cursor 50.
+        {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            let gen_old = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+            coord.older_pending_dispatch = Some(ActivePageRequest {
+                consumer: PageConsumer::Transcript,
+                host_id: None,
+                thread_id: "t-d06".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 50,
+                limit: 50,
+                until_seq: None,
+                generation: gen_old,
+            });
+        }
+
+        assert!(ctrl.handle_jump_tool_item(&cx, &ui, Some("t-d06|tool-old")));
+        // Cursor 40 replaced seeded cursor 50 and synchronously emitted `Failed` for cursor 50 ->
+        // `active_reveal` and `pending_older` MUST stay intact with ZERO failure Toast!
+        assert!(
+            ctrl.pagination.borrow().pending_older.is_some(),
+            "superseded old cursor Failed must NOT clear new active pending_older"
+        );
+        assert!(
+            ctrl.active_reveal.borrow().is_some(),
+            "superseded old cursor Failed must NOT clear active_reveal"
+        );
+        assert!(
+            !ui.toast.borrow().current().is_some_and(|t| {
+                t.message.contains("加载更早历史失败")
+                    || t.message.contains("历史补页失败")
+                    || t.message.contains("历史加载失败")
+            }),
+            "superseded old cursor Failed must NOT show a misleading pagination failure Toast"
+        );
+        let _ = ui.toast.borrow_mut().dismiss();
+
+        assert!(ctrl.handle_focus_locate(&cx, &ui, Some("missing-needle")));
+        assert!(
+            ctrl.pending_focus_locate.borrow().is_some(),
+            "active pending_focus_locate must remain armed while cursor 40 is active"
+        );
+        assert_eq!(
+            ui.toast.borrow().current().map(|t| t.tone),
+            Some(ToastTone::Info),
+            "focus_locate should show only its normal Info progress toast, never a Warning failure toast"
+        );
+        let _ = ui.toast.borrow_mut().dismiss();
+
+        // Emit one more stale `Failed` notice for cursor 50 while cursor 40 stays active ->
+        // ALL 207 states stay intact and ZERO warning Toast appears!
+        ui.page_outcomes.notify(
+            &ui,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::Transcript,
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "t-d06".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 50,
+                generation: 1,
+                outcome: PageOutcomeKind::Failed {
+                    reason: "stale cursor 50 replaced".to_owned(),
+                },
+            },
+        );
+        assert!(ctrl.pagination.borrow().pending_older.is_some());
+        assert!(ctrl.pending_focus_locate.borrow().is_some());
+        assert!(ctrl.active_reveal.borrow().is_some());
+        assert!(ui.toast.borrow().current().is_none());
+
+        // 2. D07: verify expired `recent_failed_page_outcomes` (> 50ms) and cross-target entries
+        //    never swallow a later independent `CoreEvent::Error` with identical message text.
+        ctrl.recent_failed_page_outcomes.borrow_mut().clear();
+        ctrl.recent_failed_page_outcomes
+            .borrow_mut()
+            .push_back(RecentFailedPageOutcome {
+                host_id: None,
+                thread_id: "t-d06".to_owned(),
+                direction: PageDirection::Older,
+                reason: "disk busy".to_owned(),
+                recorded_at: Instant::now() - Duration::from_millis(120),
+            });
+        // Trigger real `CoreEvent::Error` directly -> expired entry must be pruned and NOT swallow
+        // this error, so legacy fallback clears `pending_older`.
+        ctrl.handle_core_event(
+            &cx,
+            &ui,
+            &CoreEvent::Error {
+                operation: "LoadOlderTranscriptPage(t-d06)".to_owned(),
+                message: "disk busy".to_owned(),
+            },
+        );
+        assert!(
+            ctrl.pagination.borrow().pending_older.is_none(),
+            "expired dedup entry must NOT swallow subsequent same-text CoreEvent::Error"
+        );
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213j_d11_turn_process_collapse_and_stale_selection_close_unpersisted_popover_only() {
+    use crate::features::message_extras::annotations::open_popover_from_highlight_click;
+    use workbench_core::model::DraftAnnotation;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "t-d11",
+            HarnessKind::Codex,
+            ThreadRunState::Idle,
+            vec![
+                TranscriptItem::user("u-0", "开始", "10:00"),
+                make_tool_call("tool-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+                TranscriptItem::assistant("proc-1", "alpha beta", "10:01", false),
+                TranscriptItem::assistant("final-1", "done text", "10:02", false),
+            ],
+        ));
+        model.active_thread_id = Some("t-d11".to_owned());
+
+        let ui = make_ui_store(model);
+        let ports = Rc::new(build_feature_ports(
+            Rc::clone(&ui.event_observers),
+            Rc::clone(&ui.intent_handlers),
+            ui.preflight_review.borrow().clone(),
+            Rc::clone(&ui.settings_close_interceptors),
+            Rc::clone(&ui.focus_consumers),
+        ));
+        let ui_emit = Rc::clone(&ui);
+        let cx = FeatureCtx {
+            store: Rc::clone(&ui),
+            emit: Rc::new(move |intent| {
+                crate::bridge::dispatch::handle_intent(&ui_emit, intent);
+            }),
+            ports,
+            window_scope: WindowScope::Workbench,
+        };
+        install_transcript_hooks(&cx);
+        crate::features::message_extras::install(&cx);
+        let ctrl = ensure_controller(&cx);
+        let extras_ctrl = crate::features::message_extras::ensure_controller(&ui);
+
+        let proj = build_transcript_display_projection(&ui.model.borrow().threads[0].transcript);
+        let turn_key = match &proj.rows[1] {
+            TranscriptDisplayRow::TurnProcess { turn_key, .. } => turn_key.clone(),
+            other => panic!("expected TurnProcess row at index 1, got {other:?}"),
+        };
+        let state_key = turn_process_state_key("t-d11", &turn_key);
+        let rk_proc = make_row_key(&Origin::Local, "t-d11", "proc-1");
+        let rk_final = make_row_key(&Origin::Local, "t-d11", "final-1");
+        let _ = ui.rows.borrow_mut().ensure_slot(rk_proc.clone());
+        ctrl.register_test_source_map(rk_proc.clone(), make_literal_test_sourcemap("alpha beta"));
+        extras_ctrl
+            .register_test_source_map(rk_proc.clone(), make_literal_test_sourcemap("alpha beta"));
+        ctrl.register_test_source_map(rk_final.clone(), make_literal_test_sourcemap("done text"));
+
+        // 1. Expand TurnProcess, select text inside `proc-1`, and open an UNPERSISTED new-selection
+        //    annotation popover (`annotation_id == None`).
+        ctrl.toggle_turn_process_expanded(&ui, &state_key);
+        *ctrl.last_projection.borrow_mut() = proj;
+
+        let make_tp_sel = || {
+            let mut ev = TextSelectionEvent::default();
+            ev.text = "beta".to_owned();
+            let mut a = TextSelectionEndpoint::default();
+            a.key = "1".to_owned();
+            a.offset = 6;
+            let mut f = TextSelectionEndpoint::default();
+            f.key = "1".to_owned();
+            f.offset = 10;
+            ev.anchor = Some(a);
+            ev.focus = Some(f);
+            ev
+        };
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-d11", &make_tp_sel());
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.annotation_id.is_none() && p.row_key == rk_proc),
+            "unpersisted new-selection popover should be open on proc-1"
+        );
+        assert!(ui.overlays.borrow().annotation_popover_open);
+
+        // 2. Collapse then re-expand TurnProcess -> BOTH `210` controller's `annotation_popover`
+        //    object AND `overlays.annotation_popover_open` MUST be cleared (no ghost popover!).
+        ctrl.toggle_turn_process_expanded(&ui, &state_key);
+        assert!(
+            extras_ctrl.annotation_popover.borrow().is_none(),
+            "collapsing TurnProcess must clear 210 controller's unpersisted annotation_popover"
+        );
+        assert!(!ui.overlays.borrow().annotation_popover_open);
+        ctrl.toggle_turn_process_expanded(&ui, &state_key);
+        assert!(
+            extras_ctrl.annotation_popover.borrow().is_none(),
+            "re-expanding TurnProcess must NOT remount a ghost popover"
+        );
+        assert!(!ui.overlays.borrow().annotation_popover_open);
+
+        // 3. Stale selection invalidation (`invalidate_stale_outer_selection`) also closes an
+        //    unpersisted popover cleanly in both `210` controller and `overlays`.
+        ctrl.apply_selection_event(&ui, &Origin::Local, "t-d11", &make_tp_sel());
+        assert!(ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Annotate));
+        assert!(extras_ctrl.annotation_popover.borrow().is_some());
+        ctrl.expanded_turn_processes.borrow_mut().remove(&state_key);
+        assert!(!ctrl.handle_selection_action(&cx, UnfocusedSelectionAction::Quote));
+        assert!(
+            extras_ctrl.annotation_popover.borrow().is_none(),
+            "stale selection invalidation must close 210 controller's unpersisted popover"
+        );
+        assert!(!ui.overlays.borrow().annotation_popover_open);
+
+        // 4. Control check: an editing popover for an ALREADY-SAVED annotation (`annotation_id ==
+        //    Some(...)`) MUST NOT be closed when collapsing TurnProcess!
+        let saved_ann =
+            DraftAnnotation::new("ann-saved-d11", "final-1", 0..4, "done", "已保存批注");
+        let _ = ui
+            .model
+            .borrow_mut()
+            .upsert_draft_annotation(Some("t-d11"), saved_ann);
+        assert!(open_popover_from_highlight_click(
+            &ui,
+            &extras_ctrl,
+            &rk_final,
+            "ann-saved-d11",
+            None
+        ));
+        ctrl.toggle_turn_process_expanded(&ui, &state_key);
+        ctrl.toggle_turn_process_expanded(&ui, &state_key);
+        assert_eq!(
+            extras_ctrl
+                .annotation_popover
+                .borrow()
+                .as_ref()
+                .and_then(|p| p.annotation_id.as_deref()),
+            Some("ann-saved-d11"),
+            "saved annotation edit popover must remain unaffected by TurnProcess collapse"
+        );
+        assert!(ui.overlays.borrow().annotation_popover_open);
+    });
+    owner.dispose();
+}

@@ -20,6 +20,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
 use nsh_core::prelude::*;
@@ -34,7 +35,7 @@ use crate::contracts::{
     RailSlotPort, UiIntent,
 };
 use crate::features::transcript::pagination::is_accepted_local_transcript_page;
-use crate::store::{Origin, PageDirection, RowKey, UiStore};
+use crate::store::{DirtyFlags, Origin, PageCoordinatorState, PageDirection, RowKey, UiStore};
 use crate::theme::NshTheme;
 
 use self::annotations::{
@@ -49,11 +50,58 @@ use self::preflight::{
     notify_preflight_page_error_for_target, notify_preflight_page_loaded,
     notify_preflight_page_loaded_with_outcome, upsert_bounded_preflight_budget,
 };
-use self::prompt_rail::{PromptRailState, reconcile_pending_rail_jump, render_prompt_rail};
+use self::prompt_rail::{
+    PromptRailState, clear_pending_rail_jump_for_core_error, clear_pending_rail_jump_for_target,
+    reconcile_pending_rail_jump, render_prompt_rail,
+};
 use self::table_scroll::{
     ParsedTableBlock, TableBlockKeyCache, extract_markdown_tables, install_table_viewport_hook,
     markdown_content_hash,
 };
+
+/// Same-frame deduplication window for `recent_failed_page_outcomes` so stale failure entries
+/// expire promptly and never swallow a later independent `CoreEvent::Error` with the same text (`D07`).
+pub(crate) const RECENT_FAILED_PAGE_OUTCOME_TTL: Duration = Duration::from_millis(50);
+
+/// Target-scoped, time-bounded record of a `PageOutcomeKind::Failed` already attributed via
+/// `ui.page_outcomes` (`D07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFailedPageOutcome {
+    pub host_id: Option<String>,
+    pub thread_id: String,
+    pub direction: PageDirection,
+    pub reason: String,
+    pub recorded_at: Instant,
+}
+
+/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or queued
+/// `PageConsumer::Transcript` older-page request for `(host_id, thread_id)` (`D06`, `D13`).
+pub(crate) fn coord_has_active_transcript_older(
+    coord: &PageCoordinatorState,
+    host_id: Option<&str>,
+    thread_id: &str,
+) -> bool {
+    let matches = |req: &crate::store::ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.as_deref() == host_id
+            && req.thread_id == thread_id
+            && req.direction == PageDirection::Older
+    };
+    if host_id.is_some() {
+        return coord
+            .remote_in_flight_pages
+            .iter()
+            .any(|(req, _)| matches(req))
+            || coord
+                .remote_pending_dispatch_pages
+                .iter()
+                .any(|(req, _)| matches(req));
+    }
+    coord.older_in_flight.as_ref().is_some_and(matches)
+        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+        || coord.queued_older_transcript.as_ref().is_some_and(matches)
+        || coord.extra_queued_older_transcript.iter().any(matches)
+}
 
 /// Canonical UI prose/label/button font floor for `features/message_extras/**` (`>= 15.0px`).
 pub fn extras_ui_font_px(theme: &NshTheme) -> f32 {
@@ -133,10 +181,11 @@ pub struct MessageExtrasController {
     /// reducer frame never double-advances pagination budgets (`B01`).
     pub recent_landed_older_outcomes:
         RefCell<VecDeque<(Option<String>, String, Option<i64>, Option<i64>, usize)>>,
-    /// Tracks recent `PageOutcomeKind::Failed` reasons already handled (or deliberately ignored
-    /// for `LibraryInspector`) via `ui.page_outcomes` so the immediately following `CoreEvent::Error`
-    /// fallback observer never misattributes the error to another queued thread (`B01`).
-    pub recent_failed_page_outcomes: RefCell<VecDeque<(bool, PageDirection, String)>>,
+    /// Tracks recent `PageOutcomeKind::Failed` notices (scoped by `(host_id, thread_id)` with
+    /// same-frame TTL aging) already handled via `ui.page_outcomes` so the immediately following
+    /// `CoreEvent::Error` observer never double-handles them while cross-frame errors are never
+    /// mistakenly swallowed (`B01`, `D07`).
+    pub recent_failed_page_outcomes: RefCell<VecDeque<RecentFailedPageOutcome>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
     pub annotations_rev: Signal<u64>,
@@ -326,15 +375,33 @@ impl MessageExtrasController {
 
     pub(crate) fn record_failed_page_outcome(
         &self,
-        is_remote: bool,
+        host_id: Option<String>,
+        thread_id: String,
         direction: PageDirection,
         reason: String,
     ) {
+        let now = Instant::now();
         let mut q = self.recent_failed_page_outcomes.borrow_mut();
+        q.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
         if q.len() >= 32 {
             let _ = q.pop_front();
         }
-        q.push_back((is_remote, direction, reason));
+        q.push_back(RecentFailedPageOutcome {
+            host_id,
+            thread_id,
+            direction,
+            reason,
+            recorded_at: now,
+        });
+    }
+
+    pub(crate) fn prune_expired_failed_page_outcomes(&self) {
+        let now = Instant::now();
+        self.recent_failed_page_outcomes.borrow_mut().retain(|e| {
+            now.saturating_duration_since(e.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
     }
 
     pub(crate) fn consume_failed_page_outcome_for_core_error(
@@ -343,9 +410,13 @@ impl MessageExtrasController {
         message: &str,
     ) -> bool {
         let trimmed = operation.trim();
-        let base_op = trimmed
-            .split_once('(')
-            .map_or(trimmed, |(prefix, _)| prefix.trim());
+        let (base_op, target_arg) = if let Some((prefix, rest)) = trimmed.split_once('(')
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            (prefix.trim(), Some(inner.trim()).filter(|s| !s.is_empty()))
+        } else {
+            (trimmed, None)
+        };
         let (is_remote, expected_dir) = match base_op {
             "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" => {
                 (false, Some(PageDirection::Older))
@@ -354,9 +425,31 @@ impl MessageExtrasController {
             "LoadRemoteTranscriptPage" => (true, None),
             _ => return false,
         };
+        let now = Instant::now();
         let mut q = self.recent_failed_page_outcomes.borrow_mut();
-        if let Some(pos) = q.iter().position(|(rem, dir, reason)| {
-            *rem == is_remote && expected_dir.is_none_or(|d| *dir == d) && reason == message
+        q.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
+        let target_matches = |entry: &RecentFailedPageOutcome| -> bool {
+            if entry.host_id.is_some() != is_remote {
+                return false;
+            }
+            match (is_remote, target_arg) {
+                (true, Some(arg)) => {
+                    if let Some((h, t)) = arg.split_once('/') {
+                        entry.host_id.as_deref() == Some(h) && entry.thread_id == t
+                    } else {
+                        entry.thread_id == arg
+                    }
+                }
+                (false, Some(tid)) => entry.thread_id == tid,
+                (_, None) => true,
+            }
+        };
+        if let Some(pos) = q.iter().position(|entry| {
+            target_matches(entry)
+                && expected_dir.is_none_or(|d| entry.direction == d)
+                && entry.reason == message
         }) {
             let _ = q.remove(pos);
             true
@@ -507,11 +600,13 @@ pub fn install(cx: &FeatureCtx) {
                         let _ = reconcile_pending_rail_jump(ui, &ctrl_po);
                     }
                     PageOutcomeKind::Failed { reason } => {
-                        // Record every failed page outcome (including `LibraryInspector`) so the
-                        // trailing untargeted `CoreEvent::Error` observer in the same reducer frame
-                        // never misattributes it to another queued `Transcript` thread.
+                        // Record every failed page outcome (including `LibraryInspector`) with
+                        // exact `(host_id, thread_id)` and same-frame TTL so the trailing
+                        // `CoreEvent::Error` observer in the same reducer frame never misattributes
+                        // it while cross-frame errors are never swallowed (`B01`, `D07`).
                         ctrl_po.record_failed_page_outcome(
-                            notice.host_id.is_some(),
+                            notice.host_id.clone(),
+                            notice.thread_id.clone(),
                             notice.direction,
                             reason.clone(),
                         );
@@ -527,6 +622,20 @@ pub fn install(cx: &FeatureCtx) {
                             &notice.thread_id,
                             reason,
                         );
+                        // D13 + D06: exit Prompt Rail `LoadingTarget` immediately when this
+                        // target's older-history pagination fails and no superseding active older
+                        // page request remains in `PageCoordinatorState` for the same target.
+                        if !coord_has_active_transcript_older(
+                            &ui.page_coordinator.borrow(),
+                            notice.host_id.as_deref(),
+                            &notice.thread_id,
+                        ) {
+                            let _ = clear_pending_rail_jump_for_target(
+                                &ctrl_po,
+                                notice.host_id.as_deref(),
+                                &notice.thread_id,
+                            );
+                        }
                     }
                 }
             });
@@ -546,9 +655,9 @@ pub fn install(cx: &FeatureCtx) {
     // 2. Register read-only CoreEvent observer for NeedPage continuation, rail reconciliation,
     //    and thread-switch annotation popover cleanup (`P1-2`, `P2-8`).
     let ctrl_ev = Rc::clone(&ctrl);
-    cx.register_event_observer(
-        "message_extras",
-        move |ui: &UiStore, event: &CoreEvent| match event {
+    cx.register_event_observer("message_extras", move |ui: &UiStore, event: &CoreEvent| {
+        ctrl_ev.prune_expired_failed_page_outcomes();
+        match event {
             CoreEvent::OlderTranscriptPageLoaded(page) => {
                 // B01: if `ui.page_outcomes` already processed this exact landed page in the same
                 // reducer frame, do NOT consume budget a second time!
@@ -708,20 +817,22 @@ pub fn install(cx: &FeatureCtx) {
                 ctrl_ev.bump_rail();
             }
             CoreEvent::Error { operation, message } => {
-                // B01: if `ui.page_outcomes` already attributed (or ignored for LibraryInspector)
-                // this pagination error in the same reducer frame, skip the legacy fallback!
+                // B01 / D07: if `ui.page_outcomes` already attributed (or ignored for
+                // LibraryInspector) this exact target's pagination error within the same frame,
+                // skip the legacy fallback!
                 if ctrl_ev.consume_failed_page_outcome_for_core_error(operation, message) {
                     return;
                 }
                 // Legacy fallback strictly for direct event-observer unit tests without reducer.
                 let _ = notify_preflight_page_error(ui, &ctrl_ev, operation, message);
+                let _ = clear_pending_rail_jump_for_core_error(ui, &ctrl_ev, operation);
             }
             CoreEvent::ThreadPromptAnchorsLoaded { .. } => {
                 ctrl_ev.bump_rail();
             }
             _ => {}
-        },
-    );
+        }
+    });
 
     // 3. Register custom & overlay intent handler.
     let ctrl_intent = Rc::clone(&ctrl);
@@ -780,6 +891,40 @@ pub fn install(cx: &FeatureCtx) {
                 "open_annotation_popover" => {
                     open_popover_from_selection_payload(ui, &ctrl_intent, payload.as_deref())
                 }
+                "close_unpersisted_selection_popover" => {
+                    // D11: synchronize `207`'s stale-selection / TurnProcess-collapse cleanup with
+                    // `210`'s controller popover object. Strictly closes ONLY unpersisted new-
+                    // selection popovers (`annotation_id.is_none()`); editing popovers for already-
+                    // saved annotations remain untouched.
+                    let should_close = {
+                        let pop_guard = ctrl_intent.annotation_popover.borrow();
+                        match pop_guard.as_ref() {
+                            Some(pop) if pop.annotation_id.is_none() => {
+                                popover_matches_unpersisted_close_filter(pop, payload.as_deref())
+                            }
+                            _ => false,
+                        }
+                    };
+                    if should_close {
+                        let _ = close_annotation_popover_without_focus_restore(ui, &ctrl_intent);
+                    } else if ctrl_intent.annotation_popover.borrow().is_none() {
+                        // Also reconcile any orphaned `overlays.annotation_popover_open` flag
+                        // while never touching the flag when a saved-annotation edit popover is
+                        // legitimately open.
+                        let was_flag = {
+                            let mut overlays = ui.overlays.borrow_mut();
+                            let prev = overlays.annotation_popover_open;
+                            overlays.annotation_popover_open = false;
+                            prev
+                        };
+                        if was_flag {
+                            let mut dirty = DirtyFlags::default();
+                            dirty.overlay = true;
+                            ui.commit_dirty(&dirty);
+                        }
+                    }
+                    true
+                }
                 "focus_annotation" => {
                     *ctrl_intent.focused_annotation_id.borrow_mut() = payload.clone();
                     ctrl_intent.bump_annotations();
@@ -795,6 +940,57 @@ pub fn install(cx: &FeatureCtx) {
             _ => false,
         }
     });
+}
+
+fn popover_matches_unpersisted_close_filter(
+    pop: &AnnotationPopoverState,
+    payload: Option<&str>,
+) -> bool {
+    let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let mut parts = raw.splitn(3, '|');
+    let origin_tag = parts.next().unwrap_or("").trim();
+    let thread_filter = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let items_filter = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+    let origin_ok = if origin_tag.is_empty() {
+        true
+    } else if origin_tag == "local" {
+        pop.row_key.origin == Origin::Local
+    } else if let Some(host) = origin_tag.strip_prefix("remote:") {
+        matches!(&pop.row_key.origin, Origin::Remote { host: h } if h == host)
+    } else {
+        true
+    };
+    if !origin_ok {
+        return false;
+    }
+    if let Some(tid) = thread_filter
+        && pop.row_key.thread != tid
+        && pop.primary_row_key.thread != tid
+    {
+        return false;
+    }
+    if let Some(items_csv) = items_filter {
+        let mut any_non_empty = false;
+        let mut matched_item = false;
+        for item_id in items_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            any_non_empty = true;
+            if pop.row_key.item == item_id || pop.primary_row_key.item == item_id {
+                matched_item = true;
+                break;
+            }
+        }
+        if any_non_empty && !matched_item {
+            return false;
+        }
+    }
+    true
 }
 
 fn resolve_active_row_key(ui: &UiStore, item_id: String) -> RowKey {

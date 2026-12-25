@@ -1484,6 +1484,17 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
     let Some((target_key, thread_id, before_seq)) = target else {
         return false;
     };
+    // C02: self-healing guard — if `library_history_loading` is still set while
+    // `PageCoordinatorState` no longer holds ANY active, pending-dispatch, or queued
+    // `PageConsumer::LibraryInspector` request (orphaned loading lock), clear it automatically
+    // before dispatching the fresh request.
+    if ctl.is_library_history_loading() {
+        let coord_has_inspector =
+            super::coord_has_any_inspector_work(&cx.store.page_coordinator.borrow());
+        if !coord_has_inspector {
+            ctl.clear_library_history_loading();
+        }
+    }
     let base_gen = cx
         .store
         .page_coordinator
@@ -1498,21 +1509,22 @@ pub fn request_library_older_history(cx: &FeatureCtx, ctl: &WorkspaceController)
         before_seq,
         limit: 50,
     });
-    // B02: verify the request actually entered `PageCoordinatorState` (in-flight, pending-dispatch,
-    // or queued). If synchronously rejected (no live transport, immediate `Disconnected`, or
-    // shutdown closing), clear loading immediately and return `false` so loading never gets stuck.
+    // B02 / C02: verify the request actually entered `PageCoordinatorState` (in-flight,
+    // pending-dispatch, or queued) and bind the exact generation of that coordinator entry. If
+    // synchronously rejected (no live transport, immediate `Disconnected`, or shutdown closing),
+    // clear loading immediately and return `false` so loading never gets stuck.
     let (active_in_coord, dispatched_gen) = {
         let coord = cx.store.page_coordinator.borrow();
-        (
-            coord.is_page_active_for(
-                PageConsumer::LibraryInspector,
-                None,
-                &thread_id,
-                PageDirection::Older,
-                before_seq,
-            ),
-            coord.inspector_older_generation,
-        )
+        let active = coord.is_page_active_for(
+            PageConsumer::LibraryInspector,
+            None,
+            &thread_id,
+            PageDirection::Older,
+            before_seq,
+        );
+        let gen_id = super::coord_find_inspector_older_generation(&coord, &thread_id, before_seq)
+            .unwrap_or(coord.inspector_older_generation);
+        (active, gen_id)
     };
     if !active_in_coord {
         ctl.clear_library_history_loading();

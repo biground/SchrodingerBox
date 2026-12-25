@@ -4518,3 +4518,437 @@ fn wo213g_n01_and_n03_preflight_cancel_stops_continuation_and_html_entities_alig
         ));
     }
 }
+
+#[test]
+fn wo213j_d06_and_d07_superseded_failed_keeps_active_preflight_and_dedup_ages_out() {
+    use std::time::{Duration, Instant};
+
+    use super::RecentFailedPageOutcome;
+    use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
+    use workbench_core::command::{CommandSendError, SendDisposition};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    // 1. D06: when a newer cursor request for the SAME thread supersedes an older pending-dispatch
+    //    request and emits `PageOutcomeKind::Failed` for the replaced old cursor, any `210`
+    //    pending preflight whose own requested cursor is STILL active in `PageCoordinatorState`
+    //    MUST survive intact (zero `PageLoadFailed`, zero premature `PreflightRevalidateNotice`).
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-d06",
+            vec![TranscriptItem::assistant("m-40", "较新页", "10:00", false)],
+            Some(40),
+            true,
+        ));
+        model.active_thread_id = Some("thr-d06".to_owned());
+
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
+            Err(CommandSendError::Backpressure {
+                command: Box::new(cmd),
+                capacity: 1,
+            })
+        }));
+
+        let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let n_cb = Rc::clone(&notices);
+        cx.register_preflight_revalidate_listener("test_213j_d06", move |_, n| {
+            n_cb.borrow_mut().push(n.clone());
+        });
+
+        // Pre-seed an older pending-dispatch request at cursor 50 for the same thread `thr-d06`.
+        ui.dispatch_load_older_for_test_seed("thr-d06", 50);
+
+        // Now trigger preflight `NeedPage` at the thread's real cursor 40 -> parent layer
+        // replaces cursor 50 with cursor 40 and synchronously broadcasts `Failed` for cursor 50!
+        let reviewer = ui.preflight_review.borrow().clone();
+        let req = PreflightReviewRequest {
+            request_id: 21306,
+            draft_key: "thr-d06".to_owned(),
+            draft_version: 1,
+            host_id: None,
+            thread_id: Some("thr-d06".to_owned()),
+            annotations: vec![DraftAnnotation::new(
+                "ann-d06",
+                "m-10",
+                0..6,
+                "更早正文",
+                "核对",
+            )],
+        };
+        assert!(matches!(
+            reviewer.review_before_submit(&ui, &req),
+            PreflightReviewOutcome::NeedPage { .. }
+        ));
+        assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+        assert_eq!(
+            ctrl.pending_preflights.borrow()[0].last_requested_cursor,
+            Some(40)
+        );
+
+        // Explicitly fire another stale `Failed` notice for superseded cursor 50 while cursor 40
+        // remains active in `PageCoordinatorState` -> cursor 40 preflight MUST stay intact!
+        ui.page_outcomes.notify(
+            &ui,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::Transcript,
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-d06".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 50,
+                generation: 1,
+                outcome: PageOutcomeKind::Failed {
+                    reason: "被更新的同会话分页请求取代".to_owned(),
+                },
+            },
+        );
+        assert_eq!(
+            ctrl.pending_preflights.borrow().len(),
+            1,
+            "superseded cursor 50 Failed must NOT kill active cursor 40 preflight waiter"
+        );
+        assert!(
+            notices.borrow().is_empty(),
+            "no premature revalidate notice should fire while cursor 40 is still active"
+        );
+
+        // Now genuinely fail cursor 40 (drain coordinator) -> preflight fails cleanly & notifies 208.
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        crate::bridge::dispatch::fail_all_reads_on_disconnect(&ui, "connection reset");
+        assert!(ctrl.pending_preflights.borrow().is_empty());
+        assert_eq!(notices.borrow().len(), 1);
+        assert_eq!(notices.borrow()[0].request_id, 21306);
+    }
+
+    // 2. D07: `recent_failed_page_outcomes` ages out past the short same-frame window AND checks
+    //    `(host_id, thread_id)` so a later or different-target `CoreEvent::Error` with identical
+    //    message text is NEVER falsely swallowed.
+    {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-d07",
+            vec![TranscriptItem::assistant("m-20", "正文", "10:00", false)],
+            Some(20),
+            true,
+        ));
+        model.active_thread_id = Some("thr-d07".to_owned());
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+
+        // (a) Expired entry (> 50ms old) MUST NOT swallow a subsequent identical `CoreEvent::Error`.
+        ctrl.recent_failed_page_outcomes
+            .borrow_mut()
+            .push_back(RecentFailedPageOutcome {
+                host_id: None,
+                thread_id: "thr-d07".to_owned(),
+                direction: PageDirection::Older,
+                reason: "same error text".to_owned(),
+                recorded_at: Instant::now() - Duration::from_millis(120),
+            });
+        assert!(
+            !ctrl.consume_failed_page_outcome_for_core_error(
+                "LoadOlderTranscriptPage",
+                "same error text"
+            ),
+            "expired failed page outcome record must NOT swallow a later same-text CoreEvent::Error"
+        );
+        assert!(ctrl.recent_failed_page_outcomes.borrow().is_empty());
+
+        // (b) Fresh entry for ANOTHER remote target MUST NOT swallow `(host-a/thr-a)` error.
+        ctrl.record_failed_page_outcome(
+            Some("host-other".to_owned()),
+            "thr-other".to_owned(),
+            PageDirection::Older,
+            "rpc timeout".to_owned(),
+        );
+        assert!(
+            !ctrl.consume_failed_page_outcome_for_core_error(
+                "LoadRemoteTranscriptPage(host-a/thr-a)",
+                "rpc timeout"
+            ),
+            "failed outcome for host-other/thr-other must NOT swallow host-a/thr-a CoreEvent::Error"
+        );
+        // Exact matching fresh entry IS consumed once.
+        assert!(ctrl.consume_failed_page_outcome_for_core_error(
+            "LoadRemoteTranscriptPage(host-other/thr-other)",
+            "rpc timeout"
+        ));
+    }
+}
+
+trait UiStoreTestSeedExt {
+    fn dispatch_load_older_for_test_seed(&self, thread_id: &str, cursor_seq: i64);
+}
+
+impl UiStoreTestSeedExt for UiStore {
+    fn dispatch_load_older_for_test_seed(&self, thread_id: &str, cursor_seq: i64) {
+        let mut coord = self.page_coordinator.borrow_mut();
+        let gen_id = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+        coord.older_pending_dispatch = Some(ActivePageRequest {
+            consumer: PageConsumer::Transcript,
+            host_id: None,
+            thread_id: thread_id.to_owned(),
+            direction: PageDirection::Older,
+            cursor_seq,
+            limit: 50,
+            until_seq: None,
+            generation: gen_id,
+        });
+    }
+}
+
+#[test]
+fn wo213j_d10_removed_annotation_not_resurrected_by_stale_edit_popover() {
+    use super::annotations::{commit_popover_annotation_upsert, open_popover_from_highlight_click};
+    use crate::contracts::DraftMutation;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    for quote_only in [false, true] {
+        let mut model = WorkbenchStore::empty_state();
+        model.threads.push(make_thread(
+            "thr-d10",
+            vec![TranscriptItem::assistant(
+                "m-d10",
+                "hello world",
+                "10:00",
+                false,
+            )],
+            Some(1),
+            false,
+        ));
+        model.active_thread_id = Some("thr-d10".to_owned());
+        let initial = DraftAnnotation::new("ann-d10", "m-d10", 0..5, "hello", "初始批注");
+        let _ = model.upsert_draft_annotation(Some("thr-d10"), initial);
+
+        let cx = make_real_dispatch_ctx(model);
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        let rk = RowKey::local("thr-d10", "m-d10");
+
+        // 1. Open edit popover for existing annotation `ann-d10`.
+        assert!(open_popover_from_highlight_click(
+            &ui, &ctrl, &rk, "ann-d10", None
+        ));
+        let pop = ctrl
+            .annotation_popover
+            .borrow()
+            .clone()
+            .expect("edit popover open");
+        assert_eq!(pop.annotation_id.as_deref(), Some("ann-d10"));
+        assert!(ui.overlays.borrow().annotation_popover_open);
+
+        // 2. Concurrently remove `ann-d10` via composer attachment chip (`RemoveAnnotation`).
+        cx.dispatch(UiIntent::MutateDraft {
+            target_owner: Some("thr-d10".to_owned()),
+            expected_version: None,
+            mutation: DraftMutation::RemoveAnnotation("ann-d10".to_owned()),
+        });
+        assert!(
+            ui.model
+                .borrow()
+                .draft_annotations_for(Some("thr-d10"))
+                .is_empty()
+        );
+
+        // 3. Clicking "Save note" OR "Quote only (Q)" in the stale popover MUST NOT resurrect
+        //    the deleted annotation, must close the popover cleanly, and must show a warning Toast!
+        assert!(
+            !commit_popover_annotation_upsert(
+                &cx,
+                &ctrl,
+                &pop,
+                "尝试修改已删批注".to_owned(),
+                quote_only
+            ),
+            "stale edit popover must refuse commit (quote_only={quote_only})"
+        );
+        assert!(
+            ui.model
+                .borrow()
+                .draft_annotations_for(Some("thr-d10"))
+                .is_empty(),
+            "deleted annotation MUST NOT be resurrected (quote_only={quote_only})"
+        );
+        assert!(ctrl.annotation_popover.borrow().is_none());
+        assert!(!ui.overlays.borrow().annotation_popover_open);
+        let toast = ui
+            .toast
+            .borrow()
+            .current()
+            .cloned()
+            .expect("warning toast explaining deleted annotation");
+        assert_eq!(toast.tone, ToastTone::Warning);
+        assert!(toast.message.contains("已被移除"));
+    }
+}
+
+#[test]
+fn wo213j_d13_prompt_rail_exits_loading_on_sync_disconnect_and_async_page_failure() {
+    use workbench_core::command::SendDisposition;
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let make_rail_thread = || {
+        let mut model = WorkbenchStore::empty_state();
+        let thr = make_thread(
+            "thr-d13",
+            vec![
+                TranscriptItem::user("u-50", "最新提问", "10:05"),
+                TranscriptItem::assistant("a-51", "最新回复", "10:06", false),
+            ],
+            Some(50),
+            true,
+        );
+        model.prompt_anchors.insert(
+            "thr-d13".to_owned(),
+            vec![
+                ThreadPromptAnchor {
+                    item_seq: 10,
+                    item_id: "u-10".to_owned(),
+                    turn_index: 1,
+                    prompt_preview: "早期未常驻提问".to_owned(),
+                    reply_preview: None,
+                    timestamp: "09:10".to_owned(),
+                },
+                ThreadPromptAnchor {
+                    item_seq: 50,
+                    item_id: "u-50".to_owned(),
+                    turn_index: 2,
+                    prompt_preview: "最新提问".to_owned(),
+                    reply_preview: None,
+                    timestamp: "10:05".to_owned(),
+                },
+            ],
+        );
+        model.threads.push(thr);
+        model.active_thread_id = Some("thr-d13".to_owned());
+        model
+    };
+
+    let unloaded_anchor = ThreadPromptAnchor {
+        item_seq: 10,
+        item_id: "u-10".to_owned(),
+        turn_index: 1,
+        prompt_preview: "早期未常驻提问".to_owned(),
+        reply_preview: None,
+        timestamp: "09:10".to_owned(),
+    };
+
+    // 1. Synchronous disconnect (no command transport): clicking an unloaded Prompt Rail anchor
+    //    MUST immediately exit `LoadingTarget` via `PageOutcomeKind::Failed`!
+    {
+        let cx = make_real_dispatch_ctx(make_rail_thread());
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        let cx_jump = cx.clone();
+        let host = PromptRailHostContext {
+            viewport_width: 1440.0,
+            main_width: 960.0,
+            scroll_to_anchor: Rc::new(move |target, seq| {
+                cx_jump.dispatch(UiIntent::SelectThread {
+                    host_id: target.host_id,
+                    shared_workspace_id: target.shared_workspace_id,
+                    thread_id: target.thread_id,
+                    target_seq: seq,
+                });
+            }),
+        };
+
+        assert!(dispatch_prompt_anchor_jump(
+            &cx,
+            &ctrl,
+            &host,
+            CardTargetContext::local("thr-d13"),
+            &unloaded_anchor,
+            false,
+        ));
+        let pending_after_sync_dc = ctrl.prompt_rail.borrow().pending_jump_item_id.clone();
+        assert!(
+            pending_after_sync_dc.is_none(),
+            "sync disconnect must immediately clear pending_jump_item_id"
+        );
+        assert_ne!(
+            resolve_prompt_anchor_tick_state(
+                &unloaded_anchor,
+                false,
+                None,
+                pending_after_sync_dc.as_deref()
+            ),
+            PromptAnchorTickState::LoadingTarget
+        );
+    }
+
+    // 2. Live transport enters `LoadingTarget`, then async pagination failure (`Failed` notice on
+    //    disconnect / backpressure exhaustion / error) immediately exits `LoadingTarget` and bumps
+    //    `rail_rev`!
+    {
+        let cx = make_real_dispatch_ctx(make_rail_thread());
+        let ui = Rc::clone(&cx.store);
+        let ctrl = ensure_controller(&ui);
+        *ui.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        let cx_jump = cx.clone();
+        let host = PromptRailHostContext {
+            viewport_width: 1440.0,
+            main_width: 960.0,
+            scroll_to_anchor: Rc::new(move |target, seq| {
+                cx_jump.dispatch(UiIntent::SelectThread {
+                    host_id: target.host_id,
+                    shared_workspace_id: target.shared_workspace_id,
+                    thread_id: target.thread_id,
+                    target_seq: seq,
+                });
+            }),
+        };
+
+        assert!(dispatch_prompt_anchor_jump(
+            &cx,
+            &ctrl,
+            &host,
+            CardTargetContext::local("thr-d13"),
+            &unloaded_anchor,
+            false,
+        ));
+        let pending_loading = ctrl.prompt_rail.borrow().pending_jump_item_id.clone();
+        assert_eq!(pending_loading.as_deref(), Some("u-10"));
+        assert_eq!(
+            resolve_prompt_anchor_tick_state(
+                &unloaded_anchor,
+                false,
+                None,
+                pending_loading.as_deref()
+            ),
+            PromptAnchorTickState::LoadingTarget
+        );
+
+        let rev_before = ctrl.rail_rev.get_untracked();
+        crate::bridge::dispatch::fail_all_reads_on_disconnect(&ui, "async read failed");
+        let pending_after_fail = ctrl.prompt_rail.borrow().pending_jump_item_id.clone();
+        assert!(
+            pending_after_fail.is_none(),
+            "async pagination Failed must immediately clear pending_jump_item_id"
+        );
+        assert!(
+            ctrl.rail_rev.get_untracked() > rev_before,
+            "clearing LoadingTarget on failure must bump rail_rev"
+        );
+        assert_ne!(
+            resolve_prompt_anchor_tick_state(
+                &unloaded_anchor,
+                false,
+                None,
+                pending_after_fail.as_deref()
+            ),
+            PromptAnchorTickState::LoadingTarget
+        );
+    }
+}
