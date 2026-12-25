@@ -36,7 +36,8 @@ pub use oneshot::{
     control_oneshot,
 };
 pub use pipe::{
-    ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
+    ENV_P4D_CLI_PATH, ENV_P4D_CONTROL_PIPE, ENV_P4D_SESSION_TOKEN, ENV_SB_CLI_PATH,
+    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
     ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, NamedPipeControlServer,
     PipeControlError, PipeControlRequest, PipeControlResponse, SessionCredential,
     SessionCredentialRegistry, TokenAuthError, discover_workbench_cli_binary,
@@ -162,9 +163,9 @@ pub enum ControlRequest {
         method: String,
         params: Value,
     },
-    /// Checks whether at least one active (unconsumed, unexpired) `sbpair2:` invite exists (`WO-130`).
+    /// Checks whether at least one active (unconsumed, unexpired) `p4dpair2:` invite exists (`WO-130`).
     HasActivePeerInvite,
-    /// Atomically redeems a first-time `sbpair2:` remote enrollment over `sb-pair/1` (`WO-130`).
+    /// Atomically redeems a first-time `p4dpair2:` remote enrollment over `sb-pair/1` (`WO-130`).
     ///
     /// `peer_host_id` and `peer_cert_fp` MUST be derived exclusively from the verified TLS 1.3
     /// client certificate, never from untrusted client JSON fields.

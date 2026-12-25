@@ -1,6 +1,6 @@
 //! Shared Rust mobile peer client with C-ABI & Android JNI bindings (`WO-131`).
 //!
-//! Reuses `workbench-core`'s real Ed25519 identity, `sbpair2:` codec, `sb-pair/1` first-time
+//! Reuses `workbench-core`'s real Ed25519 identity, `p4dpair2:` codec (with legacy `sbpair2:`/`wbpair2:` compat), `sb-pair/1` first-time
 //! remote enrollment handshake, and `workbench-peer/1` mTLS + TCP/WSS Relay RPC client.
 
 pub mod client;
@@ -33,7 +33,7 @@ fn global_bridge() -> Result<&'static MobilePeerBridge, String> {
 }
 
 /// Global JSON command dispatcher shared identically by Android JNI (`nativeInvoke`),
-/// C-ABI (`sb_mobile_invoke`), and integration tests.
+/// C-ABI (`p4d_mobile_invoke`), and integration tests.
 pub fn dispatch_command_json(command_json: &str) -> String {
     match global_bridge() {
         Ok(bridge) => bridge.dispatch_command_json(command_json),

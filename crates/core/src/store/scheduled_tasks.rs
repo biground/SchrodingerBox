@@ -637,7 +637,7 @@ impl WorkbenchDb {
 
     /// Startup crash recovery: marks `scheduled_task_runs` left in `running` whose owning process
     /// is no longer alive as `failed`, while strictly preserving active runs owned by other live
-    /// processes (e.g. a concurrent headless `sb-cli` run when desktop `sb` opens, `WO-159` P1-2).
+    /// processes (e.g. a concurrent headless `p4d-cli` run when desktop `p4d` opens, `WO-159` P1-2).
     pub fn reconcile_stale_running_scheduled_runs_on_startup(
         &mut self,
         now_ms: i64,
@@ -685,7 +685,7 @@ impl WorkbenchDb {
         let tz = local_tz_offset_minutes_at(now_ms);
         let mut updated = 0usize;
         for (run_id, task_id, owner_pid) in running_rows {
-            // Preserve runs owned by another currently alive process (e.g. headless sb-cli).
+            // Preserve runs owned by another currently alive process (e.g. headless p4d-cli).
             if let Some(pid) = owner_pid
                 && pid != 0
                 && pid != current_pid
@@ -755,7 +755,7 @@ mod tests {
             }
             let tok = sanitize_schedule_task_token(&task.id);
             self.registered.lock().unwrap().insert(tok.clone());
-            Ok(format!(r"\SchrodingerBox\sb-schedule-{tok}"))
+            Ok(format!(r"\Pocket4D\p4d-schedule-{tok}"))
         }
 
         fn remove(
@@ -957,7 +957,7 @@ mod tests {
             reg.insert("orphan-deleted".into());
         }
         let ctx = OsSchedulerContext {
-            cli_path: PathBuf::from(r"C:\bin\sb-cli.exe"),
+            cli_path: PathBuf::from(r"C:\bin\p4d-cli.exe"),
             db_path: PathBuf::from(r"C:\data\workbench.db"),
             state_dir: PathBuf::from(r"C:\data\schedules"),
             home_dir: None,
@@ -1097,7 +1097,7 @@ mod tests {
         // Dense Windows Cron re-arms itself via rearm_triggered_task_with_driver.
         let driver = MockOsDriver::default();
         let ctx = OsSchedulerContext {
-            cli_path: PathBuf::from(r"C:\bin\sb-cli.exe"),
+            cli_path: PathBuf::from(r"C:\bin\p4d-cli.exe"),
             db_path: PathBuf::from(r"C:\data\workbench.db"),
             state_dir: PathBuf::from(r"C:\data\schedules"),
             home_dir: None,

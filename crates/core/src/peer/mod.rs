@@ -35,11 +35,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use grant::{
-    LEGACY_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PAIRING_V2_VERSION, PairingV2Payload,
-    PairingV2Summary, PeerCapabilities, PeerCapabilityKind, PeerContext, PeerGrantDraft,
-    PeerInviteRedeemRequest, PeerInviteRedeemResponse, PeerPermissionGrant,
+    LEGACY_PAIRING_V2_PREFIX, LEGACY_SB_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PAIRING_V2_VERSION,
+    PairingV2Payload, PairingV2Summary, PeerCapabilities, PeerCapabilityKind, PeerContext,
+    PeerGrantDraft, PeerInviteRedeemRequest, PeerInviteRedeemResponse, PeerPermissionGrant,
     constant_time_eq_ascii, decode_pairing_v2_code, encode_pairing_v2_code,
-    generate_pairing_v2_secret_hex, hash_pairing_secret_hex, validate_grant_draft,
+    generate_pairing_v2_secret_hex, hash_pairing_secret_hex, is_pairing_v2_code_prefix,
+    validate_grant_draft,
 };
 pub use identity::{
     HostIdentity, HostIdentitySummary, PEER_CERT_FILE_NAME, PEER_KEY_FILE_NAME,
@@ -60,9 +61,10 @@ pub use mtls::{
     derive_peer_identity_from_cert_der, peer_server_name,
 };
 pub use pairing::{
-    DEFAULT_PAIRING_TTL_MS, IssuedPairingCode, LEGACY_PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX,
-    PAIRING_CODE_VERSION, PairingNonceRegistry, PairingPayload, consume_peer_pairing_code_into_db,
-    decode_pairing_code, encode_pairing_code,
+    DEFAULT_PAIRING_TTL_MS, IssuedPairingCode, LEGACY_PAIRING_CODE_PREFIX,
+    LEGACY_SB_PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX, PAIRING_CODE_VERSION, PairingNonceRegistry,
+    PairingPayload, consume_peer_pairing_code_into_db, decode_pairing_code, encode_pairing_code,
+    is_pairing_v1_code_prefix,
 };
 pub use policy::{
     AuthorizedRemoteAction, AuthorizedRemoteRequest, FORBIDDEN_REMOTE_FIELDS, PeerPolicyRejection,
@@ -70,15 +72,15 @@ pub use policy::{
     authorize_remote_request_json, dispatch_authorized_remote_request, validate_opaque_remote_id,
 };
 pub use relay_client::{
-    HEADER_RELAY_AUTH_TOKEN, HEADER_TUNNEL_TOKEN, ParsedRelayUrl, RelayRegistrationHandle,
-    RelayRegistrationState, RelayTlsConfig, RelayWsTransport, WsOpaqueStream, dial_peer_via_relay,
-    dial_peer_via_relay_with_token, open_relay_dial_stream, open_relay_dial_stream_with_token,
-    relay_close_codes, spawn_relay_registration_daemon, spawn_relay_registration_daemon_with_token,
-    validate_relay_url,
+    HEADER_RELAY_AUTH_TOKEN, HEADER_TUNNEL_TOKEN, LEGACY_HEADER_RELAY_AUTH_TOKEN, ParsedRelayUrl,
+    RelayRegistrationHandle, RelayRegistrationState, RelayTlsConfig, RelayWsTransport,
+    WsOpaqueStream, dial_peer_via_relay, dial_peer_via_relay_with_token, open_relay_dial_stream,
+    open_relay_dial_stream_with_token, relay_close_codes, spawn_relay_registration_daemon,
+    spawn_relay_registration_daemon_with_token, validate_relay_url,
 };
 pub use relay_link::{
-    MAX_RELAY_LINK_LEN, MAX_RELAY_TOKEN_LEN, RELAY_LINK_PREFIX, RELAY_LINK_SCHEME,
-    RelayConnectionLink, RelayLinkParseError, format_relay_connection_link,
+    LEGACY_RELAY_LINK_PREFIXES, MAX_RELAY_LINK_LEN, MAX_RELAY_TOKEN_LEN, RELAY_LINK_PREFIX,
+    RELAY_LINK_SCHEME, RelayConnectionLink, RelayLinkParseError, format_relay_connection_link,
     parse_relay_connection_link, validate_relay_token,
 };
 pub use remote_view::{

@@ -1,6 +1,7 @@
 //! Public per-million-token model price catalog and request cost estimator.
 //!
-//! Reads the local pricing catalog (`~/.sb/pricing/models-dev.json`) when present,
+//! Reads the local pricing catalog (`~/.p4d/pricing/models-dev.json`, with read-only fallback
+//! to legacy `~/.sb/pricing/models-dev.json`) when present,
 //! supports one-shot fetching & atomic caching from `https://models.dev/api.json`,
 //! and falls back to a built-in table of common Google/Anthropic/OpenAI models so
 //! cost estimation remains functional offline and in isolated test environments.
@@ -90,8 +91,9 @@ impl Default for ModelPriceCatalog {
 }
 
 impl ModelPriceCatalog {
-    /// Loads `~/.sb/pricing/models-dev.json` read-only if available, layered over built-in
-    /// fallback prices; never creates or modifies files under `~/.sb`.
+    /// Loads `~/.p4d/pricing/models-dev.json` (falling back read-only to legacy
+    /// `~/.sb/pricing/models-dev.json`) if available, layered over built-in fallback prices;
+    /// never creates or modifies files under `~/.p4d` or `~/.sb`.
     pub fn load_default() -> Self {
         if let Some(path) = default_models_dev_path()
             && let Ok(catalog) = Self::from_models_dev_file(&path)
@@ -823,8 +825,7 @@ fn price_name_candidates(model: &str) -> Vec<String> {
     seen
 }
 
-/// Returns the canonical local cache path `~/.sb/pricing/models-dev.json`, even if not created yet.
-pub fn models_dev_cache_path() -> Option<PathBuf> {
+fn resolve_pricing_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -839,11 +840,33 @@ pub fn models_dev_cache_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())?;
-    Some(home.join(".sb").join("pricing").join("models-dev.json"))
+    Some(home)
+}
+
+/// Returns the canonical local cache path `~/.p4d/pricing/models-dev.json`, even if not created yet.
+pub fn models_dev_cache_path() -> Option<PathBuf> {
+    Some(
+        resolve_pricing_home_dir()?
+            .join(".p4d")
+            .join("pricing")
+            .join("models-dev.json"),
+    )
+}
+
+/// Returns the legacy local cache path `~/.sb/pricing/models-dev.json` used for read-only migration.
+pub fn legacy_models_dev_cache_path() -> Option<PathBuf> {
+    Some(
+        resolve_pricing_home_dir()?
+            .join(".sb")
+            .join("pricing")
+            .join("models-dev.json"),
+    )
 }
 
 fn default_models_dev_path() -> Option<PathBuf> {
-    models_dev_cache_path().filter(|path| path.is_file())
+    models_dev_cache_path()
+        .filter(|path| path.is_file())
+        .or_else(|| legacy_models_dev_cache_path().filter(|path| path.is_file()))
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -940,7 +963,7 @@ fn fetch_models_dev_api_json() -> Result<String, String> {
             "=https",
             "--globoff",
             "--user-agent",
-            concat!("SchrodingerBox/", env!("CARGO_PKG_VERSION")),
+            concat!("Pocket4D/", env!("CARGO_PKG_VERSION")),
             "--",
             MODELS_DEV_API_URL,
         ])
@@ -986,7 +1009,7 @@ fn fetch_models_dev_api_json() -> Result<String, String> {
 }
 
 /// Fetches the latest public pricing catalog from `https://models.dev/api.json`, validates it,
-/// and atomically caches it at `~/.sb/pricing/models-dev.json`.
+/// and atomically caches it at `~/.p4d/pricing/models-dev.json`.
 pub fn fetch_and_cache_models_dev_catalog() -> Result<ModelPriceCatalog, String> {
     let dest_path = models_dev_cache_path()
         .ok_or_else(|| "无法定位用户主目录以缓存 models-dev.json".to_string())?;
@@ -994,8 +1017,11 @@ pub fn fetch_and_cache_models_dev_catalog() -> Result<ModelPriceCatalog, String>
     write_validated_models_dev_cache(&raw, &dest_path)
 }
 
-/// Ensures `~/.sb/pricing/models-dev.json` is populated once per process:
+/// Ensures `~/.p4d/pricing/models-dev.json` is populated once per process:
 /// - If the local cache file already exists, loads and returns it without any network request.
+/// - Otherwise, if legacy `~/.sb/pricing/models-dev.json` exists, imports it read-only into
+///   `~/.p4d/pricing/models-dev.json` (falling back to returning the loaded legacy catalog if the
+///   new location cannot be written).
 /// - Otherwise attempts a single fetch from `https://models.dev/api.json`, validates & caches it
 ///   atomically, and records the attempt in an `AtomicBool` so offline environments never repeat
 ///   network timeouts on subsequent scans.
@@ -1004,6 +1030,18 @@ pub fn ensure_public_pricing_catalog_cached() -> Option<ModelPriceCatalog> {
     let path = models_dev_cache_path()?;
     if path.is_file() {
         return ModelPriceCatalog::from_models_dev_file(&path).ok();
+    }
+    if let Some(legacy_path) = legacy_models_dev_cache_path().filter(|p| p.is_file())
+        && let Ok(meta) = fs::metadata(&legacy_path)
+        && meta.len() <= MAX_PRICING_FILE_BYTES
+        && let Ok(raw) = fs::read_to_string(&legacy_path)
+    {
+        if let Ok(catalog) = write_validated_models_dev_cache(&raw, &path) {
+            return Some(catalog);
+        }
+        if let Ok(catalog) = ModelPriceCatalog::from_models_dev_file(&legacy_path) {
+            return Some(catalog);
+        }
     }
     if MODELS_DEV_FETCH_ATTEMPTED.swap(true, Ordering::AcqRel) {
         return None;

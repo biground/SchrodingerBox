@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="./crates/app/assets/sb-icon-512.png" width="88" height="88" alt="SchrodingerBox">
+<img src="./crates/app/assets/p4d-icon-512.png" width="88" height="88" alt="Pocket4D">
 
-<h1>SchrodingerBox · 薛定谔的魔盒</h1>
+<h1>Pocket4D · 哆啦A梦的四次元口袋</h1>
 
-<p><strong>One native cockpit for every coding agent, running in parallel.</strong></p>
+<p><strong>Every tool you need, right inside a four-dimensional pocket.</strong></p>
 
-<p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
+<p>An open, native Rust &amp; GPUI platform for coding agent harnesses (formerly SchrodingerBox).<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
   <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11"><img alt="Latest Release · v0.1.11" src="https://img.shields.io/badge/Release-v0.1.11-0D9488?style=flat-square"></a>
@@ -31,12 +31,12 @@
 </div>
 
 <p align="center">
-  <img src="./docs/assets/hero-showcase.png" alt="SchrodingerBox desktop preview showing multi-harness parallel delegation tree, unified composer dock, and cross-host collaboration" width="100%">
+  <img src="./docs/assets/hero-showcase.png" alt="Pocket4D desktop preview showing multi-harness parallel delegation tree, unified composer dock, and cross-host collaboration" width="100%">
 </p>
 
 ---
 
-SchrodingerBox (`sb`) is a desktop workbench that schedules coding agents through each harness’s official CLI protocol. It leaves requests from the harness to the model provider untouched. Choose a harness for each session and share one session tree, delegation workflow, approval flow, and local search index.
+Pocket4D (`p4d`) is a desktop workbench that schedules coding agents through each harness’s official CLI protocol. It leaves requests from the harness to the model provider untouched. Choose a harness for each session and share one session tree, delegation workflow, approval flow, and local search index.
 
 | Harness | Protocol | Adapter | Status |
 | --- | --- | --- | --- |
@@ -58,7 +58,7 @@ SchrodingerBox (`sb`) is a desktop workbench that schedules coding agents throug
 - **Quota panel & pace forecast** — The 480 px icon-first quota popover displays unified Antigravity and Codex window cards with a 2 px remaining-time baseline tick, pace-based depletion ETA or headroom estimates, local spend back-calculation, and a single-row context, cost, and speed telemetry strip.
 - **Background watchdog** — Detects stalled sessions and can ask a model for a second opinion. Sessions waiting on human approval are exempt from timeouts.
 - **Remote access** — Open **Settings → Remote access** to share this computer, connect to a remote host, or configure the MCP gateway. Limit workspaces, harnesses, models, and actions before pairing. Edit or revoke access at any time.
-- **Android client v2** — Scan the desktop QR code or paste a `sbpair2:` code to follow streaming output, send messages, and handle approvals. A foreground service keeps the connection open in the background. Tap a completion or approval notification to open the session.
+- **Android client v2** — Scan the desktop QR code or paste a `p4dpair2:` code (legacy `sbpair2:` / `wbpair2:` codes remain supported) to follow streaming output, send messages, and handle approvals. A foreground service keeps the connection open in the background. Tap a completion or approval notification to open the session.
 - **Android themes & sessions** — The dark matte graphite and light warm paper themes match the desktop palette. Home shows only main sessions by default. Open the **Subsessions** drawer inside a session to browse the delegation tree, filter by **Pending**, or view **Scheduled & automated** tasks for the workspace.
 - **Android file previews & downloads** — With [desktop permission](#remote-access), the native viewer lets you preview and download images, PDFs, text (including code and Markdown), and HTML. The HTML sandbox disables scripts and network access.
 - **External MCP gateway** — Connect clients such as ChatGPT Dot, Claude Desktop, Cursor, and n8n over Streamable HTTP. Clients that support MCP Events can subscribe to new messages, task completions, and approval requests without polling.
@@ -74,10 +74,10 @@ The [GPUI desktop app](./crates/app) and [core runtime](./crates/core) run insid
 ```mermaid
 flowchart LR
     subgraph Local["Local Process"]
-        UI["sb · GPUI"] <-->|"UiCommand / CoreEvent"| Core["CoreRuntime"]
+        UI["p4d · GPUI"] <-->|"UiCommand / CoreEvent"| Core["CoreRuntime"]
     end
 
-    CLI["sb-cli"] <-->|"Control Pipe"| Core
+    CLI["p4d-cli"] <-->|"Control Pipe"| Core
     MCP["MCP Client"] <-->|"Streamable HTTP"| Core
     Core <--> DB[("SQLite · FTS5")]
 
@@ -92,7 +92,7 @@ flowchart LR
 
     subgraph Mesh["Multi-Host Mesh"]
         Peer["Paired Host or Android Device"]
-        Relay["sb-relay"]
+        Relay["p4d-relay"]
     end
     Core <-->|"Direct · mTLS 1.3"| Peer
     Core <-->|"WSS · Encrypted Frames"| Relay
@@ -104,33 +104,35 @@ flowchart LR
     class More future
 ```
 
-Managed sessions talk to the local control pipe through [`sb-cli`](./crates/cli) to delegate child sessions, read state, and register watches.
+Managed sessions talk to the local control pipe through [`p4d-cli`](./crates/cli) to delegate child sessions, read state, and register watches.
 
-Paired devices can connect directly over a LAN, Tailscale, or a custom public address, or use a self-hosted [`sb-relay`](./crates/relay). Initial pairing uses the `sb-pair/1` handshake. Subsequent connections use mutual TLS 1.3 (mTLS). The relay forwards only encrypted frames over WSS.
+Paired devices can connect directly over a LAN, Tailscale, or a custom public address, or use a self-hosted [`p4d-relay`](./crates/relay) (see [Self-Hosted Relay Guide](./docs/selfhost-relay.md)). Initial pairing uses the `sb-pair/1` handshake. Subsequent connections use mutual TLS 1.3 (mTLS). The relay forwards only encrypted frames over WSS.
 
-The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [`sb-mobile-peer-client`](./mobile/peer-client) library through JNI to share the desktop pairing and session protocols. The conversation view targets 60 fps while streaming.
+The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [`p4d-mobile-peer-client`](./mobile/peer-client) library through JNI to share the desktop pairing and session protocols. The conversation view targets 60 fps while streaming.
 
 ## Install
 
-| Platform | [v0.1.11 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11) | Installation |
+> Upgrading in place from legacy SchrodingerBox to Pocket4D (`p4d`) automatically preserves and migrates your local SQLite database, Ed25519 peer identity, paired hosts, and preferences on both desktop and Android. `v0.1.11` is the last pre-rebrand release; subsequent releases ship `p4d-*` packages and `Pocket4D.app`.
+
+| Platform | [v0.1.11 historical downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11) | Installation |
 | --- | --- | --- |
 | Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb_0.1.11_amd64.deb) | `sudo apt install ./sb_0.1.11_amd64.deb` |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb_0.1.11_amd64.deb) | `sudo apt install ./p4d_*_amd64.deb` (or `sb_*_amd64.deb` for legacy releases) |
 | Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-linux-x64-v0.1.11.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.tar.gz) | Extract the ZIP and drag `Pocket4D.app` (formerly `SchrodingerBox.app`) to Applications. Use the tar.gz archive for the CLI and portable binaries. |
 
 Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/SchrodingerBox.app
+xattr -dr com.apple.quarantine /Applications/Pocket4D.app
 ```
 
 ### Quick start
 
 1. Install and sign in to at least one supported agent CLI locally (`codex`, `agy`, or `pi`).
-2. Launch SchrodingerBox, click **Add workspace** (`添加工作区`), and select a project directory.
+2. Launch Pocket4D (`p4d`), click **Add workspace** (`添加工作区`), and select a project directory.
 3. Choose a harness from the menu next to **New session** (`新建会话`) to start working.
 
 ### Composer predictions
@@ -140,7 +142,7 @@ Local suggestions appear as gray text once you type a prefix. To get follow-up s
 - **Cycle** — Click `1/3 ›` to see the next suggestion, or use `Alt+[` and `Alt+]` to move backward and forward. Each session keeps its model suggestions until you send another message. Clear a partially typed draft to restore the previous suggestion immediately.
 - **Accept or undo** — Press `Tab` to accept the gray text. One `Ctrl+Z` undoes the entire completion. IME composition and open `@` or `/` menus take priority over completion. Press `Esc` to hide the suggestion until you edit the draft.
 
-For Codex, Pi, and Agy, dedicated sentinel markers separate predictions from the reply. SchrodingerBox filters predictions before rendering streamed text to prevent them from flashing in the reply. It also filters them when saving and replaying conversations. The underlying CLI may retain prediction data in its own history.
+For Codex, Pi, and Agy, dedicated sentinel markers separate predictions from the reply. Pocket4D filters predictions before rendering streamed text to prevent them from flashing in the reply. It also filters them when saving and replaying conversations. The underlying CLI may retain prediction data in its own history.
 
 ### Remote access
 
@@ -148,10 +150,10 @@ Open **Settings → Remote access** (`远程访问`) and choose a tab.
 
 - **Share this computer** (`共享本机`) — Choose a self-hosted encrypted relay, the same Wi-Fi network, Tailscale, or a custom public address. For a self-hosted relay, you can copy an AI deployment prompt. New grants include all shared workspaces, harnesses, models, and basic actions by default. Narrow the scope before generating a single-use code. The device access switch controls both direct and relayed connections.
 - **Read original files** (`读取文件原件`) — This separate permission (`allow_read_file_bytes`) is off by default. To let Android read original files, open **Share this computer**, enable **Restrict access** (`限制访问范围`), expand the individual permissions, and select **Read original files**. Transfers stay within authorized workspaces and use SHA-256 verification, with a maximum of 192 KiB per chunk and 16 MiB per file.
-- **Remote hosts** (`远程主机`) — On another desktop, paste the `sbpair2:` code and review the permissions before connecting. The desktop app includes a dependency-free QR code generator for mobile pairing. It issues `sbpair2:` and `sbpair1:` codes and still accepts legacy `wbpair2:` and `wbpair1:` codes.
+- **Remote hosts** (`远程主机`) — On another desktop, paste the `p4dpair2:` code and review the permissions before connecting. The desktop app includes a dependency-free QR code generator for mobile pairing. It issues `p4dpair2:` and `p4dpair1:` codes and still accepts legacy `sbpair2:`, `sbpair1:`, `wbpair2:`, and `wbpair1:` codes.
 - **MCP gateway** (`MCP 网关`) — The gateway is off by default. Enable it and enter the local endpoint (default `http://127.0.0.1:41235/mcp`) and Bearer token in your client. The tab includes a generic MCP configuration and a ChatGPT Dot subscription prompt. For cloud clients, use Tailscale Funnel to expose a public HTTPS endpoint.
 
-The gateway pushes events to subscribers via MCP Events (SEP-3415). It signs HTTPS callbacks with HMAC-SHA256 using Standard Webhooks and checks callback destinations for SSRF. The default `external_reply` mode writes back to the original session without starting the local harness or emitting another `sb.message.created` event, preventing reply loops.
+The gateway pushes events to subscribers via MCP Events (SEP-3415). It signs HTTPS callbacks with HMAC-SHA256 using Standard Webhooks and checks callback destinations for SSRF. The default `external_reply` mode writes back to the original session without starting the local harness or emitting another `p4d.message.created` event, preventing reply loops.
 
 ## Build from source
 
@@ -162,20 +164,21 @@ git clone https://github.com/biground/SchrodingerBox.git
 cd SchrodingerBox
 
 # Build the desktop app only
-cargo build --release --bin sb
+cargo build --release --bin p4d
 
 # Build the desktop app, CLI, and relay (outputs in target/release/)
 cargo build --release --workspace --bins --locked
 ```
 
-On macOS, run [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) after a full workspace build to produce a `.app` bundle.
+On macOS, run [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) after a full workspace build to produce a `Pocket4D.app` bundle.
 
 The Android client supports ARM64 devices running Android 9 or later. On Windows, install JDK 17, Android SDK 35, the NDK, and the `aarch64-linux-android` Rust target, then run [`./scripts/build-android.ps1`](./scripts/build-android.ps1) to build a debug APK.
 
 ### Binaries & environment
 
-- **Executables:** `sb`, `sb-cli`, `sb-relay` (`sb.exe`, `sb-cli.exe`, `sb-relay.exe` on Windows)
-- **Session control variables:** `SB_CLI_PATH`, `SB_CONTROL_PIPE`, `SB_SESSION_TOKEN`, `SB_PARENT_PID`
+- **Executables:** `p4d`, `p4d-cli`, `p4d-relay` (`p4d.exe`, `p4d-cli.exe`, `p4d-relay.exe` on Windows)
+- **Session control variables:** `P4D_CLI_PATH`, `P4D_CONTROL_PIPE`, `P4D_SESSION_TOKEN`, `P4D_PARENT_PID` (reads fall back to legacy `SB_*` and `WORKBENCH_*`)
+- **User data directories:** `~/.p4d/` and platform data directory `p4d/` (automatically migrated from legacy installs on startup, preserving `peer_identity/`, SQLite/WAL, attachments, and preferences)
 
 ## Roadmap
 
@@ -187,4 +190,4 @@ The Android client supports ARM64 devices running Android 9 or later. On Windows
 
 ---
 
-See [CHANGELOG.md](./CHANGELOG.md) for release history. SchrodingerBox is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Anyone except the Excluded Parties defined in Section 2 may use, modify, distribute, and sell the work under the terms of the license.
+See [CHANGELOG.md](./CHANGELOG.md) for release history. Pocket4D is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Anyone except the Excluded Parties defined in Section 2 may use, modify, distribute, and sell the work under the terms of the license.

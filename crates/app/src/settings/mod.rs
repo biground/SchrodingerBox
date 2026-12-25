@@ -391,7 +391,7 @@ impl SettingsWindow {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴 sbpair1: 建立桌面配对，或粘贴 sbpair2: 预览权限")
+                .placeholder("粘贴 p4dpair1: 建立桌面配对，或粘贴 p4dpair2: 预览权限")
                 .clean_on_escape()
         });
         let mut grant_manual_model_inputs = BTreeMap::new();
@@ -412,7 +412,7 @@ impl SettingsWindow {
         }
         let relay_link_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴 sb-relay link 输出的 sbrelay://... 链接")
+                .placeholder("粘贴 p4d-relay link 输出的 p4d-relay://... 链接")
                 .clean_on_escape()
         });
         let relay_url_input = cx.new(|cx| {
@@ -2215,7 +2215,7 @@ impl SettingsWindow {
         );
         self.show_toast(
             crate::theme::ToastTone::Success,
-            "已复制 AI 部署中转 Prompt，直接发给 VPS 上的 AI 助手即可一键部署 sb-relay",
+            "已复制 AI 部署中转 Prompt，直接发给 VPS 上的 AI 助手即可一键部署 p4d-relay",
             cx,
         );
     }
@@ -3461,7 +3461,7 @@ impl SettingsWindow {
                 self.show_toast(
                     crate::theme::ToastTone::Info,
                     format!(
-                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。桌面消费框当前仅用于 sbpair1 本地写库，移动端请扫码或走 sbpair2 远端握手完成首次配对。"
+                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。桌面消费框当前仅用于 p4dpair1 本地写库，移动端请扫码或走 p4dpair2 远端握手完成首次配对。"
                     ),
                     cx,
                 );
@@ -3481,7 +3481,7 @@ impl SettingsWindow {
                     .update(cx, |input, cx| input.set_value(raw.clone(), window, cx));
             } else {
                 let msg =
-                    "请先在输入框粘贴 sbrelay:// 链接，或复制 sb-relay link 输出后再点击导入"
+                    "请先在输入框粘贴 p4d-relay:// 链接，或复制 p4d-relay link 输出后再点击导入"
                         .to_string();
                 self.relay_link_error = Some(msg.clone());
                 self.show_toast(crate::theme::ToastTone::Warning, msg, cx);
@@ -4885,7 +4885,7 @@ mod tests {
     #[test]
     fn v4_27_and_v4_28_headless_settings_preferences_engines_and_monitor_release() {
         let unique = format!(
-            "sb-wo069-headless-{}-{}",
+            "p4d-wo069-headless-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

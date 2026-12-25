@@ -115,16 +115,16 @@ impl NotificationJumpTarget {
         }
     }
 
-    /// Serializes the jump target to a stable, percent-encoded internal URI (`sb-notify://...`).
+    /// Serializes the jump target to a stable, percent-encoded internal URI (`p4d-notify://...`).
     pub fn to_action_uri(&self) -> String {
         let mut uri = match self {
             Self::Local { thread_id, .. } => {
-                format!("sb-notify://local/{}", percent_encode(thread_id))
+                format!("p4d-notify://local/{}", percent_encode(thread_id))
             }
             Self::Remote {
                 host_id, thread_id, ..
             } => format!(
-                "sb-notify://remote/{}/{}",
+                "p4d-notify://remote/{}/{}",
                 percent_encode(host_id),
                 percent_encode(thread_id)
             ),
@@ -156,9 +156,12 @@ impl NotificationJumpTarget {
         uri
     }
 
-    /// Parses an `sb-notify://...` URI produced by [`Self::to_action_uri`].
+    /// Parses a `p4d-notify://...` (or legacy `sb-notify://...`) URI produced by [`Self::to_action_uri`].
     pub fn from_action_uri(raw: &str) -> Option<Self> {
-        let rest = raw.trim().strip_prefix("sb-notify://")?;
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("p4d-notify://")
+            .or_else(|| trimmed.strip_prefix("sb-notify://"))?;
         let (path_part, query_part) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
@@ -372,7 +375,7 @@ pub fn format_window_title_with_badge(base_title: &str, todo_count: usize) -> St
     }
 }
 
-/// Formats the default main window title (`薛定谔的魔盒`) with pending count prefix.
+/// Formats the default main window title (`哆啦A梦的四次元口袋`) with pending count prefix.
 pub fn format_main_window_title_with_badge(todo_count: usize) -> String {
     format_window_title_with_badge(APP_DISPLAY_NAME, todo_count)
 }
@@ -1152,7 +1155,7 @@ impl NativeNotificationController {
         }
     }
 
-    /// Synchronizes the main window's title prefix `(N) 薛定谔的魔盒` (all platforms) and
+    /// Synchronizes the main window's title prefix `(N) 哆啦A梦的四次元口袋` (all platforms) and
     /// native taskbar badge (`ITaskbarList3::SetOverlayIcon` on Windows), clearing cleanly at 0.
     pub fn sync_taskbar_badge(&mut self, todo_count: usize, window: &mut gpui::Window) {
         let next_title = format_main_window_title_with_badge(todo_count);
@@ -1300,7 +1303,7 @@ mod windows_notify {
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO,
                 uCallbackMessage: WM_NOTIFY_CALLBACK,
                 hIcon: self.icon,
-                szTip: encode_utf16_fixed::<128>("薛定谔的魔盒 · 待办通知"),
+                szTip: encode_utf16_fixed::<128>("哆啦A梦的四次元口袋 · 待办通知"),
                 szInfo: encode_utf16_fixed::<256>(&payload.body),
                 szInfoTitle: encode_utf16_fixed::<64>(&payload.title),
                 dwInfoFlags: info_flags_for(payload.category),
@@ -1433,7 +1436,7 @@ mod windows_notify {
         let seq = NOTIFY_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
         let class_name = format!("GPUIWorkbenchNotifyWindow_{}_{}", std::process::id(), seq);
         let class_wide = encode_utf16_nul(&class_name);
-        let title_wide = encode_utf16_nul("SchrodingerBox Notify");
+        let title_wide = encode_utf16_nul("Pocket4D Notify");
 
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(notify_wnd_proc),
@@ -1674,8 +1677,8 @@ mod windows_taskbar {
             state.exact_match = Some(hwnd);
             return BOOL(0);
         }
-        // Main window title is `薛定谔的魔盒` or `(N) 薛定谔的魔盒`, whereas secondary Settings
-        // windows use `<section> — 薛定谔的魔盒`.
+        // Main window title is `哆啦A梦的四次元口袋` or `(N) 哆啦A梦的四次元口袋`, whereas secondary Settings
+        // windows use `<section> — 哆啦A梦的四次元口袋`.
         if state.fallback_match.is_none()
             && title.ends_with(APP_DISPLAY_NAME)
             && !title.contains(" — ")
@@ -2171,7 +2174,7 @@ mod tests {
     fn wo_158_todo_count_title_badge_and_zero_clear_cover_local_remote_and_revoked() {
         let mut store = WorkbenchStore::empty_for_persistence();
         assert_eq!(compute_todo_attention_summary(&store).total_pending(), 0);
-        assert_eq!(format_main_window_title_with_badge(0), "薛定谔的魔盒");
+        assert_eq!(format_main_window_title_with_badge(0), "哆啦A梦的四次元口袋");
         assert_eq!(format_taskbar_badge_label(0), None);
 
         // Add local thread with 1 approval + 1 question, plus another thread in NeedsAttention-only.
@@ -2264,9 +2267,9 @@ mod tests {
         assert_eq!(summary.interaction_count(), 3);
         assert_eq!(summary.total_pending(), 4);
 
-        assert_eq!(format_main_window_title_with_badge(4), "(4) 薛定谔的魔盒");
-        assert_eq!(format_main_window_title_with_badge(99), "(99) 薛定谔的魔盒");
-        assert_eq!(format_main_window_title_with_badge(120), "(99+) 薛定谔的魔盒");
+        assert_eq!(format_main_window_title_with_badge(4), "(4) 哆啦A梦的四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(99), "(99) 哆啦A梦的四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(120), "(99+) 哆啦A梦的四次元口袋");
         assert_eq!(format_taskbar_badge_label(120), Some("99+".to_string()));
 
         // Clearing all pending items resets summary and title prefix back to 0 / clean title.
@@ -2278,7 +2281,7 @@ mod tests {
         assert_eq!(cleared.total_pending(), 0);
         assert_eq!(
             format_main_window_title_with_badge(cleared.total_pending()),
-            "薛定谔的魔盒"
+            "哆啦A梦的四次元口袋"
         );
     }
 
@@ -2290,8 +2293,15 @@ mod tests {
             Some("int#a&b=c".to_string()),
         );
         let local_uri = local_target.to_action_uri();
+        assert!(local_uri.starts_with("p4d-notify://local/"));
         assert_eq!(
             NotificationJumpTarget::from_action_uri(&local_uri),
+            Some(local_target.clone())
+        );
+        // Legacy `sb-notify://` URIs remain parseable during upgrades.
+        let legacy_local_uri = local_uri.replacen("p4d-notify://", "sb-notify://", 1);
+        assert_eq!(
+            NotificationJumpTarget::from_action_uri(&legacy_local_uri),
             Some(local_target)
         );
 
@@ -2302,11 +2312,18 @@ mod tests {
             Some("rint-9".to_string()),
         );
         let remote_uri = remote_target.to_action_uri();
+        assert!(remote_uri.starts_with("p4d-notify://remote/"));
         assert_eq!(
             NotificationJumpTarget::from_action_uri(&remote_uri),
             Some(remote_target.clone())
         );
+        let legacy_remote_uri = remote_uri.replacen("p4d-notify://", "sb-notify://", 1);
+        assert_eq!(
+            NotificationJumpTarget::from_action_uri(&legacy_remote_uri),
+            Some(remote_target.clone())
+        );
         assert_eq!(NotificationJumpTarget::from_action_uri("https://example.com"), None);
+        assert_eq!(NotificationJumpTarget::from_action_uri("p4d-notify://local/"), None);
         assert_eq!(NotificationJumpTarget::from_action_uri("sb-notify://local/"), None);
 
         // Build store with a newer remote Approval (2000ms), older local Approval (1000ms),
@@ -2452,7 +2469,7 @@ mod tests {
     fn wo_158_platform_command_builders_and_badge_bitmap_are_safe_and_non_empty() {
         // macOS osascript uses argv passing so quotes/newlines cannot inject script commands.
         let mac_args = macos_notification_osascript_args(
-            "薛定谔的魔盒",
+            "哆啦A梦的四次元口袋",
             "待审批 · \"quoted\"",
             "rm -rf / \"$(whoami)\"",
             true,
@@ -2523,7 +2540,7 @@ mod tests {
         };
         match gate.evaluate(blank_candidate.clone(), true, false, t0) {
             NotificationGateDecision::Dispatch(p) => {
-                assert_eq!(p.title, "需要关注 · 薛定谔的魔盒");
+                assert_eq!(p.title, "需要关注 · 哆啦A梦的四次元口袋");
                 assert_eq!(p.body, "点击查看并处理当前待办");
             }
             other => panic!("expected Dispatch with fallback text, got {other:?}"),

@@ -50,8 +50,8 @@ pub struct ParsedThreadTarget {
 /// - `<thread_id>` -> local
 /// - `thread://<thread_id>` -> local
 /// - `thread://<host_id>/<thread_id>` -> remote (or local when `host_id == "local"`)
-/// - `sb://local/threads/<thread_id>` / `sb://<host_id>/threads/<thread_id>` -> primary chip URI
-/// - `workbench://local/threads/<thread_id>` / `workbench://<host_id>/threads/<thread_id>` -> legacy chip URI
+/// - `p4d://local/threads/<thread_id>` / `p4d://<host_id>/threads/<thread_id>` -> primary chip URI
+/// - `sb://local/threads/<thread_id>` / `workbench://local/threads/<thread_id>` -> legacy chip URIs
 pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -80,8 +80,9 @@ pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, St
         });
     }
     if let Some((scheme, rest)) = trimmed
-        .strip_prefix("sb://")
-        .map(|rest| ("sb", rest))
+        .strip_prefix("p4d://")
+        .map(|rest| ("p4d", rest))
+        .or_else(|| trimmed.strip_prefix("sb://").map(|rest| ("sb", rest)))
         .or_else(|| {
             trimmed
                 .strip_prefix("workbench://")
@@ -146,7 +147,7 @@ pub fn resolve_thread_target_with_optional_host(
 /// - Returns `user_text` unchanged when `references` is empty.
 /// - Appends ONLY deduplicated short labels, canonical URIs (`thread://<id>` or
 ///   `thread://<host>/<id>`), and concise on-demand read instructions (`thread_read` for Codex,
-///   `sb-cli thread read` for Pi/agy).
+///   `p4d-cli thread read` for Pi/agy).
 /// - NEVER inlines referenced transcript history and NEVER fabricates turn counts.
 pub fn format_prompt_with_thread_references(
     user_text: &str,
@@ -201,11 +202,11 @@ pub fn format_prompt_with_thread_references(
         block.push('\n');
     }
     block.push_str(
-        "Read on demand via `thread_read` (Codex) or `sb-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
+        "Read on demand via `thread_read` (Codex) or `p4d-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
     );
     if has_pinned {
         block.push_str(
-            "\nFor pinned messages, read the exact item via `thread_read(thread_id=\"<uri>\", at_seq=<seq>)` (Codex) or `sb-cli thread read --thread-id <uri> --at-seq <seq>` (Pi/agy).",
+            "\nFor pinned messages, read the exact item via `thread_read(thread_id=\"<uri>\", at_seq=<seq>)` (Codex) or `p4d-cli thread read --thread-id <uri> --at-seq <seq>` (Pi/agy).",
         );
     }
 
@@ -1275,16 +1276,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wo_111_thread_uri_parser_supports_sb_and_legacy_workbench_schemes() {
+    fn wo_155_thread_uri_parser_supports_p4d_sb_and_legacy_workbench_schemes() {
         assert_eq!(
             ThreadReference::local_uri("thr-111"),
-            "sb://local/threads/thr-111"
+            "p4d://local/threads/thr-111"
         );
 
         for uri in [
             "thr-111",
             "thread://thr-111",
             "thread://local/thr-111",
+            "p4d://local/threads/thr-111",
             "sb://local/threads/thr-111",
             "workbench://local/threads/thr-111",
         ] {
@@ -1296,6 +1298,7 @@ mod tests {
 
         for uri in [
             "thread://office-pc/rthr-42",
+            "p4d://office-pc/threads/rthr-42",
             "sb://office-pc/threads/rthr-42",
             "workbench://office-pc/threads/rthr-42",
         ] {
@@ -1308,10 +1311,13 @@ mod tests {
         for bad in [
             "",
             "thread://",
+            "p4d://local/threads/",
             "sb://local/threads/",
             "workbench://local/threads/",
+            "p4d://local/threads/a/b",
             "sb://local/threads/a/b",
             "workbench://local/threads/a/b",
+            "p4d://unknown/foo",
             "sb://unknown/foo",
             "http://example.com/threads/thr-1",
         ] {
@@ -1323,7 +1329,8 @@ mod tests {
 
         let reference = ThreadReference::local("thr-111", "参考会话", HarnessKind::Pi);
         let formatted = format_prompt_with_thread_references("继续", &[reference]);
-        assert!(formatted.contains("sb-cli thread read"));
+        assert!(formatted.contains("p4d-cli thread read"));
+        assert!(!formatted.contains("sb-cli"));
         assert!(!formatted.contains("workbench-cli"));
     }
 }

@@ -1,14 +1,14 @@
 [workspace]
 
 [package]
-name = "sb-mobile-peer-client"
+name = "p4d-mobile-peer-client"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "Shared Rust mobile peer client with C-ABI & Android JNI bindings for SchrodingerBox"
+description = "Shared Rust mobile peer client with C-ABI & Android JNI bindings for Pocket4D"
 
 [lib]
-name = "sb_mobile_peer_client"
+name = "p4d_mobile_peer_client"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]

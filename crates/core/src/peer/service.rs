@@ -427,8 +427,8 @@ where
     }
 }
 
-/// Redeems a decoded `sbpair2:` invite over an already-connected raw async stream `S`
-/// (direct TCP or WSS `sb-relay` `WsOpaqueStream`) using the `sb-pair/1` TLS 1.3 handshake (`WO-130`).
+/// Redeems a decoded `p4dpair2:` invite over an already-connected raw async stream `S`
+/// (direct TCP or WSS `p4d-relay` `WsOpaqueStream`) using the `sb-pair/1` TLS 1.3 handshake (`WO-130`).
 pub async fn redeem_peer_invite_over_stream<S>(
     identity: &HostIdentity,
     invite: &PairingV2Payload,
@@ -481,7 +481,7 @@ where
     .map_err(|_| PeerError::Io("sb-pair/1 enrollment request timed out".into()))?
 }
 
-/// Redeems a decoded `sbpair2:` invite over TLS (`sb-pair/1`), trying direct TCP endpoints first
+/// Redeems a decoded `p4dpair2:` invite over TLS (`sb-pair/1`), trying direct TCP endpoints first
 /// and automatically falling back to `invite.relay_url` (`WSS /dial/<issuer_host_id>`) when
 /// direct endpoints are unavailable (`WO-130`).
 pub async fn redeem_peer_invite_over_tls(
@@ -494,7 +494,7 @@ pub async fn redeem_peer_invite_over_tls(
         .await
 }
 
-/// Redeems a decoded `sbpair2:` invite over TLS (`sb-pair/1`), optionally attaching a self-hosted
+/// Redeems a decoded `p4dpair2:` invite over TLS (`sb-pair/1`), optionally attaching a self-hosted
 /// relay pre-shared access token when dialing `invite.relay_url` (`WO-156`).
 pub async fn redeem_peer_invite_over_tls_with_relay_token(
     identity: &HostIdentity,
@@ -2377,7 +2377,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let base = std::env::temp_dir().join(format!(
-            "sb-service-p1-r3-02-{}-{nanos}",
+            "p4d-service-p1-r3-02-{}-{nanos}",
             std::process::id()
         ));
         let ws = base.join("ws");

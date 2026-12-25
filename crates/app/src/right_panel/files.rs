@@ -910,43 +910,37 @@ fn decode_basic_html_entities(input: &str) -> String {
 // Cross-platform Cache Dir, HTML Snapshot Keying, Headless Capture & OS Open
 // ============================================================================
 
-/// Resolves the system thumbnail cache directory `<cache_root>/gpui-harness-workbench/thumbs`.
+/// Resolves the system thumbnail cache directory `<cache_root>/p4d/thumbs`.
 pub fn html_thumb_cache_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA")
             && !local.is_empty()
         {
-            return PathBuf::from(local)
-                .join("gpui-harness-workbench")
-                .join("thumbs");
+            return PathBuf::from(local).join("p4d").join("thumbs");
         }
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::home_dir() {
-        return home.join("Library/Caches/gpui-harness-workbench/thumbs");
+        return home.join("Library/Caches/p4d/thumbs");
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg)
-                .join("gpui-harness-workbench")
-                .join("thumbs");
+            return PathBuf::from(xdg).join("p4d").join("thumbs");
         }
         if let Some(home) = std::env::var_os("HOME")
             && !home.is_empty()
         {
             return PathBuf::from(home)
                 .join(".cache")
-                .join("gpui-harness-workbench")
+                .join("p4d")
                 .join("thumbs");
         }
     }
-    std::env::temp_dir()
-        .join("gpui-harness-workbench")
-        .join("thumbs")
+    std::env::temp_dir().join("p4d").join("thumbs")
 }
 
 /// Computes deterministic cache hash from `(path, mtime, len)` for `thumbs/<hash>.png`.
@@ -7168,7 +7162,7 @@ mod tests {
     #[test]
     fn wo_143_canonical_preview_rejects_symlink_escape_for_image_and_html() {
         let base = std::env::temp_dir().join(format!(
-            "sb-wo143-preview-{}-{}",
+            "p4d-wo143-preview-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -7265,7 +7259,7 @@ mod tests {
     fn wo_143_file_reveal_selects_workspace_chain_or_external_library_entry() {
         use crate::right_panel::FilesSubTab;
         let root = "C:/work/repo";
-        let apk = "dist/android/sb-android-arm64-debug.apk";
+        let apk = "dist/android/p4d-android-arm64-debug.apk";
         let local = LocalFileLink::parse(&format!("file:///{root}/{apk}#L10-L20")).unwrap();
         let selected = FileReveal::from_link(local, Some(root)).unwrap();
         assert_eq!(selected.sub_tab(), FilesSubTab::WorkspaceTree);
@@ -7315,14 +7309,14 @@ mod tests {
     #[test]
     fn wo_143_session_collects_ignored_apk_from_user_and_assistant() {
         let root = std::env::temp_dir().join(format!(
-            "sb-wo143-{}-{}",
+            "p4d-wo143-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        let rel = "dist/android/sb-android-arm64-debug.apk";
+        let rel = "dist/android/p4d-android-arm64-debug.apk";
         let apk = root.join(rel);
         std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
         std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();

@@ -320,21 +320,15 @@ impl CoreWorker {
         harness: HarnessKind,
     ) -> Vec<(String, String)> {
         let pid = std::process::id().to_string();
-        let mut env = vec![
-            (ENV_SB_PARENT_PID.to_string(), pid.clone()),
-            (ENV_WORKBENCH_PARENT_PID.to_string(), pid),
-        ];
+        let mut env = vec![(ENV_P4D_PARENT_PID.to_string(), pid)];
         if let Some(ref pipe_name) = self.control_pipe_name
             && let Ok(cred) = self.session_credentials.issue(local_tid, harness, None)
         {
-            env.push((ENV_SB_CONTROL_PIPE.to_string(), pipe_name.clone()));
-            env.push((ENV_SB_SESSION_TOKEN.to_string(), cred.token.clone()));
-            env.push((ENV_WORKBENCH_CONTROL_PIPE.to_string(), pipe_name.clone()));
-            env.push((ENV_WORKBENCH_SESSION_TOKEN.to_string(), cred.token));
+            env.push((ENV_P4D_CONTROL_PIPE.to_string(), pipe_name.clone()));
+            env.push((ENV_P4D_SESSION_TOKEN.to_string(), cred.token));
             if let Some(cli_path) = discover_workbench_cli_binary() {
                 let cli_path_str = cli_path.to_string_lossy().into_owned();
-                env.push((ENV_SB_CLI_PATH.to_string(), cli_path_str.clone()));
-                env.push((ENV_WORKBENCH_CLI_PATH.to_string(), cli_path_str));
+                env.push((ENV_P4D_CLI_PATH.to_string(), cli_path_str));
             }
         }
         env

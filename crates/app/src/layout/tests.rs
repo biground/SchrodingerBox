@@ -6821,6 +6821,7 @@ fn wo_064_transcript_links_route_local_and_remote_threads() {
     for url in [
         "thread://thr-xxx",
         "thread://local/thr-xxx",
+        "p4d://local/threads/thr-xxx",
         "sb://local/threads/thr-xxx",
         "workbench://local/threads/thr-xxx",
     ] {
@@ -6832,6 +6833,7 @@ fn wo_064_transcript_links_route_local_and_remote_threads() {
     }
     for url in [
         "thread://wb-host/rthr-1",
+        "p4d://wb-host/threads/rthr-1",
         "sb://wb-host/threads/rthr-1",
         "workbench://wb-host/threads/rthr-1",
     ] {
@@ -6851,7 +6853,7 @@ fn wo_143_transcript_file_links_reveal_instead_of_opening_urls() {
         r"C:\outside\app.apk",
         "/tmp/report.txt",
         "./src/main.rs#L10",
-        "dist/android/sb-android-arm64-debug.apk",
+        "dist/android/p4d-android-arm64-debug.apk",
         "README.md",
     ] {
         for anchors in [false, true] {
@@ -6884,7 +6886,12 @@ fn wo_064_transcript_links_preserve_external_urls_and_assistant_anchors() {
         parse_transcript_link(anchor, false),
         TranscriptLink::External
     );
-    for url in ["thread://", "sb://local/threads/", "workbench://local/threads/"] {
+    for url in [
+        "thread://",
+        "p4d://local/threads/",
+        "sb://local/threads/",
+        "workbench://local/threads/",
+    ] {
         assert_eq!(
             parse_transcript_link(url, false),
             TranscriptLink::InvalidThread

@@ -1881,8 +1881,8 @@ impl AgyClient {
                 "elicitation": { "form": {} }
             },
             "clientInfo": {
-                "name": "gpui-harness-workbench",
-                "title": "Harness Workbench",
+                "name": "p4d",
+                "title": "Pocket4D",
                 "version": env!("CARGO_PKG_VERSION"),
             }
         });

@@ -24,9 +24,9 @@ impl CoreWorker {
         let db_path = self.db_file_path.clone()?;
         let cli_path = discover_workbench_cli_binary().unwrap_or_else(|| {
             if cfg!(windows) {
-                PathBuf::from("sb-cli.exe")
+                PathBuf::from("p4d-cli.exe")
             } else {
-                PathBuf::from("sb-cli")
+                PathBuf::from("p4d-cli")
             }
         });
         Some(OsSchedulerContext::for_db(cli_path, db_path, now))
@@ -432,7 +432,7 @@ impl CoreWorker {
         }
     }
 
-    /// Handles local Named Pipe / Unix socket `schedule_*` control calls invoked by `sb-cli`.
+    /// Handles local Named Pipe / Unix socket `schedule_*` control calls invoked by `p4d-cli`.
     ///
     /// Strictly requires [`SYSTEM_SCHEDULER_PRINCIPAL`] across ALL schedule commands (`trigger`,
     /// `list`, `status`) so ordinary session bearer tokens can never enumerate or trigger tasks

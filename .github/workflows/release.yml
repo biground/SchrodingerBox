@@ -204,35 +204,35 @@ jobs:
           work_dir="$(mktemp -d)"
           trap 'rm -rf "$work_dir"' EXIT
 
-          # 1. 构建便携压缩包 sb-linux-x64-<tag>.tar.gz
-          tar_name="sb-linux-x64-${RELEASE_TAG}"
+          # 1. 构建便携压缩包 p4d-linux-x64-<tag>.tar.gz
+          tar_name="p4d-linux-x64-${RELEASE_TAG}"
           tar_stage="${work_dir}/${tar_name}"
           mkdir -p "${tar_stage}"
 
-          for bin in sb sb-cli sb-relay; do
+          for bin in p4d p4d-cli p4d-relay; do
             install -m 0755 "target/release/${bin}" "${tar_stage}/${bin}"
           done
 
-          if [ -f "crates/app/assets/sb-icon.svg" ]; then
-            install -m 0644 "crates/app/assets/sb-icon.svg" "${tar_stage}/sb-icon.svg"
+          if [ -f "crates/app/assets/p4d-icon.svg" ]; then
+            install -m 0644 "crates/app/assets/p4d-icon.svg" "${tar_stage}/p4d-icon.svg"
           fi
-          if [ -f "crates/app/assets/sb-icon-512.png" ]; then
-            install -m 0644 "crates/app/assets/sb-icon-512.png" "${tar_stage}/sb-icon-512.png"
+          if [ -f "crates/app/assets/p4d-icon-512.png" ]; then
+            install -m 0644 "crates/app/assets/p4d-icon-512.png" "${tar_stage}/p4d-icon-512.png"
           fi
 
-          cat > "${tar_stage}/sb.desktop" <<'EOF'
+          cat > "${tar_stage}/p4d.desktop" <<'EOF'
           [Desktop Entry]
           Version=1.0
           Type=Application
-          Name=SchrodingerBox
-          Name[zh_CN]=薛定谔的魔盒
+          Name=Pocket4D
+          Name[zh_CN]=哆啦A梦的四次元口袋
           GenericName=AI Harness Workbench
-          Comment=你永远不知道，你的下一个token会变成什么
-          Exec=sb %U
-          Icon=sb
+          Comment=四次元口袋里，总有刚好趁手的工具
+          Exec=p4d %U
+          Icon=p4d
           Terminal=false
           Categories=Development;Utility;
-          StartupWMClass=sb
+          StartupWMClass=p4d
           EOF
 
           cat > "${tar_stage}/install.sh" <<'EOF'
@@ -251,22 +251,22 @@ jobs:
           fi
 
           mkdir -p "${BIN_DIR}" "${SHARE_DIR}/applications"
-          for bin in sb sb-cli sb-relay; do
+          for bin in p4d p4d-cli p4d-relay; do
             install -m 0755 "${SCRIPT_DIR}/${bin}" "${BIN_DIR}/${bin}"
           done
 
-          if [ -f "${SCRIPT_DIR}/sb-icon.svg" ]; then
+          if [ -f "${SCRIPT_DIR}/p4d-icon.svg" ]; then
             mkdir -p "${SHARE_DIR}/icons/hicolor/scalable/apps"
-            install -m 0644 "${SCRIPT_DIR}/sb-icon.svg" "${SHARE_DIR}/icons/hicolor/scalable/apps/sb.svg"
+            install -m 0644 "${SCRIPT_DIR}/p4d-icon.svg" "${SHARE_DIR}/icons/hicolor/scalable/apps/p4d.svg"
           fi
-          if [ -f "${SCRIPT_DIR}/sb-icon-512.png" ]; then
+          if [ -f "${SCRIPT_DIR}/p4d-icon-512.png" ]; then
             mkdir -p "${SHARE_DIR}/icons/hicolor/512x512/apps"
-            install -m 0644 "${SCRIPT_DIR}/sb-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/sb.png"
+            install -m 0644 "${SCRIPT_DIR}/p4d-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/p4d.png"
           fi
 
-          sed "s|^Exec=.*|Exec=${BIN_DIR}/sb %U|" "${SCRIPT_DIR}/sb.desktop" \
-            > "${SHARE_DIR}/applications/sb.desktop"
-          chmod 0644 "${SHARE_DIR}/applications/sb.desktop"
+          sed "s|^Exec=.*|Exec=${BIN_DIR}/p4d %U|" "${SCRIPT_DIR}/p4d.desktop" \
+            > "${SHARE_DIR}/applications/p4d.desktop"
+          chmod 0644 "${SHARE_DIR}/applications/p4d.desktop"
 
           if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database "${SHARE_DIR}/applications" || true
@@ -275,70 +275,70 @@ jobs:
             gtk-update-icon-cache -f -t "${SHARE_DIR}/icons/hicolor" || true
           fi
 
-          echo "已安装 SchrodingerBox (SB) 到 ${BIN_DIR}"
+          echo "已安装 Pocket4D (p4d) 到 ${BIN_DIR}"
           EOF
           chmod 0755 "${tar_stage}/install.sh"
 
           tar -czf "dist/${tar_name}.tar.gz" -C "${work_dir}" "${tar_name}"
 
-          # 2. 构建标准 Debian/Ubuntu 安装包 sb_<ver>_amd64.deb
+          # 2. 构建标准 Debian/Ubuntu 安装包 p4d_<ver>_amd64.deb
           deb_root="${work_dir}/deb-root"
           mkdir -p \
             "${deb_root}/DEBIAN" \
             "${deb_root}/usr/bin" \
             "${deb_root}/usr/share/applications"
 
-          for bin in sb sb-cli sb-relay; do
+          for bin in p4d p4d-cli p4d-relay; do
             install -m 0755 "target/release/${bin}" "${deb_root}/usr/bin/${bin}"
           done
 
-          if [ -f "crates/app/assets/sb-icon.svg" ]; then
+          if [ -f "crates/app/assets/p4d-icon.svg" ]; then
             mkdir -p "${deb_root}/usr/share/icons/hicolor/scalable/apps"
-            install -m 0644 "crates/app/assets/sb-icon.svg" \
-              "${deb_root}/usr/share/icons/hicolor/scalable/apps/sb.svg"
+            install -m 0644 "crates/app/assets/p4d-icon.svg" \
+              "${deb_root}/usr/share/icons/hicolor/scalable/apps/p4d.svg"
           fi
-          if [ -f "crates/app/assets/sb-icon-512.png" ]; then
+          if [ -f "crates/app/assets/p4d-icon-512.png" ]; then
             mkdir -p "${deb_root}/usr/share/icons/hicolor/512x512/apps"
-            install -m 0644 "crates/app/assets/sb-icon-512.png" \
-              "${deb_root}/usr/share/icons/hicolor/512x512/apps/sb.png"
+            install -m 0644 "crates/app/assets/p4d-icon-512.png" \
+              "${deb_root}/usr/share/icons/hicolor/512x512/apps/p4d.png"
           fi
 
-          cat > "${deb_root}/usr/share/applications/sb.desktop" <<'EOF'
+          cat > "${deb_root}/usr/share/applications/p4d.desktop" <<'EOF'
           [Desktop Entry]
           Version=1.0
           Type=Application
-          Name=SchrodingerBox
-          Name[zh_CN]=薛定谔的魔盒
+          Name=Pocket4D
+          Name[zh_CN]=哆啦A梦的四次元口袋
           GenericName=AI Harness Workbench
-          Comment=你永远不知道，你的下一个token会变成什么
-          Exec=/usr/bin/sb %U
-          Icon=sb
+          Comment=四次元口袋里，总有刚好趁手的工具
+          Exec=/usr/bin/p4d %U
+          Icon=p4d
           Terminal=false
           Categories=Development;Utility;
-          StartupWMClass=sb
+          StartupWMClass=p4d
           EOF
-          chmod 0644 "${deb_root}/usr/share/applications/sb.desktop"
+          chmod 0644 "${deb_root}/usr/share/applications/p4d.desktop"
 
           installed_size="$(du -sk "${deb_root}/usr" | awk '{print $1}')"
           cat > "${deb_root}/DEBIAN/control" <<EOF
-          Package: sb
+          Package: p4d
           Version: ${DEB_VERSION}
           Section: devel
           Priority: optional
           Architecture: amd64
           Installed-Size: ${installed_size}
           Maintainer: biground <noreply@users.noreply.github.com>
-          Homepage: https://github.com/biground/gpui-harness-workbench
+          Homepage: https://github.com/biground/SchrodingerBox
           Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
           Recommends: mesa-vulkan-drivers, fonts-noto-cjk
-          Description: SchrodingerBox (SB)
-           你永远不知道，你的下一个token会变成什么。
-           跨平台多智能体并行工作台（包含 sb、sb-cli 与 sb-relay）。
+          Description: Pocket4D (p4d)
+           四次元口袋里，总有刚好趁手的工具。
+           跨平台多智能体并行工作台（包含 p4d、p4d-cli 与 p4d-relay）。
           EOF
           chmod 0755 "${deb_root}/DEBIAN"
           chmod 0644 "${deb_root}/DEBIAN/control"
 
-          deb_file="dist/sb_${DEB_VERSION}_amd64.deb"
+          deb_file="dist/p4d_${DEB_VERSION}_amd64.deb"
           dpkg-deb --build --root-owner-group "${deb_root}" "${deb_file}"
           dpkg-deb --info "${deb_file}"
           dpkg-deb --contents "${deb_file}"
@@ -396,7 +396,7 @@ jobs:
 
           shopt -s nullglob
           cd release-assets
-          files=(sb-* sb_*)
+          files=(p4d-* p4d_*)
           if (( ${#files[@]} == 0 )); then
             echo "Error: no release artifacts found; aborting GitHub Release." >&2
             exit 1
@@ -418,9 +418,9 @@ jobs:
           fi
 
           cat > ../release-notes.md <<EOF
-          ## 🎁 薛定谔的魔盒 (SB) ${RELEASE_TAG}
+          ## 🎁 哆啦A梦的四次元口袋 · Pocket4D (p4d) ${RELEASE_TAG}
 
-          > **「你永远不知道，你的下一个token会变成什么」**
+          > **「四次元口袋里，总有刚好趁手的工具」**
           ${partial_notice}
           ### 📦 本次发布产物
 
@@ -432,16 +432,16 @@ jobs:
           ### 🚀 快速安装指南
 
           - **Windows x64**
-            - **推荐安装版**：下载并运行 \`sb-windows-x64-${RELEASE_TAG}-setup.exe\`。默认仅为当前用户安装，无需管理员权限，桌面和开始菜单各有一个 SchrodingerBox 入口。
-            - **便携版**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\`，解压后运行 \`sb.exe\`。
+            - **推荐安装版**：下载并运行 \`p4d-windows-x64-${RELEASE_TAG}-setup.exe\`。默认仅为当前用户安装，无需管理员权限，桌面和开始菜单各有一个 Pocket4D 入口（支持从旧版 SchrodingerBox 原地升级并自动迁移本地数据）。
+            - **便携版**：下载 \`p4d-windows-x64-${RELEASE_TAG}.zip\`，解压后运行 \`p4d.exe\`。
           - **Ubuntu / Debian x64（推荐 \`.deb\`）**：
             \`\`\`bash
-            sudo apt install ./sb_*_amd64.deb
+            sudo apt install ./p4d_*_amd64.deb
             \`\`\`
-            或解压 \`sb-linux-x64-${RELEASE_TAG}.tar.gz\` 后执行 \`./install.sh\` 一键安装桌面入口与命令行工具。
+            或解压 \`p4d-linux-x64-${RELEASE_TAG}.tar.gz\` 后执行 \`./install.sh\` 一键安装桌面入口与命令行工具。
           - **macOS Apple Silicon (arm64)**：
-            - 桌面应用：解压 \`sb-macos-arm64-${RELEASE_TAG}.zip\` 并将 \`SchrodingerBox.app\` 拖入「应用程序」；如遇未签名拦截可执行 \`xattr -dr com.apple.quarantine "/Applications/SchrodingerBox.app"\`。
-            - 命令行/便携包：解压 \`sb-macos-arm64-${RELEASE_TAG}.tar.gz\` 使用。
+            - 桌面应用：解压 \`p4d-macos-arm64-${RELEASE_TAG}.zip\` 并将 \`Pocket4D.app\` 拖入「应用程序」；如遇未签名拦截可执行 \`xattr -dr com.apple.quarantine "/Applications/Pocket4D.app"\`。
+            - 命令行/便携包：解压 \`p4d-macos-arm64-${RELEASE_TAG}.tar.gz\` 使用。
           EOF
 
       - name: Create or update GitHub Release
@@ -449,11 +449,11 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "SchrodingerBox (SB) ${{ needs.prepare.outputs.tag }}"
+          name: "Pocket4D (p4d) ${{ needs.prepare.outputs.tag }}"
           body_path: release-notes.md
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
           fail_on_unmatched_files: true
           files: |
-            release-assets/sb*
+            release-assets/p4d*
             release-assets/SHA256SUMS.txt

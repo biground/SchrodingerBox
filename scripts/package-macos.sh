@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Package macOS release binaries for SchrodingerBox (SB) into:
-#   - sb-macos-<arch>-<version>.tar.gz (CLI & portable binaries)
-#   - sb-macos-<arch>-<version>.zip    (SchrodingerBox.app bundle)
+# Package macOS release binaries for Pocket4D (p4d) into:
+#   - p4d-macos-<arch>-<version>.tar.gz (CLI & portable binaries)
+#   - p4d-macos-<arch>-<version>.zip    (Pocket4D.app bundle)
 #
 # Usage:
 #   ./scripts/package-macos.sh [--version v0.1.0] [--target-dir target/release] [--out-dir dist] [--arch arm64]
@@ -78,7 +78,7 @@ fi
 TARGET_DIR="$(resolve_path "$TARGET_DIR")"
 OUT_DIR="$(resolve_path "$OUT_DIR")"
 
-for bin in sb sb-cli sb-relay; do
+for bin in p4d p4d-cli p4d-relay; do
     if [[ ! -f "${TARGET_DIR}/${bin}" ]]; then
         echo "Required binary not found: ${TARGET_DIR}/${bin}" >&2
         exit 1
@@ -95,42 +95,48 @@ if [[ ! "$bundle_version" =~ ^[0-9]+\.[0-9]+ ]]; then
     bundle_version="0.1.0"
 fi
 
-# 1. Build SchrodingerBox.app bundle
-app_name="SchrodingerBox"
+# 1. Build Pocket4D.app bundle
+app_name="Pocket4D"
 app_dir="${work_dir}/${app_name}.app"
 mkdir -p -- \
     "${app_dir}/Contents/MacOS" \
     "${app_dir}/Contents/Resources"
 
-for bin in sb sb-cli sb-relay; do
+for bin in p4d p4d-cli p4d-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${app_dir}/Contents/MacOS/${bin}"
 done
 
-icon_png="${REPO_ROOT}/crates/app/assets/sb-icon-512.png"
-icon_svg="${REPO_ROOT}/crates/app/assets/sb-icon.svg"
+icon_icns="${REPO_ROOT}/crates/app/assets/p4d.icns"
+icon_png_1024="${REPO_ROOT}/crates/app/assets/p4d-icon-1024.png"
+icon_png="${REPO_ROOT}/crates/app/assets/p4d-icon-512.png"
+icon_svg="${REPO_ROOT}/crates/app/assets/p4d-icon.svg"
 has_icns="false"
 
 if [ -f "${icon_svg}" ]; then
-    install -m 0644 -- "${icon_svg}" "${app_dir}/Contents/Resources/sb-icon.svg"
+    install -m 0644 -- "${icon_svg}" "${app_dir}/Contents/Resources/p4d-icon.svg"
 fi
 
-if [ -f "${icon_png}" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+if [ -f "${icon_icns}" ]; then
+    # Prefer the prebuilt pixel-crisp AppIcon.icns so nearest-neighbor edges stay razor sharp.
+    install -m 0644 -- "${icon_icns}" "${app_dir}/Contents/Resources/AppIcon.icns"
+    has_icns="true"
+elif [ -f "${icon_png_1024}" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
     iconset_dir="${work_dir}/AppIcon.iconset"
     mkdir -p -- "${iconset_dir}"
-    sips -z 16 16     "${icon_png}" --out "${iconset_dir}/icon_16x16.png" >/dev/null
-    sips -z 32 32     "${icon_png}" --out "${iconset_dir}/icon_16x16@2x.png" >/dev/null
-    sips -z 32 32     "${icon_png}" --out "${iconset_dir}/icon_32x32.png" >/dev/null
-    sips -z 64 64     "${icon_png}" --out "${iconset_dir}/icon_32x32@2x.png" >/dev/null
-    sips -z 128 128   "${icon_png}" --out "${iconset_dir}/icon_128x128.png" >/dev/null
-    sips -z 256 256   "${icon_png}" --out "${iconset_dir}/icon_128x128@2x.png" >/dev/null
-    sips -z 256 256   "${icon_png}" --out "${iconset_dir}/icon_256x256.png" >/dev/null
-    sips -z 512 512   "${icon_png}" --out "${iconset_dir}/icon_256x256@2x.png" >/dev/null
-    sips -z 512 512   "${icon_png}" --out "${iconset_dir}/icon_512x512.png" >/dev/null
-    sips -z 1024 1024 "${icon_png}" --out "${iconset_dir}/icon_512x512@2x.png" >/dev/null
+    sips -z 16 16     "${icon_png_1024}" --out "${iconset_dir}/icon_16x16.png" >/dev/null
+    sips -z 32 32     "${icon_png_1024}" --out "${iconset_dir}/icon_16x16@2x.png" >/dev/null
+    sips -z 32 32     "${icon_png_1024}" --out "${iconset_dir}/icon_32x32.png" >/dev/null
+    sips -z 64 64     "${icon_png_1024}" --out "${iconset_dir}/icon_32x32@2x.png" >/dev/null
+    sips -z 128 128   "${icon_png_1024}" --out "${iconset_dir}/icon_128x128.png" >/dev/null
+    sips -z 256 256   "${icon_png_1024}" --out "${iconset_dir}/icon_128x128@2x.png" >/dev/null
+    sips -z 256 256   "${icon_png_1024}" --out "${iconset_dir}/icon_256x256.png" >/dev/null
+    sips -z 512 512   "${icon_png_1024}" --out "${iconset_dir}/icon_256x256@2x.png" >/dev/null
+    sips -z 512 512   "${icon_png_1024}" --out "${iconset_dir}/icon_512x512.png" >/dev/null
+    sips -z 1024 1024 "${icon_png_1024}" --out "${iconset_dir}/icon_512x512@2x.png" >/dev/null
     iconutil -c icns "${iconset_dir}" -o "${app_dir}/Contents/Resources/AppIcon.icns"
     has_icns="true"
 elif [ -f "${icon_png}" ]; then
-    install -m 0644 -- "${icon_png}" "${app_dir}/Contents/Resources/sb-icon-512.png"
+    install -m 0644 -- "${icon_png}" "${app_dir}/Contents/Resources/p4d-icon-512.png"
 fi
 
 {
@@ -144,7 +150,7 @@ fi
     <key>CFBundleDisplayName</key>
     <string>${app_name}</string>
     <key>CFBundleExecutable</key>
-    <string>sb</string>
+    <string>p4d</string>
     <key>CFBundleIdentifier</key>
     <string>com.biground.sb.workbench</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -181,8 +187,8 @@ if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "${app_dir}"
 fi
 
-# Package .app bundle into sb-macos-<arch>-<version>.zip
-zip_path="${OUT_DIR}/sb-macos-${ARCH}-${VERSION}.zip"
+# Package .app bundle into p4d-macos-<arch>-<version>.zip
+zip_path="${OUT_DIR}/p4d-macos-${ARCH}-${VERSION}.zip"
 rm -f -- "${zip_path}"
 if command -v ditto >/dev/null 2>&1; then
     ditto -c -k --sequesterRsrc --keepParent "${app_dir}" "${zip_path}"
@@ -190,19 +196,19 @@ else
     (cd -- "${work_dir}" && zip -ry "${zip_path}" "${app_name}.app")
 fi
 
-# 2. Build portable tarball sb-macos-<arch>-<version>.tar.gz
-tar_name="sb-macos-${ARCH}-${VERSION}"
+# 2. Build portable tarball p4d-macos-<arch>-<version>.tar.gz
+tar_name="p4d-macos-${ARCH}-${VERSION}"
 tar_stage="${work_dir}/${tar_name}"
 mkdir -p -- "${tar_stage}"
 
-for bin in sb sb-cli sb-relay; do
+for bin in p4d p4d-cli p4d-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${tar_stage}/${bin}"
 done
 if [ -f "${icon_svg}" ]; then
-    install -m 0644 -- "${icon_svg}" "${tar_stage}/sb-icon.svg"
+    install -m 0644 -- "${icon_svg}" "${tar_stage}/p4d-icon.svg"
 fi
 if [ -f "${icon_png}" ]; then
-    install -m 0644 -- "${icon_png}" "${tar_stage}/sb-icon-512.png"
+    install -m 0644 -- "${icon_png}" "${tar_stage}/p4d-icon-512.png"
 fi
 
 tar_path="${OUT_DIR}/${tar_name}.tar.gz"

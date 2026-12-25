@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the SchrodingerBox external MCP Streamable HTTP + Events
+//! End-to-end integration tests for the Pocket4D external MCP Streamable HTTP + Events
 //! Webhook Gateway (`WO-137A`).
 
 use std::collections::HashMap;
@@ -504,7 +504,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
         assert_eq!(
             init_resp["result"]["serverInfo"]["name"],
-            "SchrodingerBox MCP Gateway"
+            "Pocket4D MCP Gateway"
         );
         assert!(init_resp["result"]["capabilities"]["tools"].is_object());
         assert!(init_resp["result"]["capabilities"]["events"].is_object());
@@ -543,10 +543,10 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         assert_eq!(
             tool_names,
             vec![
-                "sb_list_workspaces",
-                "sb_list_threads",
-                "sb_read_thread",
-                "sb_reply_thread"
+                "p4d_list_workspaces",
+                "p4d_list_threads",
+                "p4d_read_thread",
+                "p4d_reply_thread"
             ]
         );
 
@@ -572,7 +572,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
             ]
         );
 
-        // 6. sb_list_workspaces / sb_list_threads / sb_read_thread
+        // 6. p4d_list_workspaces (plus legacy sb_list_workspaces alias) / p4d_list_threads / p4d_read_thread
         let (_, ws_resp) = post_mcp_json(
             &listen_addr,
             &token,
@@ -580,7 +580,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
-                "params": { "name": "sb_list_workspaces", "arguments": {} }
+                "params": { "name": "p4d_list_workspaces", "arguments": {} }
             }),
         )
         .await;
@@ -588,6 +588,22 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
             .as_array()
             .unwrap();
         assert!(workspaces.iter().any(|w| w["id"] == ws_id));
+
+        let (_, legacy_ws_resp) = post_mcp_json(
+            &listen_addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": { "name": "sb_list_workspaces", "arguments": {} }
+            }),
+        )
+        .await;
+        let legacy_workspaces = legacy_ws_resp["result"]["structuredContent"]["workspaces"]
+            .as_array()
+            .unwrap();
+        assert!(legacy_workspaces.iter().any(|w| w["id"] == ws_id));
 
         let (_, threads_resp) = post_mcp_json(
             &listen_addr,
@@ -597,7 +613,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "sb_list_threads",
+                    "name": "p4d_list_threads",
                     "arguments": { "workspace_id": ws_id, "limit": 1 }
                 }
             }),
@@ -616,7 +632,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "id": 7,
                 "method": "tools/call",
                 "params": {
-                    "name": "sb_read_thread",
+                    "name": "p4d_read_thread",
                     "arguments": { "thread_id": thread_a, "after_seq": first_seq, "limit": 10 }
                 }
             }),
@@ -629,7 +645,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         assert_eq!(read_msgs[0]["role"], "assistant");
         assert_eq!(read_msgs[0]["content"], "first assistant answer");
 
-        // 7. sb_reply_thread (send_user_turn denied while allow_user_turn_trigger == false).
+        // 7. p4d_reply_thread (send_user_turn denied while allow_user_turn_trigger == false).
         let (_, denied_resp) = post_mcp_json(
             &listen_addr,
             &token,
@@ -638,7 +654,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "id": 8,
                 "method": "tools/call",
                 "params": {
-                    "name": "sb_reply_thread",
+                    "name": "p4d_reply_thread",
                     "arguments": {
                         "thread_id": thread_a,
                         "text": "should be blocked",
@@ -752,9 +768,9 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         let snap_serialized = serde_json::to_string(&sub_snap).unwrap();
         assert!(!snap_serialized.contains(&secret));
 
-        // 11. sb_reply_thread (external_reply) writes assistant reply with source label,
+        // 11. p4d_reply_thread (external_reply) writes assistant reply with source label,
         // emits UI TranscriptItemAppended, does NOT trigger harness, and does NOT self-trigger
-        // sb.message.created even when containing `@dot`!
+        // p4d.message.created even when containing `@dot`!
         let (_, ext_resp) = post_mcp_json(
             &listen_addr,
             &token,
@@ -763,7 +779,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "id": 13,
                 "method": "tools/call",
                 "params": {
-                    "name": "sb_reply_thread",
+                    "name": "p4d_reply_thread",
                     "arguments": {
                         "thread_id": thread_a,
                         "text": "External reply mentioning @dot should not loop",
@@ -796,7 +812,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
         let loop_check = tokio::time::timeout(Duration::from_millis(250), hook_rx.recv()).await;
         assert!(
             loop_check.is_err(),
-            "external_reply must never trigger sb.message.created webhook"
+            "external_reply must never trigger p4d.message.created webhook"
         );
 
         // 12. Message WITHOUT `@dot` must be filtered out; message WITH `@Dot` (case-insensitive)
@@ -891,7 +907,7 @@ fn mcp_bridge_end_to_end_http_tools_auth_reply_modes_and_webhooks() {
                 "id": 14,
                 "method": "tools/call",
                 "params": {
-                    "name": "sb_reply_thread",
+                    "name": "p4d_reply_thread",
                     "arguments": {
                         "thread_id": thread_a,
                         "text": "Trigger user turn via @dot",

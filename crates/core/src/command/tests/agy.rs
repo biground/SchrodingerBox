@@ -4692,6 +4692,8 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
         "git -C <allow_dir> targeting non-forbidden sibling must not be blocked"
     );
     for cli_wt_cmd in [
+        "p4d-cli delegate start --worktree feat-x --prompt test",
+        "$P4D_CLI_PATH delegate start --worktree feat-x --prompt test",
         "sb-cli delegate start --worktree feat-x --prompt test",
         "$SB_CLI_PATH delegate start --worktree feat-x --prompt test",
         "workbench-cli delegate start --worktree feat-x --prompt test",

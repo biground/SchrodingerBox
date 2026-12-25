@@ -169,21 +169,28 @@ pub fn select_platform_asset(
     };
     let selected = match (target_os, target_arch) {
         ("windows", "x86_64") => {
-            let prefix = "sb-windows-x64-";
-            if let Some(exe) = find(prefix, "-setup.exe").or_else(|| find(prefix, ".exe")) {
-                return (Some(exe.clone()), true);
+            for prefix in ["p4d-windows-x64-", "sb-windows-x64-"] {
+                if let Some(exe) = find(prefix, "-setup.exe").or_else(|| find(prefix, ".exe")) {
+                    return (Some(exe.clone()), true);
+                }
             }
-            find(prefix, ".zip")
+            find("p4d-windows-x64-", ".zip").or_else(|| find("sb-windows-x64-", ".zip"))
         }
         ("macos", "aarch64" | "x86_64") => {
-            let prefix = if target_arch == "aarch64" {
-                "sb-macos-arm64-"
+            let (primary, legacy) = if target_arch == "aarch64" {
+                ("p4d-macos-arm64-", "sb-macos-arm64-")
             } else {
-                "sb-macos-x64-"
+                ("p4d-macos-x64-", "sb-macos-x64-")
             };
-            find(prefix, ".zip").or_else(|| find(prefix, ".tar.gz"))
+            find(primary, ".zip")
+                .or_else(|| find(primary, ".tar.gz"))
+                .or_else(|| find(legacy, ".zip"))
+                .or_else(|| find(legacy, ".tar.gz"))
         }
-        ("linux", "x86_64") => find("sb_", "_amd64.deb")
+        ("linux", "x86_64") => find("p4d_", "_amd64.deb")
+            .or_else(|| find("p4d-linux-x64-", ".deb"))
+            .or_else(|| find("p4d-linux-x64-", ".tar.gz"))
+            .or_else(|| find("sb_", "_amd64.deb"))
             .or_else(|| find("sb-linux-x64-", ".deb"))
             .or_else(|| find("sb-linux-x64-", ".tar.gz")),
         _ => None,
@@ -390,7 +397,7 @@ fn curl_request(
         ])
         .args(extra_args)
         .arg("--user-agent")
-        .arg(format!("SchrodingerBox/{current_version}"))
+        .arg(format!("Pocket4D/{current_version}"))
         .arg("--")
         .arg(url);
     if let Some(file) = output {
@@ -539,7 +546,7 @@ pub fn download_and_verify_release(
     }
     fs::create_dir_all(dest_dir)
         .map_err(|err| format!("无法创建下载目录 {}：{err}", dest_dir.display()))?;
-    // SB_APP_VERSION is scoped to the app crate. The release job supplies the same tag to core.
+    // P4D_APP_VERSION is scoped to the app crate. The release job supplies the same tag to core.
     let version = option_env!("RELEASE_TAG")
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
@@ -600,7 +607,7 @@ fn reveal_download(path: &Path) -> std::io::Result<&'static str> {
         explorer.arg("/select,").arg(path);
     }
     explorer.spawn()?;
-    Ok("请退出应用，解压下载的 ZIP 包，替换原便携版文件后运行 sb.exe。")
+    Ok("请退出应用，解压下载的 ZIP 包，替换原便携版文件后运行 p4d.exe。")
 }
 
 #[cfg(target_os = "macos")]
@@ -609,7 +616,7 @@ fn reveal_download(path: &Path) -> std::io::Result<&'static str> {
         return Err(std::io::Error::other("Finder 未能显示更新包"));
     }
     if path.extension().is_some_and(|ext| ext == "zip") {
-        Ok("请退出应用，解压后将 SchrodingerBox.app 拖入“应用程序”并替换旧版。")
+        Ok("请退出应用，解压后将 Pocket4D.app 拖入“应用程序”并替换旧版。")
     } else {
         Ok("请退出应用，解压下载的压缩包并替换旧版可执行文件。")
     }
@@ -697,25 +704,32 @@ mod tests {
 
     #[test]
     fn windows_prefers_setup_then_exe_then_zip() {
-        let zip = asset("sb-windows-x64-v1.zip");
-        let exe = asset("sb-windows-x64-v1.exe");
-        let setup = asset("sb-windows-x64-v1-setup.exe");
+        let zip = asset("p4d-windows-x64-v1.zip");
+        let exe = asset("p4d-windows-x64-v1.exe");
+        let setup = asset("p4d-windows-x64-v1-setup.exe");
         let assets = [zip.clone(), exe.clone(), setup.clone()];
         let select = |items: &[ReleaseAssetInfo]| select_platform_asset(items, "windows", "x86_64");
-        assert_eq!(select(&assets), (Some(setup), true));
+        assert_eq!(select(&assets), (Some(setup.clone()), true));
         assert_eq!(select(&assets[..2]), (Some(exe), true));
         assert_eq!(select(&assets[..1]), (Some(zip), false));
         assert_eq!(
             select_platform_asset(&assets, "windows", "aarch64"),
             (None, false)
         );
+        // Legacy sb-* fallback still recognized during transition; p4d-* takes precedence.
+        let legacy_setup = asset("sb-windows-x64-v1-setup.exe");
+        assert_eq!(
+            select(std::slice::from_ref(&legacy_setup)),
+            (Some(legacy_setup.clone()), true)
+        );
+        assert_eq!(select(&[legacy_setup, setup.clone()]), (Some(setup), true));
     }
 
     #[test]
     fn macos_prefers_zip_for_the_requested_architecture() {
-        let tar = asset("sb-macos-arm64-v1.tar.gz");
-        let intel = asset("sb-macos-x64-v1.zip");
-        let arm = asset("sb-macos-arm64-v1.zip");
+        let tar = asset("p4d-macos-arm64-v1.tar.gz");
+        let intel = asset("p4d-macos-x64-v1.zip");
+        let arm = asset("p4d-macos-arm64-v1.zip");
         let assets = [tar.clone(), intel.clone(), arm.clone()];
         assert_eq!(
             select_platform_asset(&assets, "macos", "aarch64"),
@@ -729,12 +743,18 @@ mod tests {
             select_platform_asset(&assets, "macos", "x86_64"),
             (Some(intel), false)
         );
+        // Legacy sb-* fallback remains supported during transition.
+        let legacy_arm = asset("sb-macos-arm64-v1.zip");
+        assert_eq!(
+            select_platform_asset(std::slice::from_ref(&legacy_arm), "macos", "aarch64"),
+            (Some(legacy_arm), false)
+        );
     }
 
     #[test]
     fn linux_prefers_either_deb_naming_scheme_to_tar() {
-        let tar = asset("sb-linux-x64-v1.tar.gz");
-        for name in ["sb_1.0.0_amd64.deb", "sb-linux-x64-v1.deb"] {
+        let tar = asset("p4d-linux-x64-v1.tar.gz");
+        for name in ["p4d_1.0.0_amd64.deb", "p4d-linux-x64-v1.deb"] {
             let deb = asset(name);
             let assets = [tar.clone(), deb.clone()];
             assert_eq!(
@@ -746,16 +766,22 @@ mod tests {
             select_platform_asset(std::slice::from_ref(&tar), "linux", "x86_64"),
             (Some(tar), false)
         );
+        // Legacy sb_* deb fallback remains supported during transition.
+        let legacy_deb = asset("sb_1.0.0_amd64.deb");
+        assert_eq!(
+            select_platform_asset(std::slice::from_ref(&legacy_deb), "linux", "x86_64"),
+            (Some(legacy_deb), false)
+        );
     }
 
     #[test]
     fn parses_github_release_and_locates_checksums() {
         let json = r#"{
-            "tag_name":"v1.2.3", "name":"SB", "body":"notes", "html_url":"https://example.org",
+            "tag_name":"v1.2.3", "name":"Pocket4D", "body":"notes", "html_url":"https://example.org",
             "published_at":"2026-01-01T00:00:00Z",
             "assets":[
                 {"name":"SHA256SUMS.txt","browser_download_url":"https://example.org/SHA256SUMS.txt","size":3},
-                {"name":"sb-windows-x64-v1.2.3-setup.exe","browser_download_url":"https://example.org/sb-windows-x64-v1.2.3-setup.exe","size":3}
+                {"name":"p4d-windows-x64-v1.2.3-setup.exe","browser_download_url":"https://example.org/p4d-windows-x64-v1.2.3-setup.exe","size":3}
             ]
         }"#;
         let info = parse_github_release_json(json, "windows", "x86_64").unwrap();
@@ -763,7 +789,7 @@ mod tests {
         assert_eq!(info.body, "notes");
         assert_eq!(
             info.target_asset,
-            Some(asset("sb-windows-x64-v1.2.3-setup.exe"))
+            Some(asset("p4d-windows-x64-v1.2.3-setup.exe"))
         );
         assert!(info.is_installer);
         assert_eq!(info.checksums_asset, Some(asset("SHA256SUMS.txt")));
@@ -773,10 +799,10 @@ mod tests {
     #[test]
     fn parses_text_and_binary_checksums_with_exact_names() {
         let sums = format!(
-            "{}  SB.zip\r\n{ABC_SHA256} *setup.exe\n",
+            "{}  P4D.zip\r\n{ABC_SHA256} *setup.exe\n",
             ABC_SHA256.to_uppercase()
         );
-        for name in ["sb.zip", "setup.exe"] {
+        for name in ["p4d.zip", "setup.exe"] {
             assert_eq!(
                 parse_sha256sums_for_file(&sums, name).as_deref(),
                 Some(ABC_SHA256)
@@ -807,7 +833,7 @@ mod tests {
                 .unwrap_err()
                 .contains("当前平台")
         );
-        for name in ["../sb.zip", r"..\sb.zip", "C:sb.zip"] {
+        for name in ["../p4d.zip", r"..\p4d.zip", "C:p4d.zip"] {
             info.target_asset = Some(asset(name));
             assert!(
                 download_and_verify_release(&info, &dest)
@@ -819,9 +845,9 @@ mod tests {
 
     #[test]
     fn publishes_verified_file_and_discards_tampered_download() {
-        let dir = std::env::temp_dir().join(format!("sb-update-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("p4d-update-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let path = dir.join("sb.zip");
+        let path = dir.join("p4d.zip");
         let save = |data: &[u8]| {
             stage_download(&path, Some(ABC_SHA256), |mut file| {
                 file.write_all(data).map_err(|err| err.to_string())
@@ -904,8 +930,8 @@ mod tests {
     #[test]
     fn parses_sha256sums_entries_and_filters_unsafe_filenames() {
         let sums = format!(
-            "{}  sb-windows-x64-v0.1.2-setup.exe\r\n\
-             {ABC_SHA256} *sb-windows-x64-v0.1.2.zip\n\
+            "{}  p4d-windows-x64-v0.1.2-setup.exe\r\n\
+             {ABC_SHA256} *p4d-windows-x64-v0.1.2.zip\n\
              {ABC_SHA256}  \n\
              {ABC_SHA256}   leading-space.zip\n\
              {ABC_SHA256}  .\n\
@@ -927,11 +953,11 @@ mod tests {
             vec![
                 (
                     ABC_SHA256.to_owned(),
-                    "sb-windows-x64-v0.1.2-setup.exe".to_owned(),
+                    "p4d-windows-x64-v0.1.2-setup.exe".to_owned(),
                 ),
                 (
                     ABC_SHA256.to_owned(),
-                    "sb-windows-x64-v0.1.2.zip".to_owned(),
+                    "p4d-windows-x64-v0.1.2.zip".to_owned(),
                 ),
             ]
         );
@@ -940,10 +966,10 @@ mod tests {
     #[test]
     fn builds_release_info_from_sha256sums_fallback() {
         let sums = format!(
-            "{ABC_SHA256}  sb-linux-x64-v0.1.2.tar.gz\n\
-             {ABC_SHA256}  sb-windows-x64-v0.1.2-setup.exe\n\
-             {ABC_SHA256}  sb-windows-x64-v0.1.2.zip\n\
-             {ABC_SHA256}  sb_0.1.2_amd64.deb\n"
+            "{ABC_SHA256}  p4d-linux-x64-v0.1.2.tar.gz\n\
+             {ABC_SHA256}  p4d-windows-x64-v0.1.2-setup.exe\n\
+             {ABC_SHA256}  p4d-windows-x64-v0.1.2.zip\n\
+             {ABC_SHA256}  p4d_0.1.2_amd64.deb\n"
         );
 
         let win = parse_release_from_sha256sums("v0.1.2", &sums, "windows", "x86_64").unwrap();
@@ -959,8 +985,8 @@ mod tests {
         assert_eq!(
             win.target_asset,
             Some(ReleaseAssetInfo {
-                name: "sb-windows-x64-v0.1.2-setup.exe".into(),
-                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/sb-windows-x64-v0.1.2-setup.exe".into(),
+                name: "p4d-windows-x64-v0.1.2-setup.exe".into(),
+                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/p4d-windows-x64-v0.1.2-setup.exe".into(),
                 size_bytes: 0,
             })
         );
@@ -977,7 +1003,7 @@ mod tests {
         assert!(!linux.is_installer);
         assert_eq!(
             linux.target_asset.as_ref().map(|a| a.name.as_str()),
-            Some("sb_0.1.2_amd64.deb")
+            Some("p4d_0.1.2_amd64.deb")
         );
 
         let mac = parse_release_from_sha256sums("v0.1.2", &sums, "macos", "aarch64").unwrap();

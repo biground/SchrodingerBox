@@ -416,7 +416,7 @@ impl PeerShareChannel {
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::SelfHostedRelay => "sb-relay WSS · 任意网络可达",
+            Self::SelfHostedRelay => "p4d-relay WSS · 任意网络可达",
             Self::Lan => "局域网直连 · 免中继最低延迟",
             Self::Tailscale => "跨网络直连 · 需对端也登录 Tailnet",
             Self::CustomAddress => "已有端口映射 / 公网 IP / 域名",
@@ -507,7 +507,7 @@ pub(crate) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
     None
 }
 
-/// Latest generated `sbpair2:` permissioned pairing invite tracked by Settings (`WO-119A-2`/`WO-130`).
+/// Latest generated `p4dpair2:` permissioned pairing invite tracked by Settings (`WO-119A-2`/`WO-130`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedPermissionedInvite {
     pub invite_id: String,
@@ -517,7 +517,7 @@ pub struct GeneratedPermissionedInvite {
     pub summary_text: String,
 }
 
-/// Formats a human-readable non-leaking summary for an `sbpair2:` code without exposing its secret.
+/// Formats a human-readable non-leaking summary for a `p4dpair2:` code without exposing its secret.
 pub fn format_permissioned_invite_summary_from_code(code: &str) -> String {
     match decode_pairing_v2_code(code) {
         Ok(payload) => {
@@ -1606,14 +1606,14 @@ mod tests {
             &[SettingsSection::Usage, SettingsSection::Monitor]
         );
 
-        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Peers.window_title(), "远程访问 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 薛定谔的魔盒");
-        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Peers.window_title(), "远程访问 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 哆啦A梦的四次元口袋");
 
         for section in SettingsSection::ALL {
             assert_eq!(SettingsSection::from_key(section.key()), Some(section));
@@ -1956,7 +1956,7 @@ mod tests {
         use workbench_core::peer::{IssuedPairingCode, PairingPayload};
 
         let issued = IssuedPairingCode {
-            code: "sbpair1:test".into(),
+            code: "p4dpair1:test".into(),
             payload: PairingPayload {
                 version: 1,
                 host_id: "wb-local".into(),
@@ -2004,7 +2004,7 @@ mod tests {
     #[test]
     fn project_default_harness_preferences_persist_and_reload_roundtrip() {
         let unique = format!(
-            "sb-ws-harness-{}-{}",
+            "p4d-ws-harness-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2525,7 +2525,7 @@ mod tests {
         let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
         let invite = GeneratedPermissionedInvite {
             invite_id: "inv-r5-01".into(),
-            code: "sbpair2:dummy".into(),
+            code: "p4dpair2:dummy".into(),
             expires_at_ms: 9_999_999_999_999,
             grant_digest: "a".repeat(64),
             summary_text: "受限授权".into(),

@@ -1,4 +1,4 @@
-//! Shared data types for the SchrodingerBox external MCP Gateway (`WO-137A`).
+//! Shared data types for the Pocket4D external MCP Gateway (`WO-137A`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,14 +13,35 @@ pub const MAX_MCP_SUBSCRIPTION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const MIN_MCP_SUBSCRIPTION_TTL_MS: i64 = 10 * 1000;
 /// Default MCP protocol version advertised by the gateway.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
-/// Transcript item ID prefix tagging replies written by `sb_reply_thread` (`external_reply` mode)
-/// so the outbound event bridge skips them and prevents `sb.message.created` feedback loops.
+/// Transcript item ID prefix tagging replies written by `p4d_reply_thread` (`external_reply` mode)
+/// so the outbound event bridge skips them and prevents `p4d.message.created` feedback loops.
 pub const MCP_EXTERNAL_REPLY_ID_PREFIX: &str = "mcp-ext-";
 
 /// Supported MCP gateway event names.
-pub const MCP_EVENT_MESSAGE_CREATED: &str = "sb.message.created";
-pub const MCP_EVENT_THREAD_COMPLETED: &str = "sb.thread.completed";
-pub const MCP_EVENT_APPROVAL_REQUIRED: &str = "sb.approval.required";
+pub const MCP_EVENT_MESSAGE_CREATED: &str = "p4d.message.created";
+pub const MCP_EVENT_THREAD_COMPLETED: &str = "p4d.thread.completed";
+pub const MCP_EVENT_APPROVAL_REQUIRED: &str = "p4d.approval.required";
+
+/// Legacy MCP gateway event names retained for backward-compatible subscription matching.
+pub const LEGACY_MCP_EVENT_MESSAGE_CREATED: &str = "sb.message.created";
+pub const LEGACY_MCP_EVENT_THREAD_COMPLETED: &str = "sb.thread.completed";
+pub const LEGACY_MCP_EVENT_APPROVAL_REQUIRED: &str = "sb.approval.required";
+
+/// Maps a canonical (`p4d.*`) or legacy (`sb.*`) MCP event name to its canonical `p4d.*` form.
+pub fn canonical_mcp_event_name(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        MCP_EVENT_MESSAGE_CREATED | LEGACY_MCP_EVENT_MESSAGE_CREATED => {
+            Some(MCP_EVENT_MESSAGE_CREATED)
+        }
+        MCP_EVENT_THREAD_COMPLETED | LEGACY_MCP_EVENT_THREAD_COMPLETED => {
+            Some(MCP_EVENT_THREAD_COMPLETED)
+        }
+        MCP_EVENT_APPROVAL_REQUIRED | LEGACY_MCP_EVENT_APPROVAL_REQUIRED => {
+            Some(MCP_EVENT_APPROVAL_REQUIRED)
+        }
+        _ => None,
+    }
+}
 
 /// Persisted MCP gateway configuration stored in SQLite `app_preferences`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +186,7 @@ impl Default for McpBridgeStatusSnapshot {
     }
 }
 
-/// Reply mode supported by the `sb_reply_thread` MCP tool.
+/// Reply mode supported by the `p4d_reply_thread` MCP tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpReplyMode {

@@ -1,12 +1,12 @@
 //! System-level scheduled tasks domain model, next-run calculation, runtime endpoint
 //! discovery, and OS native task scheduler adapters (`WO-159`).
 //!
-//! Supported OS native schedulers (invoking `sb-cli schedule trigger` without requiring the
+//! Supported OS native schedulers (invoking `p4d-cli schedule trigger` without requiring the
 //! desktop UI or any conversation process to stay resident):
 //! - Windows Task Scheduler (`schtasks.exe` + locale-independent Task Scheduler 1.2 XML)
-//! - macOS `launchd` (`~/Library/LaunchAgents/com.schrodingerbox.schedule.<id>.plist`)
-//! - Linux `systemd --user` timers (`~/.config/systemd/user/sb-schedule-<id>.{service,timer}`)
-//! - Linux `crontab` fallback (tagged `# sb-schedule:<id>` entries)
+//! - macOS `launchd` (`~/Library/LaunchAgents/com.pocket4d.schedule.<id>.plist`)
+//! - Linux `systemd --user` timers (`~/.config/systemd/user/p4d-schedule-<id>.{service,timer}`)
+//! - Linux `crontab` fallback (tagged `# p4d-schedule:<id>` entries)
 
 pub mod os_scheduler;
 
@@ -785,7 +785,7 @@ pub struct ScheduledTaskSyncReport {
     pub errors: Vec<String>,
 }
 
-/// Private local endpoint descriptor written by a running `CoreRuntime` so `sb-cli schedule
+/// Private local endpoint descriptor written by a running `CoreRuntime` so `p4d-cli schedule
 /// trigger` can route to the live desktop app when open and fall back to headless execution when
 /// closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

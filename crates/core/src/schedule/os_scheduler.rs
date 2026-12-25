@@ -16,11 +16,18 @@ use super::{
     local_tz_offset_minutes_at, sanitize_schedule_task_token,
 };
 
-/// Canonical prefix tagging every OS task managed by SchrodingerBox.
-pub const OS_SCHEDULER_MANAGED_PREFIX: &str = "sb-schedule-";
-const WINDOWS_TASK_FOLDER: &str = r"\SchrodingerBox\";
-const MACOS_LABEL_PREFIX: &str = "com.schrodingerbox.schedule.";
-const CRONTAB_TAG_PREFIX: &str = "# sb-schedule:";
+/// Canonical prefix tagging every OS task managed by Pocket4D.
+pub const OS_SCHEDULER_MANAGED_PREFIX: &str = "p4d-schedule-";
+#[allow(dead_code)]
+const LEGACY_OS_SCHEDULER_MANAGED_PREFIX: &str = "sb-schedule-";
+const WINDOWS_TASK_FOLDER: &str = r"\Pocket4D\";
+#[allow(dead_code)]
+const LEGACY_WINDOWS_TASK_FOLDER: &str = r"\SchrodingerBox\";
+const MACOS_LABEL_PREFIX: &str = "com.pocket4d.schedule.";
+#[allow(dead_code)]
+const LEGACY_MACOS_LABEL_PREFIX: &str = "com.schrodingerbox.schedule.";
+const CRONTAB_TAG_PREFIX: &str = "# p4d-schedule:";
+const LEGACY_CRONTAB_TAG_PREFIX: &str = "# sb-schedule:";
 
 /// Resolved paths and timezone context passed into an [`OsSchedulerDriver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +126,7 @@ impl OsSchedulerDriver for NoopOsSchedulerDriver {
 // Pure identifier & path builders (cross-platform, zero I/O)
 // ============================================================================
 
-/// Canonical Windows Task Scheduler task name: `\SchrodingerBox\sb-schedule-<token>`.
+/// Canonical Windows Task Scheduler task name: `\Pocket4D\p4d-schedule-<token>`.
 pub fn windows_task_name(task_id: &str) -> String {
     format!(
         "{WINDOWS_TASK_FOLDER}{OS_SCHEDULER_MANAGED_PREFIX}{}",
@@ -137,7 +144,7 @@ pub fn windows_task_xml_path(state_dir: &Path, task_id: &str) -> PathBuf {
         ))
 }
 
-/// Canonical macOS launchd label: `com.schrodingerbox.schedule.<token>`.
+/// Canonical macOS launchd label: `com.pocket4d.schedule.<token>`.
 pub fn macos_launchd_label(task_id: &str) -> String {
     format!(
         "{MACOS_LABEL_PREFIX}{}",
@@ -145,7 +152,7 @@ pub fn macos_launchd_label(task_id: &str) -> String {
     )
 }
 
-/// Canonical macOS launchd plist path: `<home>/Library/LaunchAgents/com.schrodingerbox.schedule.<token>.plist`.
+/// Canonical macOS launchd plist path: `<home>/Library/LaunchAgents/com.pocket4d.schedule.<token>.plist`.
 pub fn macos_launchd_plist_path(home_dir: &Path, task_id: &str) -> PathBuf {
     home_dir
         .join("Library")
@@ -153,7 +160,7 @@ pub fn macos_launchd_plist_path(home_dir: &Path, task_id: &str) -> PathBuf {
         .join(format!("{}.plist", macos_launchd_label(task_id)))
 }
 
-/// Canonical Linux systemd user unit base name: `sb-schedule-<token>`.
+/// Canonical Linux systemd user unit base name: `p4d-schedule-<token>`.
 pub fn linux_systemd_unit_base(task_id: &str) -> String {
     format!(
         "{OS_SCHEDULER_MANAGED_PREFIX}{}",
@@ -274,7 +281,7 @@ const fn is_exact_crontab_interval(every_minutes: u32) -> bool {
 }
 
 /// Builds a locale-independent Windows Task Scheduler 1.2 XML definition that invokes
-/// `sb-cli schedule trigger --task-id <id> --db-path "<db>" --format compact`.
+/// `p4d-cli schedule trigger --task-id <id> --db-path "<db>" --format compact`.
 pub fn build_windows_task_xml(
     task: &ScheduledTaskRecord,
     cli_path: &Path,
@@ -350,7 +357,7 @@ pub fn build_windows_task_xml(
 
     let enabled_xml = if task.enabled { "true" } else { "false" };
     let desc = escape_xml(&format!(
-        "SchrodingerBox scheduled task: {} ({})",
+        "Pocket4D scheduled task: {} ({})",
         task.name, task.id
     ));
     let cmd = escape_xml(&cli_path.to_string_lossy());
@@ -607,7 +614,7 @@ pub fn build_windows_schtasks_query_args(task_name: &str) -> Vec<String> {
     ]
 }
 
-/// Builds a macOS `launchd` LaunchAgent XML plist (`~/Library/LaunchAgents/com.schrodingerbox.schedule.<id>.plist`).
+/// Builds a macOS `launchd` LaunchAgent XML plist (`~/Library/LaunchAgents/com.pocket4d.schedule.<id>.plist`).
 pub fn build_macos_launchd_plist(
     task: &ScheduledTaskRecord,
     cli_path: &Path,
@@ -861,7 +868,7 @@ fn systemd_quote(arg: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Builds the Linux `systemd --user` `.service` unit file invoking `sb-cli schedule trigger`.
+/// Builds the Linux `systemd --user` `.service` unit file invoking `p4d-cli schedule trigger`.
 pub fn build_linux_systemd_service(
     task: &ScheduledTaskRecord,
     cli_path: &Path,
@@ -877,7 +884,7 @@ pub fn build_linux_systemd_service(
     Ok(format!(
         concat!(
             "[Unit]\n",
-            "Description=SchrodingerBox Scheduled Task: {desc}\n\n",
+            "Description=Pocket4D Scheduled Task: {desc}\n\n",
             "[Service]\n",
             "Type=oneshot\n",
             "ExecStart={exec_start}\n"
@@ -929,7 +936,7 @@ pub fn build_linux_systemd_timer(
     Ok(format!(
         concat!(
             "[Unit]\n",
-            "Description=Timer for SchrodingerBox Scheduled Task: {desc}\n\n",
+            "Description=Timer for Pocket4D Scheduled Task: {desc}\n\n",
             "[Timer]\n",
             "{trigger_lines}\n",
             "Persistent=true\n",
@@ -1004,8 +1011,8 @@ fn posix_shell_quote(raw: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// Builds a single tagged Linux `crontab` line invoking `sb-cli schedule trigger`
-/// (`<cron_expr> '<cli>' schedule trigger --task-id '<id>' --db-path '<db>' --format compact # sb-schedule:<token>`).
+/// Builds a single tagged Linux `crontab` line invoking `p4d-cli schedule trigger`
+/// (`<cron_expr> '<cli>' schedule trigger --task-id '<id>' --db-path '<db>' --format compact # p4d-schedule:<token>`).
 pub fn build_linux_crontab_line(
     task: &ScheduledTaskRecord,
     cli_path: &Path,
@@ -1072,13 +1079,14 @@ pub fn upsert_crontab_entry(
     task_id: &str,
     new_line: Option<&str>,
 ) -> String {
-    let tag = format!("{CRONTAB_TAG_PREFIX}{}", sanitize_schedule_task_token(task_id));
+    let token = sanitize_schedule_task_token(task_id);
+    let tag = format!("{CRONTAB_TAG_PREFIX}{token}");
+    let legacy_tag = format!("{LEGACY_CRONTAB_TAG_PREFIX}{token}");
     let mut lines: Vec<String> = existing_crontab
         .lines()
         .filter(|line| {
-            !line
-                .trim_end()
-                .ends_with(&tag)
+            let trimmed = line.trim_end();
+            !trimmed.ends_with(&tag) && !trimmed.ends_with(&legacy_tag)
         })
         .map(str::to_string)
         .collect();
@@ -1092,15 +1100,19 @@ pub fn upsert_crontab_entry(
     }
 }
 
-/// Extracts all SchrodingerBox-managed task tokens (`# sb-schedule:<token>`) from a crontab file.
+/// Extracts all Pocket4D-managed (and legacy SchrodingerBox-managed) task tokens
+/// (`# p4d-schedule:<token>` / `# sb-schedule:<token>`) from a crontab file.
 pub fn list_managed_crontab_task_ids(existing_crontab: &str) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
     for line in existing_crontab.lines() {
-        if let Some((_, tail)) = line.rsplit_once(CRONTAB_TAG_PREFIX) {
-            let tok = tail.trim();
-            if !tok.is_empty() {
-                tokens.insert(tok.to_string());
-            }
+        let tail = line
+            .rsplit_once(CRONTAB_TAG_PREFIX)
+            .or_else(|| line.rsplit_once(LEGACY_CRONTAB_TAG_PREFIX))
+            .map(|(_, t)| t.trim());
+        if let Some(tok) = tail
+            && !tok.is_empty()
+        {
+            tokens.insert(tok.to_string());
         }
     }
     tokens
@@ -1113,8 +1125,8 @@ pub fn list_managed_crontab_task_ids(existing_crontab: &str) -> BTreeSet<String>
 /// Reconciles every persisted task in SQLite with the native OS scheduler in both directions:
 /// - Enabled tasks are ensured registered/up-to-date in the OS scheduler.
 /// - Disabled tasks (or expired one-shot tasks that already ran) are removed from the OS scheduler.
-/// - Orphaned OS entries carrying the `sb-schedule-` prefix without a matching SQLite task are
-///   cleaned up automatically.
+/// - Orphaned OS entries carrying the `p4d-schedule-` (or legacy `sb-schedule-`) prefix without
+///   a matching SQLite task are cleaned up automatically.
 pub fn reconcile_os_scheduler_bidirectional(
     db: &mut WorkbenchDb,
     driver: &dyn OsSchedulerDriver,
@@ -1209,9 +1221,16 @@ pub fn reconcile_os_scheduler_bidirectional(
 
         // Enabled task: check drift & avoid unnecessary rewrites (prevents disturbing active
         // launchd jobs on macOS when already synced and not requiring next-occurrence re-arm).
+        // Legacy SchrodingerBox OS task IDs always re-register once under Pocket4D (`WO-155`).
+        let uses_legacy_os_id = task.os_scheduler_task_id.as_deref().is_some_and(|id| {
+            id.contains(LEGACY_OS_SCHEDULER_MANAGED_PREFIX)
+                || id.starts_with(LEGACY_WINDOWS_TASK_FOLDER)
+                || id.starts_with(LEGACY_MACOS_LABEL_PREFIX)
+        });
         let already_registered = registered_tokens.contains(&token);
         let requires_rearm = schedule_spec_requires_os_rearm(&task.spec, backend);
         if already_registered
+            && !uses_legacy_os_id
             && task.os_sync_state == OsSyncState::Synced
             && task.os_scheduler_backend == backend
             && !requires_rearm
@@ -1289,7 +1308,7 @@ pub fn rearm_triggered_task_with_driver(
     let backend = driver.kind();
     if backend == OsSchedulerKind::MacosLaunchd {
         // macOS launchd re-registration / removal invokes `launchctl bootout`, which terminates
-        // the currently running launchd job (`sb-cli`) mid-flight if called during a trigger.
+        // the currently running launchd job (`p4d-cli`) mid-flight if called during a trigger.
         // Launchd updates/cleanup therefore run strictly via desktop CRUD / startup reconcile
         // outside the launchd job process (`WO-159` P1-5).
         return Ok(false);
@@ -1449,6 +1468,20 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                     stdout.trim()
                 ));
             }
+            // Best-effort cleanup of any legacy SchrodingerBox task for the same ID during upgrade.
+            let legacy_name = format!(
+                "{LEGACY_WINDOWS_TASK_FOLDER}{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}",
+                sanitize_schedule_task_token(&task.id)
+            );
+            let _ = run_hidden_command(
+                "schtasks.exe",
+                &build_windows_schtasks_delete_args(&legacy_name),
+            );
+            let legacy_xml = ctx.state_dir.join("win-tasks").join(format!(
+                "{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}.xml",
+                sanitize_schedule_task_token(&task.id)
+            ));
+            let _ = std::fs::remove_file(legacy_xml);
             Ok(task_name)
         }
         #[cfg(target_os = "macos")]
@@ -1490,6 +1523,18 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("launchctl bootstrap 失败：{}", stderr.trim()));
             }
+            let legacy_label = format!(
+                "{LEGACY_MACOS_LABEL_PREFIX}{}",
+                sanitize_schedule_task_token(&task.id)
+            );
+            let _ = std::process::Command::new("launchctl")
+                .args(build_macos_launchctl_bootout_args(uid, &legacy_label))
+                .output();
+            let _ = std::fs::remove_file(
+                home.join("Library")
+                    .join("LaunchAgents")
+                    .join(format!("{legacy_label}.plist")),
+            );
             Ok(label)
         }
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1521,6 +1566,15 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                             return Err(format!("systemctl 失败：{}", stderr.trim()));
                         }
                     }
+                    let legacy_base = format!(
+                        "{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}",
+                        sanitize_schedule_task_token(&task.id)
+                    );
+                    for args in build_linux_systemctl_args(&legacy_base, false) {
+                        let _ = std::process::Command::new("systemctl").args(&args).output();
+                    }
+                    let _ = std::fs::remove_file(unit_dir.join(format!("{legacy_base}.timer")));
+                    let _ = std::fs::remove_file(unit_dir.join(format!("{legacy_base}.service")));
                     Ok(format!("{unit_base}.timer"))
                 }
                 _ => {
@@ -1561,8 +1615,30 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                 .unwrap_or_else(|| windows_task_name(task_id));
             let args = build_windows_schtasks_delete_args(&task_name);
             let _ = run_hidden_command("schtasks.exe", &args);
+            let canonical_name = windows_task_name(task_id);
+            if canonical_name != task_name {
+                let _ = run_hidden_command(
+                    "schtasks.exe",
+                    &build_windows_schtasks_delete_args(&canonical_name),
+                );
+            }
+            let legacy_name = format!(
+                "{LEGACY_WINDOWS_TASK_FOLDER}{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}",
+                sanitize_schedule_task_token(task_id)
+            );
+            if legacy_name != task_name {
+                let _ = run_hidden_command(
+                    "schtasks.exe",
+                    &build_windows_schtasks_delete_args(&legacy_name),
+                );
+            }
             let xml_path = windows_task_xml_path(&ctx.state_dir, task_id);
             let _ = std::fs::remove_file(xml_path);
+            let legacy_xml = ctx.state_dir.join("win-tasks").join(format!(
+                "{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}.xml",
+                sanitize_schedule_task_token(task_id)
+            ));
+            let _ = std::fs::remove_file(legacy_xml);
             Ok(())
         }
         #[cfg(target_os = "macos")]
@@ -1575,8 +1651,22 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
             let uid = unsafe { libc::getuid() };
             let args = build_macos_launchctl_bootout_args(uid, &label);
             let _ = std::process::Command::new("launchctl").args(&args).output();
+            let legacy_label = format!(
+                "{LEGACY_MACOS_LABEL_PREFIX}{}",
+                sanitize_schedule_task_token(task_id)
+            );
+            if legacy_label != label {
+                let _ = std::process::Command::new("launchctl")
+                    .args(build_macos_launchctl_bootout_args(uid, &legacy_label))
+                    .output();
+            }
             if let Some(home) = ctx.home_dir.as_deref() {
                 let _ = std::fs::remove_file(macos_launchd_plist_path(home, task_id));
+                let _ = std::fs::remove_file(
+                    home.join("Library")
+                        .join("LaunchAgents")
+                        .join(format!("{legacy_label}.plist")),
+                );
             }
             Ok(())
         }
@@ -1586,13 +1676,21 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
             match self.kind() {
                 OsSchedulerKind::LinuxSystemd => {
                     let unit_base = linux_systemd_unit_base(task_id);
-                    for args in build_linux_systemctl_args(&unit_base, false) {
-                        let _ = std::process::Command::new("systemctl").args(&args).output();
+                    let legacy_base = format!(
+                        "{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{}",
+                        sanitize_schedule_task_token(task_id)
+                    );
+                    for base in [&unit_base, &legacy_base] {
+                        for args in build_linux_systemctl_args(base, false) {
+                            let _ = std::process::Command::new("systemctl").args(&args).output();
+                        }
                     }
                     if let Some(home) = ctx.home_dir.as_deref() {
                         let unit_dir = linux_systemd_user_dir(home);
-                        let _ = std::fs::remove_file(unit_dir.join(format!("{unit_base}.timer")));
-                        let _ = std::fs::remove_file(unit_dir.join(format!("{unit_base}.service")));
+                        for base in [&unit_base, &legacy_base] {
+                            let _ = std::fs::remove_file(unit_dir.join(format!("{base}.timer")));
+                            let _ = std::fs::remove_file(unit_dir.join(format!("{base}.service")));
+                        }
                     }
                     Ok(())
                 }
@@ -1634,6 +1732,19 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                         {
                             tokens.insert(tok.to_string());
                         }
+                    } else if let Some(tok) = s
+                        .strip_prefix(LEGACY_OS_SCHEDULER_MANAGED_PREFIX)
+                        .and_then(|rest| rest.strip_suffix(".xml"))
+                    {
+                        let legacy_name = format!(
+                            "{LEGACY_WINDOWS_TASK_FOLDER}{LEGACY_OS_SCHEDULER_MANAGED_PREFIX}{tok}"
+                        );
+                        let args = build_windows_schtasks_query_args(&legacy_name);
+                        if run_hidden_command("schtasks.exe", &args)
+                            .is_ok_and(|out| out.status.success())
+                        {
+                            tokens.insert(tok.to_string());
+                        }
                     }
                 }
             }
@@ -1650,6 +1761,7 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                         let s = fname.to_string_lossy();
                         if let Some(tok) = s
                             .strip_prefix(MACOS_LABEL_PREFIX)
+                            .or_else(|| s.strip_prefix(LEGACY_MACOS_LABEL_PREFIX))
                             .and_then(|rest| rest.strip_suffix(".plist"))
                         {
                             tokens.insert(tok.to_string());
@@ -1672,6 +1784,7 @@ impl OsSchedulerDriver for SystemOsSchedulerDriver {
                                 let s = fname.to_string_lossy();
                                 if let Some(tok) = s
                                     .strip_prefix(OS_SCHEDULER_MANAGED_PREFIX)
+                                    .or_else(|| s.strip_prefix(LEGACY_OS_SCHEDULER_MANAGED_PREFIX))
                                     .and_then(|rest| rest.strip_suffix(".timer"))
                                 {
                                     tokens.insert(tok.to_string());
@@ -1778,8 +1891,8 @@ mod tests {
     #[test]
     fn windows_task_xml_and_schtasks_args_cover_daily_weekly_interval_and_once() {
         let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 0, UTC8);
-        let cli = Path::new(r"C:\Program Files\SchrodingerBox\sb-cli.exe");
-        let db = Path::new(r"C:\Users\alice\AppData\Local\gpui-harness-workbench\workbench.db");
+        let cli = Path::new(r"C:\Program Files\Pocket4D\p4d-cli.exe");
+        let db = Path::new(r"C:\Users\alice\AppData\Local\p4d\workbench.db");
 
         // Daily
         let daily_task = sample_task("sched-daily-1", ScheduleSpec::Daily { hour: 9, minute: 15 });
@@ -1792,7 +1905,7 @@ mod tests {
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
 
         let task_name = windows_task_name(&daily_task.id);
-        assert_eq!(task_name, r"\SchrodingerBox\sb-schedule-sched-daily-1");
+        assert_eq!(task_name, r"\Pocket4D\p4d-schedule-sched-daily-1");
         let xml_path = windows_task_xml_path(Path::new(r"C:\state"), &daily_task.id);
         let create_args = build_windows_schtasks_create_args(&task_name, &xml_path);
         assert_eq!(create_args[0], "/Create");
@@ -1837,9 +1950,9 @@ mod tests {
 
     #[test]
     fn macos_launchd_plist_and_launchctl_args_generation() {
-        let cli = Path::new("/Applications/SchrodingerBox.app/Contents/MacOS/sb-cli");
-        let db = Path::new("/Users/alice/Library/Application Support/gpui-harness-workbench/workbench.db");
-        let logs = Path::new("/Users/alice/Library/Application Support/gpui-harness-workbench/schedules/logs");
+        let cli = Path::new("/Applications/Pocket4D.app/Contents/MacOS/p4d-cli");
+        let db = Path::new("/Users/alice/Library/Application Support/p4d/workbench.db");
+        let logs = Path::new("/Users/alice/Library/Application Support/p4d/schedules/logs");
 
         let weekly = sample_task(
             "sched-mac-1",
@@ -1850,7 +1963,7 @@ mod tests {
             },
         );
         let plist = build_macos_launchd_plist(&weekly, cli, db, logs, UTC8).unwrap();
-        assert!(plist.contains("<string>com.schrodingerbox.schedule.sched-mac-1</string>"));
+        assert!(plist.contains("<string>com.pocket4d.schedule.sched-mac-1</string>"));
         assert!(plist.contains("<string>schedule</string>"));
         assert!(plist.contains("<string>trigger</string>"));
         assert!(plist.contains("<string>sched-mac-1</string>"));
@@ -1864,7 +1977,7 @@ mod tests {
         assert!(iplist.contains("<key>StartInterval</key>\n  <integer>900</integer>"));
 
         let expected_posix_plist =
-            "/Users/alice/Library/LaunchAgents/com.schrodingerbox.schedule.sched-mac-1.plist";
+            "/Users/alice/Library/LaunchAgents/com.pocket4d.schedule.sched-mac-1.plist";
         let plist_path = macos_launchd_plist_path(Path::new("/Users/alice"), "sched-mac-1");
         assert_eq!(plist_path, PathBuf::from(expected_posix_plist));
         assert_eq!(
@@ -1873,14 +1986,14 @@ mod tests {
         );
         assert_eq!(
             build_macos_launchctl_bootout_args(501, &macos_launchd_label("sched-mac-1")),
-            vec!["bootout", "gui/501/com.schrodingerbox.schedule.sched-mac-1"]
+            vec!["bootout", "gui/501/com.pocket4d.schedule.sched-mac-1"]
         );
     }
 
     #[test]
     fn linux_systemd_units_and_crontab_fallback_generation_and_isolation() {
-        let cli = Path::new("/usr/local/bin/sb-cli");
-        let db = Path::new("/home/alice/.local/share/gpui-harness-workbench/workbench.db");
+        let cli = Path::new("/usr/local/bin/p4d-cli");
+        let db = Path::new("/home/alice/.local/share/p4d/workbench.db");
 
         let task = sample_task(
             "sched-lin-1",
@@ -1892,25 +2005,26 @@ mod tests {
         );
         let svc = build_linux_systemd_service(&task, cli, db).unwrap();
         assert!(svc.contains("Type=oneshot"));
-        assert!(svc.contains("ExecStart=\"/usr/local/bin/sb-cli\" schedule trigger --task-id \"sched-lin-1\""));
+        assert!(svc.contains("ExecStart=\"/usr/local/bin/p4d-cli\" schedule trigger --task-id \"sched-lin-1\""));
 
         let timer = build_linux_systemd_timer(&task, UTC8).unwrap();
         assert!(timer.contains("OnCalendar=Mon,Thu *-*-* 08:30:00"));
         assert!(timer.contains("Persistent=true"));
-        assert!(timer.contains("Unit=sb-schedule-sched-lin-1.service"));
+        assert!(timer.contains("Unit=p4d-schedule-sched-lin-1.service"));
 
-        let enable_cmds = build_linux_systemctl_args("sb-schedule-sched-lin-1", true);
+        let enable_cmds = build_linux_systemctl_args("p4d-schedule-sched-lin-1", true);
         assert_eq!(enable_cmds.len(), 2);
         assert_eq!(enable_cmds[0], vec!["--user", "daemon-reload"]);
         assert_eq!(
             enable_cmds[1],
-            vec!["--user", "enable", "--now", "sb-schedule-sched-lin-1.timer"]
+            vec!["--user", "enable", "--now", "p4d-schedule-sched-lin-1.timer"]
         );
 
         // Crontab fallback & non-destructive upsert/delete preserving unrelated entries
+        // (and upgrading legacy `# sb-schedule:` entries cleanly).
         let cron_line = build_linux_crontab_line(&task, cli, db, UTC8).unwrap();
         assert!(cron_line.starts_with("30 8 * * 1,4 "));
-        assert!(cron_line.ends_with("# sb-schedule:sched-lin-1"));
+        assert!(cron_line.ends_with("# p4d-schedule:sched-lin-1"));
 
         let existing = "0 3 * * * /usr/bin/backup.sh\n15 9 * * * '/old' # sb-schedule:sched-lin-1\n";
         let updated = upsert_crontab_entry(existing, "sched-lin-1", Some(&cron_line));
@@ -1930,7 +2044,7 @@ mod tests {
     #[test]
     fn wo_159_r1_windows_monthly_cron_native_xml_and_dense_cron_rearm() {
         let now = local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8);
-        let cli = Path::new(r"C:\Program Files\SchrodingerBox\sb-cli.exe");
+        let cli = Path::new(r"C:\Program Files\Pocket4D\p4d-cli.exe");
         let db_path = Path::new(r"C:\Users\alice\workbench.db");
 
         // Monthly cron `0 9 1 * *` uses native `<ScheduleByMonth>` and does NOT need per-run re-arm.
@@ -1972,7 +2086,7 @@ mod tests {
     #[test]
     fn wo_159_r1_macos_vixie_or_crontab_non_dividing_interval_and_escaping() {
         let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 0, UTC8);
-        let cli = Path::new("/usr/local/bin/sb-cli");
+        let cli = Path::new("/usr/local/bin/p4d-cli");
         let db_path = Path::new("/home/alice/100%dir/workbench.db");
         let logs = Path::new("/tmp/logs");
 
@@ -2115,14 +2229,14 @@ mod tests {
         let _ = db.update_scheduled_task_os_sync(
             "mac-once-done",
             OsSchedulerKind::MacosLaunchd,
-            Some("com.schrodingerbox.schedule.mac-once-done"),
+            Some("com.pocket4d.schedule.mac-once-done"),
             OsSyncState::Synced,
             None,
             t0,
         );
 
         let ctx = OsSchedulerContext {
-            cli_path: PathBuf::from("/usr/local/bin/sb-cli"),
+            cli_path: PathBuf::from("/usr/local/bin/p4d-cli"),
             db_path: PathBuf::from("/Users/alice/workbench.db"),
             state_dir: PathBuf::from("/Users/alice/schedules"),
             home_dir: Some(PathBuf::from("/Users/alice")),

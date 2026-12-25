@@ -75,7 +75,7 @@ pub struct MobileIdentityInfo {
     pub mobile_cert_fp: String,
 }
 
-/// Offline preview of an `sbpair2:` / `wbpair2:` invite code (never exposes `secret`).
+/// Offline preview of a `p4dpair2:` (or legacy `sbpair2:` / `wbpair2:`) invite code (never exposes `secret`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitePreview {
     pub invite_id: String,
@@ -289,7 +289,7 @@ where
     }
 }
 
-/// Tagged JSON command accepted by `dispatch_command_json`, C-ABI `sb_mobile_invoke`, and Android JNI.
+/// Tagged JSON command accepted by `dispatch_command_json`, C-ABI `p4d_mobile_invoke`, and Android JNI.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum BridgeCommand {
@@ -589,7 +589,7 @@ impl MobilePeerBridge {
     pub fn new() -> Result<Self, BridgeError> {
         let runtime = TokioRuntimeBuilder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("sb-mobile-peer")
+            .thread_name("p4d-mobile-peer")
             .enable_all()
             .build()
             .map_err(|err| BridgeError::new("runtime_init_failed", err.to_string()))?;
@@ -628,7 +628,7 @@ impl MobilePeerBridge {
         Ok(info)
     }
 
-    /// Offline-decodes an `sbpair2:` (or legacy `wbpair2:`) code and returns a non-secret preview.
+    /// Offline-decodes a `p4dpair2:` (or legacy `sbpair2:` / `wbpair2:`) code and returns a non-secret preview.
     pub fn preview_invite(&self, code: &str) -> Result<InvitePreview, BridgeError> {
         let payload = decode_pairing_v2_code(code)?;
         let now_ms = current_unix_ms();

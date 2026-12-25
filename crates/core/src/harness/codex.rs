@@ -3347,8 +3347,8 @@ impl CodexClient {
     pub fn initialize(&self) -> Result<InitializeResult, HarnessError> {
         let params = json!({
             "clientInfo": {
-                "name": "gpui-harness-workbench",
-                "title": "Harness Workbench",
+                "name": "p4d",
+                "title": "Pocket4D",
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "capabilities": {
@@ -4691,7 +4691,7 @@ mod tests {
 
                 match method {
                     "initialize" => {
-                        assert_eq!(msg["params"]["clientInfo"]["name"], "gpui-harness-workbench");
+                        assert_eq!(msg["params"]["clientInfo"]["name"], "p4d");
                         send_json_line(
                             &mut writer,
                             &json!({

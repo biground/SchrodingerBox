@@ -38,8 +38,8 @@ use workbench_core::command::{
     UiCommand,
 };
 use workbench_core::control::{
-    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CONTROL_PIPE,
-    ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
+    ENV_P4D_CONTROL_PIPE, ENV_P4D_SESSION_TOKEN, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN,
+    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
 };
 use workbench_core::delegation::NativeAcceptanceEvidence;
 use workbench_core::harness::agy::AgyClient;
@@ -48,7 +48,7 @@ use workbench_core::harness::pi::PiClient;
 use workbench_core::model::{
     HarnessKind, SubmitOrigin, ThreadRunState, TranscriptItem, TurnMetrics, WorkbenchStore,
 };
-use workbench_core::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
+use workbench_core::process::{ENV_P4D_PARENT_PID, ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
 use workbench_core::store::{WorkbenchDb, unix_epoch_ms};
 use workbench_core::watch::{
     InitialTerminalSnapshot, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS, RegisterWatchRequest,
@@ -84,20 +84,20 @@ fn resolve_workbench_cli_bin() -> PathBuf {
                 .and_then(Path::parent)
                 .expect("workspace root");
             let status = Command::new("cargo")
-                .args(["build", "--bin", "sb-cli"])
+                .args(["build", "--bin", "p4d-cli"])
                 .current_dir(workspace_root)
                 .status()
-                .expect("build sb-cli binary");
-            assert!(status.success(), "cargo build --bin sb-cli failed");
+                .expect("build p4d-cli binary");
+            assert!(status.success(), "cargo build --bin p4d-cli failed");
             let candidate = workspace_root
                 .join("target")
                 .join("debug")
                 .join(if cfg!(windows) {
-                    "sb-cli.exe"
+                    "p4d-cli.exe"
                 } else {
-                    "sb-cli"
+                    "p4d-cli"
                 });
-            assert!(candidate.is_file(), "missing built sb-cli binary");
+            assert!(candidate.is_file(), "missing built p4d-cli binary");
             candidate
         })
         .clone()
@@ -107,20 +107,23 @@ fn run_workbench_cli(pipe_name: &str, token: &str, args: &[&str]) -> (i32, Value
     let bin = resolve_workbench_cli_bin();
     let output = Command::new(bin)
         .args(args)
-        .env(ENV_SB_CONTROL_PIPE, pipe_name)
-        .env(ENV_SB_SESSION_TOKEN, token)
+        .env(ENV_P4D_CONTROL_PIPE, pipe_name)
+        .env(ENV_P4D_SESSION_TOKEN, token)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
         .env_remove(ENV_SB_PARENT_PID)
         .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
         .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
         .env_remove(ENV_WORKBENCH_PARENT_PID)
         .output()
-        .expect("spawn sb-cli.exe");
+        .expect("spawn p4d-cli.exe");
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
         panic!(
-            "sb-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
+            "p4d-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
         )
     });
     (code, parsed, stderr)
@@ -478,8 +481,8 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
         let sid = format!("pi-m5-sess-{idx}");
         let sfile = pi_sessions_root.join(format!("{sid}.jsonl"));
         write_valid_pi_jsonl_v3(&sfile, &sid, r"D:\m5-01-watch-ws");
-        let pipe_name = env_lookup(&req.env, ENV_SB_CONTROL_PIPE).unwrap();
-        let token = env_lookup(&req.env, ENV_SB_SESSION_TOKEN).unwrap();
+        let pipe_name = env_lookup(&req.env, ENV_P4D_CONTROL_PIPE).unwrap();
+        let token = env_lookup(&req.env, ENV_P4D_SESSION_TOKEN).unwrap();
 
         let (c2s_read, c2s_write) = std::io::pipe().unwrap();
         let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
@@ -1805,8 +1808,8 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
         let sid = "pi-m503-sess".to_string();
         let sfile = pi_sessions_root.join(format!("{sid}.jsonl"));
         write_valid_pi_jsonl_v3(&sfile, &sid, r"D:\m5-03-ws");
-        let pipe_name = env_lookup(&req.env, ENV_SB_CONTROL_PIPE).unwrap();
-        let token = env_lookup(&req.env, ENV_SB_SESSION_TOKEN).unwrap();
+        let pipe_name = env_lookup(&req.env, ENV_P4D_CONTROL_PIPE).unwrap();
+        let token = env_lookup(&req.env, ENV_P4D_SESSION_TOKEN).unwrap();
         *pi_creds_ref.lock().unwrap() = Some((pipe_name, token));
 
         let (c2s_read, c2s_write) = std::io::pipe().unwrap();
@@ -1980,7 +1983,7 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
             })
     });
 
-    // 4. Active `sb-cli.exe thread watch` (deprecated `--watch-timeout-ms` warns on stderr) -> `thread cancel`
+    // 4. Active `p4d-cli.exe thread watch` (deprecated `--watch-timeout-ms` warns on stderr) -> `thread cancel`
     // settles Watch as `Cancelled` and notifies parent!
     handle
         .try_send(UiCommand::SubmitPrompt {

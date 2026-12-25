@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn wo_125_workspace_fact_snapshot_reads_bounded_section3_and_skips_non_workorder_dirs() {
         let unique = format!(
-            "sb-wo125-facts-{}-{}",
+            "p4d-wo125-facts-{}-{}",
             std::process::id(),
             unix_epoch_ms()
         );
@@ -1620,7 +1620,7 @@ mod tests {
 
     #[test]
     fn wo_126_seamless_relay_rotates_native_session_preserves_thread_id_and_watches_and_stages_handover() {
-        let unique = format!("sb-wo126-relay-{}-{}", std::process::id(), unix_epoch_ms());
+        let unique = format!("p4d-wo126-relay-{}-{}", std::process::id(), unix_epoch_ms());
         let root = std::env::temp_dir().join(unique);
         let wo_dir = root.join(".workorders");
         std::fs::create_dir_all(&wo_dir).expect("create .workorders dir");

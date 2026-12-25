@@ -1,4 +1,4 @@
-//! SchrodingerBox generic external MCP Streamable HTTP + Events Webhook Gateway (`WO-137A`).
+//! Pocket4D generic external MCP Streamable HTTP + Events Webhook Gateway (`WO-137A`).
 //!
 //! Default-off (`enabled: false`), strictly bound to `127.0.0.1:<port>`, protected by
 //! constant-time Bearer token verification (`constant_time_eq`), SSRF-hardened webhook
@@ -18,11 +18,12 @@ pub use events::McpBridgeEventBridge;
 pub use server::{McpBridgeServerHandle, McpBridgeSharedState, start_mcp_bridge_server};
 pub use types::{
     DEFAULT_MCP_BRIDGE_PORT, DEFAULT_MCP_PROTOCOL_VERSION, DEFAULT_MCP_SUBSCRIPTION_TTL_MS,
-    MAX_MCP_SUBSCRIPTION_TTL_MS, MCP_EVENT_APPROVAL_REQUIRED, MCP_EVENT_MESSAGE_CREATED,
-    MCP_EVENT_THREAD_COMPLETED, MCP_EXTERNAL_REPLY_ID_PREFIX, MIN_MCP_SUBSCRIPTION_TTL_MS,
-    McpBridgeAction, McpBridgeActionReply, McpBridgeConfig, McpBridgeStatusSnapshot,
-    McpBridgeSubscriptionSummary, McpEventFilter, McpEventSubscriptionRecord, McpReplyMode,
-    extract_callback_host,
+    LEGACY_MCP_EVENT_APPROVAL_REQUIRED, LEGACY_MCP_EVENT_MESSAGE_CREATED,
+    LEGACY_MCP_EVENT_THREAD_COMPLETED, MAX_MCP_SUBSCRIPTION_TTL_MS, MCP_EVENT_APPROVAL_REQUIRED,
+    MCP_EVENT_MESSAGE_CREATED, MCP_EVENT_THREAD_COMPLETED, MCP_EXTERNAL_REPLY_ID_PREFIX,
+    MIN_MCP_SUBSCRIPTION_TTL_MS, McpBridgeAction, McpBridgeActionReply, McpBridgeConfig,
+    McpBridgeStatusSnapshot, McpBridgeSubscriptionSummary, McpEventFilter,
+    McpEventSubscriptionRecord, McpReplyMode, canonical_mcp_event_name, extract_callback_host,
 };
 pub use webhook::{
     LoopbackTestWebhookClient, ProductionWebhookClient, WebhookDeliveryClient, WebhookHttpResponse,

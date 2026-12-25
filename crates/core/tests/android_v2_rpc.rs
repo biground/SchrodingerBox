@@ -55,7 +55,7 @@ fn temp_test_dir(tag: &str) -> PathBuf {
         .map_or(0, |d| d.as_nanos());
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "sb-wo142a-{tag}-{}-{seq}-{nanos}",
+        "p4d-wo142a-{tag}-{}-{seq}-{nanos}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

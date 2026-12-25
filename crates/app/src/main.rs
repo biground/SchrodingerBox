@@ -95,33 +95,10 @@ impl Default for AutomationConfig {
     }
 }
 
-/// Keep the database and its sibling preferences in the platform's per-user data directory.
+/// Keep the database and its sibling preferences in the platform's per-user data directory
+/// (`p4d/`, with smooth fallback to legacy `gpui-harness-workbench/` until migrated).
 pub fn default_sqlite_db_path() -> PathBuf {
-    #[cfg(windows)]
-    let root = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
-    #[cfg(not(target_os = "macos"))]
-    let data_dir = root.map(|p| p.join("gpui-harness-workbench"));
-    #[cfg(target_os = "macos")]
-    let data_dir = std::env::home_dir().as_deref().map(macos_data_dir);
-    data_dir.unwrap_or_default().join("workbench.db")
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_data_dir(home: &std::path::Path) -> PathBuf {
-    let native = home.join("Library/Application Support/gpui-harness-workbench");
-    let legacy = home.join(".local/share/gpui-harness-workbench");
-    if !native.exists() && legacy.is_dir() {
-        legacy
-    } else {
-        native
-    }
+    workbench_core::store::default_workbench_db_path()
 }
 
 fn shortcut_label(text: &str) -> String {
@@ -519,7 +496,7 @@ pub fn dispatch_native_notification(payload: NativeNotificationPayload, cx: &mut
     cx.global_mut::<AppHostState>().notifier.dispatch(payload);
 }
 
-/// Synchronizes the main window title prefix `(N) 薛定谔的魔盒` and native taskbar badge (`WO-158`).
+/// Synchronizes the main window title prefix `(N) 哆啦A梦的四次元口袋` and native taskbar badge (`WO-158`).
 pub fn sync_main_window_todo_badge(todo_count: usize, window: &mut gpui::Window, cx: &mut App) {
     if !cx.has_global::<AppHostState>() {
         return;
@@ -1312,6 +1289,9 @@ fn toggle_background_host_mode_from_tray(cx: &mut App) {
 fn main() {
     let mut config = LaunchConfig::from_env_and_args();
     let automation = AutomationConfig::from_args();
+    if automation.db_path.is_none() && automation.resolved_db_path().is_some() {
+        let _ = workbench_core::store::migrate_default_data_dir_if_needed();
+    }
     let resolved_db_path = automation.resolved_db_path();
     let theme_pref_path = resolved_db_path.as_deref().map(theme_preference_path_for_db);
     let effective_theme = if config.theme_explicit {
@@ -1322,7 +1302,7 @@ fn main() {
     config.theme = effective_theme;
 
     // M4-05: In default DesktopCoupled mode, obey any explicit `--watch-parent-pid` or
-    // `SB_PARENT_PID` / `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
+    // `P4D_PARENT_PID` / `SB_PARENT_PID` / `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
     if config.lifecycle_mode == LifecycleMode::DesktopCoupled {
         if let Some(parent_pid) = config.watch_parent_pid {
             let _ = spawn_parent_exit_watchdog(ParentWatchTarget::Pid(parent_pid), 1);
@@ -1602,14 +1582,33 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let native = home.join("Library/Application Support/gpui-harness-workbench");
-        let legacy = home.join(".local/share/gpui-harness-workbench");
-        assert_eq!(macos_data_dir(&home), native);
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
-        assert_eq!(macos_data_dir(&home), legacy);
-        std::fs::create_dir(&native).unwrap();
-        assert_eq!(macos_data_dir(&home), native);
+        let primary = home.join("Library/Application Support/p4d");
+        let legacy_native = home.join("Library/Application Support/gpui-harness-workbench");
+        let legacy_xdg = home.join(".local/share/gpui-harness-workbench");
+        let legacies = [legacy_native.clone(), legacy_xdg.clone()];
+
+        assert_eq!(
+            workbench_core::store::select_default_data_dir(&primary, &legacies),
+            primary
+        );
+        std::fs::create_dir_all(&legacy_xdg).unwrap();
+        std::fs::write(legacy_xdg.join("workbench.db"), b"legacy-xdg").unwrap();
+        assert_eq!(
+            workbench_core::store::select_default_data_dir(&primary, &legacies),
+            legacy_xdg
+        );
+        std::fs::create_dir_all(&legacy_native).unwrap();
+        std::fs::write(legacy_native.join("workbench.db"), b"legacy-native").unwrap();
+        assert_eq!(
+            workbench_core::store::select_default_data_dir(&primary, &legacies),
+            legacy_native
+        );
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::write(primary.join("workbench.db"), b"primary").unwrap();
+        assert_eq!(
+            workbench_core::store::select_default_data_dir(&primary, &legacies),
+            primary
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1704,8 +1703,11 @@ mod tests {
         let resolved = default_cfg
             .resolved_db_path()
             .expect("default mode uses SQLite persistence");
-        assert!(resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
-            || resolved.ends_with("workbench.db"));
+        assert!(
+            resolved.ends_with(PathBuf::from("p4d").join("workbench.db"))
+                || resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
+                || resolved.ends_with("workbench.db")
+        );
 
         // Explicit --db-path, --codex-path, --pi-path & --agy-path override defaults.
         let custom_args: Vec<String> = [

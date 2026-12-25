@@ -1,19 +1,22 @@
-//! Self-hosted `sb-relay` connection link (`sbrelay://...`) generator & parser (`WO-156`).
+//! Self-hosted `p4d-relay` connection link (`p4d-relay://...`) generator & parser (`WO-156`).
 //!
-//! Canonical format emitted by `sb-relay link`:
-//! - TLS (default): `sbrelay://<host>[:<port>][<base_path>]?token=<percent_encoded_token>`
-//! - Loopback plaintext test: `sbrelay://<loopback>:<port>[<base_path>]?token=<token>&tls=0`
+//! Canonical format emitted by `p4d-relay link`:
+//! - TLS (default): `p4d-relay://<host>[:<port>][<base_path>]?token=<percent_encoded_token>`
+//! - Loopback plaintext test: `p4d-relay://<loopback>:<port>[<base_path>]?token=<token>&tls=0`
 //!
-//! Also accepts explicit query form `sbrelay://v1?url=<percent_encoded_wss_url>&token=<token>`.
+//! Also accepts explicit query form `p4d-relay://v1?url=<percent_encoded_wss_url>&token=<token>`
+//! and legacy prefixes (`sb-relay://`, `sbrelay://`, `p4drelay://`) for backward compatibility.
 
 use std::fmt;
 
 use super::relay_client::ParsedRelayUrl;
 
-/// Canonical URI scheme for self-hosted SchrodingerBox relay connection links.
-pub const RELAY_LINK_SCHEME: &str = "sbrelay";
-/// Canonical URI prefix (`sbrelay://`).
-pub const RELAY_LINK_PREFIX: &str = "sbrelay://";
+/// Canonical URI scheme for self-hosted Pocket4D relay connection links.
+pub const RELAY_LINK_SCHEME: &str = "p4d-relay";
+/// Canonical URI prefix (`p4d-relay://`).
+pub const RELAY_LINK_PREFIX: &str = "p4d-relay://";
+/// Backward-compatible URI prefixes accepted when parsing relay connection links.
+pub const LEGACY_RELAY_LINK_PREFIXES: &[&str] = &["p4drelay://", "sb-relay://", "sbrelay://"];
 /// Upper bound on accepted relay link string length (bytes).
 pub const MAX_RELAY_LINK_LEN: usize = 4096;
 /// Upper bound on accepted relay auth token length (bytes).
@@ -45,7 +48,7 @@ impl RelayConnectionLink {
     }
 }
 
-/// Structured error returned when generating or parsing a `sbrelay://` connection link.
+/// Structured error returned when generating or parsing a `p4d-relay://` connection link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayLinkParseError {
     Empty,
@@ -62,7 +65,7 @@ pub enum RelayLinkParseError {
 impl fmt::Display for RelayLinkParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("中继接入链接不能为空，请粘贴 sb-relay link 输出的 sbrelay:// 链接"),
+            Self::Empty => f.write_str("中继接入链接不能为空，请粘贴 p4d-relay link 输出的 p4d-relay:// 链接"),
             Self::TooLong => write!(f, "中继接入链接过长（超过 {MAX_RELAY_LINK_LEN} 字节）"),
             Self::InvalidScheme(found) => write!(
                 f,
@@ -152,7 +155,7 @@ fn normalize_and_validate_relay_url(raw: &str) -> Result<NormalizedLinkEndpoint,
     })
 }
 
-/// Formats a canonical `sbrelay://` connection link from a relay URL (`wss://...`) and access token.
+/// Formats a canonical `p4d-relay://` connection link from a relay URL (`wss://...`) and access token.
 pub fn format_relay_connection_link(
     relay_url: &str,
     token: &str,
@@ -180,7 +183,8 @@ pub fn format_relay_connection_link(
     ))
 }
 
-/// Parses a `sbrelay://` connection link into its canonical `relay_url` and access `token`.
+/// Parses a `p4d-relay://` (or legacy `sb-relay://` / `sbrelay://`) connection link into its
+/// canonical `relay_url` and access `token`.
 ///
 /// Trims leading/trailing whitespace before parsing and strictly validates scheme, address, and token.
 pub fn parse_relay_connection_link(raw: &str) -> Result<RelayConnectionLink, RelayLinkParseError> {
@@ -205,7 +209,12 @@ pub fn parse_relay_connection_link(raw: &str) -> Result<RelayConnectionLink, Rel
         ));
     }
 
-    let Some(after_scheme) = strip_prefix_ascii_ci(trimmed, RELAY_LINK_PREFIX) else {
+    let after_scheme = strip_prefix_ascii_ci(trimmed, RELAY_LINK_PREFIX).or_else(|| {
+        LEGACY_RELAY_LINK_PREFIXES
+            .iter()
+            .find_map(|prefix| strip_prefix_ascii_ci(trimmed, prefix))
+    });
+    let Some(after_scheme) = after_scheme else {
         let found = match trimmed.find("://") {
             Some(idx) => trimmed[..idx + 3].to_string(),
             None => match trimmed.find(':') {
@@ -462,13 +471,24 @@ mod tests {
     #[test]
     fn wo_156_relay_connection_link_roundtrip_and_query_compat() {
         let uri = format_relay_connection_link("wss://Relay.Example.COM:443/", "tok_core_123")
-            .expect("format canonical sbrelay link");
-        assert_eq!(uri, "sbrelay://relay.example.com?token=tok_core_123");
+            .expect("format canonical p4d-relay link");
+        assert_eq!(uri, "p4d-relay://relay.example.com?token=tok_core_123");
 
-        let parsed = parse_relay_connection_link(&uri).expect("parse canonical sbrelay link");
+        let parsed = parse_relay_connection_link(&uri).expect("parse canonical p4d-relay link");
         assert_eq!(parsed.relay_url, "wss://relay.example.com");
         assert_eq!(parsed.token, "tok_core_123");
         assert_eq!(parsed.to_uri().unwrap(), uri);
+
+        // Legacy sb-relay:// and sbrelay:// links remain parseable for backward compatibility.
+        for legacy_uri in [
+            "sb-relay://relay.example.com?token=tok_core_123",
+            "sbrelay://relay.example.com?token=tok_core_123",
+            "SB-RELAY://Relay.Example.COM?token=tok_core_123",
+        ] {
+            let legacy = parse_relay_connection_link(legacy_uri).expect("parse legacy relay link");
+            assert_eq!(legacy.relay_url, "wss://relay.example.com");
+            assert_eq!(legacy.token, "tok_core_123");
+        }
 
         // Custom port, path prefix, and special token characters.
         let uri2 = format_relay_connection_link(
@@ -478,7 +498,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             uri2,
-            "sbrelay://relay.example.com:8443/prefix?token=tok%2B1%2F2%3D3%264"
+            "p4d-relay://relay.example.com:8443/prefix?token=tok%2B1%2F2%3D3%264"
         );
         let parsed2 = parse_relay_connection_link(&uri2).unwrap();
         assert_eq!(parsed2.relay_url, "wss://relay.example.com:8443/prefix");
@@ -486,19 +506,19 @@ mod tests {
 
         // IPv6 + loopback plaintext.
         let parsed_v6 =
-            parse_relay_connection_link("sbrelay://[2001:db8::1]:8443?token=tok_v6").unwrap();
+            parse_relay_connection_link("p4d-relay://[2001:db8::1]:8443?token=tok_v6").unwrap();
         assert_eq!(parsed_v6.relay_url, "wss://[2001:db8::1]:8443");
         assert_eq!(parsed_v6.token, "tok_v6");
 
         let uri_local = format_relay_connection_link("ws://127.0.0.1:18443", "tok_local").unwrap();
-        assert_eq!(uri_local, "sbrelay://127.0.0.1:18443?token=tok_local&tls=0");
+        assert_eq!(uri_local, "p4d-relay://127.0.0.1:18443?token=tok_local&tls=0");
         let parsed_local = parse_relay_connection_link(&uri_local).unwrap();
         assert_eq!(parsed_local.relay_url, "ws://127.0.0.1:18443");
         assert_eq!(parsed_local.token, "tok_local");
 
         // Explicit url query form.
         let parsed_q = parse_relay_connection_link(
-            "sbrelay://v1?url=wss%3A%2F%2Frelay.example.com%2Fedge&token=tok_q",
+            "p4d-relay://v1?url=wss%3A%2F%2Frelay.example.com%2Fedge&token=tok_q",
         )
         .unwrap();
         assert_eq!(parsed_q.relay_url, "wss://relay.example.com/edge");
@@ -509,19 +529,21 @@ mod tests {
     fn wo_156_relay_connection_link_whitespace_missing_fields_and_scheme_boundaries() {
         // Surrounding whitespace trimmed cleanly.
         let trimmed =
-            parse_relay_connection_link("  \r\n\t sbrelay://relay.example.com?token=tok_ok \n ")
+            parse_relay_connection_link("  \r\n\t p4d-relay://relay.example.com?token=tok_ok \n ")
                 .unwrap();
         assert_eq!(trimmed.relay_url, "wss://relay.example.com");
         assert_eq!(trimmed.token, "tok_ok");
 
-        // Case-insensitive scheme accepted.
-        let upper = parse_relay_connection_link("SBRELAY://RELAY.EXAMPLE.COM?token=tok_up").unwrap();
+        // Case-insensitive scheme accepted (both new and legacy).
+        let upper = parse_relay_connection_link("P4D-RELAY://RELAY.EXAMPLE.COM?token=tok_up").unwrap();
         assert_eq!(upper.relay_url, "wss://relay.example.com");
         assert_eq!(upper.token, "tok_up");
+        let upper_legacy = parse_relay_connection_link("SBRELAY://RELAY.EXAMPLE.COM?token=tok_up").unwrap();
+        assert_eq!(upper_legacy.relay_url, "wss://relay.example.com");
 
         // Internal whitespace rejected.
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com?token=tok bad").is_err());
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com?token=tok%20bad").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com?token=tok bad").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com?token=tok%20bad").is_err());
 
         // Empty / whitespace-only rejected.
         assert_eq!(parse_relay_connection_link(""), Err(RelayLinkParseError::Empty));
@@ -536,7 +558,7 @@ mod tests {
             "https://relay.example.com?token=abc",
             "http://relay.example.com?token=abc",
             "kettu://relay.example.com?token=abc",
-            "sbrelay:relay.example.com?token=abc",
+            "p4d-relay:relay.example.com?token=abc",
             "relay.example.com?token=abc",
         ] {
             assert!(
@@ -550,11 +572,11 @@ mod tests {
 
         // Missing token rejected.
         for no_tok in [
-            "sbrelay://relay.example.com",
-            "sbrelay://relay.example.com?",
-            "sbrelay://relay.example.com?tls=1",
-            "sbrelay://relay.example.com?token=",
-            "sbrelay://relay.example.com?token=%20",
+            "p4d-relay://relay.example.com",
+            "p4d-relay://relay.example.com?",
+            "p4d-relay://relay.example.com?tls=1",
+            "p4d-relay://relay.example.com?token=",
+            "p4d-relay://relay.example.com?token=%20",
         ] {
             assert_eq!(
                 parse_relay_connection_link(no_tok),
@@ -565,10 +587,10 @@ mod tests {
 
         // Missing address rejected.
         for no_addr in [
-            "sbrelay://?token=abc",
-            "sbrelay:///?token=abc",
-            "sbrelay://:443?token=abc",
-            "sbrelay://v1?url=&token=abc",
+            "p4d-relay://?token=abc",
+            "p4d-relay:///?token=abc",
+            "p4d-relay://:443?token=abc",
+            "p4d-relay://v1?url=&token=abc",
         ] {
             assert_eq!(
                 parse_relay_connection_link(no_addr),
@@ -578,10 +600,10 @@ mod tests {
         }
 
         // Non-loopback plaintext, port 0, duplicate params, bad percent-encoding rejected.
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com?token=abc&tls=0").is_err());
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com:0?token=abc").is_err());
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com?token=a&token=b").is_err());
-        assert!(parse_relay_connection_link("sbrelay://relay.example.com?token=%ZZ").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com?token=abc&tls=0").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com:0?token=abc").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com?token=a&token=b").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://relay.example.com?token=%ZZ").is_err());
 
         // Debug must never leak plaintext token.
         let dbg = format!("{trimmed:?}");
@@ -598,9 +620,9 @@ mod tests {
             "中文://relay.example.com?token=abc",
             "🔐🔐🔐🔐",
             "  中中中中  ",
-            "sbrelay://中文.example.com?token=abc",
-            "sbrelay://relay.example.com?token=中文",
-            "sbrelay://v1?url=中中中中&token=abc",
+            "p4d-relay://中文.example.com?token=abc",
+            "p4d-relay://relay.example.com?token=中文",
+            "p4d-relay://v1?url=中中中中&token=abc",
         ] {
             assert!(
                 parse_relay_connection_link(raw).is_err(),
@@ -617,29 +639,29 @@ mod tests {
         // Invalid hostname chars (`_`) must be rejected consistently across format & url= & authority paths.
         assert!(format_relay_connection_link("wss://bad_host", "tok_1").is_err());
         assert!(
-            parse_relay_connection_link("sbrelay://v1?url=wss%3A%2F%2Fbad_host&token=tok_1")
+            parse_relay_connection_link("p4d-relay://v1?url=wss%3A%2F%2Fbad_host&token=tok_1")
                 .is_err()
         );
-        assert!(parse_relay_connection_link("sbrelay://bad_host?token=tok_1").is_err());
+        assert!(parse_relay_connection_link("p4d-relay://bad_host?token=tok_1").is_err());
 
         // Trailing FQDN dot canonicalizes identically to `workbench-relay` (`wss://relay.example.com`).
-        let parsed = parse_relay_connection_link("sbrelay://Relay.Example.COM.?token=tok_dot")
+        let parsed = parse_relay_connection_link("p4d-relay://Relay.Example.COM.?token=tok_dot")
             .expect("trailing dot FQDN should normalize cleanly");
         assert_eq!(parsed.relay_url, "wss://relay.example.com");
         assert_eq!(parsed.token, "tok_dot");
 
         let parsed_q = parse_relay_connection_link(
-            "sbrelay://v1?url=wss%3A%2F%2Frelay.example.com.%2Fedge%2F&token=tok_dot",
+            "p4d-relay://v1?url=wss%3A%2F%2Frelay.example.com.%2Fedge%2F&token=tok_dot",
         )
         .unwrap();
         assert_eq!(parsed_q.relay_url, "wss://relay.example.com/edge");
 
         let formatted =
             format_relay_connection_link("WSS://Relay.Example.COM./", "tok_dot").unwrap();
-        assert_eq!(formatted, "sbrelay://relay.example.com?token=tok_dot");
+        assert_eq!(formatted, "p4d-relay://relay.example.com?token=tok_dot");
 
         let parsed_upper_q = parse_relay_connection_link(
-            "sbrelay://v1?url=HTTPS%3A%2F%2FRelay.Example.COM.%2Fedge&token=tok_dot",
+            "p4d-relay://v1?url=HTTPS%3A%2F%2FRelay.Example.COM.%2Fedge&token=tok_dot",
         )
         .unwrap();
         assert_eq!(parsed_upper_q.relay_url, "wss://relay.example.com/edge");

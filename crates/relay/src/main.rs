@@ -68,66 +68,70 @@ impl CliArgs {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let lookup = |suffix: &str| -> Option<String> {
+            env_lookup(&format!("P4D_RELAY_{suffix}"))
+                .or_else(|| env_lookup(&format!("SB_RELAY_{suffix}")))
+        };
         let mut args = Self::default();
-        if let Some(v) = env_lookup("SB_RELAY_LISTEN") {
+        if let Some(v) = lookup("LISTEN") {
             args.listen = v
                 .parse()
-                .map_err(|err| RelayError::Config(format!("invalid SB_RELAY_LISTEN '{v}': {err}")))?;
+                .map_err(|err| RelayError::Config(format!("invalid P4D_RELAY_LISTEN '{v}': {err}")))?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_HOST") {
+        if let Some(v) = lookup("HOST") {
             args.relay_host = Some(v);
         }
-        if let Some(v) = env_lookup("SB_RELAY_TLS_CERT") {
+        if let Some(v) = lookup("TLS_CERT") {
             args.tls_cert = Some(PathBuf::from(v));
         }
-        if let Some(v) = env_lookup("SB_RELAY_TLS_KEY") {
+        if let Some(v) = lookup("TLS_KEY") {
             args.tls_key = Some(PathBuf::from(v));
         }
-        if let Some(v) = env_lookup("SB_RELAY_ALLOW_PLAINTEXT_WS") {
-            args.allow_plaintext_ws_for_test = parse_bool_env("SB_RELAY_ALLOW_PLAINTEXT_WS", &v)?;
+        if let Some(v) = lookup("ALLOW_PLAINTEXT_WS") {
+            args.allow_plaintext_ws_for_test = parse_bool_env("P4D_RELAY_ALLOW_PLAINTEXT_WS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_AUTH_TOKEN") {
+        if let Some(v) = lookup("AUTH_TOKEN") {
             args.auth_token = Some(v);
         }
-        if let Some(v) = env_lookup("SB_RELAY_AUTH_TOKEN_FILE") {
+        if let Some(v) = lookup("AUTH_TOKEN_FILE") {
             args.auth_token_file = Some(PathBuf::from(v));
         }
-        if let Some(v) = env_lookup("SB_RELAY_REQUIRE_DIAL_AUTH") {
-            args.require_dial_auth = parse_bool_env("SB_RELAY_REQUIRE_DIAL_AUTH", &v)?;
+        if let Some(v) = lookup("REQUIRE_DIAL_AUTH") {
+            args.require_dial_auth = parse_bool_env("P4D_RELAY_REQUIRE_DIAL_AUTH", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_MAX_GLOBAL_CONNS") {
-            args.max_global_conns = parse_env_num("SB_RELAY_MAX_GLOBAL_CONNS", &v)?;
+        if let Some(v) = lookup("MAX_GLOBAL_CONNS") {
+            args.max_global_conns = parse_env_num("P4D_RELAY_MAX_GLOBAL_CONNS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_MAX_TUNNELS_PER_SLOT") {
-            args.max_tunnels_per_slot = parse_env_num("SB_RELAY_MAX_TUNNELS_PER_SLOT", &v)?;
+        if let Some(v) = lookup("MAX_TUNNELS_PER_SLOT") {
+            args.max_tunnels_per_slot = parse_env_num("P4D_RELAY_MAX_TUNNELS_PER_SLOT", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_MAX_FRAME_BYTES") {
-            args.max_frame_bytes = parse_env_num("SB_RELAY_MAX_FRAME_BYTES", &v)?;
+        if let Some(v) = lookup("MAX_FRAME_BYTES") {
+            args.max_frame_bytes = parse_env_num("P4D_RELAY_MAX_FRAME_BYTES", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_BACKPRESSURE_QUEUE_DEPTH") {
-            args.backpressure_queue_depth = parse_env_num("SB_RELAY_BACKPRESSURE_QUEUE_DEPTH", &v)?;
+        if let Some(v) = lookup("BACKPRESSURE_QUEUE_DEPTH") {
+            args.backpressure_queue_depth = parse_env_num("P4D_RELAY_BACKPRESSURE_QUEUE_DEPTH", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_RATE_LIMIT_BYTES_PER_SEC") {
-            args.rate_limit_bytes_per_sec = parse_env_num("SB_RELAY_RATE_LIMIT_BYTES_PER_SEC", &v)?;
+        if let Some(v) = lookup("RATE_LIMIT_BYTES_PER_SEC") {
+            args.rate_limit_bytes_per_sec = parse_env_num("P4D_RELAY_RATE_LIMIT_BYTES_PER_SEC", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_RATE_LIMIT_BURST_BYTES") {
+        if let Some(v) = lookup("RATE_LIMIT_BURST_BYTES") {
             args.rate_limit_burst_bytes =
-                Some(parse_env_num("SB_RELAY_RATE_LIMIT_BURST_BYTES", &v)?);
+                Some(parse_env_num("P4D_RELAY_RATE_LIMIT_BURST_BYTES", &v)?);
         }
-        if let Some(v) = env_lookup("SB_RELAY_IDLE_TIMEOUT_SECS") {
-            args.idle_timeout_secs = parse_env_num("SB_RELAY_IDLE_TIMEOUT_SECS", &v)?;
+        if let Some(v) = lookup("IDLE_TIMEOUT_SECS") {
+            args.idle_timeout_secs = parse_env_num("P4D_RELAY_IDLE_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_REGISTER_TIMEOUT_SECS") {
-            args.register_timeout_secs = parse_env_num("SB_RELAY_REGISTER_TIMEOUT_SECS", &v)?;
+        if let Some(v) = lookup("REGISTER_TIMEOUT_SECS") {
+            args.register_timeout_secs = parse_env_num("P4D_RELAY_REGISTER_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS") {
+        if let Some(v) = lookup("TUNNEL_ATTACH_TIMEOUT_SECS") {
             args.tunnel_attach_timeout_secs =
-                parse_env_num("SB_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS", &v)?;
+                parse_env_num("P4D_RELAY_TUNNEL_ATTACH_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_HEARTBEAT_INTERVAL_SECS") {
-            args.heartbeat_interval_secs = parse_env_num("SB_RELAY_HEARTBEAT_INTERVAL_SECS", &v)?;
+        if let Some(v) = lookup("HEARTBEAT_INTERVAL_SECS") {
+            args.heartbeat_interval_secs = parse_env_num("P4D_RELAY_HEARTBEAT_INTERVAL_SECS", &v)?;
         }
-        if let Some(v) = env_lookup("SB_RELAY_READY_FILE") {
+        if let Some(v) = lookup("READY_FILE") {
             args.ready_file = Some(PathBuf::from(v));
         }
         Ok(args)
@@ -163,30 +167,30 @@ where
 
 fn usage_text() -> &'static str {
     "\
-sb-relay - minimal cross-platform opaque WSS relay server
+p4d-relay - minimal cross-platform opaque WSS relay server
 
 USAGE:
-    sb-relay [OPTIONS]
-    sb-relay serve [OPTIONS]
-    sb-relay link [LINK_OPTIONS]
-    sb-relay generate-token
-    sb-relay healthcheck [--addr <ADDR>] [--timeout-secs <N>]
+    p4d-relay [OPTIONS]
+    p4d-relay serve [OPTIONS]
+    p4d-relay link [LINK_OPTIONS]
+    p4d-relay generate-token
+    p4d-relay healthcheck [--addr <ADDR>] [--timeout-secs <N>]
 
 SUBCOMMANDS:
     serve                               Run the relay server (default when omitted)
-    link                                Print a standard sbrelay:// connection link for desktop import
+    link                                Print a standard p4d-relay:// connection link for desktop import
     generate-token                      Generate a 256-bit random URL-safe auth token
-    healthcheck                         Verify local TCP readiness of a running sb-relay instance
+    healthcheck                         Verify local TCP readiness of a running p4d-relay instance
 
-OPTIONS (also configurable via SB_RELAY_* environment variables):
-    --listen <ADDR>                     Bind address (default: 0.0.0.0:443, env: SB_RELAY_LISTEN)
-    --relay-host <HOSTNAME>             Canonical relay hostname bound into Ed25519 signatures (env: SB_RELAY_HOST)
-    --tls-cert <PEM_PATH>               Server TLS certificate chain PEM for WSS (env: SB_RELAY_TLS_CERT)
-    --tls-key <PEM_PATH>                Server TLS private key PEM for WSS (env: SB_RELAY_TLS_KEY)
+OPTIONS (also configurable via P4D_RELAY_* or legacy SB_RELAY_* environment variables):
+    --listen <ADDR>                     Bind address (default: 0.0.0.0:443, env: P4D_RELAY_LISTEN)
+    --relay-host <HOSTNAME>             Canonical relay hostname bound into Ed25519 signatures (env: P4D_RELAY_HOST)
+    --tls-cert <PEM_PATH>               Server TLS certificate chain PEM for WSS (env: P4D_RELAY_TLS_CERT)
+    --tls-key <PEM_PATH>                Server TLS private key PEM for WSS (env: P4D_RELAY_TLS_KEY)
     --allow-plaintext-ws-for-test       Allow plaintext WS without TLS (local/loopback reverse proxy only)
-    --auth-token <TOKEN>                Pre-shared access token guarding /register (env: SB_RELAY_AUTH_TOKEN)
-    --auth-token-file <PATH>            Read pre-shared access token from file (env: SB_RELAY_AUTH_TOKEN_FILE)
-    --require-dial-auth                 Also require auth token on /dial requests (env: SB_RELAY_REQUIRE_DIAL_AUTH)
+    --auth-token <TOKEN>                Pre-shared access token guarding /register (env: P4D_RELAY_AUTH_TOKEN)
+    --auth-token-file <PATH>            Read pre-shared access token from file (env: P4D_RELAY_AUTH_TOKEN_FILE)
+    --require-dial-auth                 Also require auth token on /dial requests (env: P4D_RELAY_REQUIRE_DIAL_AUTH)
     --max-global-conns <N>              Global concurrent WebSocket connection limit (default: 1024)
     --max-tunnels-per-slot <N>          Max concurrent tunnels per registered slot (default: 32)
     --max-frame-bytes <N>               Max binary frame size in bytes (default: 262144)
@@ -203,20 +207,20 @@ OPTIONS (also configurable via SB_RELAY_* environment variables):
 
 fn link_usage_text() -> &'static str {
     "\
-sb-relay link - print a self-hosted relay connection link (sbrelay://...)
+p4d-relay link - print a self-hosted relay connection link (p4d-relay://...)
 
 USAGE:
-    sb-relay link [OPTIONS]
+    p4d-relay link [OPTIONS]
 
 OPTIONS:
-    --url <WSS_URL>             Public relay URL, e.g. wss://relay.example.com (env: SB_RELAY_PUBLIC_URL)
-    --relay-host <HOSTNAME>     Public relay hostname if --url is omitted (env: SB_RELAY_HOST)
-    --port <PORT>               Public port when building from --relay-host (env: SB_RELAY_PUBLIC_PORT, default: 443)
-    --path <PATH>               Optional URL path prefix, e.g. /ws (env: SB_RELAY_PUBLIC_PATH)
+    --url <WSS_URL>             Public relay URL, e.g. wss://relay.example.com (env: P4D_RELAY_PUBLIC_URL)
+    --relay-host <HOSTNAME>     Public relay hostname if --url is omitted (env: P4D_RELAY_HOST)
+    --port <PORT>               Public port when building from --relay-host (env: P4D_RELAY_PUBLIC_PORT, default: 443)
+    --path <PATH>               Optional URL path prefix, e.g. /ws (env: P4D_RELAY_PUBLIC_PATH)
     --plaintext-ws              Build loopback ws:// link (sets tls=0; loopback hosts only)
-    --token <TOKEN>             Access token to embed in the link (env: SB_RELAY_AUTH_TOKEN)
-    --token-file <PATH>         Read access token from a file (env: SB_RELAY_AUTH_TOKEN_FILE)
-    --env-file <PATH>           Load defaults from a KEY=VALUE env file (e.g. /etc/sb-relay/relay.env)
+    --token <TOKEN>             Access token to embed in the link (env: P4D_RELAY_AUTH_TOKEN)
+    --token-file <PATH>         Read access token from a file (env: P4D_RELAY_AUTH_TOKEN_FILE)
+    --env-file <PATH>           Load defaults from a KEY=VALUE env file (e.g. /etc/p4d-relay/relay.env)
     --json                      Output compact JSON {link, relay_url, token} instead of raw URI
     -h, --help                  Show this help message"
 }
@@ -431,7 +435,7 @@ where
             "--json" => args.json = true,
             other => {
                 return Err(RelayError::Config(format!(
-                    "unknown argument for 'link': '{other}' (use 'sb-relay link --help')"
+                    "unknown argument for 'link': '{other}' (use 'p4d-relay link --help')"
                 )));
             }
         }
@@ -484,12 +488,16 @@ where
         BTreeMap::new()
     };
 
-    let lookup = |key: &str| -> Option<String> {
+    let lookup_key = |key: &str| -> Option<String> {
         file_env
             .get(key)
             .filter(|s| !s.is_empty())
             .cloned()
             .or_else(|| env_lookup(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    };
+    let lookup = |suffix: &str| -> Option<String> {
+        lookup_key(&format!("P4D_RELAY_{suffix}"))
+            .or_else(|| lookup_key(&format!("SB_RELAY_{suffix}")))
     };
 
     let token = if let Some(tok) = args.token {
@@ -501,15 +509,15 @@ where
                 path.display()
             ))
         })?
-    } else if let Some(tok) = lookup("SB_RELAY_AUTH_TOKEN") {
+    } else if let Some(tok) = lookup("AUTH_TOKEN") {
         tok
-    } else if let Some(path) = lookup("SB_RELAY_AUTH_TOKEN_FILE") {
+    } else if let Some(path) = lookup("AUTH_TOKEN_FILE") {
         std::fs::read_to_string(&path).map_err(|err| {
-            RelayError::Config(format!("failed to read SB_RELAY_AUTH_TOKEN_FILE '{path}': {err}"))
+            RelayError::Config(format!("failed to read P4D_RELAY_AUTH_TOKEN_FILE '{path}': {err}"))
         })?
     } else {
         return Err(RelayError::Config(
-            "missing relay auth token: provide --token, --token-file, --env-file, or SB_RELAY_AUTH_TOKEN".into(),
+            "missing relay auth token: provide --token, --token-file, --env-file, or P4D_RELAY_AUTH_TOKEN".into(),
         ));
     };
 
@@ -526,29 +534,29 @@ where
     let raw_url = if let Some(url) = args.url {
         url
     } else if !has_explicit_endpoint_parts
-        && let Some(env_public_url) = lookup("SB_RELAY_PUBLIC_URL")
+        && let Some(env_public_url) = lookup("PUBLIC_URL")
     {
         env_public_url
     } else {
         let host = args
             .relay_host
-            .or_else(|| lookup("SB_RELAY_HOST"))
+            .or_else(|| lookup("HOST"))
             .ok_or_else(|| {
                 RelayError::Config(
-                    "missing relay address: provide --url, --relay-host, --env-file, or SB_RELAY_HOST".into(),
+                    "missing relay address: provide --url, --relay-host, --env-file, or P4D_RELAY_HOST".into(),
                 )
             })?;
         let host = host.trim();
         let port = match args.port {
             Some(p) => Some(p),
-            None => match lookup("SB_RELAY_PUBLIC_PORT") {
-                Some(raw_port) => Some(parse_env_num("SB_RELAY_PUBLIC_PORT", &raw_port)?),
+            None => match lookup("PUBLIC_PORT") {
+                Some(raw_port) => Some(parse_env_num("P4D_RELAY_PUBLIC_PORT", &raw_port)?),
                 None => None,
             },
         };
         let path = args
             .path
-            .or_else(|| lookup("SB_RELAY_PUBLIC_PATH"))
+            .or_else(|| lookup("PUBLIC_PATH"))
             .unwrap_or_default();
         let scheme = if args.plaintext_ws { "ws" } else { "wss" };
         let host_disp = if host.contains(':') && !host.starts_with('[') {
@@ -611,7 +619,7 @@ fn run_link_command(raw_args: &[String]) -> ExitCode {
 
 fn run_generate_token_command(raw_args: &[String]) -> ExitCode {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("USAGE:\n    sb-relay generate-token\n\nGenerates a 256-bit random URL-safe access token.");
+        println!("USAGE:\n    p4d-relay generate-token\n\nGenerates a 256-bit random URL-safe access token.");
         return ExitCode::SUCCESS;
     }
     if !raw_args.is_empty() {
@@ -683,7 +691,9 @@ where
     let resolved = match addr {
         Some(a) => a,
         None => {
-            let env_raw = env_lookup("SB_RELAY_HEALTHCHECK_ADDR")
+            let env_raw = env_lookup("P4D_RELAY_HEALTHCHECK_ADDR")
+                .or_else(|| env_lookup("SB_RELAY_HEALTHCHECK_ADDR"))
+                .or_else(|| env_lookup("P4D_RELAY_LISTEN"))
                 .or_else(|| env_lookup("SB_RELAY_LISTEN"));
             if let Some(raw) = env_raw {
                 let parsed: SocketAddr = raw.parse().map_err(|err| {
@@ -709,7 +719,7 @@ fn run_healthcheck_command(raw_args: &[String]) -> ExitCode {
     };
     if show_help {
         println!(
-            "USAGE:\n    sb-relay healthcheck [--addr <HOST:PORT>] [--timeout-secs <N>]\n\nChecks local TCP reachability of sb-relay (defaults to loopback of SB_RELAY_LISTEN or 127.0.0.1:443)."
+            "USAGE:\n    p4d-relay healthcheck [--addr <HOST:PORT>] [--timeout-secs <N>]\n\nChecks local TCP reachability of p4d-relay (defaults to loopback of P4D_RELAY_LISTEN or 127.0.0.1:443)."
         );
         return ExitCode::SUCCESS;
     }
@@ -786,13 +796,13 @@ async fn main() -> ExitCode {
     let handle = match RelayServer::spawn(config).await {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("error: failed to start sb-relay: {err}");
+            eprintln!("error: failed to start p4d-relay: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     eprintln!(
-        "sb-relay listening on {} (mode={}, relay_host={}, auth_token={})",
+        "p4d-relay listening on {} (mode={}, relay_host={}, auth_token={})",
         handle.local_addr(),
         mode_label,
         handle.relay_host(),
@@ -861,7 +871,7 @@ mod tests {
         ])
         .unwrap();
         let out = render_link_output(link_args, |_| None).unwrap();
-        assert_eq!(out, "sbrelay://relay.example.com:8443/ws?token=tok_cli_123");
+        assert_eq!(out, "p4d-relay://relay.example.com:8443/ws?token=tok_cli_123");
 
         // Build from --relay-host + --port + --path + --json.
         let json_args = parse_link_args(vec![
@@ -878,19 +888,28 @@ mod tests {
         .unwrap();
         let json_out = render_link_output(json_args, |_| None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-        assert_eq!(v["link"], "sbrelay://relay.example.com/edge?token=tok_json_456");
+        assert_eq!(v["link"], "p4d-relay://relay.example.com/edge?token=tok_json_456");
         assert_eq!(v["relay_url"], "wss://relay.example.com/edge");
         assert_eq!(v["token"], "tok_json_456");
 
-        // Reads SB_RELAY_HOST + SB_RELAY_AUTH_TOKEN from env fallback.
+        // Reads P4D_RELAY_HOST + P4D_RELAY_AUTH_TOKEN (and falls back to legacy SB_RELAY_*).
         let env_args = parse_link_args(Vec::<String>::new()).unwrap();
         let env_out = render_link_output(env_args, |key| match key {
-            "SB_RELAY_HOST" => Some("relay.env.example".into()),
-            "SB_RELAY_AUTH_TOKEN" => Some("tok_from_env".into()),
+            "P4D_RELAY_HOST" => Some("relay.env.example".into()),
+            "P4D_RELAY_AUTH_TOKEN" => Some("tok_from_env".into()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(env_out, "sbrelay://relay.env.example?token=tok_from_env");
+        assert_eq!(env_out, "p4d-relay://relay.env.example?token=tok_from_env");
+
+        let legacy_env_args = parse_link_args(Vec::<String>::new()).unwrap();
+        let legacy_env_out = render_link_output(legacy_env_args, |key| match key {
+            "SB_RELAY_HOST" => Some("relay.legacy.example".into()),
+            "SB_RELAY_AUTH_TOKEN" => Some("tok_legacy".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(legacy_env_out, "p4d-relay://relay.legacy.example?token=tok_legacy");
 
         // Missing token or missing host fails clearly.
         let missing_tok = parse_link_args(vec!["--url".into(), "wss://relay.example.com".into()]).unwrap();
@@ -904,20 +923,20 @@ mod tests {
     fn env_file_parser_and_healthcheck_loopback_derivation() {
         let parsed = parse_env_file_contents(
             "# comment\n\
-             SB_RELAY_HOST=\"relay.vps.example\"\n\
-             export SB_RELAY_AUTH_TOKEN='tok_env_file_99'\n\
-             SB_RELAY_PUBLIC_PORT=8443\n",
+             P4D_RELAY_HOST=\"relay.vps.example\"\n\
+             export P4D_RELAY_AUTH_TOKEN='tok_env_file_99'\n\
+             P4D_RELAY_PUBLIC_PORT=8443\n",
         );
-        assert_eq!(parsed.get("SB_RELAY_HOST").map(String::as_str), Some("relay.vps.example"));
+        assert_eq!(parsed.get("P4D_RELAY_HOST").map(String::as_str), Some("relay.vps.example"));
         assert_eq!(
-            parsed.get("SB_RELAY_AUTH_TOKEN").map(String::as_str),
+            parsed.get("P4D_RELAY_AUTH_TOKEN").map(String::as_str),
             Some("tok_env_file_99")
         );
-        assert_eq!(parsed.get("SB_RELAY_PUBLIC_PORT").map(String::as_str), Some("8443"));
+        assert_eq!(parsed.get("P4D_RELAY_PUBLIC_PORT").map(String::as_str), Some("8443"));
 
         let (addr, timeout, help) =
             parse_healthcheck_args(Vec::<String>::new(), |k| match k {
-                "SB_RELAY_LISTEN" => Some("0.0.0.0:8443".into()),
+                "P4D_RELAY_LISTEN" => Some("0.0.0.0:8443".into()),
                 _ => None,
             })
             .unwrap();
@@ -928,7 +947,7 @@ mod tests {
 
     #[test]
     fn explicit_link_flags_override_env_public_url_and_reverse_proxy_env_builds_cleanly() {
-        // Explicit --relay-host/--port/--path must take precedence over SB_RELAY_PUBLIC_URL.
+        // Explicit --relay-host/--port/--path must take precedence over P4D_RELAY_PUBLIC_URL.
         let override_args = parse_link_args(vec![
             "--relay-host".into(),
             "override.example.com".into(),
@@ -939,14 +958,14 @@ mod tests {
         ])
         .unwrap();
         let out = render_link_output(override_args, |key| match key {
-            "SB_RELAY_PUBLIC_URL" => Some("wss://stale.example.com".into()),
-            "SB_RELAY_AUTH_TOKEN" => Some("tok_override_1".into()),
+            "P4D_RELAY_PUBLIC_URL" => Some("wss://stale.example.com".into()),
+            "P4D_RELAY_AUTH_TOKEN" => Some("tok_override_1".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(
             out,
-            "sbrelay://override.example.com:9443/custom?token=tok_override_1"
+            "p4d-relay://override.example.com:9443/custom?token=tok_override_1"
         );
 
         // Combining --url with --relay-host/--port must fail clearly.
@@ -961,16 +980,16 @@ mod tests {
         .unwrap();
         assert!(render_link_output(conflicting, |_| None).is_err());
 
-        // Docker Compose Mode B (reverse proxy): empty SB_RELAY_TLS_CERT/KEY + ALLOW_PLAINTEXT_WS=1
+        // Docker Compose Mode B (reverse proxy): empty P4D_RELAY_TLS_CERT/KEY + ALLOW_PLAINTEXT_WS=1
         // must build a valid config without hitting the TLS+plaintext conflict error.
         let env_lookup = |key: &str| -> Option<String> {
             let raw = match key {
-                "SB_RELAY_LISTEN" => "127.0.0.1:8443",
-                "SB_RELAY_HOST" => "relay.proxy.example",
-                "SB_RELAY_AUTH_TOKEN" => "tok_proxy_mode_b",
-                "SB_RELAY_TLS_CERT" => "",
-                "SB_RELAY_TLS_KEY" => "",
-                "SB_RELAY_ALLOW_PLAINTEXT_WS" => "1",
+                "P4D_RELAY_LISTEN" => "127.0.0.1:8443",
+                "P4D_RELAY_HOST" => "relay.proxy.example",
+                "P4D_RELAY_AUTH_TOKEN" => "tok_proxy_mode_b",
+                "P4D_RELAY_TLS_CERT" => "",
+                "P4D_RELAY_TLS_KEY" => "",
+                "P4D_RELAY_ALLOW_PLAINTEXT_WS" => "1",
                 _ => return None,
             };
             let trimmed = raw.trim();

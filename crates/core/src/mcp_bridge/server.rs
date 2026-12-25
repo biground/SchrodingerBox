@@ -631,7 +631,7 @@ async fn dispatch_jsonrpc_method(
                 json!({
                     "protocolVersion": protocol_version,
                     "serverInfo": {
-                        "name": "SchrodingerBox MCP Gateway",
+                        "name": "Pocket4D MCP Gateway",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                     "capabilities": {
@@ -654,8 +654,8 @@ async fn dispatch_jsonrpc_method(
 fn mcp_tools_catalog() -> Value {
     json!([
         {
-            "name": "sb_list_workspaces",
-            "description": "List local workspaces registered in SchrodingerBox.",
+            "name": "p4d_list_workspaces",
+            "description": "List local workspaces registered in Pocket4D.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -663,8 +663,8 @@ fn mcp_tools_catalog() -> Value {
             }
         },
         {
-            "name": "sb_list_threads",
-            "description": "List active threads in SchrodingerBox, optionally filtered by workspace_id.",
+            "name": "p4d_list_threads",
+            "description": "List active threads in Pocket4D, optionally filtered by workspace_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -675,7 +675,7 @@ fn mcp_tools_catalog() -> Value {
             }
         },
         {
-            "name": "sb_read_thread",
+            "name": "p4d_read_thread",
             "description": "Read finalized messages and latest cursor_seq from a thread.",
             "inputSchema": {
                 "type": "object",
@@ -690,7 +690,7 @@ fn mcp_tools_catalog() -> Value {
             }
         },
         {
-            "name": "sb_reply_thread",
+            "name": "p4d_reply_thread",
             "description": "Write an external reply into a thread (default external_reply does not trigger local harness execution) or trigger a user turn when explicitly enabled.",
             "inputSchema": {
                 "type": "object",
@@ -805,8 +805,8 @@ async fn handle_tools_call(
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
     let action = match tool_name {
-        "sb_list_workspaces" => McpBridgeAction::ListWorkspaces,
-        "sb_list_threads" => {
+        "p4d_list_workspaces" | "sb_list_workspaces" => McpBridgeAction::ListWorkspaces,
+        "p4d_list_threads" | "sb_list_threads" => {
             let workspace_id = args
                 .get("workspace_id")
                 .and_then(Value::as_str)
@@ -823,7 +823,7 @@ async fn handle_tools_call(
                 limit,
             }
         }
-        "sb_read_thread" => {
+        "p4d_read_thread" | "sb_read_thread" => {
             let Some(thread_id) = args
                 .get("thread_id")
                 .and_then(Value::as_str)
@@ -852,7 +852,7 @@ async fn handle_tools_call(
                 max_bytes,
             }
         }
-        "sb_reply_thread" => {
+        "p4d_reply_thread" | "sb_reply_thread" => {
             let Some(thread_id) = args
                 .get("thread_id")
                 .and_then(Value::as_str)
@@ -930,22 +930,19 @@ async fn handle_events_subscribe(
     shared: &Arc<McpBridgeSharedState>,
     control: &ControlClient,
 ) -> Value {
-    let event_name = params
+    let raw_event_name = params
         .get("name")
         .or_else(|| params.get("event"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !matches!(
-        event_name,
-        MCP_EVENT_MESSAGE_CREATED | MCP_EVENT_THREAD_COMPLETED | MCP_EVENT_APPROVAL_REQUIRED
-    ) {
+    let Some(event_name) = super::canonical_mcp_event_name(raw_event_name) else {
         return jsonrpc_err(
             id,
             -32602,
-            format!("unsupported event name '{event_name}'"),
+            format!("unsupported event name '{raw_event_name}'"),
         );
-    }
+    };
 
     let Some(callback_url) = params
         .get("callbackUrl")

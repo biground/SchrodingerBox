@@ -2060,7 +2060,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let base = std::env::temp_dir().join(format!(
-            "sb-scoped-fs-p0-01-held-{}-{now}",
+            "p4d-scoped-fs-p0-01-held-{}-{now}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);

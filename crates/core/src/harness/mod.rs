@@ -17,11 +17,12 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::control::{
-    ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
+    ENV_P4D_CLI_PATH, ENV_P4D_CONTROL_PIPE, ENV_P4D_SESSION_TOKEN, ENV_SB_CLI_PATH,
+    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
     ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN,
 };
 use crate::model::ThinkingLevel;
-use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
+use crate::process::{ENV_P4D_PARENT_PID, ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
 
 trait ReaderEvent {
     fn can_drop_on_timeout(&self) -> bool;
@@ -122,20 +123,20 @@ pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 /// (`WO-031`) so inherited external-host control variables never hijack local workbench delegations.
 pub const FOREIGN_HOST_ENV_PREFIX: &str = "CODEXHOST_";
 
-/// Native SchrodingerBox system instructions injected into Pi (`--append-system-prompt`)
+/// Native Pocket4D system instructions injected into Pi (`--append-system-prompt`)
 /// and agy ACP (`_meta.antigravity.systemPrompt.append`).
 ///
 /// Kept single-line and free of Windows `cmd.exe` batch metacharacters (`|`, `&`, `<`, `>`, `%`,
 /// `^`, `!`, `"`) so it survives `.cmd`/`.bat` shims (`pi.cmd`) verbatim without truncation.
 pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
-    "You are running inside SchrodingerBox. ",
-    "Session control environment variables SB_CLI_PATH, SB_CONTROL_PIPE, ",
-    "SB_SESSION_TOKEN, and SB_PARENT_PID are already configured for this session. ",
+    "You are running inside Pocket4D. ",
+    "Session control environment variables P4D_CLI_PATH, P4D_CONTROL_PIPE, ",
+    "P4D_SESSION_TOKEN, and P4D_PARENT_PID are already configured for this session. ",
     "When the user asks to delegate a task to a sub-agent or child session, or asks to read or message ",
-    "another thread (including thread:// or sb://local/threads/ URIs), you MUST run the executable ",
-    "at $SB_CLI_PATH (in PowerShell use $env:SB_CLI_PATH) through your shell tool rather than ",
+    "another thread (including thread:// or p4d://local/threads/ URIs), you MUST run the executable ",
+    "at $P4D_CLI_PATH (in PowerShell use $env:P4D_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
-    "Real sb-cli subcommands: ",
+    "Real p4d-cli subcommands: ",
     "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
     "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
@@ -145,16 +146,20 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "thread cancel [--delegation-id ID] [--request-id ID] [--thread-id ID_OR_URI] [--host ID] [--reason TEXT]. ",
     "Watch is asynchronous, durable, and lifecycle-bound until the target reaches a terminal state; registration returns immediately with no timeout or periodic re-registration required. ",
     "Use --format compact for compact JSON or --help for full usage. ",
-    "Keep all SB_* and WORKBENCH_* environment variables intact, never print SB_SESSION_TOKEN or WORKBENCH_SESSION_TOKEN, ",
+    "Keep all P4D_*, SB_*, and WORKBENCH_* environment variables intact, never print P4D_SESSION_TOKEN, SB_SESSION_TOKEN, or WORKBENCH_SESSION_TOKEN, ",
     "and always report the returned child thread_id and delegation_id clearly in your final reply."
 );
 
-/// Returns the native SchrodingerBox system prompt instructions for Pi and agy sessions.
+/// Returns the native Pocket4D system prompt instructions for Pi and agy sessions.
 pub const fn workbench_cli_system_instructions() -> &'static str {
     WORKBENCH_CLI_SYSTEM_INSTRUCTIONS
 }
 
 const SESSION_CONTROL_ENV_KEYS: &[&str] = &[
+    ENV_P4D_CONTROL_PIPE,
+    ENV_P4D_SESSION_TOKEN,
+    ENV_P4D_CLI_PATH,
+    ENV_P4D_PARENT_PID,
     ENV_SB_CONTROL_PIPE,
     ENV_SB_SESSION_TOKEN,
     ENV_SB_CLI_PATH,
@@ -181,7 +186,7 @@ pub fn is_foreign_host_env_key(key: &OsStr) -> bool {
 }
 
 /// Removes every inherited `CODEXHOST_*` environment variable (ASCII case-insensitive) from `cmd`
-/// while preserving `SB_*`, `WORKBENCH_*`, and all other environment variables.
+/// while preserving `P4D_*`, `SB_*`, `WORKBENCH_*`, and all other environment variables.
 pub fn strip_foreign_host_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if is_foreign_host_env_key(&key) {
@@ -190,8 +195,8 @@ pub fn strip_foreign_host_env(cmd: &mut Command) {
     }
 }
 
-/// Removes inherited `SB_*` and `WORKBENCH_*` session control variables from `cmd` so an outer
-/// host's control pipe or bearer token never leaks into child subprocesses unless explicitly
+/// Removes inherited `P4D_*`, `SB_*`, and `WORKBENCH_*` session control variables from `cmd` so an
+/// outer host's control pipe or bearer token never leaks into child subprocesses unless explicitly
 /// re-injected via `extra_env`.
 pub fn strip_inherited_session_control_env(cmd: &mut Command) {
     for key in SESSION_CONTROL_ENV_KEYS {
@@ -205,7 +210,7 @@ pub fn strip_inherited_session_control_env(cmd: &mut Command) {
 }
 
 /// Applies explicit per-session environment variables onto `cmd` after stripping inherited
-/// `CODEXHOST_*` keys and inherited session control credentials (`SB_*` / `WORKBENCH_*`),
+/// `CODEXHOST_*` keys and inherited session control credentials (`P4D_*` / `SB_*` / `WORKBENCH_*`),
 /// also refusing to re-introduce any `CODEXHOST_*` entries from `extra_env`.
 ///
 /// If no explicit proxy is set, use the desktop settings from GNOME, macOS or Windows.
@@ -1434,13 +1439,17 @@ mod tests {
             "smuggled CODEXHOST_* in extra_env must never be set on Command"
         );
         for (expected_k, expected_v) in [
+            ("P4D_CONTROL_PIPE", r"\\.\pipe\test-ctrl"),
+            ("P4D_SESSION_TOKEN", "p4d-tok-123"),
+            ("P4D_CLI_PATH", r"C:\p4d\p4d-cli.exe"),
+            ("P4D_PARENT_PID", "4242"),
             ("SB_CONTROL_PIPE", r"\\.\pipe\test-ctrl"),
-            ("SB_SESSION_TOKEN", "sb-tok-123"),
-            ("SB_CLI_PATH", r"C:\sb\sb-cli.exe"),
+            ("SB_SESSION_TOKEN", "p4d-tok-123"),
+            ("SB_CLI_PATH", r"C:\p4d\p4d-cli.exe"),
             ("SB_PARENT_PID", "4242"),
             ("WORKBENCH_CONTROL_PIPE", r"\\.\pipe\test-ctrl"),
-            ("WORKBENCH_SESSION_TOKEN", "sb-tok-123"),
-            ("WORKBENCH_CLI_PATH", r"C:\sb\sb-cli.exe"),
+            ("WORKBENCH_SESSION_TOKEN", "p4d-tok-123"),
+            ("WORKBENCH_CLI_PATH", r"C:\p4d\p4d-cli.exe"),
             ("WORKBENCH_PARENT_PID", "4242"),
         ] {
             let found = envs
@@ -1461,17 +1470,23 @@ mod tests {
             ("CODEXHOST_CLI_PATH", r"C:\foreign\codexhost.exe"),
             ("codexhost_runtime_token", "foreign-secret"),
             ("CodexHost_Thread_Id", "foreign-thread-1"),
+            ("P4D_SESSION_TOKEN", "outer-p4d-secret-must-not-leak"),
             ("SB_SESSION_TOKEN", "outer-sb-secret-must-not-leak"),
             ("WORKBENCH_SESSION_TOKEN", "outer-wb-secret-must-not-leak"),
+            ("P4D_HOST_INHERITED", "keep-p4d"),
             ("SB_HOST_INHERITED", "keep-sb"),
             ("WORKBENCH_HOST_INHERITED", "keep-me"),
         ]);
 
-        // When extra_env is empty, inherited SB_* and WORKBENCH_* session tokens must be stripped
-        // so outer host credentials never leak into child subprocesses.
+        // When extra_env is empty, inherited P4D_*, SB_*, and WORKBENCH_* session tokens must be
+        // stripped so outer host credentials never leak into child subprocesses.
         let mut clean_cmd = Command::new("node");
         apply_sanitized_harness_env(&mut clean_cmd, &[]);
         for stripped in [
+            "P4D_CONTROL_PIPE",
+            "P4D_SESSION_TOKEN",
+            "P4D_CLI_PATH",
+            "P4D_PARENT_PID",
             "SB_CONTROL_PIPE",
             "SB_SESSION_TOKEN",
             "SB_CLI_PATH",
@@ -1492,11 +1507,18 @@ mod tests {
 
         let extra_env = vec![
             (
+                "P4D_CONTROL_PIPE".to_string(),
+                r"\\.\pipe\test-ctrl".to_string(),
+            ),
+            ("P4D_SESSION_TOKEN".to_string(), "p4d-tok-123".to_string()),
+            ("P4D_CLI_PATH".to_string(), r"C:\p4d\p4d-cli.exe".to_string()),
+            ("P4D_PARENT_PID".to_string(), "4242".to_string()),
+            (
                 "SB_CONTROL_PIPE".to_string(),
                 r"\\.\pipe\test-ctrl".to_string(),
             ),
-            ("SB_SESSION_TOKEN".to_string(), "sb-tok-123".to_string()),
-            ("SB_CLI_PATH".to_string(), r"C:\sb\sb-cli.exe".to_string()),
+            ("SB_SESSION_TOKEN".to_string(), "p4d-tok-123".to_string()),
+            ("SB_CLI_PATH".to_string(), r"C:\p4d\p4d-cli.exe".to_string()),
             ("SB_PARENT_PID".to_string(), "4242".to_string()),
             (
                 "WORKBENCH_CONTROL_PIPE".to_string(),
@@ -1504,11 +1526,11 @@ mod tests {
             ),
             (
                 "WORKBENCH_SESSION_TOKEN".to_string(),
-                "sb-tok-123".to_string(),
+                "p4d-tok-123".to_string(),
             ),
             (
                 "WORKBENCH_CLI_PATH".to_string(),
-                r"C:\sb\sb-cli.exe".to_string(),
+                r"C:\p4d\p4d-cli.exe".to_string(),
             ),
             ("WORKBENCH_PARENT_PID".to_string(), "4242".to_string()),
             (
@@ -1531,7 +1553,7 @@ mod tests {
         assert_command_strips_codexhost_and_keeps_workbench(&codex_cmd);
 
         // End-to-end OS child process check: verify actual spawned child sees zero CODEXHOST_*
-        // and all WORKBENCH_* variables.
+        // and all P4D_* / SB_* / WORKBENCH_* variables.
         let probe_cfg = CodexLaunchConfig {
             program: PathBuf::from("node"),
             args: vec![
@@ -1557,16 +1579,32 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
+            child_env.get("P4D_CONTROL_PIPE").and_then(Value::as_str),
+            Some(r"\\.\pipe\test-ctrl")
+        );
+        assert_eq!(
+            child_env.get("P4D_SESSION_TOKEN").and_then(Value::as_str),
+            Some("p4d-tok-123")
+        );
+        assert_eq!(
+            child_env.get("P4D_CLI_PATH").and_then(Value::as_str),
+            Some(r"C:\p4d\p4d-cli.exe")
+        );
+        assert_eq!(
+            child_env.get("P4D_PARENT_PID").and_then(Value::as_str),
+            Some("4242")
+        );
+        assert_eq!(
             child_env.get("SB_CONTROL_PIPE").and_then(Value::as_str),
             Some(r"\\.\pipe\test-ctrl")
         );
         assert_eq!(
             child_env.get("SB_SESSION_TOKEN").and_then(Value::as_str),
-            Some("sb-tok-123")
+            Some("p4d-tok-123")
         );
         assert_eq!(
             child_env.get("SB_CLI_PATH").and_then(Value::as_str),
-            Some(r"C:\sb\sb-cli.exe")
+            Some(r"C:\p4d\p4d-cli.exe")
         );
         assert_eq!(
             child_env.get("SB_PARENT_PID").and_then(Value::as_str),
@@ -1582,17 +1620,21 @@ mod tests {
             child_env
                 .get("WORKBENCH_SESSION_TOKEN")
                 .and_then(Value::as_str),
-            Some("sb-tok-123")
+            Some("p4d-tok-123")
         );
         assert_eq!(
             child_env.get("WORKBENCH_CLI_PATH").and_then(Value::as_str),
-            Some(r"C:\sb\sb-cli.exe")
+            Some(r"C:\p4d\p4d-cli.exe")
         );
         assert_eq!(
             child_env
                 .get("WORKBENCH_PARENT_PID")
                 .and_then(Value::as_str),
             Some("4242")
+        );
+        assert_eq!(
+            child_env.get("P4D_HOST_INHERITED").and_then(Value::as_str),
+            Some("keep-p4d")
         );
         assert_eq!(
             child_env.get("SB_HOST_INHERITED").and_then(Value::as_str),
@@ -1622,21 +1664,29 @@ mod tests {
         }
         assert!(
             !prompt.contains("GPUI Harness Workbench"),
-            "native instructions must use SchrodingerBox instead of GPUI Harness Workbench"
+            "native instructions must use Pocket4D instead of GPUI Harness Workbench"
+        );
+        assert!(
+            !prompt.contains("SchrodingerBox"),
+            "native instructions must use Pocket4D instead of SchrodingerBox"
         );
         assert!(
             !prompt.contains("workbench-cli"),
-            "native instructions must use sb-cli instead of workbench-cli"
+            "native instructions must use p4d-cli instead of workbench-cli"
+        );
+        assert!(
+            !prompt.contains("sb-cli"),
+            "native instructions must use p4d-cli instead of sb-cli"
         );
         for required in [
-            "SchrodingerBox",
-            "SB_CLI_PATH",
-            "SB_CONTROL_PIPE",
-            "SB_SESSION_TOKEN",
-            "SB_PARENT_PID",
-            "Real sb-cli subcommands:",
+            "Pocket4D",
+            "P4D_CLI_PATH",
+            "P4D_CONTROL_PIPE",
+            "P4D_SESSION_TOKEN",
+            "P4D_PARENT_PID",
+            "Real p4d-cli subcommands:",
             "thread://",
-            "sb://local/threads/",
+            "p4d://local/threads/",
             "delegate start --prompt",
             "thread status",
             "thread read --thread-id",
