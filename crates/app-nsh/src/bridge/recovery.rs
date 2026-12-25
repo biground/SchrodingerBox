@@ -351,6 +351,65 @@ impl RecoveryCoordinator {
         )
     }
 
+    /// Returns the local thread ID whose authoritative tail transcript has not yet finished
+    /// reloading after `InitialStateLoaded` (`R2-04`: `AwaitingPinnedHydration` or
+    /// `AwaitingActiveThreadReload` targeting a local thread).
+    pub fn pending_local_reload_thread(&self) -> Option<&str> {
+        match &self.stage {
+            RecoveryStage::AwaitingPinnedHydration { .. } => {
+                if self.pending_remote_thread.is_none() {
+                    self.pending_local_thread.as_deref()
+                } else {
+                    None
+                }
+            }
+            RecoveryStage::AwaitingActiveThreadReload {
+                target_local_thread,
+                target_remote,
+                ..
+            } => {
+                if target_remote.is_none() {
+                    target_local_thread.as_deref()
+                } else {
+                    None
+                }
+            }
+            RecoveryStage::Idle | RecoveryStage::AwaitingInitialState { .. } => None,
+        }
+    }
+
+    /// Returns the active [`RecoveryCommandMeta`] when currently in
+    /// [`RecoveryStage::AwaitingActiveThreadReload`] (`R2-05`), allowing ordinary user navigation
+    /// commands mid-recovery to participate in unified acceptance and backpressure tracking.
+    pub fn active_reload_meta(&self) -> Option<RecoveryCommandMeta> {
+        let RecoveryStage::AwaitingActiveThreadReload {
+            generation,
+            target_local_thread,
+            target_remote,
+        } = &self.stage
+        else {
+            return None;
+        };
+        if let Some((host_id, thread_id, _)) = target_remote {
+            return Some(RecoveryCommandMeta {
+                generation: *generation,
+                phase: RecoveryPhase::ActiveThreadReload,
+                target: RecoveryTarget::RemoteThread {
+                    host_id: host_id.clone(),
+                    thread_id: thread_id.clone(),
+                },
+            });
+        }
+        if let Some(thread_id) = target_local_thread {
+            return Some(RecoveryCommandMeta {
+                generation: *generation,
+                phase: RecoveryPhase::ActiveThreadReload,
+                target: RecoveryTarget::LocalThread(thread_id.clone()),
+            });
+        }
+        None
+    }
+
     /// Validates that `meta` still matches the active recovery `generation`, `phase`, and `target`
     /// (`F4`, `R2-05`: checked before dispatch AND before every backpressure retry).
     pub fn is_meta_valid(&self, meta: &RecoveryCommandMeta) -> bool {

@@ -161,6 +161,11 @@ pub struct SearchCoordinatorState {
     /// `InitialStateLoaded` arrives (drops pre-Lagged replies/errors and holds queued successors,
     /// `R2-04`).
     pub lagged_fence_until_initial_snapshot: bool,
+    /// Remains `true` when recovery aborts (e.g. timeout/error) without ever receiving a confirmed
+    /// post-`Lagged` `InitialStateLoaded` on an unbroken live channel (`R2-04`): prevents late
+    /// pre-`Lagged` replies still sitting in Core's queue from claiming freshly issued reads until
+    /// a confirmed `InitialStateLoaded` arrives or transport disconnects/resets.
+    pub unconfirmed_live_channel_lag: bool,
     /// True when `last_error` currently holds the transient `Lagged` read-fence notice (replaces
     /// fragile substring matching on localized notice text, `R3 P2-5`).
     pub fence_notice_active: bool,
@@ -169,6 +174,9 @@ pub struct SearchCoordinatorState {
 }
 
 impl SearchCoordinatorState {
+    pub fn is_read_isolated(&self) -> bool {
+        self.lagged_fence_until_initial_snapshot || self.unconfirmed_live_channel_lag
+    }
     pub fn current_generation(&self, consumer: SearchConsumer) -> u64 {
         match consumer {
             SearchConsumer::Sidebar => self.sidebar_generation,
@@ -210,6 +218,33 @@ impl SearchCoordinatorState {
         self.queued_sidebar = None;
         self.queued_palette = None;
         self.lagged_fence_until_initial_snapshot = false;
+        self.unconfirmed_live_channel_lag = false;
+        self.fence_notice_active = false;
+        let mut cleared_fence_notice = false;
+        if had_work {
+            self.last_error = Some(reason.into());
+        } else if was_fenced && had_fence_notice {
+            self.last_error = None;
+            cleared_fence_notice = true;
+        }
+        had_work || cleared_fence_notice
+    }
+
+    /// Fails and clears all pending/queued work on a non-disconnect recovery abort (such as
+    /// timeout) while preserving [`Self::unconfirmed_live_channel_lag`] if no confirmed
+    /// `InitialStateLoaded` was received on this live channel (`R2-04`).
+    pub fn clear_work_on_unconfirmed_abort(&mut self, reason: impl Into<String>) -> bool {
+        let had_work = self.has_pending_work();
+        let was_fenced = self.lagged_fence_until_initial_snapshot;
+        let had_fence_notice = self.fence_notice_active;
+        self.in_flight = None;
+        self.pending_dispatch = None;
+        self.queued_sidebar = None;
+        self.queued_palette = None;
+        self.lagged_fence_until_initial_snapshot = false;
+        if was_fenced {
+            self.unconfirmed_live_channel_lag = true;
+        }
         self.fence_notice_active = false;
         let mut cleared_fence_notice = false;
         if had_work {
@@ -284,6 +319,16 @@ pub struct PageCoordinatorState {
     /// `InitialStateLoaded` arrives (drops pre-Lagged overlapping/empty/reverse pages and errors
     /// and holds queued successors, `R2-04`).
     pub lagged_fence_until_initial_snapshot: bool,
+    /// Remains `true` when recovery aborts (e.g. timeout/error) without ever receiving a confirmed
+    /// post-`Lagged` `InitialStateLoaded` on an unbroken live channel (`R2-04`): prevents late
+    /// pre-`Lagged` pages (even with matching `latest_seq < cursor_seq`) from hijacking new slots
+    /// until a confirmed `InitialStateLoaded` arrives or transport disconnects/resets.
+    pub unconfirmed_live_channel_lag: bool,
+    /// Local thread whose active transcript tail is still awaiting reload during
+    /// `AwaitingPinnedHydration` or `AwaitingActiveThreadReload` (`R2-04`): holds
+    /// `PageConsumer::Transcript` pagination for this thread until `ThreadSelected(T)` lands and
+    /// recovery reaches `Idle`, so `ThreadSelected(T)` can never overwrite an already-consumed page.
+    pub deferred_until_active_reload_thread: Option<String>,
     /// True when `last_error` currently holds the transient `Lagged` read-fence notice (replaces
     /// fragile substring matching on localized notice text, `R3 P2-5`).
     pub fence_notice_active: bool,
@@ -292,6 +337,14 @@ pub struct PageCoordinatorState {
 }
 
 impl PageCoordinatorState {
+    pub fn is_read_isolated(&self) -> bool {
+        self.lagged_fence_until_initial_snapshot || self.unconfirmed_live_channel_lag
+    }
+
+    pub fn is_transcript_deferred(&self, thread_id: &str) -> bool {
+        self.deferred_until_active_reload_thread.as_deref() == Some(thread_id)
+    }
+
     pub fn has_pending_work(&self) -> bool {
         self.older_in_flight.is_some()
             || self.older_pending_dispatch.is_some()
@@ -316,6 +369,39 @@ impl PageCoordinatorState {
         self.queued_newer_transcript = None;
         self.queued_newer_inspector = None;
         self.lagged_fence_until_initial_snapshot = false;
+        self.unconfirmed_live_channel_lag = false;
+        self.deferred_until_active_reload_thread = None;
+        self.fence_notice_active = false;
+        let mut cleared_fence_notice = false;
+        if had_work {
+            self.last_error = Some(reason.into());
+        } else if was_fenced && had_fence_notice {
+            self.last_error = None;
+            cleared_fence_notice = true;
+        }
+        had_work || cleared_fence_notice
+    }
+
+    /// Fails and clears all pending/queued work on a non-disconnect recovery abort (such as
+    /// timeout) while preserving [`Self::unconfirmed_live_channel_lag`] if no confirmed
+    /// `InitialStateLoaded` was received on this live channel (`R2-04`).
+    pub fn clear_work_on_unconfirmed_abort(&mut self, reason: impl Into<String>) -> bool {
+        let had_work = self.has_pending_work();
+        let was_fenced = self.lagged_fence_until_initial_snapshot;
+        let had_fence_notice = self.fence_notice_active;
+        self.older_in_flight = None;
+        self.older_pending_dispatch = None;
+        self.newer_in_flight = None;
+        self.newer_pending_dispatch = None;
+        self.queued_older_transcript = None;
+        self.queued_older_inspector = None;
+        self.queued_newer_transcript = None;
+        self.queued_newer_inspector = None;
+        self.lagged_fence_until_initial_snapshot = false;
+        if was_fenced {
+            self.unconfirmed_live_channel_lag = true;
+        }
+        self.deferred_until_active_reload_thread = None;
         self.fence_notice_active = false;
         let mut cleared_fence_notice = false;
         if had_work {
@@ -384,7 +470,12 @@ impl PageCoordinatorState {
     pub fn take_next_queued(&mut self, direction: PageDirection) -> Option<ActivePageRequest> {
         match direction {
             PageDirection::Older => {
-                if let Some(req) = self.queued_older_transcript.take()
+                let transcript_deferred = self
+                    .queued_older_transcript
+                    .as_ref()
+                    .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
+                if !transcript_deferred
+                    && let Some(req) = self.queued_older_transcript.take()
                     && req.generation == self.transcript_older_generation
                 {
                     return Some(req);
@@ -397,7 +488,12 @@ impl PageCoordinatorState {
                 None
             }
             PageDirection::Newer => {
-                if let Some(req) = self.queued_newer_transcript.take()
+                let transcript_deferred = self
+                    .queued_newer_transcript
+                    .as_ref()
+                    .is_some_and(|req| self.is_transcript_deferred(&req.thread_id));
+                if !transcript_deferred
+                    && let Some(req) = self.queued_newer_transcript.take()
                     && req.generation == self.transcript_newer_generation
                 {
                     return Some(req);
@@ -1011,8 +1107,9 @@ pub struct UiStore {
     /// are disambiguated as background summaries under strict arrival conservation (never stealing
     /// a newer create `Y`/`Z` or wiping drafts), and entries exit only via conservation-preserving
     /// replies (`m >= 2` while a tainted create is active, or `m >= 1` when no active create owns
-    /// `(H, W)`), `CoreEvent::Error`, authoritative remote snapshots, or explicit user
-    /// acknowledgement (`acknowledge_unresolved_remote_creates`).
+    /// `(H, W)`), `CoreEvent::Error`, or explicit user acknowledgement
+    /// (`acknowledge_unresolved_remote_creates`). List snapshots/pagination (`InitialStateLoaded` /
+    /// `RemoteHostThreadsLoaded`) NEVER auto-pop entries!
     pub unresolved_expired_remote_creates:
         RefCell<BTreeMap<(String, String), VecDeque<UnresolvedExpiredRemoteCreate>>>,
     /// Bounded deterministic FIFO deduplication ring of `(host_id, shared_workspace_id, thread_id)`
@@ -1065,6 +1162,14 @@ pub struct UiStore {
     pub recovery_accepted_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta)>>>,
     pub recovery_backpressured_hook: RefCell<Option<Rc<dyn Fn(&RecoveryCommandMeta)>>>,
     pub recovery_failure_hook: RefCell<Option<Rc<dyn Fn(&str, &str)>>>,
+    /// Read-only query hook returning the active `AwaitingActiveThreadReload` metadata so ordinary
+    /// `SelectThread` / `OpenRemoteThread` switches mid-recovery share unified acceptance and
+    /// backpressure tracking (`R2-05`).
+    pub recovery_active_reload_meta_hook:
+        RefCell<Option<Rc<dyn Fn(&UiStore) -> Option<RecoveryCommandMeta>>>>,
+    /// Triggers a controlled `LoadInitialState` recovery resync when the user issues a fresh read
+    /// while `unconfirmed_live_channel_lag` is armed after an unconfirmed recovery abort (`R2-04`).
+    pub read_resync_hook: RefCell<Option<Rc<dyn Fn(&UiStore)>>>,
     pub toast_expiry_hook: RefCell<Option<Rc<dyn Fn(u64, Duration)>>>,
     /// Structured observable outcome of the graceful shutdown sequence (`R2-01`).
     pub shutdown_report: RefCell<Option<ShutdownReport>>,
@@ -1289,6 +1394,8 @@ impl UiStore {
             recovery_accepted_hook: RefCell::new(None),
             recovery_backpressured_hook: RefCell::new(None),
             recovery_failure_hook: RefCell::new(None),
+            recovery_active_reload_meta_hook: RefCell::new(None),
+            read_resync_hook: RefCell::new(None),
             toast_expiry_hook: RefCell::new(None),
             shutdown_report: RefCell::new(None),
             quit_executor: RefCell::new(None),
@@ -1558,12 +1665,14 @@ impl UiStore {
     }
 
     /// Updates recovery target immediately if hook is free, or buffers into `pending_recovery_target`
-    /// if `PumpDriver` is momentarily borrowed (`R2-05`).
+    /// if `PumpDriver` is momentarily borrowed (`R2-05`). Also synchronously prunes any now-invalid
+    /// ordinary navigation commands waiting in `pending_backpressure` (`R2-06`).
     pub fn notify_recovery_target(
         &self,
         local_thread: Option<String>,
         remote_thread: Option<(String, String, Option<String>)>,
     ) {
+        let _ = crate::bridge::dispatch::prune_invalid_navigation_backpressure(self);
         *self.pending_recovery_target.borrow_mut() =
             Some((local_thread.clone(), remote_thread.clone()));
         if let Some(hook) = self.recovery_target_hook.borrow().clone() {
