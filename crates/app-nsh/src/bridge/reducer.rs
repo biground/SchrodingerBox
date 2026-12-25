@@ -309,6 +309,11 @@ pub fn reduce(
                     dirty.transient = true;
                 }
             }
+            // G03: record the authoritative page-0 local thread IDs from `InitialStateLoaded` so
+            // recovery hydration tracks only off-page targets and can cleanly evict confirmed-absent
+            // ghost threads cached across `Lagged`.
+            ui.transient.borrow_mut().last_initial_state_page0_local_ids =
+                loaded_local_ids.iter().cloned().collect();
             // C06: `InitialStateLoaded` ONLY reconciles LOCAL threads actually present in this
             // snapshot (and ONLY unlocks uncertain local entries when carrying the post-`Lagged`
             // `lag_ticket`). It MUST NEVER unlock remote (`host_id.is_some()`) uncertain interactions!
@@ -355,11 +360,44 @@ pub fn reduce(
                 *ui.pending_initial_hydration.borrow_mut() = false;
             }
             let hydrated_ids: Vec<String> = threads.iter().map(|t| t.id.clone()).collect();
-            let has_authoritative_store = {
+            let mut has_authoritative_store = {
                 let mut model = ui.model.borrow_mut();
                 model.apply_hydrated_pinned_threads(threads);
                 !model.threads.is_empty() || !model.archived_threads.is_empty()
             };
+            // G03: when completing recovery hydration confirms expected off-page thread(s) are
+            // absent/archived (not in page 0 and not returned by hydration), evict any pre-`Lagged`
+            // ghost cache entry from `model.threads` BEFORE interaction lock cleanup and tab
+            // reconciliation so archived threads never retain stale locks!
+            if !is_partial_recovery && !recovery_absent_ids.is_empty() {
+                let page0_ids = ui
+                    .transient
+                    .borrow()
+                    .last_initial_state_page0_local_ids
+                    .clone();
+                let confirmed_absent: BTreeSet<&str> = recovery_absent_ids
+                    .iter()
+                    .filter(|id| {
+                        !page0_ids.contains(id.as_str()) && !hydrated_ids.iter().any(|h| h == *id)
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !confirmed_absent.is_empty() {
+                    let mut model = ui.model.borrow_mut();
+                    let viewing_archived_id =
+                        model.viewing_archived_thread.as_ref().map(|t| t.id.clone());
+                    model.threads.retain(|t| {
+                        !confirmed_absent.contains(t.id.as_str())
+                            || viewing_archived_id.as_deref() == Some(t.id.as_str())
+                    });
+                    if model.active_thread_id.as_deref().is_some_and(|id| {
+                        confirmed_absent.contains(id) && viewing_archived_id.as_deref() != Some(id)
+                    }) {
+                        model.active_thread_id = None;
+                    }
+                    has_authoritative_store = true;
+                }
+            }
             // C04 + C06 + E04 + G03: prefer the exact classifier-matched `(ticket, covered_ids)`
             // from `PumpDriver`; fall back to target-scoped permit matching (direct `reduce()`
             // tests) or post-`Lagged` hydration ticket. During partial recovery hydration, ONLY
@@ -2415,13 +2453,14 @@ pub fn reduce(
                 .is_some_and(|sel| sel.matches_remote(&host_id, &tid));
             let from_known_open =
                 explicitly_selected_remote || was_accepted_open || was_evicted_open;
+            let currently_viewing_remote = ui.is_currently_viewing_remote_thread(&host_id, &tid);
 
             // R2-03: a reply from a known explicit/tab/recovery `OpenRemoteThread` MUST NEVER
             // clear `ExpiredAwaitingVerification`, pop `unresolved_expired_remote_creates`,
             // record `observed_tainted_remote_ids` / `reconciled_expired_remote_ids`, or claim
             // any pending remote creation. If the user already navigated away before the reply
-            // arrived (`!explicitly_selected_remote`), update sidebar summary ONLY!
-            if from_known_open && !explicitly_selected_remote {
+            // arrived (`!currently_viewing_remote`), update sidebar summary ONLY!
+            if from_known_open && !currently_viewing_remote {
                 let mut model = ui.model.borrow_mut();
                 let entry = model.remote_host_states.entry(host_id.clone()).or_default();
                 if let Some(existing) = entry.threads.iter_mut().find(|t| t.thread_id == tid) {

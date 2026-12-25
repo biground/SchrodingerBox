@@ -601,6 +601,15 @@ impl RecoveryCoordinator {
         }
     }
 
+    /// Removes local thread IDs already authoritatively delivered by `InitialStateLoaded` page 0
+    /// from `expected_recovery_hydrate_ids` so page-0 tabs never trigger redundant partial
+    /// refetches while off-page recovery targets remain strictly tracked (`G03`).
+    pub fn mark_initial_page0_covered(&mut self, page0_ids: &BTreeSet<String>) {
+        for id in page0_ids {
+            self.expected_recovery_hydrate_ids.remove(id);
+        }
+    }
+
     /// Returns `true` when the most recently accepted `AwaitingPinnedHydration` frame only
     /// partially covered `expected_recovery_hydrate_ids` (`G03`).
     pub fn is_last_recovery_hydrate_partial(&self) -> bool {

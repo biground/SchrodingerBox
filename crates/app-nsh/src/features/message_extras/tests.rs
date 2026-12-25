@@ -5576,6 +5576,11 @@ fn g02_same_batch_isolated_error_before_partial_page_keeps_207_208_210_rail_cont
         ComposerSubmitDecision::AwaitingPage { request_id, .. } => request_id,
         other => panic!("expected AwaitingPage from 208+210 preflight, got {other:?}"),
     };
+    assert_eq!(
+        extras_ctrl.pending_preflights.borrow()[0].pages_loaded,
+        1,
+        "G02: initial P1(before=40) dispatch initializes pages_loaded == 1"
+    );
     let unloaded_anchor = ThreadPromptAnchor {
         item_seq: 15,
         item_id: "u-15".to_owned(),
@@ -5655,8 +5660,8 @@ fn g02_same_batch_isolated_error_before_partial_page_keeps_207_208_210_rail_cont
     );
     assert_eq!(
         extras_ctrl.pending_preflights.borrow()[0].pages_loaded,
-        1,
-        "G02: 210 pagination budget must advance EXACTLY once on P1"
+        2,
+        "G02: 210 pagination budget must advance EXACTLY once on P1 (1 -> 2)"
     );
     assert!(
         transcript_ctrl.active_reveal.borrow().is_some(),

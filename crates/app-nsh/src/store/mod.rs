@@ -2614,6 +2614,10 @@ pub struct TransientPayloads {
     /// Remaining expected recovery thread IDs confirmed absent/archived by the completing
     /// `AwaitingPinnedHydration` frame so their lingering local locks can be cleared (`G03`).
     pub current_frame_recovery_absent_ids: Vec<String>,
+    /// Authoritative page-0 local thread IDs delivered by the most recent `InitialStateLoaded`
+    /// snapshot (`G03`: separates page-0 covered tabs from off-page recovery targets and confirms
+    /// truly absent threads during recovery hydration).
+    pub last_initial_state_page0_local_ids: BTreeSet<String>,
     /// Core-accepted remote interaction keys whose outcome became uncertain due to `Lagged` /
     /// forward gap (`G04`): automatic recovery reopen snapshots MUST NOT unlock these while still
     /// pending (because the async remote write may still be flying on the wire).
@@ -4728,6 +4732,7 @@ impl UiStore {
         tr.current_frame_matched_hydrate_permit = None;
         tr.current_frame_partial_recovery_hydrate = false;
         tr.current_frame_recovery_absent_ids.clear();
+        tr.last_initial_state_page0_local_ids.clear();
         tr.lag_uncertain_remote_keys.clear();
         tr.manual_reconcile_tickets.clear();
         tr.abandoned_lag_remote_write_errors.clear();

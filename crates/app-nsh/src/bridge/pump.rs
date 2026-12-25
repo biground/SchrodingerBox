@@ -993,11 +993,15 @@ impl PumpDriver {
                 // before `reduce()` AND emit one bounded confirmation re-fetch so recovery still
                 // succeeds if the old reply was genuinely lost in a second `Lagged` overflow!
                 let prefs_for_classify = ui.preferences.get_untracked();
-                // G03: treat a current-stage recovery command still sitting unsent in this same
-                // batch's `outcome.recovery_commands` / `outcome.post_ack_commands` identically
-                // to a backpressured unaccepted command so an earlier/delegated frame in the same
-                // batch can NEVER consume or skip a not-yet-dispatched recovery read!
-                let current_stage_pending_in_batch = outcome
+                // G03: during `AwaitingPinnedHydration`, treat a current-stage recovery command
+                // still sitting unsent in this same batch's `outcome.recovery_commands` /
+                // `outcome.post_ack_commands` identically to a backpressured unaccepted command so
+                // an earlier/delegated frame in the same batch can NEVER consume or skip a
+                // not-yet-dispatched recovery hydration read!
+                let current_stage_pending_in_batch = matches!(
+                    self.recovery.stage,
+                    RecoveryStage::AwaitingPinnedHydration { .. }
+                ) && outcome
                     .recovery_commands
                     .iter()
                     .chain(outcome.post_ack_commands.iter())
@@ -1142,6 +1146,12 @@ impl PumpDriver {
                                     self.recovery.add_expected_recovery_hydrate_ids(
                                         &missing_uncertain_locals,
                                     );
+                                    let page0_covered = ui
+                                        .transient
+                                        .borrow()
+                                        .last_initial_state_page0_local_ids
+                                        .clone();
+                                    self.recovery.mark_initial_page0_covered(&page0_covered);
                                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
                                 } else if !missing_uncertain_locals.is_empty() {
                                     let reload_local = self
