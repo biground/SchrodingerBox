@@ -494,7 +494,8 @@ pub fn sign_visible_transcript_latency(
         VisibleContentScope::remote(host_id, thread_id)
             .with_visible_items(viewport.visible_item_ids.clone())
     } else if let Some(thread_id) = active.local_thread_id {
-        if ui.model.borrow().is_thread_archived(&thread_id) {
+        let model = ui.model.borrow();
+        if model.is_viewing_archived_thread() || model.is_thread_archived(&thread_id) {
             return 0;
         }
         VisibleContentScope::local(thread_id).with_visible_items(viewport.visible_item_ids.clone())

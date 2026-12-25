@@ -1079,9 +1079,19 @@ pub fn render_single_item_slot(
         clean_unreg(clean_key);
     });
 
-    // Synchronize streaming-row eviction protection eagerly via an `effect` on `slot.content_rev`
-    // so live streaming rows are protected immediately upon mount and released as soon as
-    // `is_streaming` transitions to `false` (even before the next paint frame).
+    // Protect an already-streaming row immediately on mount (even inside an outer reactive batch),
+    // and keep streaming-row eviction protection synchronized via `effect` on `slot.content_rev`.
+    if lookup_transcript_item(&cx, &meta.origin, &meta.thread_id, &item_id).is_some_and(|item| {
+        matches!(
+            item,
+            TranscriptItem::AssistantMessage {
+                is_streaming: true,
+                ..
+            }
+        )
+    }) {
+        cx.store.rows.borrow_mut().protect_row(row_key.clone());
+    }
     {
         let eff_cx = cx.clone();
         let eff_origin = meta.origin.clone();
@@ -1101,16 +1111,17 @@ pub fn render_single_item_slot(
                         }
                     )
                 });
-            let mut rows = eff_cx.store.rows.borrow_mut();
-            if is_streaming {
-                rows.protect_row(eff_key.clone());
-            } else {
-                let keep_for_reveal = eff_reveal
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|r| r.row_key == eff_key && !r.is_cancelled());
-                if !keep_for_reveal {
-                    rows.unprotect_row(&eff_key);
+            if let Ok(mut rows) = eff_cx.store.rows.try_borrow_mut() {
+                if is_streaming {
+                    rows.protect_row(eff_key.clone());
+                } else {
+                    let keep_for_reveal = eff_reveal
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|r| r.row_key == eff_key && !r.is_cancelled());
+                    if !keep_for_reveal {
+                        rows.unprotect_row(&eff_key);
+                    }
                 }
             }
         });

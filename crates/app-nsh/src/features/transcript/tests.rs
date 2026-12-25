@@ -86,6 +86,7 @@ use super::watchdog::{
     FloatingTailBubble, TimelineStepState, build_timeline_steps, detect_watchdog_recovered_notice,
     resolve_floating_tail_bubble,
 };
+use super::{transcript_code_font_px, transcript_prose_font_px, transcript_ui_font_px};
 
 fn make_tool_call(
     id: &str,
@@ -347,32 +348,33 @@ fn identity_table_context_hook(scroll: Scroll, _ctx: TableScrollContext) -> Scro
 fn row_slot_incremental_update_reuses_same_key_and_ignores_sidebar_workspace_rev() {
     let rt = Runtime::default();
     let _entered = rt.enter();
-    let (owner, ()) = create_root(|| {
-        let mut model = WorkbenchStore::empty_state();
-        model.threads.push(make_thread(
-            "t-loc",
-            HarnessKind::Codex,
-            ThreadRunState::Idle,
-            vec![
-                TranscriptItem::user("u-1", "hello", "10:00"),
-                TranscriptItem::assistant("a-1", "world", "10:01", false),
-            ],
-        ));
-        model.active_thread_id = Some("t-loc".to_owned());
 
-        let ui = make_ui_store(model);
-        let key_u = make_row_key(&Origin::Local, "t-loc", "u-1");
-        let key_a = make_row_key(&Origin::Local, "t-loc", "a-1");
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-loc",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        vec![
+            TranscriptItem::user("u-1", "hello", "10:00"),
+            TranscriptItem::assistant("a-1", "world", "10:01", false),
+        ],
+    ));
+    model.active_thread_id = Some("t-loc".to_owned());
 
-        let slot_u_first = ui.rows.borrow_mut().ensure_slot(key_u.clone());
-        let slot_u_second = ui.rows.borrow_mut().ensure_slot(key_u.clone());
-        let slot_a = ui.rows.borrow_mut().ensure_slot(key_a.clone());
+    let ui = make_ui_store(model);
+    let key_u = make_row_key(&Origin::Local, "t-loc", "u-1");
+    let key_a = make_row_key(&Origin::Local, "t-loc", "a-1");
 
-        let u_content_runs = Rc::new(Cell::new(0usize));
-        let a_content_runs = Rc::new(Cell::new(0usize));
-        let u_runs_clone = Rc::clone(&u_content_runs);
-        let a_runs_clone = Rc::clone(&a_content_runs);
+    let slot_u_first = ui.rows.borrow_mut().ensure_slot(key_u.clone());
+    let slot_u_second = ui.rows.borrow_mut().ensure_slot(key_u.clone());
+    let slot_a = ui.rows.borrow_mut().ensure_slot(key_a.clone());
 
+    let u_content_runs = Rc::new(Cell::new(0usize));
+    let a_content_runs = Rc::new(Cell::new(0usize));
+    let u_runs_clone = Rc::clone(&u_content_runs);
+    let a_runs_clone = Rc::clone(&a_content_runs);
+
+    let (eff_owner, ()) = create_root(|| {
         effect(move || {
             let _ = slot_u_first.content_rev.get();
             u_runs_clone.set(u_runs_clone.get() + 1);
@@ -381,94 +383,95 @@ fn row_slot_incremental_update_reuses_same_key_and_ignores_sidebar_workspace_rev
             let _ = slot_a.content_rev.get();
             a_runs_clone.set(a_runs_clone.get() + 1);
         });
-
-        assert_eq!(u_content_runs.get(), 1);
-        assert_eq!(a_content_runs.get(), 1);
-
-        // Incremental bump on `key_a` updates ONLY `a-1`, never recreates `u-1`.
-        ui.rows.borrow_mut().bump_content(&key_a);
-        assert_eq!(u_content_runs.get(), 1);
-        assert_eq!(a_content_runs.get(), 2);
-
-        // Same key slot shares the exact underlying signal.
-        ui.rows.borrow_mut().bump_content(&key_u);
-        assert_eq!(slot_u_second.content_rev.get_untracked(), 1);
-        assert_eq!(u_content_runs.get(), 2);
-        assert_eq!(a_content_runs.get(), 2);
-
-        // Bumping `sidebar_rev` and `workspace_rev` must NOT disturb row slots at all.
-        let mut dirty = DirtyFlags::default();
-        dirty.sidebar = true;
-        dirty.workspace = true;
-        ui.commit_dirty(&dirty);
-        assert_eq!(u_content_runs.get(), 2);
-        assert_eq!(a_content_runs.get(), 2);
     });
-    owner.dispose();
+
+    assert_eq!(u_content_runs.get(), 1);
+    assert_eq!(a_content_runs.get(), 1);
+
+    // Incremental bump on `key_a` updates ONLY `a-1`, never recreates `u-1`.
+    ui.rows.borrow_mut().bump_content(&key_a);
+    assert_eq!(u_content_runs.get(), 1);
+    assert_eq!(a_content_runs.get(), 2);
+
+    // Same key slot shares the exact underlying signal.
+    ui.rows.borrow_mut().bump_content(&key_u);
+    assert_eq!(slot_u_second.content_rev.get_untracked(), 1);
+    assert_eq!(u_content_runs.get(), 2);
+    assert_eq!(a_content_runs.get(), 2);
+
+    // Bumping `sidebar_rev` and `workspace_rev` must NOT disturb row slots at all.
+    let mut dirty = DirtyFlags::default();
+    dirty.sidebar = true;
+    dirty.workspace = true;
+    ui.commit_dirty(&dirty);
+    assert_eq!(u_content_runs.get(), 2);
+    assert_eq!(a_content_runs.get(), 2);
+
+    eff_owner.dispose();
 }
 
 #[test]
 fn streaming_row_protects_and_releases_on_finish_and_cleanup() {
     let rt = Runtime::default();
     let _entered = rt.enter();
-    let (owner, ()) = create_root(|| {
-        let mut model = WorkbenchStore::empty_state();
-        model.threads.push(make_thread(
-            "t-stream",
-            HarnessKind::Codex,
-            ThreadRunState::Running {
-                action_summary: "流式输出".to_owned(),
-            },
-            vec![TranscriptItem::assistant(
-                "a-live",
-                "partial...",
-                "10:02",
-                true,
-            )],
-        ));
-        model.active_thread_id = Some("t-stream".to_owned());
 
-        let ui = make_ui_store(model);
-        let dispatched = Rc::new(RefCell::new(Vec::new()));
-        let cx = make_ctx(Rc::clone(&ui), dispatched, None);
-        let key = make_row_key(&Origin::Local, "t-stream", "a-live");
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-stream",
+        HarnessKind::Codex,
+        ThreadRunState::Running {
+            action_summary: "流式输出".to_owned(),
+        },
+        vec![TranscriptItem::assistant(
+            "a-live",
+            "partial...",
+            "10:02",
+            true,
+        )],
+    ));
+    model.active_thread_id = Some("t-stream".to_owned());
 
-        let (row_owner, ()) = create_root(|| {
-            let meta = make_test_row_meta(Origin::Local, None, "t-stream", HarnessKind::Codex);
-            let _el = render_single_item_slot(cx.clone(), meta, "a-live".to_owned(), 0);
-        });
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    let key = make_row_key(&Origin::Local, "t-stream", "a-live");
 
-        // Streaming row must be protected immediately while `is_streaming == true`.
-        assert!(
-            row_survives_eviction_sweep(&ui, &key),
-            "streaming row must survive eviction while streaming"
-        );
-
-        // Transition to finished (`is_streaming == false`) and bump `content_rev`.
-        {
-            let mut m = ui.model.borrow_mut();
-            if let Some(TranscriptItem::AssistantMessage { is_streaming, .. }) =
-                m.threads[0].transcript.get_mut(0)
-            {
-                *is_streaming = false;
-            }
-        }
-        ui.rows.borrow_mut().bump_content(&key);
-        assert!(
-            !row_survives_eviction_sweep(&ui, &key),
-            "streaming finish must release row protection"
-        );
-
-        // Re-arm protection, then dispose the row owner -> cleanup must release it.
-        ui.rows.borrow_mut().protect_row(key.clone());
-        assert!(row_survives_eviction_sweep(&ui, &key));
-        row_owner.dispose();
-        assert!(
-            !row_survives_eviction_sweep(&ui, &key),
-            "unmounting/recycling a row must release its protection"
-        );
+    let (row_owner, ()) = create_root(|| {
+        let meta = make_test_row_meta(Origin::Local, None, "t-stream", HarnessKind::Codex);
+        let _el = render_single_item_slot(cx.clone(), meta, "a-live".to_owned(), 0);
     });
-    owner.dispose();
+
+    // Streaming row must be protected immediately while `is_streaming == true`.
+    assert!(
+        row_survives_eviction_sweep(&ui, &key),
+        "streaming row must survive eviction while streaming"
+    );
+
+    // Transition to finished (`is_streaming == false`) and bump `content_rev`.
+    {
+        let mut m = ui.model.borrow_mut();
+        if let Some(TranscriptItem::AssistantMessage { is_streaming, .. }) =
+            m.threads[0].transcript.get_mut(0)
+        {
+            *is_streaming = false;
+        }
+    }
+    batch(|| {
+        ui.rows.borrow_mut().bump_content(&key);
+    });
+    assert!(
+        !row_survives_eviction_sweep(&ui, &key),
+        "streaming finish must release row protection"
+    );
+
+    // Re-arm protection, then dispose the row owner -> cleanup must release it.
+    ui.rows.borrow_mut().protect_row(key.clone());
+    assert!(row_survives_eviction_sweep(&ui, &key));
+    row_owner.dispose();
+    assert!(
+        !row_survives_eviction_sweep(&ui, &key),
+        "unmounting/recycling a row must release its protection"
+    );
 }
 
 #[test]
@@ -778,7 +781,9 @@ fn hidden_background_settlement_notice_filtered_and_prepend_migrates_expanded_ke
     };
     assert!(expanded_groups.contains(&tool_group_state_key("thr-1", &new_group_key)));
 
-    // Prepend migration for TurnProcess expansion keys as well.
+    // Prepend migration for TurnProcess expansion keys: before prepending `u-old` + `tp-0`,
+    // the leading partial turn process was keyed as `turn:tp-1`; after prepend, its canonical
+    // `turn_key` becomes `turn:u-old`, and the old stale key must be migrated cleanly.
     let turn_items = vec![
         TranscriptItem::user("u-old", "old", "09:59"),
         make_tool_call("tp-0", "shell", ToolCategory::Exec, ToolStatus::Succeeded),
@@ -787,14 +792,15 @@ fn hidden_background_settlement_notice_filtered_and_prepend_migrates_expanded_ke
     ];
     let turn_proj = build_transcript_display_projection(&turn_items);
     let mut expanded_turns = BTreeSet::new();
-    expanded_turns.insert(turn_process_state_key("thr-1", "tp-1"));
+    expanded_turns.insert(turn_process_state_key("thr-1", "turn:tp-1"));
     migrate_expanded_turn_processes_for_prepend(
         &mut expanded_turns,
         "thr-1",
         &turn_items,
         &turn_proj.rows,
     );
-    assert!(expanded_turns.contains(&turn_process_state_key("thr-1", "tp-0")));
+    assert!(expanded_turns.contains(&turn_process_state_key("thr-1", "turn:u-old")));
+    assert!(!expanded_turns.contains(&turn_process_state_key("thr-1", "turn:tp-1")));
 }
 
 #[test]
@@ -802,7 +808,9 @@ fn user_message_markdown_preserves_newlines_blank_lines_and_bidirectional_offset
     let raw = "第一行\n第二行\n\n\n第三段 🚀\n```rust\nfn main() {}\n```\n结尾";
     let formatted = format_user_message_markdown(raw);
     assert!(formatted.display.contains("第一行  \n第二行"));
-    assert!(formatted.display.contains("&nbsp;"));
+    // Preserves extra blank lines 1:1 via inline `<br>\n` (matching GPUI WO-013, without `&nbsp;`).
+    assert!(formatted.display.contains("<br>\n"));
+    assert!(!formatted.display.contains("&nbsp;"));
     assert!(formatted.display.contains("```rust\nfn main() {}\n```"));
 
     // Bidirectional byte offset round-trip for prose bytes.
@@ -1644,9 +1652,11 @@ fn transcript_domain_source_has_no_sub_15px_ui_font_and_no_sidebar_or_workspace_
     ];
 
     let theme = current_theme_untracked();
-    assert!(theme.typo.prose_size >= 15.0);
-    assert!(theme.typo.ui_sm_size >= 15.0);
-    assert!(theme.typo.code_size >= 13.0);
+    // Transcript domain font floor helpers MUST clamp UI/prose >= 15.0px and code >= 13.0px
+    // even when frozen `workbench_core::theme` defaults have smaller raw `ui_sm_size`.
+    assert!(transcript_prose_font_px(&theme) >= 15.0);
+    assert!(transcript_ui_font_px(&theme) >= 15.0);
+    assert!(transcript_code_font_px(&theme) >= 13.0);
 
     for file in production_files {
         let src = std::fs::read_to_string(dir.join(file))
@@ -1658,8 +1668,33 @@ fn transcript_domain_source_has_no_sub_15px_ui_font_and_no_sidebar_or_workspace_
             "{file} must NEVER subscribe to sidebar_rev or workspace_rev"
         );
 
-        // 2. No literal `.text_size(px(N))` below 15.0 in production transcript code.
+        // 2. Forbid bare sub-15px theme tokens (`caption_size`, `ui_size`, or unclamped `ui_sm_size`).
+        assert!(
+            !src.contains("theme.typo.caption_size") && !src.contains("theme.typo.ui_size"),
+            "{file} must NEVER use sub-15px theme.typo.caption_size or theme.typo.ui_size"
+        );
         for (line_no, line) in src.lines().enumerate() {
+            if line.contains("theme.typo.ui_sm_size") {
+                assert!(
+                    line.contains(".max(15.0)"),
+                    "{file}:{} uses unclamped theme.typo.ui_sm_size (must clamp >= 15.0)",
+                    line_no + 1
+                );
+            }
+            if line.contains("theme.typo.prose_size") {
+                assert!(
+                    line.contains(".max(15.0)"),
+                    "{file}:{} uses unclamped theme.typo.prose_size (must clamp >= 15.0)",
+                    line_no + 1
+                );
+            }
+            if line.contains("theme.typo.code_size") {
+                assert!(
+                    line.contains(".max(13.0)"),
+                    "{file}:{} uses unclamped theme.typo.code_size (must clamp >= 13.0)",
+                    line_no + 1
+                );
+            }
             if let Some(pos) = line.find(".text_size(px(") {
                 let tail = &line[pos + ".text_size(px(".len()..];
                 if let Some(end) = tail.find(')')
