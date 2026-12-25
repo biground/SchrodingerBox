@@ -2289,8 +2289,17 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     },
                 }
                 let action = {
+                    let latest_is_same_remote_new = matches!(
+                        ui.latest_selection.borrow().as_ref(),
+                        Some(LatestSelectionTarget::NewThread {
+                            host_id: Some(h),
+                            shared_workspace_id: Some(s),
+                            ..
+                        }) if h == hid && s == sw_id
+                    );
                     let model = ui.model.borrow();
-                    let same_draft = model.active_thread_id.is_none()
+                    let same_draft = latest_is_same_remote_new
+                        && model.active_thread_id.is_none()
                         && model.active_remote_thread.is_none()
                         && model
                             .remote_new_thread_draft
