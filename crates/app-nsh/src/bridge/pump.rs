@@ -1274,7 +1274,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                 // 3. Process batch under short RefCell borrow enforcing BOTH frame & 2ms
                 //    reduction budget (`F8`, `R2-07`). Preserve original dequeue timestamps on
                 //    unprocessed frames pushed back to FIFO front!
-                let outcome = {
+                let mut outcome = {
                     let mut drv = driver_loop.borrow_mut();
                     let now_ms = drv.now_ms();
                     drv.process_stamped_frames_with_budget(
@@ -1285,11 +1285,13 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                         PUMP_BATCH_BUDGET,
                     )
                 };
-                if !outcome.unprocessed_stamped_frames.is_empty() {
-                    for stamped in outcome.unprocessed_stamped_frames.into_iter().rev() {
+                let unprocessed = std::mem::take(&mut outcome.unprocessed_stamped_frames);
+                if !unprocessed.is_empty() {
+                    for stamped in unprocessed.into_iter().rev() {
                         overflow.push_front(stamped);
                     }
                 }
+                let need_yield = should_yield_after_pump_step(overflow.len(), &outcome);
 
                 // 4. Execute `ack_resync()` strictly BEFORE post-ack recovery commands, and
                 //    dispatch recovery commands with full `RecoveryCommandMeta` (`F4`, `R2-05`).
@@ -1328,7 +1330,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
 
                 // 8. Explicitly yield via timer (never RAF, so hidden windows keep draining)
                 //    whenever overflow remains OR the 128-frame / 2ms budget was hit (`R2-07`).
-                if should_yield_after_pump_step(overflow.len(), &outcome) {
+                if need_yield {
                     timer(PUMP_YIELD_DELAY).await;
                 }
             }

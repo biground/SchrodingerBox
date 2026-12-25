@@ -3331,7 +3331,7 @@ mod tests {
             assert!(matches!(
                 &*ui.latest_selection.borrow(),
                 Some(LatestSelectionTarget::Thread {
-                    origin: Origin::Local,
+                    host_id: None,
                     thread_id,
                     ..
                 }) if thread_id == "thr-created-1"
@@ -3480,7 +3480,7 @@ mod tests {
             assert!(matches!(
                 &*ui.latest_selection.borrow(),
                 Some(LatestSelectionTarget::Thread {
-                    origin: Origin::Remote { host_id },
+                    host_id: Some(host_id),
                     thread_id,
                     ..
                 }) if host_id == "peer-r" && thread_id == "rem-new-1"
@@ -3556,7 +3556,15 @@ mod tests {
                     mutation: DraftMutation::SetText("期间新编辑必须保留".to_owned()),
                 },
             );
-            handle_intent(&ui, UiIntent::SelectLocalThread("thr-b".to_owned()));
+            handle_intent(
+                &ui,
+                UiIntent::SelectThread {
+                    host_id: None,
+                    shared_workspace_id: None,
+                    thread_id: "thr-b".to_owned(),
+                    target_seq: None,
+                },
+            );
             ui.model.borrow_mut().active_thread_id = Some("thr-b".to_owned());
 
             let _ = driver.process_frames(
@@ -3850,7 +3858,7 @@ mod tests {
             UiIntent::DispatchCore(Box::new(UiCommand::LoadTranscriptUntilSeq {
                 thread_id: "thr-page".to_owned(),
                 target_seq: 5,
-                limit: 30,
+                before_seq: 40,
             })),
         );
         handle_intent(
@@ -3988,8 +3996,8 @@ mod tests {
                 .recovery
                 .record_command_accepted(&RecoveryCommandMeta {
                     generation: 1,
-                    phase: RecoveryPhase::InitialState,
-                    target: RecoveryTarget::None,
+                    phase: RecoveryPhase::InitialSnapshot,
+                    target: RecoveryTarget::InitialSnapshot,
                 });
             let _ =
                 driver.process_frames(&ui, vec![SubscriberFrame::Lagged { missed_from_seq: 5 }], 5);
@@ -4056,8 +4064,8 @@ mod tests {
             );
             assert!(matches!(
                 driver.recovery.stage,
-                RecoveryStage::AwaitingActiveThread {
-                    remote_target: Some((ref h, ref t, _)),
+                RecoveryStage::AwaitingActiveThreadReload {
+                    target_remote: Some((ref h, ref t, _)),
                     ..
                 } if h == "peer-a" && t == "thr-shared"
             ));
@@ -4079,7 +4087,7 @@ mod tests {
             assert!(
                 matches!(
                     driver.recovery.stage,
-                    RecoveryStage::AwaitingActiveThread { .. }
+                    RecoveryStage::AwaitingActiveThreadReload { .. }
                 ),
                 "different host_id with same thread_id must not complete peer-a recovery"
             );
@@ -4102,7 +4110,7 @@ mod tests {
             assert!(
                 matches!(
                     driver.recovery.stage,
-                    RecoveryStage::AwaitingActiveThread { .. }
+                    RecoveryStage::AwaitingActiveThreadReload { .. }
                 ),
                 "unrelated remote error must never lift active peer-a isolation"
             );
@@ -4173,8 +4181,18 @@ mod tests {
         // 1. A -> B -> close -> undo -> reload/restart: memory, prefs, active key ALL match!
         {
             let ui = make_test_ui_store(WorkbenchStore::empty_state());
-            handle_intent(&ui, UiIntent::OpenSessionTab("local:thr-a".to_owned()));
-            handle_intent(&ui, UiIntent::OpenSessionTab("local:thr-b".to_owned()));
+            handle_intent(
+                &ui,
+                UiIntent::SwitchSessionTab {
+                    tab_key: "local:thr-a".to_owned(),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::SwitchSessionTab {
+                    tab_key: "local:thr-b".to_owned(),
+                },
+            );
             assert_eq!(
                 ui.session_tabs.borrow().tabs,
                 vec!["local:thr-a".to_owned(), "local:thr-b".to_owned()]
@@ -4188,7 +4206,12 @@ mod tests {
                 Some("local:thr-b")
             );
 
-            handle_intent(&ui, UiIntent::CloseSessionTab("local:thr-b".to_owned()));
+            handle_intent(
+                &ui,
+                UiIntent::CloseSessionTab {
+                    tab_key: "local:thr-b".to_owned(),
+                },
+            );
             assert_eq!(
                 ui.session_tabs.borrow().tabs,
                 vec!["local:thr-a".to_owned()]
@@ -4268,7 +4291,8 @@ mod tests {
         // 3. Second recovery cycle where InitialStateLoaded lacks an off-page tab -> hydrate restores it!
         {
             let mut prefs = UiPreferences::default();
-            prefs.open_session_tab("local:thr-off2");
+            prefs.open_session_tab("local:thr-off2".to_owned(), None);
+            prefs.set_session_tab_active(Some("local:thr-off2".to_owned()));
             update_ui_preferences(|p| *p = prefs.clone());
             let ui = UiStore::new(
                 WorkbenchStore::empty_for_persistence(),
@@ -4343,9 +4367,10 @@ mod tests {
         // 4. Archive active tab + peer revocation cleanup + interleaved settings patch!
         {
             let mut prefs = UiPreferences::default();
-            prefs.open_session_tab("local:thr-arch");
-            prefs.open_session_tab("local:thr-stay");
-            prefs.open_session_tab("remote:peer-rev:r-1");
+            prefs.open_session_tab("local:thr-arch".to_owned(), None);
+            prefs.open_session_tab("local:thr-stay".to_owned(), None);
+            prefs.open_session_tab("remote:peer-rev:r-1".to_owned(), None);
+            prefs.set_session_tab_active(Some("local:thr-arch".to_owned()));
             update_ui_preferences(|p| *p = prefs.clone());
 
             let ui = UiStore::new(
@@ -4365,7 +4390,12 @@ mod tests {
                 &ui,
                 UiIntent::UpdatePreferencePatch(UiPreferencePatch::HumorousProcessCopy(false)),
             );
-            handle_intent(&ui, UiIntent::OpenSessionTab("local:thr-extra".to_owned()));
+            handle_intent(
+                &ui,
+                UiIntent::SwitchSessionTab {
+                    tab_key: "local:thr-extra".to_owned(),
+                },
+            );
             assert!(!current_ui_preferences().humorous_process_copy);
             assert!(
                 current_ui_preferences()
@@ -4427,12 +4457,13 @@ mod tests {
         // 5. Startup active tab triggers SelectThread body load vs start_in_new_thread_mode stays blank.
         {
             let mut prefs = UiPreferences::default();
-            prefs.open_session_tab("local:thr-boot");
+            prefs.open_session_tab("local:thr-boot".to_owned(), None);
+            prefs.set_session_tab_active(Some("local:thr-boot".to_owned()));
             let cmds_live = build_startup_commands_with_options(&prefs, false);
             assert!(
                 cmds_live
                     .iter()
-                    .any(|c| matches!(c, UiCommand::SyncAllHarnessDefaults))
+                    .any(|c| matches!(c, UiCommand::SyncAllHarnessDefaults { .. }))
             );
             assert!(
                 cmds_live
@@ -5049,7 +5080,7 @@ mod tests {
             };
             cx.set_narrow_sidebar_overlay(Rc::new(NarrowSidebarStandIn));
             assert!(!ui.signals.narrow_sidebar_drawer_open.get_untracked());
-            handle_intent(&ui, UiIntent::ToggleNarrowSidebarDrawer);
+            handle_intent(&ui, UiIntent::ToggleSidebar);
             assert!(ui.signals.narrow_sidebar_drawer_open.get_untracked());
             assert!(
                 ui.narrow_sidebar_overlay
@@ -5070,7 +5101,7 @@ mod tests {
                 viewport_width: 1440.0,
                 main_width: 800.0,
                 scroll_to_anchor: Rc::new(move |target, seq| {
-                    j_c.borrow_mut().push(UiIntent::JumpToTranscriptAnchor {
+                    j_c.borrow_mut().push(UiIntent::SelectThread {
                         host_id: target.host_id,
                         shared_workspace_id: target.shared_workspace_id,
                         thread_id: target.thread_id,
@@ -5084,7 +5115,7 @@ mod tests {
             );
             assert!(matches!(
                 sent_jumps.borrow().as_slice(),
-                [UiIntent::JumpToTranscriptAnchor {
+                [UiIntent::SelectThread {
                     host_id: Some(h),
                     shared_workspace_id: Some(sw),
                     thread_id,
@@ -5110,6 +5141,7 @@ mod tests {
                 presented_at: Instant::now(),
             };
             let mut tracker = GhostPresentTracker::new("workbench");
+            tracker.mark_candidate_pending(key.clone());
             assert!(!tracker.confirm_presented(mk_receipt("settings", 10)));
             tracker.set_window_occluded(true);
             assert!(!tracker.confirm_presented(mk_receipt("workbench", 10)));
