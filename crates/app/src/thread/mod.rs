@@ -67,13 +67,13 @@ use crate::window::{drag_spacer, render_window_controls};
 const LIST_OVERDRAW_PX: f32 = 360.0;
 const COPIED_FEEDBACK_DURATION: Duration = crate::theme::INLINE_CHECK_DURATION;
 
-/// Embedded full-color brand mark (`sb-icon.svg`) decoded once into GPUI's image cache
-/// so the empty-state welcome hero preserves both the black rounded box and white silhouette.
-fn sb_brand_icon_image() -> Arc<Image> {
+/// Embedded full-color pixel-art brand mark (`p4d-icon.svg`) decoded once into GPUI's image cache
+/// so the empty-state welcome hero renders the crisp retro Pocket4D icon.
+fn p4d_brand_icon_image() -> Arc<Image> {
     static ICON: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
         Arc::new(Image::from_bytes(
             gpui::ImageFormat::Svg,
-            include_bytes!("../../assets/sb-icon.svg").to_vec(),
+            include_bytes!("../../assets/p4d-icon.svg").to_vec(),
         ))
     });
     ICON.clone()
@@ -3464,7 +3464,7 @@ fn render_empty_state(
                                     },
                                 )
                                 .child(
-                                    img(sb_brand_icon_image())
+                                    img(p4d_brand_icon_image())
                                         .size(px(42.))
                                         .rounded(px(9.))
                                         .object_fit(ObjectFit::Contain),

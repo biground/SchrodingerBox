@@ -793,8 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn sb_ico_contains_all_six_required_dimensions() {
-        const ICO: &[u8] = include_bytes!("../../assets/sb.ico");
+    fn p4d_ico_contains_all_six_required_dimensions() {
+        const ICO: &[u8] = include_bytes!("../../assets/p4d.ico");
         assert!(ICO.len() >= 6);
         assert_eq!(u16::from_le_bytes([ICO[0], ICO[1]]), 0);
         assert_eq!(u16::from_le_bytes([ICO[2], ICO[3]]), 1);
