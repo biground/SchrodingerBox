@@ -11291,7 +11291,7 @@ mod tests {
                 *ui_nt.command_sink.borrow_mut() = Some(Rc::new(|cmd| {
                     Err(CommandSendError::Backpressure {
                         command: Box::new(cmd),
-                        reason: "full".to_owned(),
+                        capacity: 1,
                     })
                 }));
                 handle_intent(
