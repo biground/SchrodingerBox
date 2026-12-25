@@ -1303,7 +1303,7 @@ fn mention_trigger_fuzzy_filter_and_ime_passthrough() {
 
     let cands = collect_mention_thread_candidates(&h.cx.store);
     assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0].thread_id, "thr-other");
+    assert_eq!(cands[0].reference.thread_id, "thr-other");
 
     update_mention_trigger_from_draft(&h.cx.store, &rt, "查看 @dock", 8);
     assert!(rt.state.borrow().mention_overlay.open);
@@ -1327,11 +1327,10 @@ fn five_popovers_mutual_exclusion_and_viewport_clamping() {
     ));
     let rt = runtime_for_store(&h.cx.store);
 
-    assert!(toggle_composer_popover(
-        &h.cx.store,
-        &rt,
-        ComposerPopoverKind::Plus
-    ));
+    assert_eq!(
+        toggle_composer_popover(&h.cx.store, &rt, ComposerPopoverKind::Plus),
+        Some(ComposerPopoverKind::Plus)
+    );
     assert_eq!(
         rt.state.borrow().open_popover,
         Some(ComposerPopoverKind::Plus)
@@ -1339,11 +1338,10 @@ fn five_popovers_mutual_exclusion_and_viewport_clamping() {
     assert!(h.cx.store.overlays.borrow().composer_menu_open);
 
     // Opening Model closes Plus atomically (mutual exclusion).
-    assert!(toggle_composer_popover(
-        &h.cx.store,
-        &rt,
-        ComposerPopoverKind::Model
-    ));
+    assert_eq!(
+        toggle_composer_popover(&h.cx.store, &rt, ComposerPopoverKind::Model),
+        Some(ComposerPopoverKind::Model)
+    );
     assert_eq!(
         rt.state.borrow().open_popover,
         Some(ComposerPopoverKind::Model)
@@ -1355,37 +1353,41 @@ fn five_popovers_mutual_exclusion_and_viewport_clamping() {
     assert!(!h.cx.store.overlays.borrow().composer_menu_open);
 
     // Viewport clamping guarantees popover stays inside narrow host bounds.
-    let (left, width) = clamp_composer_popover_horizontal(380.0, 260.0, 420.0);
+    let (left, width) = clamp_composer_popover_horizontal(380.0, 260.0, 320.0, 420.0);
     assert!(left >= 0.0);
     assert!(left + width <= 420.0 + 0.01);
-    let max_h = clamp_composer_popover_list_max_height(600.0, false);
+    let max_h = clamp_composer_popover_list_max_height(360.0, 600.0, false);
     assert!((120.0..=360.0).contains(&max_h));
 }
 
 #[test]
 fn estimate_quota_and_backcalc_edge_cases_and_local_reset_formatting() {
     // Edge cases must return None instead of NaN / infinity / noisy estimates.
-    assert!(estimate_quota(0.5, 2.0).is_none());
-    assert!(estimate_quota(25.0, 0.005).is_none());
-    assert!(estimate_quota(f64::NAN, 10.0).is_none());
-    assert!(estimate_quota(10.0, f64::INFINITY).is_none());
+    assert!(estimate_quota(0.5, 99.5, 2.0, 10_000).is_none());
+    assert!(estimate_quota(25.0, 75.0, 0.005, 500).is_none());
+    assert!(estimate_quota(f64::NAN, 50.0, 10.0, 1_000).is_none());
+    assert!(estimate_quota(10.0, 90.0, f64::INFINITY, 1_000).is_none());
 
-    // Valid estimate: 25% used with $5.00 spent -> $20.00 total, $15.00 remaining.
-    let est = estimate_quota(25.0, 5.0).expect("valid quota estimate");
+    // Valid estimate: 25% used / 75% remaining with $5.00 spent -> $20.00 total, $15.00 remaining.
+    let est = estimate_quota(25.0, 75.0, 5.0, 120_000).expect("valid quota estimate");
     assert!((est.estimated_total_usd - 20.0).abs() < 1e-6);
     assert!((est.estimated_remaining_usd - 15.0).abs() < 1e-6);
-    assert!(!est.is_unpriced_partial);
+    assert_eq!(est.window_tokens, 120_000);
+    assert!(est.short_label.contains("$15.0"));
+    assert!(est.short_label.contains("$20.0"));
 
-    // Sample-based backcalc preserves unpriced warning & family matching.
+    // Sample-based backcalc & model family matching.
     let sample = QuotaWindowUsageSample {
         cost_micros: 10_000_000, // $10.00
-        has_unpriced: true,
+        tokens: 250_000,
     };
-    let est2 = estimate_quota_backcalc(50.0, sample).expect("sample estimate");
+    let est2 = estimate_quota_backcalc(50.0, 50.0, sample.cost_usd(), sample.tokens)
+        .expect("sample estimate");
     assert!((est2.estimated_total_usd - 20.0).abs() < 1e-6);
-    assert!(est2.is_unpriced_partial);
-    assert!(QuotaModelFamily::Claude.matches_model("claude-sonnet-4"));
+    assert!((est2.estimated_remaining_usd - 10.0).abs() < 1e-6);
+    assert!(QuotaModelFamily::ClaudeOnly.matches_model("claude-sonnet-4"));
     assert!(QuotaModelFamily::Gemini.matches_model("gemini-2.5-pro"));
+    assert!(QuotaModelFamily::GptOnly.matches_model("gpt-5.3-codex"));
 
     // ISO-8601 UTC parsing and local reset formatting.
     assert_eq!(
