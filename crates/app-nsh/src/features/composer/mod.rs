@@ -1,32 +1,276 @@
-//! Stage 2 Slot — Floating Composer Dock (`WO-208`).
+//! Floating Composer Dock & Editor Feature (`WO-208`).
 //!
-//! Exclusive writable subtree for WO-208: `crates/app-nsh/src/features/composer/**`.
-//! Owns multiline ghost-text prediction, IME guards, `/` & `@` overlays, queue mode,
-//! attachments/references drop target, and usage/quota bar.
+//! Exclusive writable subtree: `crates/app-nsh/src/features/composer/**`.
+//! Owns:
+//! - Optical glass floating composer dock & multiline native `<Input>` (`dock.rs`)
+//! - Multiline inline ghost-text prediction + presentation guard + atomic `insert_text` (`prediction.rs`)
+//! - Single authoritative pre-submit annotation review orchestrator (`preflight.rs`)
+//! - Per-thread FIFO follow-up queue with per-event transition auto-dequeue (`queue.rs`)
+//! - Unified `/` command/skill/template overlay & 3-field prompt template manager modal (`slash.rs`)
+//! - `@` workspace file / historical thread / pinned message autocomplete overlay (`mention.rs`)
+//! - 6-group chips, annotation shelf, `DraggedThreadRef` drop target, OS file drop & paste (`attachments.rs`)
+//! - 5 mutually exclusive popovers (`popovers.rs`)
+//! - Session-bottom usage/context/quota strip & reusable `estimate_quota` helpers (`usage_bar.rs`)
+
+pub mod attachments;
+pub mod dock;
+pub mod mention;
+pub mod popovers;
+pub mod prediction;
+pub mod preflight;
+pub mod queue;
+pub mod slash;
+pub mod state;
+pub mod usage_bar;
+
+#[cfg(test)]
+mod tests;
+
+use std::rc::Rc;
+use std::time::Instant;
 
 use nsh_core::prelude::*;
+use workbench_core::command::CoreEvent;
 
-use crate::contracts::FeatureCtx;
-use crate::theme::current_theme;
+use crate::contracts::{FeatureCtx, OverlayDismissTarget, PreflightRevalidateNotice, UiIntent};
+use crate::shell::shortcuts::ShellFocusRegion;
+use crate::store::UiStore;
 
-/// One-time root installation hook for WO-208.
-pub fn install(_cx: &FeatureCtx) {}
+pub use usage_bar::{
+    COMPOSER_USAGE_BAR_HEIGHT, QuotaBackcalcEstimate, QuotaBackcalcWindowSpec, QuotaModelFamily,
+    QuotaWindowUsageSample, UsageMetricTone, UsagePopoverKind, UsageStripItem,
+    build_agy_quota_backcalc_specs, build_codex_quota_backcalc_specs, estimate_quota,
+    estimate_quota_backcalc, format_codex_reset_local_time, format_iso_reset_local_time,
+    format_local_reset_with_today, format_quota_countdown,
+};
 
-/// Mounts the bottom composer dock slot into `shell/layout.rs` (replaced in full by WO-208).
-pub fn mount(_cx: FeatureCtx) -> AnyElement {
-    let theme = current_theme();
-    view()
-        .test_id("slot-composer-208")
-        .w_full()
-        .px(px(16.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(theme.line)
-        .bg(theme.panel)
-        .child(
-            text("输入坞插槽 (WO-208)")
-                .text_size(px(15.))
-                .text_color(theme.text_muted),
-        )
-        .into_element()
+use self::popovers::close_composer_popover;
+use self::preflight::handle_preflight_revalidate_notice;
+use self::queue::{
+    enqueue_draft_for_composer, handle_steer_or_queue_intent, process_pending_thread_transitions,
+};
+use self::slash::{close_slash_menu, close_slash_template_modal};
+use self::state::{ComposerRuntime, runtime_for_store, try_runtime_for_store_ref};
+
+/// One-time root installation hook for WO-208 (`features/composer`).
+///
+/// Wires:
+/// 1. `ShellFocusRegion::Composer` real keyboard focus consumer (invalidates on unmount);
+/// 2. `register_event_observer("composer-208", ...)` for ordered non-streaming lifecycle events
+///    & per-event `store.drain_thread_transitions()` queue auto-dequeue;
+/// 3. `register_intent_handler("composer-208", ...)` intercepting `QueueDraft`, `SteerDraft`,
+///    `SteerOrQueue` (returning `true` so `bridge/dispatch.rs` never falls back to unqueued send),
+///    `DismissOverlay`, and `Custom(domain="composer")`;
+/// 4. `register_preflight_revalidate_listener("composer-208", ...)` for `210`/`211` single-shot
+///    async revalidation.
+pub fn install(cx: &FeatureCtx) {
+    let runtime = runtime_for_store(&cx.store);
+
+    // 1. Real F6 focus consumer for `ShellFocusRegion::Composer`.
+    {
+        let rt_focus = Rc::clone(&runtime);
+        cx.register_focus_region_consumer(ShellFocusRegion::Composer, move || {
+            let input_ref = rt_focus.state.borrow().focus_handle.input_ref.clone();
+            if let Some(handle) = input_ref {
+                handle.focus();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    // 2. Non-streaming CoreEvent observer (zero per-token streaming subscriptions).
+    cx.register_event_observer("composer-208", move |ui: &UiStore, event: &CoreEvent| {
+        let Some(rt) = try_runtime_for_store_ref(ui) else {
+            return;
+        };
+        observe_composer_core_event(ui, &rt, event);
+    });
+
+    // 3. Intent handler taking ownership of QueueDraft / SteerDraft / SteerOrQueue & overlays.
+    cx.register_intent_handler("composer-208", move |ui: &UiStore, intent: &UiIntent| {
+        let Some(rt) = try_runtime_for_store_ref(ui) else {
+            return false;
+        };
+        handle_composer_intent(ui, &rt, intent)
+    });
+
+    // 4. Async preflight revalidation listener (`210` page load & `211` background diff review).
+    cx.register_preflight_revalidate_listener(
+        "composer-208",
+        move |ui: &UiStore, notice: &PreflightRevalidateNotice| {
+            let Some(rt) = try_runtime_for_store_ref(ui) else {
+                return;
+            };
+            let _ = handle_preflight_revalidate_notice(ui, &rt, notice);
+        },
+    );
+}
+
+/// Mounts the floating optical composer dock slot ONCE into `shell/layout.rs`.
+pub fn mount(cx: FeatureCtx) -> AnyElement {
+    dock::mount(cx)
+}
+
+fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &CoreEvent) {
+    let mut needs_local_bump = false;
+    let mut needs_ghost_bump = false;
+    let mut needs_queue_bump = false;
+
+    // 1. Feed prediction cache lifecycle (strictly non-streaming events).
+    {
+        let mut st = runtime.state.borrow_mut();
+        st.predictions.observe_lifecycle(event);
+        match event {
+            CoreEvent::NextPromptsReady {
+                thread_id,
+                user_item_id,
+                user_item_seq,
+                candidates,
+            } => {
+                st.predictions
+                    .ready(thread_id, user_item_id, *user_item_seq, candidates.clone());
+                needs_ghost_bump = true;
+            }
+            CoreEvent::PredictionTailPending { thread_id, pending } => {
+                st.predictions.set_tail(thread_id, *pending, Instant::now());
+                needs_ghost_bump = true;
+            }
+            CoreEvent::SlashTemplatesUpdated { .. } => {
+                // Keep `208` template manager & `/` menu synchronized bidirectionally with `214`.
+                needs_local_bump = true;
+            }
+            CoreEvent::ThreadArchived {
+                archived_thread_ids,
+                ..
+            } => {
+                for tid in archived_thread_ids {
+                    st.queue.clear_owner(tid);
+                    st.confirmed_slash_by_draft.remove(tid);
+                    st.stale_locks.remove(tid);
+                }
+                needs_queue_bump = true;
+            }
+            CoreEvent::PairedPeerRemoved { host_id, .. } => {
+                st.predictions.clear_remote_host(host_id);
+                st.queue.clear_remote_host(host_id);
+                needs_queue_bump = true;
+                needs_ghost_bump = true;
+            }
+            CoreEvent::PairedPeerRevocationUpdated {
+                host_id, revoked, ..
+            } if *revoked => {
+                st.predictions.clear_remote_host(host_id);
+                st.queue.clear_remote_host(host_id);
+                needs_queue_bump = true;
+                needs_ghost_bump = true;
+            }
+            CoreEvent::TurnStopped { updated_thread, .. } => {
+                st.stop_pending_threads.remove(&updated_thread.id);
+                needs_local_bump = true;
+            }
+            CoreEvent::ThreadStateUpdated { .. } | CoreEvent::RemoteThreadUpdated { .. } => {
+                needs_local_bump = true;
+            }
+            CoreEvent::DraftSaved { .. } => {
+                needs_local_bump = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Drain ALL per-event thread transitions (`Prep-A`: never rely on single-slot `last_thread_transition`).
+    let dequeued = process_pending_thread_transitions(ui, runtime);
+    if !dequeued.is_empty() {
+        needs_queue_bump = true;
+    }
+
+    if needs_local_bump {
+        runtime.bump_local();
+    }
+    if needs_ghost_bump {
+        runtime.bump_ghost();
+    }
+    if needs_queue_bump {
+        runtime.bump_queue();
+    }
+}
+
+fn handle_composer_intent(ui: &UiStore, runtime: &ComposerRuntime, intent: &UiIntent) -> bool {
+    match intent {
+        UiIntent::QueueDraft(payload) => {
+            let _ = enqueue_draft_for_composer(ui, runtime, payload.clone());
+            true
+        }
+        UiIntent::SteerDraft(payload) => {
+            handle_steer_or_queue_intent(ui, runtime, payload.clone(), true)
+        }
+        UiIntent::SteerOrQueue(payload) => {
+            handle_steer_or_queue_intent(ui, runtime, payload.clone(), false)
+        }
+        UiIntent::DismissOverlay(target) => match target {
+            OverlayDismissTarget::SlashMenu => {
+                close_slash_menu(ui, runtime);
+                true
+            }
+            OverlayDismissTarget::MentionMenu => {
+                mention::close_mention_menu(ui, runtime);
+                true
+            }
+            OverlayDismissTarget::ComposerMenu => close_composer_popover(ui, runtime),
+            OverlayDismissTarget::SlashTemplateModal => {
+                close_slash_template_modal(ui, runtime);
+                true
+            }
+            OverlayDismissTarget::DangerousConfirm => {
+                let had = {
+                    let mut st = runtime.state.borrow_mut();
+                    let a = st.pending_dangerous_permission.take().is_some();
+                    let b = st
+                        .slash_template_modal
+                        .pending_delete_confirm
+                        .take()
+                        .is_some();
+                    a || b
+                };
+                if had {
+                    runtime.bump_overlay_local(ui);
+                }
+                had
+            }
+            _ => false,
+        },
+        UiIntent::Custom {
+            domain,
+            action,
+            payload,
+        } if *domain == "composer" => {
+            match action.as_str() {
+                "finish_expired_create_verification" => {
+                    // Already dispatched by `bridge/dispatch.rs`; refresh local banner state.
+                    runtime.bump_local();
+                    true
+                }
+                "acknowledge_unresolved_remote_creates" => {
+                    // Support explicit `<host_id>\0<shared_workspace_id>` delimiter in addition
+                    // to JSON / `host/sw` already handled by `bridge/dispatch.rs` (`R4 §4`).
+                    if let Some(raw) = payload.as_deref()
+                        && let Some((host_id, sw_id)) = raw.split_once('\0')
+                        && !host_id.trim().is_empty()
+                    {
+                        let _ = crate::bridge::acknowledge_unresolved_remote_creates(
+                            ui,
+                            host_id.trim(),
+                            sw_id.trim(),
+                        );
+                    }
+                    runtime.bump_local();
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
