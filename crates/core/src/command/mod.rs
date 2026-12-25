@@ -71,12 +71,14 @@ use crate::harness::codex::{
     ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
     build_codex_turn_input_items, classify_codex_resume_error, default_workbench_dynamic_tools,
     format_codex_resume_error_message, is_codex_already_unarchived_error,
-    is_codex_fork_unsupported_error, is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
+    is_codex_fork_param_rejected_error, is_codex_fork_unsupported_error,
+    is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
 };
 use crate::harness::pi::{
-    PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
-    PiNativeModel, build_pi_tool_call_record, inspect_pi_session_file,
-    is_pi_fork_unsupported_error, split_pi_model_ref, validate_pi_thinking_level,
+    PiBranchPlan, PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent,
+    PiLaunchConfig, PiNativeModel, build_pi_tool_call_record, clone_and_truncate_pi_session_file,
+    inspect_pi_session_file, is_pi_fork_unsupported_error, read_pi_active_branch,
+    split_pi_model_ref, validate_pi_thinking_level, verify_pi_session_file_truncated,
 };
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
@@ -84,7 +86,7 @@ use crate::harness::{
     validate_pi_model_supports_images, workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
-    BackgroundTasksState, DisconnectReconcileOutcome, PendingDisconnectCheck,
+    BackgroundTasksState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
     ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction, ReclaimBlockerKind,
     ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
     evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
@@ -149,7 +151,8 @@ use crate::peer::rpc::{
 };
 use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
 use crate::store::{
-    InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
+    InteractionResolveAction, StoreError, StoredTranscriptForkRow, WorkbenchDb, truncate_utf8_bytes,
+    unix_epoch_ms,
 };
 use crate::watch::{
     InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
