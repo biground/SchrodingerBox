@@ -20,17 +20,63 @@
 
 use std::rc::Rc;
 
-use workbench_core::model::DEFAULT_TRANSCRIPT_PAGE_SIZE;
-
 use crate::bridge::dispatch::handle_intent;
 use crate::contracts::{
-    PageConsumer, PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort,
+    DraftSubmitSource, PreflightRevalidateNotice, PreflightReviewOutcome, PreflightReviewPort,
     PreflightReviewRequest, SendDraftPayload, UiIntent,
 };
-use crate::store::{DirtyFlags, PendingPreflightReview, SubmitDispatchOutcome, UiStore};
+use crate::store::{
+    DirtyFlags, PendingPreflightReview, PreflightRequestContext, SubmitDispatchOutcome, UiStore,
+    diff_annotations_fingerprint,
+};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 use super::state::{ComposerRuntime, PendingSubmitSnapshot};
+
+fn queue_item_id_for_context(
+    payload: &SendDraftPayload,
+    source_queue_id: Option<u64>,
+) -> Option<String> {
+    match &payload.submit_source {
+        DraftSubmitSource::Queued { queue_item_id } => Some(queue_item_id.clone()),
+        DraftSubmitSource::Direct | DraftSubmitSource::Steer => {
+            source_queue_id.map(|qid| format!("q-{qid}"))
+        }
+    }
+}
+
+fn register_preflight_ctx_for_request(
+    ui: &UiStore,
+    req: &PreflightReviewRequest,
+    queue_item_id: Option<String>,
+) {
+    ui.register_preflight_context(PreflightRequestContext {
+        request_id: req.request_id,
+        draft_key: req.draft_key.clone(),
+        draft_version: req.draft_version,
+        queue_item_id,
+        annotations_fingerprint: diff_annotations_fingerprint(&req.annotations),
+    });
+}
+
+/// Removes every `request_id` from `ui`'s `PreflightRequestContext` registry and clears
+/// `ui.pending_preflight_review` if it matched one of the removed IDs or no waits remain (`P1-01`).
+pub(crate) fn cleanup_removed_preflight_contexts(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    removed_ids: &[u64],
+) {
+    for &req_id in removed_ids {
+        let _ = ui.remove_preflight_context(req_id);
+    }
+    let clear_ui_review = !runtime.state.borrow().has_pending_preflight_submits()
+        || ui
+            .pending_preflight_review()
+            .is_some_and(|p| removed_ids.contains(&p.request_id));
+    if clear_ui_review {
+        let _ = ui.clear_pending_preflight_review();
+    }
+}
 
 /// Structured outcome of WO-208's unified preflight orchestration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +170,12 @@ fn submit_with_preflight_inner(
         annotations: payload.annotations.clone(),
     };
 
+    // P1-01: register immutable preflight identity context BEFORE invoking reviewers so both
+    // live drafts and queued items carry stable `(draft_key, draft_version, queue_item_id,
+    // annotations_fingerprint)` even after live composer input is cleared or edited.
+    let ctx_queue_item_id = queue_item_id_for_context(&payload, source_queue_id);
+    register_preflight_ctx_for_request(ui, &req, ctx_queue_item_id.clone());
+
     let reviewer: Rc<dyn PreflightReviewPort> = Rc::clone(&*ui.preflight_review.borrow());
     let outcome = reviewer.review_before_submit(ui, &req);
 
@@ -135,6 +187,7 @@ fn submit_with_preflight_inner(
         source_queue_id,
         from_auto_dequeue,
         req,
+        ctx_queue_item_id,
         outcome,
     )
 }
@@ -148,11 +201,17 @@ fn apply_preflight_outcome(
     source_queue_id: Option<u64>,
     from_auto_dequeue: bool,
     req: PreflightReviewRequest,
+    ctx_queue_item_id: Option<String>,
     outcome: PreflightReviewOutcome,
 ) -> ComposerSubmitDecision {
     match outcome {
         PreflightReviewOutcome::Ready => {
-            let _ = ui.clear_pending_preflight_review();
+            let mut removed = runtime
+                .state
+                .borrow_mut()
+                .remove_pending_preflight_for_key(&payload.draft_key, source_queue_id);
+            removed.push(req.request_id);
+            cleanup_removed_preflight_contexts(ui, runtime, &removed);
             dispatch_send_draft_checked(
                 ui,
                 runtime,
@@ -167,6 +226,12 @@ fn apply_preflight_outcome(
             thread_id,
             item_id,
         } => {
+            if request_id != req.request_id {
+                let _ = ui.remove_preflight_context(req.request_id);
+                let mut rekeyed = req.clone();
+                rekeyed.request_id = request_id;
+                register_preflight_ctx_for_request(ui, &rekeyed, ctx_queue_item_id);
+            }
             let reason = format!("批注目标消息页尚未加载（{thread_id}），正在补页复查…");
             let pending = PendingPreflightReview {
                 request_id,
@@ -181,9 +246,9 @@ fn apply_preflight_outcome(
                     item_id,
                 },
             };
-            {
+            let evicted = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = Some(PendingSubmitSnapshot {
+                let evicted = st.insert_pending_preflight(PendingSubmitSnapshot {
                     request_id,
                     owner,
                     draft_key: payload.draft_key.clone(),
@@ -195,29 +260,17 @@ fn apply_preflight_outcome(
                     revalidated_once: false,
                 });
                 st.local_notice = Some((false, reason.clone()));
-            }
-            record_submit_notice(ui, &reason, Some(pending));
-            // Trigger bounded history page load when the target thread is local and has an earlier cursor.
-            if req.host_id.is_none() {
-                let earliest_seq = ui
-                    .model
-                    .borrow()
-                    .threads
-                    .iter()
-                    .find(|t| t.id == thread_id)
-                    .and_then(|t| t.earliest_loaded_seq);
-                if let Some(before_seq) = earliest_seq {
-                    handle_intent(
-                        ui,
-                        UiIntent::LoadOlderTranscript {
-                            consumer: PageConsumer::Transcript,
-                            thread_id: thread_id.clone(),
-                            before_seq,
-                            limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        },
-                    );
+                evicted
+            };
+            for old_id in evicted {
+                if old_id != request_id {
+                    let _ = ui.remove_preflight_context(old_id);
                 }
             }
+            record_submit_notice(ui, &reason, Some(pending));
+            // P2-01: `210` (`features/message_extras/preflight.rs`) is the sole owner of
+            // `LoadOlderTranscript` dispatch and page-budget accounting; `208` strictly awaits
+            // `PreflightRevalidateNotice` without firing a duplicate older-page request.
             runtime.bump_local();
             ComposerSubmitDecision::AwaitingPage {
                 request_id,
@@ -225,6 +278,12 @@ fn apply_preflight_outcome(
             }
         }
         PreflightReviewOutcome::Loading { request_id } => {
+            if request_id != req.request_id {
+                let _ = ui.remove_preflight_context(req.request_id);
+                let mut rekeyed = req.clone();
+                rekeyed.request_id = request_id;
+                register_preflight_ctx_for_request(ui, &rekeyed, ctx_queue_item_id);
+            }
             let reason = "正在后台复核批注引用与磁盘 Diff，完成后将自动复验…".to_owned();
             let pending = PendingPreflightReview {
                 request_id,
@@ -235,9 +294,9 @@ fn apply_preflight_outcome(
                 annotations: req.annotations.clone(),
                 outcome: PreflightReviewOutcome::Loading { request_id },
             };
-            {
+            let evicted = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = Some(PendingSubmitSnapshot {
+                let evicted = st.insert_pending_preflight(PendingSubmitSnapshot {
                     request_id,
                     owner,
                     draft_key: payload.draft_key.clone(),
@@ -249,6 +308,12 @@ fn apply_preflight_outcome(
                     revalidated_once: false,
                 });
                 st.local_notice = Some((false, reason.clone()));
+                evicted
+            };
+            for old_id in evicted {
+                if old_id != request_id {
+                    let _ = ui.remove_preflight_context(old_id);
+                }
             }
             record_submit_notice(ui, &reason, Some(pending));
             runtime.bump_local();
@@ -272,9 +337,10 @@ fn apply_preflight_outcome(
                     reason: reason.clone(),
                 },
             };
-            {
+            let mut removed = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let removed =
+                    st.remove_pending_preflight_for_key(&payload.draft_key, source_queue_id);
                 st.record_stale_lock(
                     &payload.draft_key,
                     &stale_annotation_ids,
@@ -282,6 +348,14 @@ fn apply_preflight_outcome(
                     reason.clone(),
                 );
                 st.local_notice = Some((true, reason.clone()));
+                removed
+            };
+            removed.push(req.request_id);
+            if request_id != req.request_id {
+                removed.push(request_id);
+            }
+            for id in removed {
+                let _ = ui.remove_preflight_context(id);
             }
             record_submit_notice(ui, &reason, Some(pending));
             runtime.bump_local();
@@ -302,10 +376,16 @@ fn apply_preflight_outcome(
                     reason: reason.clone(),
                 },
             };
-            {
+            let mut removed = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let removed =
+                    st.remove_pending_preflight_for_key(&payload.draft_key, source_queue_id);
                 st.local_notice = Some((true, reason.clone()));
+                removed
+            };
+            removed.push(req.request_id);
+            for id in removed {
+                let _ = ui.remove_preflight_context(id);
             }
             record_submit_notice(ui, &reason, Some(pending));
             runtime.bump_local();
@@ -338,11 +418,8 @@ pub fn handle_preflight_revalidate_notice(
 
     let snapshot = {
         let mut st = runtime.state.borrow_mut();
-        let Some(pending) = st.pending_preflight_submit.as_mut() else {
-            return None;
-        };
+        let pending = st.pending_preflight_submits.get_mut(&notice.request_id)?;
         if pending.revalidated_once
-            || pending.request_id != notice.request_id
             || pending.draft_key != notice.draft_key
             || pending.draft_version != notice.draft_version
         {
@@ -353,17 +430,24 @@ pub fn handle_preflight_revalidate_notice(
         pending.clone()
     };
 
+    let drop_this_slot = |ui: &UiStore, runtime: &ComposerRuntime, req_id: u64| {
+        let _ = runtime
+            .state
+            .borrow_mut()
+            .remove_pending_preflight_by_request(req_id);
+        cleanup_removed_preflight_contexts(ui, runtime, &[req_id]);
+        runtime.bump_local();
+    };
+
     // Direct sends must verify owner, draft_version, and exact annotations haven't drifted.
-    // Queued sends (`P1-3`, `WO-209c R2-P1-02`) MUST verify the queued item still exists in its
-    // owner's queue, its payload has not been edited or removed, AND the owner is neither paused
-    // nor stop-pending (and for auto-dequeue, still passes full `can_auto_dequeue_owner`).
+    // Queued sends (`P1-3`, `WO-209c R2-P1-02`, `P1-01`) MUST verify the queued item still exists
+    // in its owner's queue, its payload has not been edited or removed, AND the owner is neither
+    // paused nor stop-pending (and for auto-dequeue, still passes full `can_auto_dequeue_owner`).
     if let Some(qid) = snapshot.source_queue_id {
         let Some(owner_key) = snapshot.payload.thread_id.as_deref().map(|tid| {
             super::queue::queue_owner_key(snapshot.payload.remote_host_id.as_deref(), tid)
         }) else {
-            runtime.state.borrow_mut().pending_preflight_submit = None;
-            let _ = ui.clear_pending_preflight_review();
-            runtime.bump_local();
+            drop_this_slot(ui, runtime, snapshot.request_id);
             return None;
         };
         let (queue_intact, paused_or_stopping) = {
@@ -377,18 +461,14 @@ pub fn handle_preflight_revalidate_notice(
             (intact, blocked_by_stop)
         };
         if !queue_intact {
-            runtime.state.borrow_mut().pending_preflight_submit = None;
-            let _ = ui.clear_pending_preflight_review();
-            runtime.bump_local();
+            drop_this_slot(ui, runtime, snapshot.request_id);
             return None;
         }
         if paused_or_stopping
             || (snapshot.from_auto_dequeue
                 && !super::queue::can_auto_dequeue_owner(ui, runtime, &owner_key))
         {
-            runtime.state.borrow_mut().pending_preflight_submit = None;
-            let _ = ui.clear_pending_preflight_review();
-            runtime.bump_local();
+            drop_this_slot(ui, runtime, snapshot.request_id);
             return Some(ComposerSubmitDecision::Blocked {
                 reason: "队列已暂停或正在停止，已保留排队消息".to_owned(),
             });
@@ -408,16 +488,14 @@ pub fn handle_preflight_revalidate_notice(
             || current_version != snapshot.draft_version
             || current_annotations != snapshot.annotations
         {
-            runtime.state.borrow_mut().pending_preflight_submit = None;
-            let _ = ui.clear_pending_preflight_review();
-            runtime.bump_local();
+            drop_this_slot(ui, runtime, snapshot.request_id);
             return None;
         }
     }
 
     // Never bypass an active stale lock.
     if runtime.state.borrow().has_stale_lock(&snapshot.draft_key) {
-        runtime.state.borrow_mut().pending_preflight_submit = None;
+        drop_this_slot(ui, runtime, snapshot.request_id);
         return Some(ComposerSubmitDecision::Blocked {
             reason: "草稿仍存在未解除的过期批注锁".to_owned(),
         });
@@ -431,6 +509,10 @@ pub fn handle_preflight_revalidate_notice(
         thread_id: snapshot.payload.thread_id.clone(),
         annotations: snapshot.annotations.clone(),
     };
+    let ctx_queue_item_id = queue_item_id_for_context(&snapshot.payload, snapshot.source_queue_id);
+    if ui.preflight_context(snapshot.request_id).is_none() {
+        register_preflight_ctx_for_request(ui, &req, ctx_queue_item_id.clone());
+    }
     let reviewer: Rc<dyn PreflightReviewPort> = Rc::clone(&*ui.preflight_review.borrow());
     let outcome = reviewer.review_before_submit(ui, &req);
 
@@ -454,24 +536,24 @@ pub fn handle_preflight_revalidate_notice(
                     )
                 };
                 if !still_same {
-                    runtime.state.borrow_mut().pending_preflight_submit = None;
-                    let _ = ui.clear_pending_preflight_review();
-                    runtime.bump_local();
+                    drop_this_slot(ui, runtime, snapshot.request_id);
                     return None;
                 }
                 if paused_or_stopping
                     || (snapshot.from_auto_dequeue
                         && !super::queue::can_auto_dequeue_owner(ui, runtime, &owner_key))
                 {
-                    runtime.state.borrow_mut().pending_preflight_submit = None;
-                    let _ = ui.clear_pending_preflight_review();
-                    runtime.bump_local();
+                    drop_this_slot(ui, runtime, snapshot.request_id);
                     return Some(ComposerSubmitDecision::Blocked {
                         reason: "队列已暂停或正在停止，已保留排队消息".to_owned(),
                     });
                 }
             }
-            let _ = ui.clear_pending_preflight_review();
+            let _ = runtime
+                .state
+                .borrow_mut()
+                .remove_pending_preflight_by_request(snapshot.request_id);
+            cleanup_removed_preflight_contexts(ui, runtime, &[snapshot.request_id]);
             let decision = dispatch_send_draft_checked(
                 ui,
                 runtime,
@@ -489,7 +571,7 @@ pub fn handle_preflight_revalidate_notice(
         } => {
             {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let _ = st.remove_pending_preflight_by_request(snapshot.request_id);
                 st.record_stale_lock(
                     &snapshot.draft_key,
                     &stale_annotation_ids,
@@ -497,6 +579,10 @@ pub fn handle_preflight_revalidate_notice(
                     reason.clone(),
                 );
                 st.local_notice = Some((true, reason.clone()));
+            }
+            let _ = ui.remove_preflight_context(snapshot.request_id);
+            if request_id != snapshot.request_id {
+                let _ = ui.remove_preflight_context(request_id);
             }
             record_submit_notice(
                 ui,
@@ -524,11 +610,14 @@ pub fn handle_preflight_revalidate_notice(
         PreflightReviewOutcome::Loading { request_id } => {
             // Re-arm for a subsequent completion notice if another slot is still loading,
             // while strictly refusing to send while Loading!
-            if let Some(ref mut pending) = runtime.state.borrow_mut().pending_preflight_submit
-                && pending.request_id == request_id
-            {
-                pending.revalidated_once = false;
-            }
+            rearm_pending_slot_for_continuation(
+                ui,
+                runtime,
+                &req,
+                ctx_queue_item_id,
+                snapshot.request_id,
+                request_id,
+            );
             Some(ComposerSubmitDecision::AwaitingLoading { request_id })
         }
         PreflightReviewOutcome::NeedPage {
@@ -536,11 +625,14 @@ pub fn handle_preflight_revalidate_notice(
             thread_id,
             ..
         } => {
-            if let Some(ref mut pending) = runtime.state.borrow_mut().pending_preflight_submit
-                && pending.request_id == request_id
-            {
-                pending.revalidated_once = false;
-            }
+            rearm_pending_slot_for_continuation(
+                ui,
+                runtime,
+                &req,
+                ctx_queue_item_id,
+                snapshot.request_id,
+                request_id,
+            );
             Some(ComposerSubmitDecision::AwaitingPage {
                 request_id,
                 thread_id,
@@ -549,13 +641,40 @@ pub fn handle_preflight_revalidate_notice(
         PreflightReviewOutcome::Blocked { reason } => {
             {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let _ = st.remove_pending_preflight_by_request(snapshot.request_id);
                 st.local_notice = Some((true, reason.clone()));
             }
+            cleanup_removed_preflight_contexts(ui, runtime, &[snapshot.request_id]);
             record_submit_notice(ui, &reason, None);
             runtime.bump_local();
             Some(ComposerSubmitDecision::Blocked { reason })
         }
+    }
+}
+
+fn rearm_pending_slot_for_continuation(
+    ui: &UiStore,
+    runtime: &ComposerRuntime,
+    req: &PreflightReviewRequest,
+    ctx_queue_item_id: Option<String>,
+    prev_request_id: u64,
+    next_request_id: u64,
+) {
+    let mut st = runtime.state.borrow_mut();
+    if next_request_id == prev_request_id {
+        if let Some(pending) = st.pending_preflight_submits.get_mut(&prev_request_id) {
+            pending.revalidated_once = false;
+        }
+    } else if let Some(mut pending) = st.pending_preflight_submits.remove(&prev_request_id) {
+        pending.request_id = next_request_id;
+        pending.revalidated_once = false;
+        st.pending_preflight_submits
+            .insert(next_request_id, pending);
+        drop(st);
+        let _ = ui.remove_preflight_context(prev_request_id);
+        let mut rekeyed = req.clone();
+        rekeyed.request_id = next_request_id;
+        register_preflight_ctx_for_request(ui, &rekeyed, ctx_queue_item_id);
     }
 }
 
@@ -594,9 +713,9 @@ fn dispatch_send_draft_checked(
     match receipt.map(|r| r.outcome) {
         Some(SubmitDispatchOutcome::Accepted | SubmitDispatchOutcome::QueuedBackpressure) => {
             let mut queue_state_changed = source_queue_id.is_some();
-            {
+            let removed_reqs = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let removed = st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
                 st.stale_locks.remove(&draft_key);
                 st.local_notice = None;
                 if let Some(qid) = source_queue_id {
@@ -617,6 +736,10 @@ fn dispatch_send_draft_checked(
                         st.stop_pending_threads.remove(&owner_key);
                     }
                 }
+                removed
+            };
+            if !removed_reqs.is_empty() {
+                cleanup_removed_preflight_contexts(ui, runtime, &removed_reqs);
             }
             if queue_state_changed {
                 runtime.bump_queue();
@@ -634,18 +757,24 @@ fn dispatch_send_draft_checked(
                     ..
                 }) => {
                     if let Some(saved_payload) = snapshot_payload {
-                        let mut st = runtime.state.borrow_mut();
-                        st.pending_preflight_submit = Some(PendingSubmitSnapshot {
-                            request_id,
-                            owner,
-                            draft_key,
-                            draft_version,
-                            annotations,
-                            payload: saved_payload,
-                            source_queue_id,
-                            from_auto_dequeue,
-                            revalidated_once: false,
-                        });
+                        let evicted = runtime.state.borrow_mut().insert_pending_preflight(
+                            PendingSubmitSnapshot {
+                                request_id,
+                                owner,
+                                draft_key,
+                                draft_version,
+                                annotations,
+                                payload: saved_payload,
+                                source_queue_id,
+                                from_auto_dequeue,
+                                revalidated_once: false,
+                            },
+                        );
+                        for old_id in evicted {
+                            if old_id != request_id {
+                                let _ = ui.remove_preflight_context(old_id);
+                            }
+                        }
                     }
                     ComposerSubmitDecision::AwaitingPage {
                         request_id,
@@ -654,18 +783,24 @@ fn dispatch_send_draft_checked(
                 }
                 Some(PreflightReviewOutcome::Loading { request_id }) => {
                     if let Some(saved_payload) = snapshot_payload {
-                        let mut st = runtime.state.borrow_mut();
-                        st.pending_preflight_submit = Some(PendingSubmitSnapshot {
-                            request_id,
-                            owner,
-                            draft_key,
-                            draft_version,
-                            annotations,
-                            payload: saved_payload,
-                            source_queue_id,
-                            from_auto_dequeue,
-                            revalidated_once: false,
-                        });
+                        let evicted = runtime.state.borrow_mut().insert_pending_preflight(
+                            PendingSubmitSnapshot {
+                                request_id,
+                                owner,
+                                draft_key,
+                                draft_version,
+                                annotations,
+                                payload: saved_payload,
+                                source_queue_id,
+                                from_auto_dequeue,
+                                revalidated_once: false,
+                            },
+                        );
+                        for old_id in evicted {
+                            if old_id != request_id {
+                                let _ = ui.remove_preflight_context(old_id);
+                            }
+                        }
                     }
                     ComposerSubmitDecision::AwaitingLoading { request_id }
                 }
@@ -674,31 +809,52 @@ fn dispatch_send_draft_checked(
                     reason,
                     ..
                 }) => {
-                    let mut st = runtime.state.borrow_mut();
-                    st.pending_preflight_submit = None;
-                    st.record_stale_lock(
-                        &draft_key,
-                        &stale_annotation_ids,
-                        &annotations,
-                        reason.clone(),
-                    );
-                    st.local_notice = Some((true, reason.clone()));
+                    let removed = {
+                        let mut st = runtime.state.borrow_mut();
+                        let removed =
+                            st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
+                        st.record_stale_lock(
+                            &draft_key,
+                            &stale_annotation_ids,
+                            &annotations,
+                            reason.clone(),
+                        );
+                        st.local_notice = Some((true, reason.clone()));
+                        removed
+                    };
+                    for id in removed {
+                        let _ = ui.remove_preflight_context(id);
+                    }
                     ComposerSubmitDecision::StaleLocked {
                         stale_annotation_ids,
                         reason,
                     }
                 }
                 Some(PreflightReviewOutcome::Blocked { reason }) => {
-                    let mut st = runtime.state.borrow_mut();
-                    st.pending_preflight_submit = None;
-                    st.local_notice = Some((true, reason.clone()));
+                    let removed = {
+                        let mut st = runtime.state.borrow_mut();
+                        let removed =
+                            st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
+                        st.local_notice = Some((true, reason.clone()));
+                        removed
+                    };
+                    for id in removed {
+                        let _ = ui.remove_preflight_context(id);
+                    }
                     ComposerSubmitDecision::Blocked { reason }
                 }
                 _ => {
                     let reason = "发送前二次复核未就绪，已保留原草稿".to_owned();
-                    let mut st = runtime.state.borrow_mut();
-                    st.pending_preflight_submit = None;
-                    st.local_notice = Some((true, reason.clone()));
+                    let removed = {
+                        let mut st = runtime.state.borrow_mut();
+                        let removed =
+                            st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
+                        st.local_notice = Some((true, reason.clone()));
+                        removed
+                    };
+                    for id in removed {
+                        let _ = ui.remove_preflight_context(id);
+                    }
                     ComposerSubmitDecision::Blocked { reason }
                 }
             };
@@ -706,20 +862,28 @@ fn dispatch_send_draft_checked(
             decision
         }
         Some(SubmitDispatchOutcome::Rejected(reason)) => {
-            {
+            let removed = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let removed = st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
                 st.local_notice = Some((true, reason.clone()));
+                removed
+            };
+            if !removed.is_empty() {
+                cleanup_removed_preflight_contexts(ui, runtime, &removed);
             }
             runtime.bump_local();
             ComposerSubmitDecision::Blocked { reason }
         }
         None => {
             let reason = "发送未被核心层接管，已保留原内容".to_owned();
-            {
+            let removed = {
                 let mut st = runtime.state.borrow_mut();
-                st.pending_preflight_submit = None;
+                let removed = st.remove_pending_preflight_for_key(&draft_key, source_queue_id);
                 st.local_notice = Some((true, reason.clone()));
+                removed
+            };
+            if !removed.is_empty() {
+                cleanup_removed_preflight_contexts(ui, runtime, &removed);
             }
             runtime.bump_local();
             ComposerSubmitDecision::Blocked { reason }

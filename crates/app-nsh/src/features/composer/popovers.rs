@@ -120,6 +120,43 @@ pub fn toggle_composer_popover(
     next
 }
 
+/// Explicitly opens `target` popover (for command palette / custom intents) without toggling off
+/// or hitting the outside-click reopen debounce (`P1-12`).
+///
+/// P0-01: strictly refuses to open `ComposerPopoverKind::Permission` for remote threads or
+/// remote new-thread drafts.
+pub fn open_composer_popover(
+    store: &UiStore,
+    runtime: &ComposerRuntime,
+    target: ComposerPopoverKind,
+) -> Option<ComposerPopoverKind> {
+    if target == ComposerPopoverKind::Permission {
+        let is_remote = {
+            let model = store.model.borrow();
+            model.active_remote_thread.is_some() || model.remote_new_thread_draft.is_some()
+        };
+        if is_remote {
+            let mut st = runtime.state.borrow_mut();
+            if st.open_popover == Some(ComposerPopoverKind::Permission) {
+                st.open_popover = None;
+            }
+            drop(st);
+            runtime.bump_overlay_local(store);
+            return None;
+        }
+    }
+    {
+        let mut st = runtime.state.borrow_mut();
+        st.open_popover = Some(target);
+        st.last_popover_close_at = None;
+        st.slash_overlay.open = false;
+        st.mention_overlay.open = false;
+    }
+    runtime.bump_overlay_local(store);
+    runtime.bump_local();
+    Some(target)
+}
+
 /// Closes any currently open composer popover (used by outside-click scrim and `Esc`).
 pub fn close_composer_popover(store: &UiStore, runtime: &ComposerRuntime) -> bool {
     let closed = {

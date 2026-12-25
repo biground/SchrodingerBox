@@ -13,12 +13,14 @@
 //! 5. Static source audit proving zero `< 15px` UI font sizes and zero raw transcript token
 //!    subscriptions across all production files in `features/auxiliary/**`.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_core::element::create_root;
 use nsh_core::element::reactive::Runtime;
+use nsh_core::prelude::effect;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
@@ -31,11 +33,21 @@ use workbench_core::store::{GlobalScratchpadDraft, WorkbenchDb};
 use workbench_core::theme::ThemeMode;
 
 use crate::bridge::{apply_ui_effect_immediate, handle_intent, reduce};
+use crate::contracts::ports::{
+    ACTION_DOMAIN_AUXILIARY, ACTION_ENQUEUE_BTW_SELECTION, BtwSelectionPayload,
+    SYNTHETIC_QUOTE_BTW_CONCLUSION, SYNTHETIC_QUOTE_SCRATCHPAD_NOTE,
+    is_known_synthetic_quote_annotation,
+};
 use crate::contracts::{
     DraftMutation, DraftTarget, FeatureCtx, OverlayDismissTarget, RightPanelRoute, SessionSubTab,
     UiIntent, UnfocusedSelectionAction, WindowScope,
 };
 use crate::features::build_feature_ports;
+use crate::features::composer::{
+    install as install_composer,
+    slash::{ConfirmedSlashCommand, ConfirmedSlashKind},
+    state::runtime_for_store as composer_runtime_for_store,
+};
 use crate::store::{DirtyFlags, UiStore};
 use crate::theme::{ToastTone, UiPreferences};
 
@@ -44,10 +56,12 @@ use super::btw::{
     BtwSelectionInput,
 };
 use super::scratchpad::{
-    ComposerContentSnapshot, ScratchpadConflictResolution, ScratchpadDiskSnapshot,
-    ScratchpadExternalConflictAction, ScratchpadFlushOutcome, ScratchpadManager, ScratchpadNote,
-    ScratchpadPersistence, ScratchpadSendDecision, evaluate_send_draft_to_composer,
-    format_scratchpad_badge_label,
+    ComposerContentSnapshot, SCRATCHPAD_QUOTE_TARGET_ID, ScratchpadConflictResolution,
+    ScratchpadDiskSnapshot, ScratchpadExternalConflictAction, ScratchpadFlushOutcome,
+    ScratchpadManager, ScratchpadNote, ScratchpadPersistence, ScratchpadSendDecision,
+    evaluate_send_draft_to_composer, execute_send_conflict_resolution,
+    execute_send_note_to_composer, format_scratchpad_badge_label, resolve_scratchpad_save_owner,
+    run_debounced_scratchpad_flush_callback,
 };
 use super::{AUX_DOMAIN_ID, install_with_persistence};
 
@@ -57,6 +71,21 @@ fn with_reactive_runtime<R>(f: impl FnOnce() -> R) -> R {
     let rt = Runtime::default();
     let _entered = rt.enter();
     let (owner, result) = create_root(f);
+    owner.dispose();
+    result
+}
+
+/// Runs a test with `UiStore` + `FeatureCtx` mounted inside a root owner that has already exited
+/// `create_root`'s initial `begin_updates` batch (matching `composer/tests.rs` and `store/rows.rs`),
+/// so reactive `effect`s fire immediately on creation and on every subsequent signal write.
+fn with_mounted_test_ctx<R>(
+    model: WorkbenchStore,
+    f: impl FnOnce(Rc<UiStore>, FeatureCtx) -> R,
+) -> R {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, (ui, cx)) = create_root(|| make_feature_ctx(model));
+    let result = f(ui, cx);
     owner.dispose();
     result
 }
@@ -1662,5 +1691,754 @@ fn btw_follow_up_retry_stop_close_and_observer_wrong_thread_drop() {
         assert_eq!(sess.mode, BtwPanelMode::Queue);
         assert!(sess.messages.is_empty());
         assert!(!sess.is_streaming());
+    });
+}
+
+// =========================================================================
+// Wave 2B (`213e`) Closure Tests: P1-02, P1-04, P1-08, P1-11, P1-12, P1-15
+// =========================================================================
+
+#[test]
+fn wo213e_p1_02_btw_and_scratchpad_synthetic_quotes_align_with_contracts_and_pass_validator() {
+    assert_eq!(BTW_CONCLUSION_TARGET_ID, SYNTHETIC_QUOTE_BTW_CONCLUSION);
+    assert_eq!(SCRATCHPAD_QUOTE_TARGET_ID, SYNTHETIC_QUOTE_SCRATCHPAD_NOTE);
+
+    // 1. `/btw` conclusion quote annotation passes `is_known_synthetic_quote_annotation`.
+    let scope = BtwOwnerScope::local_thread("thr-cite", "引用测试");
+    let mut sess = super::btw::BtwSessionState::new(scope);
+    sess.messages.push(super::btw::BtwChatMessage {
+        id: "btw-a-1".to_owned(),
+        role: super::btw::BtwMessageRole::Assistant,
+        content: "这是经过验证的旁白结论摘录".to_owned(),
+        streaming: false,
+        error: None,
+    });
+    let btw_ann = sess
+        .build_conclusion_quote_annotation("btw-cite-1".to_owned())
+        .expect("conclusion quote annotation");
+    assert_eq!(btw_ann.target_item_id, SYNTHETIC_QUOTE_BTW_CONCLUSION);
+    assert!(is_known_synthetic_quote_annotation(&btw_ann));
+
+    // 2. Scratchpad note quote annotation passes `is_known_synthetic_quote_annotation`.
+    let mut sp = ScratchpadManager::new(ScratchpadPersistence::in_memory());
+    let note_id = sp.active_note_id.clone().expect("default note");
+    let _ = sp.edit_active_content("草稿纸待引用笔记正文".to_owned(), 1_000);
+    let sp_intent = sp
+        .build_quote_note_intent(&note_id, DraftTarget::Thread("thr-cite".to_owned()))
+        .expect("scratchpad quote intent");
+    let sp_ann = match sp_intent {
+        UiIntent::MutateDraft {
+            mutation: DraftMutation::UpsertAnnotation(ann),
+            ..
+        } => ann,
+        other => panic!("expected UpsertAnnotation, got {other:?}"),
+    };
+    assert_eq!(sp_ann.target_item_id, SYNTHETIC_QUOTE_SCRATCHPAD_NOTE);
+    assert!(is_known_synthetic_quote_annotation(&sp_ann));
+}
+
+#[test]
+fn wo213e_p1_04_btw_selection_single_consumer_enqueues_exact_old_message_and_never_falls_back() {
+    with_reactive_runtime(|| {
+        let mut thread = make_thread("thr-p1-04", "选区隔离会话", "旧消息 A 正文内容");
+        thread.transcript.push(TranscriptItem::assistant(
+            "a-tail",
+            "尾部最新消息 B 绝不能被误收集",
+            "12:05",
+            false,
+        ));
+        let model = make_store_with_threads(vec![thread], Some("thr-p1-04"));
+        let (ui, cx) = make_feature_ctx(model);
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        // 1. Dispatch exact old message A selection via `ACTION_DOMAIN_AUXILIARY / ACTION_ENQUEUE_BTW_SELECTION`.
+        let payload = BtwSelectionPayload {
+            host_id: None,
+            shared_workspace_id: None,
+            thread_id: Some("thr-p1-04".to_owned()),
+            item_id: "a-1".to_owned(),
+            item_seq: Some(2),
+            start_utf16: 0,
+            end_utf16: 5,
+            selected_text: "旧消息 A".to_owned(),
+        };
+        handle_intent(
+            &ui,
+            UiIntent::Custom {
+                domain: ACTION_DOMAIN_AUXILIARY,
+                action: ACTION_ENQUEUE_BTW_SELECTION.to_owned(),
+                payload: payload.encode(),
+            },
+        );
+        // Immediately simulate the companion `TriggerSelectionAction(SendToBtw)` broadcast arriving
+        // after `207` already dispatched `ACTION_ENQUEUE_BTW_SELECTION` -> zero duplicate enqueue!
+        handle_intent(
+            &ui,
+            UiIntent::TriggerSelectionAction(UnfocusedSelectionAction::SendToBtw),
+        );
+
+        let scope = BtwOwnerScope::from_store(&ui.model.borrow());
+        {
+            let guard = ctrl.borrow();
+            let queue = guard.btw.queue_for(&scope.storage_key());
+            assert_eq!(queue.len(), 1, "must enqueue exactly once");
+            assert_eq!(queue[0].target_item_id, "a-1");
+            assert_eq!(queue[0].source_start, 0);
+            assert_eq!(queue[0].source_end, 5);
+            assert_eq!(queue[0].quote, "旧消息 A");
+            assert!(
+                !guard
+                    .btw
+                    .session_for(&scope.storage_key())
+                    .unwrap()
+                    .is_streaming(),
+                "enqueuing selection must trigger zero network requests"
+            );
+        }
+
+        // 2. Clear queue and trigger bare B key (`SendToBtw`) with NO selection -> must NOT collect
+        //    tail message `a-tail`, only open `/btw` queue with zero items and zero network requests!
+        ctrl.borrow_mut().btw.clear_queue(&scope.storage_key());
+        ui.signals.right_panel_open.set(false);
+        handle_intent(
+            &ui,
+            UiIntent::TriggerSelectionAction(UnfocusedSelectionAction::SendToBtw),
+        );
+        assert_eq!(
+            ui.signals.right_panel_route.get_untracked(),
+            RightPanelRoute::Session(SessionSubTab::Btw)
+        );
+        assert!(ui.signals.right_panel_open.get_untracked());
+        {
+            let guard = ctrl.borrow();
+            assert!(
+                guard.btw.queue_for(&scope.storage_key()).is_empty(),
+                "bare B key without real selection must NEVER collect tail message B"
+            );
+            assert!(
+                !guard
+                    .btw
+                    .session_for(&scope.storage_key())
+                    .unwrap()
+                    .is_streaming()
+            );
+        }
+    });
+}
+
+#[test]
+fn wo213e_p1_08_scratchpad_debounced_flush_anchors_stable_owner_and_ignores_stale_revisions() {
+    let dir = temp_test_dir("p1-08-stable-owner");
+    let store_path = dir.join("scratchpad_notes.json");
+
+    let model = make_store_with_threads(
+        vec![make_thread("thr-p1-08", "防抖保存会话", "正文")],
+        Some("thr-p1-08"),
+    );
+    with_mounted_test_ctx(model, |ui, cx| {
+        let ctrl = install_with_persistence(
+            &cx,
+            ScratchpadPersistence::with_file_path(store_path.clone()),
+        );
+
+        // Simulate an inner `dynamic` input callback running inside a short-lived Owner that gets
+        // disposed on the very next redraw.
+        let (ephemeral_owner, (rev1, rev2, resolved_owner)) = create_root(|| {
+            let r1 = ctrl
+                .borrow_mut()
+                .scratchpad
+                .edit_active_content("第 1 次键入".to_owned(), 1_000)
+                .expect("rev1");
+            let r2 = ctrl
+                .borrow_mut()
+                .scratchpad
+                .edit_active_content("第 2 次最终键入".to_owned(), 1_100)
+                .expect("rev2");
+            let owner = resolve_scratchpad_save_owner(&ui, &ctrl.borrow());
+            (r1, r2, owner)
+        });
+
+        // Dispose the ephemeral inner `dynamic` owner (simulating immediate re-render!).
+        ephemeral_owner.dispose();
+        assert!(!ephemeral_owner.is_live());
+        assert!(
+            resolved_owner.is_live(),
+            "debounced save owner must stay live after inner dynamic redraw disposes its owner"
+        );
+        assert!(
+            ctrl.borrow().save_owner.is_some_and(|o| o.is_live()),
+            "AuxController.save_owner must remain live"
+        );
+
+        // Stale timer callback for `rev1` MUST NOT write to disk.
+        assert_eq!(
+            run_debounced_scratchpad_flush_callback(&ui, &ctrl, rev1),
+            None
+        );
+        assert_eq!(ctrl.borrow().scratchpad.disk_write_count, 0);
+        assert!(ctrl.borrow().scratchpad.dirty);
+
+        // Latest timer callback for `rev2` flushes cleanly to disk!
+        let flushed = run_debounced_scratchpad_flush_callback(&ui, &ctrl, rev2);
+        assert!(matches!(
+            flushed,
+            Some(ScratchpadFlushOutcome::Saved {
+                revision,
+                write_count: 1,
+            }) if revision == rev2
+        ));
+        assert!(!ctrl.borrow().scratchpad.dirty);
+
+        let disk = ctrl
+            .borrow()
+            .scratchpad
+            .persistence
+            .read_disk()
+            .expect("read")
+            .expect("disk file exists");
+        assert_eq!(disk.snapshot.notes[0].content, "第 2 次最终键入");
+
+        // Graceful shutdown fallback flushes any pending dirty edit automatically.
+        let _ = ctrl
+            .borrow_mut()
+            .scratchpad
+            .edit_active_content("关闭前未满防抖窗口的编辑".to_owned(), 2_000);
+        assert!(ctrl.borrow().scratchpad.dirty);
+        ui.signals.shutdown_closing.set(true);
+        assert!(
+            !ctrl.borrow().scratchpad.dirty,
+            "shutdown_closing fallback must flush dirty scratchpad notes"
+        );
+        let disk_after_shutdown = ctrl
+            .borrow()
+            .scratchpad
+            .persistence
+            .read_disk()
+            .expect("read")
+            .expect("disk file exists");
+        assert_eq!(
+            disk_after_shutdown.snapshot.notes[0].content,
+            "关闭前未满防抖窗口的编辑"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn wo213e_p1_11_scratchpad_replace_handles_confirmed_slash_annotations_refs_switch_and_cancel() {
+    with_reactive_runtime(|| {
+        let model = make_store_with_threads(
+            vec![
+                make_thread("thr-1", "主会话 1", "正文 1"),
+                make_thread("thr-2", "主会话 2", "正文 2"),
+            ],
+            Some("thr-1"),
+        );
+        let (ui, cx) = make_feature_ctx(model);
+        install_composer(&cx);
+        let composer_rt = composer_runtime_for_store(&ui);
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        let create_note = |title: &str, body: &str| {
+            let mut guard = ctrl.borrow_mut();
+            let id = guard
+                .scratchpad
+                .create_note(Some(title.to_owned()), None, 1_000);
+            let _ = guard.scratchpad.edit_active_content(body.to_owned(), 1_001);
+            id
+        };
+
+        // 1. ONLY confirmed slash command -> triggers conflict with non-persistable warning;
+        //    DirectReplace clears `confirmed_slash_by_draft` so old command NEVER leaks into new body!
+        let note_slash = create_note("替换命令笔记", "替换后的干净正文");
+        composer_rt
+            .state
+            .borrow_mut()
+            .confirmed_slash_by_draft
+            .insert(
+                "thr-1".to_owned(),
+                ConfirmedSlashCommand {
+                    name: "review".to_owned(),
+                    kind: ConfirmedSlashKind::HarnessCommand {
+                        harness: HarnessKind::Codex,
+                    },
+                },
+            );
+        assert!(
+            !execute_send_note_to_composer(&cx, &ctrl, &note_slash),
+            "confirmed slash command alone MUST trigger conflict confirmation"
+        );
+        {
+            let guard = ctrl.borrow();
+            let conflict = guard
+                .scratchpad
+                .send_conflict
+                .as_ref()
+                .expect("conflict modal opened for confirmed slash");
+            assert!(conflict.composer_has_confirmed_slash);
+            assert_eq!(
+                conflict.composer_confirmed_slash_label.as_deref(),
+                Some("/review")
+            );
+            assert!(!conflict.composer_has_savable_content);
+            let warn = conflict
+                .non_persistable_warning()
+                .expect("non-persistable warning required");
+            assert!(warn.contains("已确认命令"));
+        }
+        assert!(execute_send_conflict_resolution(
+            &cx,
+            &ctrl,
+            ScratchpadConflictResolution::DirectReplace,
+        ));
+        assert_eq!(
+            ui.model.borrow().draft_payload_for(Some("thr-1")).text,
+            "替换后的干净正文"
+        );
+        assert!(
+            !cx.composer_extra_snapshot("thr-1").has_confirmed_slash,
+            "replacing draft MUST clear confirmed_slash_by_draft"
+        );
+
+        // 2. ONLY annotation -> triggers conflict + non-persistable warning; SaveCurrentAndReplace
+        //    replaces body, clears annotation, and does NOT create a fake empty backup note.
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::SetText(String::new()),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::UpsertAnnotation(DraftAnnotation::new(
+                    "ann-only",
+                    "a-1",
+                    0..4,
+                    "批注摘录",
+                    "备注",
+                )),
+            },
+        );
+        let note_ann = create_note("覆盖仅批注", "覆盖批注的新文本");
+        assert!(!execute_send_note_to_composer(&cx, &ctrl, &note_ann));
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .send_conflict
+                .as_ref()
+                .and_then(|c| c.non_persistable_warning())
+                .is_some()
+        );
+        let notes_before_ann_replace = ctrl.borrow().scratchpad.notes.len();
+        assert!(execute_send_conflict_resolution(
+            &cx,
+            &ctrl,
+            ScratchpadConflictResolution::SaveCurrentAndReplace,
+        ));
+        assert!(
+            ui.model
+                .borrow()
+                .draft_annotations_for(Some("thr-1"))
+                .is_empty()
+        );
+        assert!(
+            ctrl.borrow().scratchpad.notes.len() <= notes_before_ann_replace,
+            "annotation-only composer has no savable draft body and must not save a bogus empty note"
+        );
+
+        // 3. ONLY reference -> triggers conflict + DirectReplace clears reference.
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::SetText(String::new()),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::AttachReference(ThreadReference::local(
+                    "thr-ref",
+                    "旧引用",
+                    HarnessKind::Codex,
+                )),
+            },
+        );
+        let note_ref = create_note("覆盖仅引用", "覆盖引用的新文本");
+        assert!(!execute_send_note_to_composer(&cx, &ctrl, &note_ref));
+        assert!(execute_send_conflict_resolution(
+            &cx,
+            &ctrl,
+            ScratchpadConflictResolution::DirectReplace,
+        ));
+        assert!(
+            ui.model
+                .borrow()
+                .draft_references_for(Some("thr-1"))
+                .is_empty()
+        );
+
+        // 4. Mixed text + image + annotation + confirmed slash -> SaveCurrentAndReplace backs up
+        //    savable text+image, warns clearly, replaces body, and clears BOTH annotation & slash.
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::SetText("混合旧正文".to_owned()),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::AttachImage(sample_image("img-mix", "mix.png")),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-1".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::UpsertAnnotation(DraftAnnotation::new(
+                    "ann-mix",
+                    "a-1",
+                    0..4,
+                    "混合批注",
+                    "说明",
+                )),
+            },
+        );
+        composer_rt
+            .state
+            .borrow_mut()
+            .confirmed_slash_by_draft
+            .insert(
+                "thr-1".to_owned(),
+                ConfirmedSlashCommand {
+                    name: "plan".to_owned(),
+                    kind: ConfirmedSlashKind::AgyCommand,
+                },
+            );
+        let note_mix = create_note("混合替换目标", "替换后的混合正文");
+        assert!(!execute_send_note_to_composer(&cx, &ctrl, &note_mix));
+        {
+            let guard = ctrl.borrow();
+            let c = guard.scratchpad.send_conflict.as_ref().expect("conflict");
+            assert!(c.composer_has_savable_content);
+            assert!(c.non_persistable_warning().is_some());
+        }
+        assert!(execute_send_conflict_resolution(
+            &cx,
+            &ctrl,
+            ScratchpadConflictResolution::SaveCurrentAndReplace,
+        ));
+        assert_eq!(
+            ui.model.borrow().draft_payload_for(Some("thr-1")).text,
+            "替换后的混合正文"
+        );
+        assert!(
+            ui.model
+                .borrow()
+                .draft_annotations_for(Some("thr-1"))
+                .is_empty()
+        );
+        assert!(!cx.composer_extra_snapshot("thr-1").has_confirmed_slash);
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .notes
+                .iter()
+                .any(|n| n.content == "混合旧正文" && n.images.len() == 1),
+            "savable text + image must be backed up as a scratchpad note"
+        );
+
+        // 5. Session switch while conflict modal is open -> aborts safely, preserving original draft
+        //    AND original note untouched!
+        composer_rt
+            .state
+            .borrow_mut()
+            .confirmed_slash_by_draft
+            .insert(
+                "thr-1".to_owned(),
+                ConfirmedSlashCommand {
+                    name: "keep".to_owned(),
+                    kind: ConfirmedSlashKind::AgyCommand,
+                },
+            );
+        let note_switch = create_note("切换测试笔记", "绝不能被误删的笔记");
+        assert!(!execute_send_note_to_composer(&cx, &ctrl, &note_switch));
+        ui.model.borrow_mut().active_thread_id = Some("thr-2".to_owned());
+        assert!(
+            !execute_send_conflict_resolution(
+                &cx,
+                &ctrl,
+                ScratchpadConflictResolution::SaveCurrentAndReplace,
+            ),
+            "switching active thread during modal must abort replacement"
+        );
+        assert_eq!(
+            ui.model.borrow().draft_payload_for(Some("thr-1")).text,
+            "替换后的混合正文"
+        );
+        assert!(cx.composer_extra_snapshot("thr-1").has_confirmed_slash);
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .notes
+                .iter()
+                .any(|n| n.id == note_switch && n.content == "绝不能被误删的笔记")
+        );
+
+        // 6. Cancel preserves draft, confirmed slash, and original note untouched.
+        ui.model.borrow_mut().active_thread_id = Some("thr-1".to_owned());
+        assert!(!execute_send_note_to_composer(&cx, &ctrl, &note_switch));
+        assert!(!execute_send_conflict_resolution(
+            &cx,
+            &ctrl,
+            ScratchpadConflictResolution::Cancel,
+        ));
+        assert!(ctrl.borrow().scratchpad.send_conflict.is_none());
+        assert!(cx.composer_extra_snapshot("thr-1").has_confirmed_slash);
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .notes
+                .iter()
+                .any(|n| n.id == note_switch)
+        );
+    });
+}
+
+#[test]
+fn wo213e_p1_12_aux_palette_commands_execute_end_to_end() {
+    with_reactive_runtime(|| {
+        let model = make_store_with_threads(
+            vec![make_thread("thr-pal", "命令面板会话", "正文")],
+            Some("thr-pal"),
+        );
+        let (ui, cx) = make_feature_ctx(model);
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        for cmd_id in [
+            "aux.open_btw",
+            "aux.open_scratchpad",
+            "aux.save_composer_to_scratchpad",
+        ] {
+            assert!(
+                cx.ports.palette_commands.has_handler(cmd_id),
+                "palette command `{cmd_id}` must have an executable handler"
+            );
+        }
+
+        // 1. aux.open_btw
+        assert!(cx.ports.palette_commands.execute(&cx, "aux.open_btw"));
+        assert_eq!(
+            ui.signals.right_panel_route.get_untracked(),
+            RightPanelRoute::Session(SessionSubTab::Btw)
+        );
+        assert!(ui.signals.right_panel_open.get_untracked());
+
+        // 2. aux.open_scratchpad
+        assert!(
+            cx.ports
+                .palette_commands
+                .execute(&cx, "aux.open_scratchpad")
+        );
+        assert_eq!(
+            ui.signals.right_panel_route.get_untracked(),
+            RightPanelRoute::Scratchpad
+        );
+
+        // 3. aux.save_composer_to_scratchpad
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-pal".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::SetText("通过 Ctrl+K 保存的草稿正文".to_owned()),
+            },
+        );
+        assert!(
+            cx.ports
+                .palette_commands
+                .execute(&cx, "aux.save_composer_to_scratchpad")
+        );
+        assert_eq!(
+            ui.model.borrow().draft_payload_for(Some("thr-pal")).text,
+            ""
+        );
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .notes
+                .iter()
+                .any(|n| n.content == "通过 Ctrl+K 保存的草稿正文")
+        );
+
+        // 4. Compatibility fallback via `domain == "palette"` custom intent.
+        ui.signals.right_panel_open.set(false);
+        handle_intent(
+            &ui,
+            UiIntent::Custom {
+                domain: "palette",
+                action: "aux.open_btw".to_owned(),
+                payload: Some("辅助工具".to_owned()),
+            },
+        );
+        assert!(ui.signals.right_panel_open.get_untracked());
+        assert_eq!(
+            ui.signals.right_panel_route.get_untracked(),
+            RightPanelRoute::Session(SessionSubTab::Btw)
+        );
+    });
+}
+
+#[test]
+fn wo213e_p1_15_fifty_btw_stream_deltas_never_rebuild_scratchpad_or_btw_structure() {
+    let model = make_store_with_threads(
+        vec![make_thread("thr-stream", "流式隔离会话", "上下文")],
+        Some("thr-stream"),
+    );
+    with_mounted_test_ctx(model, |ui, cx| {
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        let scope = BtwOwnerScope::from_store(&ui.model.borrow());
+        let owner_key = scope.storage_key();
+        let req_id = {
+            let mut guard = ctrl.borrow_mut();
+            guard.btw.ensure_session(&scope).queue_question_text = "流式性能验证".into();
+            let model = ui.model.borrow();
+            match guard
+                .btw
+                .start_explain(&scope, &model)
+                .expect("start explain")
+                .ask_command
+                .expect("ask command")
+            {
+                UiCommand::AskBtwSideExplain { request_id, .. } => request_id,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        };
+
+        let btw_structure_rebuilds = Rc::new(Cell::new(0usize));
+        let scratchpad_rebuilds = Rc::new(Cell::new(0usize));
+        let btw_stream_rebuilds = Rc::new(Cell::new(0usize));
+
+        let btw_struct_sig = ctrl.borrow().btw_structure_rev;
+        let btw_stream_sig = ctrl.borrow().btw_stream_rev;
+        let scratchpad_sig = ctrl.borrow().scratchpad_rev;
+
+        // Subscribe to the EXACT signal sets used by outer `/btw`, Scratchpad, and the active
+        // streaming text leaf inside a dedicated root whose initial update round completes on exit.
+        let (eff_owner, ()) = create_root(|| {
+            {
+                let cnt = Rc::clone(&btw_structure_rebuilds);
+                let aux_rev = ui.signals.aux_rev;
+                effect(move || {
+                    let _ = aux_rev.get();
+                    let _ = btw_struct_sig.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+            {
+                let cnt = Rc::clone(&scratchpad_rebuilds);
+                let theme_mode = ui.signals.theme_mode;
+                let overlay_rev = ui.signals.overlay_rev;
+                effect(move || {
+                    let _ = scratchpad_sig.get();
+                    let _ = theme_mode.get();
+                    let _ = overlay_rev.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+            {
+                let cnt = Rc::clone(&btw_stream_rebuilds);
+                let store_stream = ui.signals.btw_stream_rev;
+                effect(move || {
+                    let _ = btw_stream_sig.get();
+                    let _ = store_stream.get();
+                    cnt.set(cnt.get() + 1);
+                });
+            }
+        });
+
+        // Verify all 3 reactive effects ran once on mount, then reset counters before streaming.
+        assert_eq!(btw_structure_rebuilds.get(), 1);
+        assert_eq!(scratchpad_rebuilds.get(), 1);
+        assert_eq!(btw_stream_rebuilds.get(), 1);
+        btw_structure_rebuilds.set(0);
+        scratchpad_rebuilds.set(0);
+        btw_stream_rebuilds.set(0);
+
+        let init_struct_rev = btw_struct_sig.get_untracked();
+        let init_sp_rev = scratchpad_sig.get_untracked();
+        let init_aux_rev = ui.signals.aux_rev.get_untracked();
+        let init_stream_rev = btw_stream_sig.get_untracked();
+
+        // Push 50 consecutive `CoreEvent::BtwExplainDelta` events through the real reducer + observer!
+        for i in 0..50usize {
+            dispatch_core_event_through_reducer(
+                &ui,
+                CoreEvent::BtwExplainDelta {
+                    request_id: req_id.clone(),
+                    thread_id: "thr-stream".to_owned(),
+                    delta: format!("片{i}"),
+                },
+            );
+        }
+
+        assert_eq!(
+            btw_structure_rebuilds.get(),
+            0,
+            "50 BtwExplainDelta events MUST cause 0 outer /btw structural rebuilds"
+        );
+        assert_eq!(
+            scratchpad_rebuilds.get(),
+            0,
+            "50 BtwExplainDelta events MUST cause 0 Scratchpad rebuilds"
+        );
+        assert_eq!(btw_struct_sig.get_untracked(), init_struct_rev);
+        assert_eq!(scratchpad_sig.get_untracked(), init_sp_rev);
+        assert_eq!(ui.signals.aux_rev.get_untracked(), init_aux_rev);
+        assert_eq!(btw_stream_sig.get_untracked(), init_stream_rev + 50);
+        assert!(
+            btw_stream_rebuilds.get() >= 50,
+            "active streaming text leaf must receive every incremental delta update"
+        );
+
+        let accumulated = ctrl
+            .borrow()
+            .btw
+            .session_for(&owner_key)
+            .unwrap()
+            .latest_assistant_conclusion()
+            .expect("accumulated streaming content");
+        assert!(accumulated.contains("片0") && accumulated.contains("片49"));
+
+        // Finishing the turn triggers structural /btw refresh and STILL 0 Scratchpad rebuilds!
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainFinished {
+                request_id: req_id,
+                thread_id: "thr-stream".to_owned(),
+                ok: true,
+                error: None,
+            },
+        );
+        assert!(btw_structure_rebuilds.get() >= 1);
+        assert_eq!(scratchpad_rebuilds.get(), 0);
+
+        eff_owner.dispose();
     });
 }

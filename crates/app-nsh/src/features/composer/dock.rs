@@ -2381,10 +2381,18 @@ pub fn dispatch_stop_active_turn(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let owner_key = queue_owner_key(host_clean.as_deref(), &tid);
-    {
+    let cancelled_preflight_ids = {
         let mut st = runtime.state.borrow_mut();
         st.stop_pending_threads.insert(owner_key.clone());
         st.queue.pause_owner(&owner_key);
+        st.remove_pending_preflight_for_queue_owner(&owner_key)
+    };
+    if !cancelled_preflight_ids.is_empty() {
+        super::preflight::cleanup_removed_preflight_contexts(
+            &cx.store,
+            runtime,
+            &cancelled_preflight_ids,
+        );
     }
     runtime.bump_queue();
     runtime.bump_local();

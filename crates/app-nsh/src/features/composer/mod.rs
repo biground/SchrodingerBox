@@ -32,13 +32,16 @@ use std::time::Instant;
 
 use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
+use workbench_core::model::HarnessKind;
 
+use crate::contracts::ports::{ComposerDraftBridgePort, ComposerExtraSnapshot};
 use crate::contracts::{
     FeatureCtx, OverlayDismissTarget, PreflightRevalidateNotice, UiIntent,
     set_ghost_present_receipt_hook,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::UiStore;
+use crate::store::{DirtyFlags, UiStore};
+use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, QuotaBackcalcEstimate, QuotaBackcalcWindowSpec, QuotaModelFamily,
@@ -48,8 +51,8 @@ pub use usage_bar::{
     format_local_reset_with_today, format_quota_countdown,
 };
 
-use self::popovers::{ComposerPopoverKind, close_composer_popover};
-use self::preflight::handle_preflight_revalidate_notice;
+use self::popovers::{ComposerPopoverKind, close_composer_popover, open_composer_popover};
+use self::preflight::{cleanup_removed_preflight_contexts, handle_preflight_revalidate_notice};
 use self::queue::{
     enqueue_draft_for_composer, handle_steer_or_queue_intent, process_pending_thread_transitions,
 };
@@ -58,6 +61,37 @@ use self::state::{
     ComposerRuntime, ComposerState, route_ghost_present_receipt_to_runtimes, runtime_for_store,
     snapshot_authoritative_composer_target, try_runtime_for_store_ref,
 };
+
+struct ComposerDraftBridge {
+    runtime: Rc<ComposerRuntime>,
+}
+
+impl ComposerDraftBridgePort for ComposerDraftBridge {
+    fn snapshot_for(&self, _ui: &UiStore, draft_key: &str) -> ComposerExtraSnapshot {
+        let st = self.runtime.state.borrow();
+        let confirmed = st.confirmed_slash_by_draft.get(draft_key);
+        let has_config_override = st.draft_model_overrides.contains_key(draft_key)
+            || st.draft_thinking_overrides.contains_key(draft_key);
+        ComposerExtraSnapshot {
+            has_confirmed_slash: confirmed.is_some(),
+            confirmed_slash_label: confirmed.map(slash::ConfirmedSlashCommand::display_command),
+            has_config_override,
+        }
+    }
+
+    fn clear_extras_for(&self, _ui: &UiStore, draft_key: &str) {
+        let changed = {
+            let mut st = self.runtime.state.borrow_mut();
+            let removed_slash = st.confirmed_slash_by_draft.remove(draft_key).is_some();
+            let removed_model = st.draft_model_overrides.remove(draft_key).is_some();
+            let removed_thinking = st.draft_thinking_overrides.remove(draft_key).is_some();
+            removed_slash || removed_model || removed_thinking
+        };
+        if changed {
+            self.runtime.bump_local();
+        }
+    }
+}
 
 /// One-time root installation hook for WO-208 (`features/composer`).
 ///
@@ -113,6 +147,12 @@ pub fn install(cx: &FeatureCtx) {
             let _ = handle_preflight_revalidate_notice(ui, &rt, notice);
         },
     );
+
+    // 4b. Cross-domain draft extras bridge (`P1-11`: exposes confirmed slash & scoped config
+    //     overrides to `212` Scratchpad and clears them atomically on replacement).
+    cx.set_composer_draft_bridge(Rc::new(ComposerDraftBridge {
+        runtime: Rc::clone(&runtime),
+    }));
 
     // 5. Shared ghost-text presentation receipt hook (`P2-2`: routes genuine presented receipts
     //    emitted by `202`/`216` into live composer trackers without ever synthesizing receipts).
@@ -215,7 +255,7 @@ pub(crate) fn reconcile_composer_on_authoritative_target_change(
     target_changed || gen_changed
 }
 
-fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> bool {
+fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> (bool, Vec<u64>) {
     if let Some(inner) = operation
         .strip_prefix("StopRemoteThread(")
         .and_then(|s| s.strip_suffix(')'))
@@ -224,7 +264,8 @@ fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> 
         let owner_key = queue::queue_owner_key(Some(host_id), thread_id);
         let removed = st.stop_pending_threads.remove(&owner_key);
         st.queue.pause_owner(&owner_key);
-        return removed;
+        let cancelled = st.remove_pending_preflight_for_queue_owner(&owner_key);
+        return (removed, cancelled);
     }
     if operation == "StopRemoteThread" {
         let remote_keys: Vec<String> = st
@@ -233,11 +274,13 @@ fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> 
             .filter(|k| k.starts_with("remote::"))
             .cloned()
             .collect();
+        let mut cancelled = Vec::new();
         for key in &remote_keys {
             st.stop_pending_threads.remove(key);
             st.queue.pause_owner(key);
+            cancelled.extend(st.remove_pending_preflight_for_queue_owner(key));
         }
-        return !remote_keys.is_empty();
+        return (!remote_keys.is_empty(), cancelled);
     }
     if let Some(tid) = operation
         .strip_prefix("StopTurn(")
@@ -246,7 +289,8 @@ fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> 
         let owner_key = queue::queue_owner_key(None, tid);
         let removed = st.stop_pending_threads.remove(&owner_key);
         st.queue.pause_owner(&owner_key);
-        return removed;
+        let cancelled = st.remove_pending_preflight_for_queue_owner(&owner_key);
+        return (removed, cancelled);
     }
     if operation == "StopTurn" {
         let local_keys: Vec<String> = st
@@ -255,13 +299,15 @@ fn clear_stop_pending_on_stop_error(st: &mut ComposerState, operation: &str) -> 
             .filter(|k| !k.starts_with("remote::"))
             .cloned()
             .collect();
+        let mut cancelled = Vec::new();
         for key in &local_keys {
             st.stop_pending_threads.remove(key);
             st.queue.pause_owner(key);
+            cancelled.extend(st.remove_pending_preflight_for_queue_owner(key));
         }
-        return !local_keys.is_empty();
+        return (!local_keys.is_empty(), cancelled);
     }
-    false
+    (false, Vec::new())
 }
 
 /// Mounts the floating optical composer dock slot ONCE into `shell/layout.rs`.
@@ -276,6 +322,7 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
     let mut needs_overlay_bump = false;
     let mut needs_queue_bump = false;
     let mut check_authoritative_target = false;
+    let mut cancelled_preflight_ids: Vec<u64> = Vec::new();
 
     // 1. Feed prediction cache lifecycle (strictly non-streaming events).
     {
@@ -348,6 +395,9 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                     st.confirmed_slash_by_draft.remove(tid);
                     st.stale_locks.remove(tid);
                     st.clear_draft_config_overrides(tid);
+                    cancelled_preflight_ids
+                        .extend(st.remove_pending_preflight_for_queue_owner(tid));
+                    cancelled_preflight_ids.extend(st.remove_pending_preflight_for_key(tid, None));
                 }
                 st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
@@ -358,6 +408,8 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
                 st.stop_pending_threads.retain(|k| !k.starts_with(&prefix));
+                cancelled_preflight_ids
+                    .extend(st.remove_pending_preflight_for_remote_host(host_id));
                 st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
@@ -369,6 +421,8 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 st.predictions.clear_remote_host(host_id);
                 st.queue.clear_remote_host(host_id);
                 st.stop_pending_threads.retain(|k| !k.starts_with(&prefix));
+                cancelled_preflight_ids
+                    .extend(st.remove_pending_preflight_for_remote_host(host_id));
                 st.invalidate_ghost_on_owner_or_draft_change();
                 needs_queue_bump = true;
                 needs_ghost_bump = true;
@@ -379,6 +433,8 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 let owner_key = queue::queue_owner_key(None, &updated_thread.id);
                 st.stop_pending_threads.remove(&owner_key);
                 st.queue.pause_owner(&owner_key);
+                cancelled_preflight_ids
+                    .extend(st.remove_pending_preflight_for_queue_owner(&owner_key));
                 needs_local_bump = true;
                 needs_queue_bump = true;
             }
@@ -387,13 +443,17 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
                 let owner_key = queue::queue_owner_key(Some(host_id), thread_id);
                 st.stop_pending_threads.remove(&owner_key);
                 st.queue.pause_owner(&owner_key);
+                cancelled_preflight_ids
+                    .extend(st.remove_pending_preflight_for_queue_owner(&owner_key));
                 needs_local_bump = true;
                 needs_queue_bump = true;
             }
             CoreEvent::Error { operation, .. } => {
                 // WO-209c / R2-P1-02: stop failure/error clears stop-pending spinner while
                 // strictly keeping the target queue paused so pending items never auto-send.
-                if clear_stop_pending_on_stop_error(&mut st, operation) {
+                let (cleared, cancelled) = clear_stop_pending_on_stop_error(&mut st, operation);
+                cancelled_preflight_ids.extend(cancelled);
+                if cleared {
                     needs_local_bump = true;
                     needs_queue_bump = true;
                 }
@@ -428,6 +488,10 @@ fn observe_composer_core_event(ui: &UiStore, runtime: &ComposerRuntime, event: &
             }
             _ => {}
         }
+    }
+
+    if !cancelled_preflight_ids.is_empty() {
+        cleanup_removed_preflight_contexts(ui, runtime, &cancelled_preflight_ids);
     }
 
     if check_authoritative_target {
@@ -511,32 +575,69 @@ fn handle_composer_intent(ui: &UiStore, runtime: &ComposerRuntime, intent: &UiIn
             domain,
             action,
             payload,
-        } if *domain == "composer" => {
-            match action.as_str() {
-                "finish_expired_create_verification" => {
-                    // Already dispatched by `bridge/dispatch.rs`; refresh local banner state.
-                    runtime.bump_local();
-                    true
-                }
-                "acknowledge_unresolved_remote_creates" => {
-                    // Support explicit `<host_id>\0<shared_workspace_id>` delimiter in addition
-                    // to JSON / `host/sw` already handled by `bridge/dispatch.rs` (`R4 §4`).
-                    if let Some(raw) = payload.as_deref()
-                        && let Some((host_id, sw_id)) = raw.split_once('\0')
-                        && !host_id.trim().is_empty()
-                    {
-                        let _ = crate::bridge::acknowledge_unresolved_remote_creates(
-                            ui,
-                            host_id.trim(),
-                            sw_id.trim(),
-                        );
-                    }
-                    runtime.bump_local();
-                    true
-                }
-                _ => false,
+        } if *domain == "composer" => match action.as_str() {
+            "open_model_picker" => {
+                let _ = open_composer_popover(ui, runtime, ComposerPopoverKind::Model);
+                true
             }
-        }
+            "open_thinking_picker" => {
+                let _ = open_composer_popover(ui, runtime, ComposerPopoverKind::Thinking);
+                true
+            }
+            "open_agy_mode_picker" => {
+                let is_local_agy = {
+                    let model = ui.model.borrow();
+                    model.active_remote_thread.is_none()
+                        && model.remote_new_thread_draft.is_none()
+                        && model.active_harness() == HarnessKind::Agy
+                };
+                if is_local_agy {
+                    let _ = open_composer_popover(ui, runtime, ComposerPopoverKind::Permission);
+                } else {
+                    let id = ui.toast.borrow_mut().show(
+                        ToastTone::Info,
+                        "当前会话非本地 agy 引擎，无法切换 agy 模式".to_owned(),
+                    );
+                    ui.signals.toast_action.set(None);
+                    ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                    let mut dirty = DirtyFlags::default();
+                    dirty.toast = true;
+                    ui.commit_dirty(&dirty);
+                }
+                true
+            }
+            "focus_input" => {
+                let input_ref = runtime.state.borrow().focus_handle.input_ref.clone();
+                if let Some(handle) = input_ref {
+                    handle.focus();
+                }
+                runtime.state.borrow_mut().focused = true;
+                runtime.bump_overlay_local(ui);
+                true
+            }
+            "finish_expired_create_verification" => {
+                // Already dispatched by `bridge/dispatch.rs`; refresh local banner state.
+                runtime.bump_local();
+                true
+            }
+            "acknowledge_unresolved_remote_creates" => {
+                // Support explicit `<host_id>\0<shared_workspace_id>` delimiter in addition
+                // to JSON / `host/sw` already handled by `bridge/dispatch.rs` (`R4 §4`).
+                if let Some(raw) = payload.as_deref()
+                    && let Some((host_id, sw_id)) = raw.split_once('\0')
+                    && !host_id.trim().is_empty()
+                {
+                    let _ = crate::bridge::acknowledge_unresolved_remote_creates(
+                        ui,
+                        host_id.trim(),
+                        sw_id.trim(),
+                    );
+                }
+                runtime.bump_local();
+                true
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

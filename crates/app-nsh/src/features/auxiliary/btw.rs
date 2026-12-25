@@ -29,13 +29,14 @@ use workbench_core::model::{
 };
 use workbench_core::theme::SignalPriority;
 
+use crate::contracts::ports::SYNTHETIC_QUOTE_BTW_CONCLUSION;
 use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::store::UiStore;
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 /// Synthetic `DraftAnnotation::target_item_id` marking a pure quote reference cited from a `/btw`
-/// side-explain conclusion back into the main composer quote slot (`WO-120B`).
-pub const BTW_CONCLUSION_TARGET_ID: &str = "btw-conclusion";
+/// side-explain conclusion back into the main composer quote slot (`WO-120B`, `P1-02`).
+pub const BTW_CONCLUSION_TARGET_ID: &str = SYNTHETIC_QUOTE_BTW_CONCLUSION;
 
 /// Synthetic thread key used when collecting `/btw` items in local empty new-thread state.
 pub const BTW_LOCAL_DRAFT_KEY: &str = "__draft__";
@@ -568,12 +569,19 @@ impl BtwSessionState {
         Some(truncate_utf8_ellipsis(raw, 480))
     }
 
-    /// Builds a pure quote-only [`DraftAnnotation`] carrying the latest side-explain conclusion.
+    /// Builds a pure quote-only [`DraftAnnotation`] carrying the latest side-explain conclusion
+    /// aligned with `contracts::ports::SYNTHETIC_QUOTE_BTW_CONCLUSION` (`P1-02`).
     pub fn build_conclusion_quote_annotation(
         &self,
         annotation_id: String,
     ) -> Option<DraftAnnotation> {
+        if annotation_id.trim().is_empty() {
+            return None;
+        }
         let conclusion = self.latest_assistant_conclusion()?;
+        if conclusion.trim().is_empty() {
+            return None;
+        }
         let len = conclusion.len();
         Some(DraftAnnotation::new(
             annotation_id,
@@ -661,6 +669,9 @@ pub struct BtwManager {
     pub pinned_view_owner_key: Option<String>,
     /// Last cached selection payload pushed by transcript/selection layers before `SendToBtw`.
     pub pending_selection: Option<BtwSelectionInput>,
+    /// Toast ID emitted by `ACTION_ENQUEUE_BTW_SELECTION` to prevent double-handling on the same
+    /// `TriggerSelectionAction(SendToBtw)` broadcast (`P1-04`).
+    pub last_enqueue_toast_id: Option<u64>,
     next_item_seq: u64,
     next_request_seq: u64,
     next_cite_seq: u64,
@@ -674,6 +685,7 @@ impl BtwManager {
             in_flight_owners: BTreeMap::new(),
             pinned_view_owner_key: None,
             pending_selection: None,
+            last_enqueue_toast_id: None,
             next_item_seq: 1,
             next_request_seq: 1,
             next_cite_seq: 1,
@@ -1230,6 +1242,52 @@ pub fn build_main_thread_context_snapshot(thread: Option<&ThreadSummary>) -> (us
     (count, snippets.join("\n"))
 }
 
+pub(crate) fn resolve_selection_source_label_for_scope(
+    model: &WorkbenchStore,
+    scope: &BtwOwnerScope,
+    target_item_id: &str,
+    item_seq: Option<i64>,
+) -> Option<String> {
+    let thread_opt: Option<&ThreadSummary> = if let Some(ref host_id) = scope.host_id {
+        model
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.host_id == *host_id && r.summary.thread_id == scope.thread_id)
+            .map(|r| &r.thread)
+    } else {
+        model
+            .threads
+            .iter()
+            .find(|t| t.id == scope.thread_id)
+            .or_else(|| {
+                model
+                    .viewing_archived_thread
+                    .as_ref()
+                    .filter(|t| t.id == scope.thread_id)
+            })
+            .or_else(|| model.active_display_thread())
+    };
+    thread_opt
+        .and_then(|thread| {
+            thread.transcript.iter().enumerate().find_map(|(ix, item)| {
+                if item.id() != target_item_id {
+                    return None;
+                }
+                let role = match item {
+                    TranscriptItem::UserMessage { .. } => "你",
+                    TranscriptItem::AssistantMessage { .. } => "助手",
+                    _ => "消息",
+                };
+                Some(format!("{role} · 第 {} 条", ix + 1))
+            })
+        })
+        .or_else(|| {
+            parse_file_preview_annotation_target(target_item_id)
+                .map(|path| format!("文件 · {path}"))
+        })
+        .or_else(|| item_seq.map(|seq| format!("消息 · #{seq}")))
+}
+
 fn resolve_selection_source_label(model: &WorkbenchStore, target_item_id: &str) -> Option<String> {
     model
         .active_display_thread()
@@ -1313,12 +1371,21 @@ pub(crate) fn truncate_utf8_ellipsis(input: &str, max_bytes: usize) -> String {
     format!("{}…", trimmed[..end].trim_end())
 }
 
-pub(crate) fn show_aux_toast(ui: &UiStore, tone: ToastTone, msg: impl Into<String>) {
+pub(crate) fn show_aux_toast_returning_id(
+    ui: &UiStore,
+    tone: ToastTone,
+    msg: impl Into<String>,
+) -> u64 {
     let id = ui.toast.borrow_mut().show(tone, msg);
     ui.signals.toast_action.set(None);
     ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
     let next = ui.signals.toast_rev.get_untracked().saturating_add(1);
     ui.signals.toast_rev.set(next);
+    id
+}
+
+pub(crate) fn show_aux_toast(ui: &UiStore, tone: ToastTone, msg: impl Into<String>) {
+    let _ = show_aux_toast_returning_id(ui, tone, msg);
 }
 
 fn dispatch_btw_plan(cx: &FeatureCtx, plan: BtwDispatchPlan) {
@@ -1336,7 +1403,8 @@ fn dispatch_btw_plan(cx: &FeatureCtx, plan: BtwDispatchPlan) {
 
 /// Renders the two-stage `/btw` sidebar explain panel with zero `< 15px` UI text and fine-grained
 /// reactive subscriptions (`aux_rev`, `active_thread`, `composer_rev`, `workspace_rev`, `theme_mode`,
-/// and local controller revision).
+/// and `btw_structure_rev` — strictly NEVER subscribing to `btw_stream_rev` at the outer list level,
+/// `P1-15`).
 pub fn render_btw_view(
     cx: &FeatureCtx,
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
@@ -1348,8 +1416,8 @@ pub fn render_btw_view(
         let _ = cx_dyn.store.signals.composer_rev.get();
         let _ = cx_dyn.store.signals.workspace_rev.get();
         let _ = cx_dyn.store.signals.theme_mode.get();
-        let local_rev = ctrl.borrow().local_rev;
-        let _ = local_rev.get();
+        let btw_structure_rev = ctrl.borrow().btw_structure_rev;
+        let _ = btw_structure_rev.get();
 
         let theme = current_theme();
         let (active_scope, active_harness, main_msg_count) = {
@@ -1607,7 +1675,7 @@ fn render_btw_queue_stage(
                                                     edit_id.clone(),
                                                 );
                                             }
-                                            guard.bump_local();
+                                            guard.bump_btw_structure();
                                         })
                                         .child(
                                             text(if is_editing { "确定" } else { "追问" })
@@ -1637,7 +1705,7 @@ fn render_btw_queue_stage(
                                         .on_press(move || {
                                             let mut guard = ctrl_rm.borrow_mut();
                                             if guard.btw.remove_queue_item(&key_rm, &rm_id) {
-                                                guard.bump_local();
+                                                guard.bump_btw_structure();
                                             }
                                         })
                                         .child(
@@ -1703,7 +1771,7 @@ fn render_btw_queue_stage(
                                     let mut guard = ctrl_chg.borrow_mut();
                                     guard.btw.ensure_session(&scope_chg).item_question_text =
                                         val.to_owned();
-                                    guard.bump_local();
+                                    guard.bump_btw_structure();
                                 })
                                 .on_submit(move |_: &str| {
                                     let mut guard = ctrl_sub.borrow_mut();
@@ -1712,7 +1780,7 @@ fn render_btw_queue_stage(
                                         .session_for(&key_sub)
                                         .is_some_and(|s| s.item_input_composing);
                                     if !composing && guard.btw.commit_item_question(&key_sub) {
-                                        guard.bump_local();
+                                        guard.bump_btw_structure();
                                     }
                                 }),
                         )
@@ -1730,7 +1798,7 @@ fn render_btw_queue_stage(
                                 .on_press(move || {
                                     let mut guard = ctrl_save.borrow_mut();
                                     if guard.btw.commit_item_question(&key_save) {
-                                        guard.bump_local();
+                                        guard.bump_btw_structure();
                                     }
                                 })
                                 .child(text("保存").text_size(font_px).text_color(aside)),
@@ -1752,7 +1820,7 @@ fn render_btw_queue_stage(
                                 &scope_inline_edit,
                                 inline_edit_id.clone(),
                             );
-                            guard.bump_local();
+                            guard.bump_btw_structure();
                         })
                         .child(
                             text(SharedString::from(format!("↳ {}", item_question.trim())))
@@ -1822,7 +1890,7 @@ fn render_btw_queue_stage(
                 .on_press(move || {
                     let mut guard = ctrl_eng.borrow_mut();
                     guard.btw.ensure_session(&scope_eng).selected_harness = Some(kind);
-                    guard.bump_local();
+                    guard.bump_btw_structure();
                 })
                 .child(
                     text(kind.label())
@@ -1935,7 +2003,7 @@ fn render_btw_queue_stage(
                     .on_press(move || {
                         let mut guard = ctrl_resume.borrow_mut();
                         guard.btw.ensure_session(&scope_resume).mode = BtwPanelMode::Session;
-                        guard.bump_local();
+                        guard.bump_btw_structure();
                     })
                     .child(
                         text(if session_streaming {
@@ -1996,7 +2064,7 @@ fn render_btw_queue_stage(
                                     let mut guard = ctrl_q_chg.borrow_mut();
                                     guard.btw.ensure_session(&scope_q_chg).queue_question_text =
                                         val.to_owned();
-                                    guard.bump_local();
+                                    guard.bump_btw_structure();
                                 })
                                 .on_submit(move |_: &str| {
                                     let plan = {
@@ -2011,7 +2079,7 @@ fn render_btw_queue_stage(
                                             let model = cx_q_sub.store.model.borrow();
                                             let p = guard.btw.start_explain(&scope_q_sub, &model);
                                             if p.is_some() {
-                                                guard.bump_local();
+                                                guard.bump_btw_structure();
                                             }
                                             p
                                         }
@@ -2048,7 +2116,7 @@ fn render_btw_queue_stage(
                                         .on_press(move || {
                                             let mut guard = ctrl_clear.borrow_mut();
                                             if guard.btw.clear_queue(&key_clear) {
-                                                guard.bump_local();
+                                                guard.bump_btw_structure();
                                             }
                                         })
                                 })
@@ -2080,7 +2148,7 @@ fn render_btw_queue_stage(
                                                 let p =
                                                     guard.btw.start_explain(&scope_send, &model);
                                                 if p.is_some() {
-                                                    guard.bump_local();
+                                                    guard.bump_btw_structure();
                                                 }
                                                 p
                                             };
@@ -2196,17 +2264,90 @@ fn render_btw_session_stage(
                     ),
             );
         } else {
-            let body_text = if msg.content.is_empty() && msg.streaming {
-                "正在基于冻结快照生成只读解释…".to_string()
-            } else if msg.streaming {
-                format!("{} ▍", msg.content)
-            } else {
-                msg.content.clone()
-            };
             let err_opt = msg.error.clone();
             let ctrl_retry = Rc::clone(&ctrl);
             let key_retry = owner_key.clone();
             let cx_retry = cx.clone();
+
+            // P1-15: ONLY the active streaming answer's text body subscribes to `btw_stream_rev`
+            // and `store.signals.btw_stream_rev`; completed/historical turns stay static leaf nodes
+            // with zero rebuilds per streaming delta.
+            let body_el: Option<AnyElement> = if msg.streaming {
+                let ctrl_stream = Rc::clone(&ctrl);
+                let store_stream = Rc::clone(&cx.store);
+                let owner_stream = owner_key.clone();
+                let msg_id_stream = msg.id.clone();
+                let text_color = theme.text;
+                let muted_color = theme.text_muted;
+                let bg_color = theme.bg;
+                let line_color = theme.line;
+                Some(
+                    dynamic(move || {
+                        let _ = store_stream.signals.btw_stream_rev.get();
+                        let local_stream_rev = ctrl_stream.borrow().btw_stream_rev;
+                        let _ = local_stream_rev.get();
+
+                        let live_content = ctrl_stream
+                            .borrow()
+                            .btw
+                            .session_for(&owner_stream)
+                            .and_then(|s| s.messages.iter().find(|m| m.id == msg_id_stream))
+                            .map(|m| (m.content.clone(), m.streaming))
+                            .unwrap_or_else(|| (String::new(), true));
+
+                        let is_placeholder = live_content.0.is_empty() && live_content.1;
+                        let rendered = if is_placeholder {
+                            "正在基于冻结快照生成只读解释…".to_string()
+                        } else if live_content.1 {
+                            format!("{} ▍", live_content.0)
+                        } else {
+                            live_content.0
+                        };
+
+                        view()
+                            .test_id(&format!("btw-msg-a-stream-leaf-{idx}"))
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(9.))
+                            .bg(bg_color)
+                            .border_1()
+                            .border_color(line_color)
+                            .child(
+                                text(SharedString::from(rendered))
+                                    .text_size(font_px)
+                                    .text_color(if is_placeholder {
+                                        muted_color
+                                    } else {
+                                        text_color
+                                    })
+                                    .whitespace_normal(),
+                            )
+                            .into_element()
+                    })
+                    .into_element(),
+                )
+            } else if !msg.content.is_empty() {
+                Some(
+                    view()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(9.))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(theme.line)
+                        .child(
+                            text(SharedString::from(msg.content.clone()))
+                                .text_size(font_px)
+                                .text_color(theme.text)
+                                .whitespace_normal(),
+                        )
+                        .into_element(),
+                )
+            } else {
+                None
+            };
 
             let msg_el = view()
                 .key(SharedString::from(msg.id.clone()))
@@ -2235,28 +2376,7 @@ fn render_btw_session_stage(
                             )
                         }),
                 )
-                .when(!body_text.is_empty(), |el| {
-                    el.child(
-                        view()
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(9.))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(theme.line)
-                            .child(
-                                text(SharedString::from(body_text))
-                                    .text_size(font_px)
-                                    .text_color(if msg.content.is_empty() && msg.streaming {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text
-                                    })
-                                    .whitespace_normal(),
-                            ),
-                    )
-                })
+                .when_some(body_el, |el, body| el.child(body))
                 .when_some(err_opt, |el, err_msg| {
                     el.child(
                         view()
@@ -2297,7 +2417,7 @@ fn render_btw_session_stage(
                                                 let model = cx_retry.store.model.borrow();
                                                 let p = guard.btw.retry_explain(&key_retry, &model);
                                                 if p.is_some() {
-                                                    guard.bump_local();
+                                                    guard.bump_btw_structure();
                                                 }
                                                 p
                                             };
@@ -2418,7 +2538,7 @@ fn render_btw_session_stage(
                                             let mut guard = ctrl_stop.borrow_mut();
                                             let id = guard.btw.stop_explain(&key_stop);
                                             if id.is_some() {
-                                                guard.bump_local();
+                                                guard.bump_btw_structure();
                                             }
                                             id
                                         };
@@ -2507,7 +2627,7 @@ fn render_btw_session_stage(
                                 let mut guard = ctrl_toggle_ex.borrow_mut();
                                 if let Some(s) = guard.btw.session_for_mut(&key_toggle_ex) {
                                     s.excerpts_collapsed = !s.excerpts_collapsed;
-                                    guard.bump_local();
+                                    guard.bump_btw_structure();
                                 }
                             })
                             .child(
@@ -2613,7 +2733,7 @@ fn render_btw_session_stage(
                                     let mut guard = ctrl_f_chg.borrow_mut();
                                     if let Some(s) = guard.btw.session_for_mut(&key_f_chg) {
                                         s.follow_up_text = val.to_owned();
-                                        guard.bump_local();
+                                        guard.bump_btw_structure();
                                     }
                                 })
                                 .on_submit(move |_: &str| {
@@ -2629,7 +2749,7 @@ fn render_btw_session_stage(
                                             let model = cx_f_sub.store.model.borrow();
                                             let p = guard.btw.submit_follow_up(&key_f_sub, &model);
                                             if p.is_some() {
-                                                guard.bump_local();
+                                                guard.bump_btw_structure();
                                             }
                                             p
                                         }
@@ -2660,7 +2780,7 @@ fn render_btw_session_stage(
                                                 let p =
                                                     guard.btw.submit_follow_up(&key_f_btn, &model);
                                                 if p.is_some() {
-                                                    guard.bump_local();
+                                                    guard.bump_btw_structure();
                                                 }
                                                 p
                                             };
@@ -2807,7 +2927,7 @@ fn render_btw_session_stage(
                                     let mut guard = ctrl_ret.borrow_mut();
                                     if let Some(s) = guard.btw.session_for_mut(&key_ret) {
                                         s.mode = BtwPanelMode::Queue;
-                                        guard.bump_local();
+                                        guard.bump_btw_structure();
                                     }
                                 })
                                 .child(
@@ -2834,7 +2954,7 @@ fn render_btw_session_stage(
                                     let cancelled = {
                                         let mut guard = ctrl_close.borrow_mut();
                                         let c = guard.btw.close_and_clear(&key_close);
-                                        guard.bump_local();
+                                        guard.bump_btw_structure();
                                         c
                                     };
                                     if let Some(req_id) = cancelled {

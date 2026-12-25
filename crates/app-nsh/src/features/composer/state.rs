@@ -20,8 +20,24 @@ use crate::store::UiStore;
 use super::mention::MentionOverlayState;
 use super::popovers::ComposerPopoverKind;
 use super::prediction::{ComposerPredictions, GhostPlan, PendingGhostPresentFrame};
-use super::queue::ComposerQueueManager;
+use super::queue::{ComposerQueueManager, queue_owner_key};
 use super::slash::{ConfirmedSlashCommand, SlashOverlayState, SlashTemplateModalState};
+
+/// Composite pending-preflight slot key isolating live drafts and queued items across owners (`P1-01`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PendingPreflightKey {
+    pub draft_key: String,
+    pub source_queue_id: Option<u64>,
+}
+
+impl PendingPreflightKey {
+    pub fn new(draft_key: impl Into<String>, source_queue_id: Option<u64>) -> Self {
+        Self {
+            draft_key: draft_key.into(),
+            source_queue_id,
+        }
+    }
+}
 
 /// Snapshot of a pending submission waiting for async preflight revalidation (`210`/`211`).
 ///
@@ -176,8 +192,9 @@ pub struct ComposerState {
     pub consumed_ghost_key: Option<GhostPresentKey>,
     /// Per-thread FIFO follow-up message queue with per-event transition dequeue.
     pub queue: ComposerQueueManager,
-    /// Immutable pending submission awaiting `PreflightRevalidateNotice` (`210`/`211`).
-    pub pending_preflight_submit: Option<PendingSubmitSnapshot>,
+    /// Concurrent immutable pending submissions awaiting `PreflightRevalidateNotice` (`210`/`211`),
+    /// indexed by `request_id` so multiple owners and live/queued drafts never overwrite each other (`P1-01`).
+    pub pending_preflight_submits: BTreeMap<u64, PendingSubmitSnapshot>,
     /// Latched stale-annotation locks keyed by `draft_key`.
     pub stale_locks: BTreeMap<String, StaleLockLatch>,
     /// Active `/` overlay state.
@@ -253,7 +270,7 @@ impl Default for ComposerState {
             pending_ghost_frame: None,
             consumed_ghost_key: None,
             queue: ComposerQueueManager::default(),
-            pending_preflight_submit: None,
+            pending_preflight_submits: BTreeMap::new(),
             stale_locks: BTreeMap::new(),
             slash_overlay: SlashOverlayState::default(),
             confirmed_slash_by_draft: BTreeMap::new(),
@@ -442,6 +459,118 @@ impl ComposerState {
     pub fn clear_draft_config_overrides(&mut self, draft_key: &str) {
         self.draft_model_overrides.remove(draft_key);
         self.draft_thinking_overrides.remove(draft_key);
+    }
+
+    /// Inserts a pending preflight submission indexed by `snapshot.request_id`, replacing any
+    /// superseded slot sharing the exact `(draft_key, source_queue_id)` key without disturbing
+    /// concurrent waits on other owners or queue items (`P1-01`).
+    ///
+    /// Returns any superseded `request_id`s so callers can clean up their `PreflightRequestContext`.
+    pub fn insert_pending_preflight(&mut self, snapshot: PendingSubmitSnapshot) -> Vec<u64> {
+        let evicted =
+            self.remove_pending_preflight_for_key(&snapshot.draft_key, snapshot.source_queue_id);
+        self.pending_preflight_submits
+            .insert(snapshot.request_id, snapshot);
+        evicted
+    }
+
+    /// Removes and returns a pending preflight submission by exact `request_id` (`P1-01`).
+    pub fn remove_pending_preflight_by_request(
+        &mut self,
+        request_id: u64,
+    ) -> Option<PendingSubmitSnapshot> {
+        self.pending_preflight_submits.remove(&request_id)
+    }
+
+    /// Removes all pending preflight submissions matching `(draft_key, source_queue_id)` and
+    /// returns their removed `request_id`s (`P1-01`).
+    pub fn remove_pending_preflight_for_key(
+        &mut self,
+        draft_key: &str,
+        source_queue_id: Option<u64>,
+    ) -> Vec<u64> {
+        let doomed: Vec<u64> = self
+            .pending_preflight_submits
+            .iter()
+            .filter(|(_, snap)| {
+                snap.draft_key == draft_key && snap.source_queue_id == source_queue_id
+            })
+            .map(|(&req_id, _)| req_id)
+            .collect();
+        for req_id in &doomed {
+            self.pending_preflight_submits.remove(req_id);
+        }
+        doomed
+    }
+
+    /// Removes all pending preflight submissions bound to `queue_id` and returns their `request_id`s (`P1-01`).
+    pub fn remove_pending_preflight_for_queue_item(&mut self, queue_id: u64) -> Vec<u64> {
+        let doomed: Vec<u64> = self
+            .pending_preflight_submits
+            .iter()
+            .filter(|(_, snap)| snap.source_queue_id == Some(queue_id))
+            .map(|(&req_id, _)| req_id)
+            .collect();
+        for req_id in &doomed {
+            self.pending_preflight_submits.remove(req_id);
+        }
+        doomed
+    }
+
+    /// Removes all queued pending preflight submissions belonging to `owner_key` (used on pause,
+    /// stop, archive, or cancellation) and returns their `request_id`s (`P1-01`).
+    pub fn remove_pending_preflight_for_queue_owner(&mut self, owner_key: &str) -> Vec<u64> {
+        let doomed: Vec<u64> = self
+            .pending_preflight_submits
+            .iter()
+            .filter(|(_, snap)| {
+                snap.source_queue_id.is_some()
+                    && snap.payload.thread_id.as_deref().is_some_and(|tid| {
+                        queue_owner_key(snap.payload.remote_host_id.as_deref(), tid) == owner_key
+                    })
+            })
+            .map(|(&req_id, _)| req_id)
+            .collect();
+        for req_id in &doomed {
+            self.pending_preflight_submits.remove(req_id);
+        }
+        doomed
+    }
+
+    /// Removes all pending preflight submissions belonging to a removed/revoked remote `host_id` (`P1-01`).
+    pub fn remove_pending_preflight_for_remote_host(&mut self, host_id: &str) -> Vec<u64> {
+        let clean = host_id.trim();
+        let doomed: Vec<u64> = self
+            .pending_preflight_submits
+            .iter()
+            .filter(|(_, snap)| {
+                snap.payload
+                    .remote_host_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|h| h == clean)
+            })
+            .map(|(&req_id, _)| req_id)
+            .collect();
+        for req_id in &doomed {
+            self.pending_preflight_submits.remove(req_id);
+        }
+        doomed
+    }
+
+    /// Looks up a pending preflight submission by composite `(draft_key, source_queue_id)` key (`P1-01`).
+    pub fn pending_preflight_for_key(
+        &self,
+        key: &PendingPreflightKey,
+    ) -> Option<&PendingSubmitSnapshot> {
+        self.pending_preflight_submits.values().find(|snap| {
+            snap.draft_key == key.draft_key && snap.source_queue_id == key.source_queue_id
+        })
+    }
+
+    /// Returns whether any pending preflight submission slot is currently waiting (`P1-01`).
+    pub fn has_pending_preflight_submits(&self) -> bool {
+        !self.pending_preflight_submits.is_empty()
     }
 }
 
