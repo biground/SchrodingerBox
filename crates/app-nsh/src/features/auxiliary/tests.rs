@@ -22,9 +22,9 @@ use nsh_core::element::reactive::Runtime;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
-    ActiveRemoteThreadState, FilePathAttachment, HarnessKind, ImageAttachment,
-    SequencedTranscriptItem, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptPage,
-    TurnMetrics, WorkbenchStore,
+    ActiveRemoteThreadState, DraftAnnotation, FilePathAttachment, HarnessKind, ImageAttachment,
+    SequencedTranscriptItem, ThreadReference, ThreadRunState, ThreadSummary, TranscriptItem,
+    TranscriptPage, TurnMetrics, WorkbenchStore,
 };
 use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::store::{GlobalScratchpadDraft, WorkbenchDb};
@@ -37,7 +37,7 @@ use crate::contracts::{
 };
 use crate::features::build_feature_ports;
 use crate::store::{DirtyFlags, UiStore};
-use crate::theme::UiPreferences;
+use crate::theme::{ToastTone, UiPreferences};
 
 use super::btw::{
     BTW_CONCLUSION_TARGET_ID, BtwManager, BtwOwnerScope, BtwPanelMode, BtwReplyDisposition,
@@ -1058,4 +1058,609 @@ fn auxiliary_domain_has_zero_sub_15px_ui_font_sizes_and_zero_raw_token_subscript
             "{name} must not subscribe to raw main-transcript StreamTextDelta"
         );
     }
+}
+
+#[test]
+fn scratchpad_direct_replace_and_save_replace_clear_annotations_and_references() {
+    with_reactive_runtime(|| {
+        let model = make_store_with_threads(
+            vec![make_thread("thr-p1-1", "P1-1 替换清理会话", "正文")],
+            Some("thr-p1-1"),
+        );
+        let (ui, cx) = make_feature_ctx(model);
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        let (note_direct_id, note_save_id) = {
+            let mut guard = ctrl.borrow_mut();
+            let id1 = guard.scratchpad.create_note(
+                Some("直接替换草稿".into()),
+                Some("P1-1 替换清理会话".into()),
+                1_000,
+            );
+            let _ = guard
+                .scratchpad
+                .edit_active_content("直接替换后的新正文".into(), 1_001);
+            let _ = guard
+                .scratchpad
+                .attach_image_to_active(sample_image("img-new-1", "new1.png"), 1_002);
+
+            let id2 = guard.scratchpad.create_note(
+                Some("备份并替换草稿".into()),
+                Some("P1-1 替换清理会话".into()),
+                1_010,
+            );
+            let _ = guard
+                .scratchpad
+                .edit_active_content("备份并替换后的新正文".into(), 1_011);
+            let _ = guard
+                .scratchpad
+                .attach_file_to_active(sample_file("Cargo.toml"), 1_012);
+            (id1, id2)
+        };
+
+        let target = DraftTarget::Thread("thr-p1-1".to_owned());
+
+        // Helper to seed composer with text + annotation + thread reference.
+        let seed_composer = |text: &str| {
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some("thr-p1-1".to_owned()),
+                    expected_version: None,
+                    mutation: DraftMutation::SetText(text.to_owned()),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some("thr-p1-1".to_owned()),
+                    expected_version: None,
+                    mutation: DraftMutation::UpsertAnnotation(DraftAnnotation::new(
+                        "ann-old-1",
+                        "a-1",
+                        0..6,
+                        "旧批注摘录",
+                        "旧批注说明",
+                    )),
+                },
+            );
+            handle_intent(
+                &ui,
+                UiIntent::MutateDraft {
+                    target_owner: Some("thr-p1-1".to_owned()),
+                    expected_version: None,
+                    mutation: DraftMutation::AttachReference(ThreadReference::local(
+                        "thr-ref-1",
+                        "引用会话",
+                        HarnessKind::Codex,
+                    )),
+                },
+            );
+        };
+
+        // 1. DirectReplace with text + annotation + reference -> MUST clear annotations & references!
+        seed_composer("待丢弃的旧正文");
+        let snap1 = ComposerContentSnapshot::capture_for_target(&ui, &target);
+        assert_eq!(snap1.annotation_ids, vec!["ann-old-1".to_owned()]);
+        assert_eq!(snap1.reference_uris.len(), 1);
+        assert!(!snap1.is_empty());
+
+        let attempt = ctrl.borrow_mut().scratchpad.request_send_note_to_composer(
+            &note_direct_id,
+            &snap1,
+            target.clone(),
+            2_000,
+        );
+        assert!(
+            attempt.is_none(),
+            "non-empty composer must open conflict modal"
+        );
+
+        let (intents, saved_prev) = ctrl
+            .borrow_mut()
+            .scratchpad
+            .resolve_send_conflict(
+                ScratchpadConflictResolution::DirectReplace,
+                &snap1,
+                Some("P1-1 替换清理会话".into()),
+                2_100,
+            )
+            .expect("resolve DirectReplace");
+        assert!(!saved_prev);
+        for intent in intents {
+            handle_intent(&ui, intent);
+        }
+
+        {
+            let model = ui.model.borrow();
+            assert_eq!(
+                model.draft_payload_for(Some("thr-p1-1")).text,
+                "直接替换后的新正文"
+            );
+            assert_eq!(model.draft_images_for(Some("thr-p1-1")).len(), 1);
+            assert!(
+                model.draft_annotations_for(Some("thr-p1-1")).is_empty(),
+                "DirectReplace MUST clear prior draft annotations"
+            );
+            assert!(
+                model.draft_references_for(Some("thr-p1-1")).is_empty(),
+                "DirectReplace MUST clear prior draft references"
+            );
+        }
+
+        // 2. SaveCurrentAndReplace with text + annotation + reference -> MUST back up old text AND clear annotations & references!
+        seed_composer("需备份的旧输入框正文");
+        let snap2 = ComposerContentSnapshot::capture_for_target(&ui, &target);
+        assert_eq!(snap2.annotation_ids.len(), 1);
+        assert_eq!(snap2.reference_uris.len(), 1);
+
+        let attempt2 = ctrl.borrow_mut().scratchpad.request_send_note_to_composer(
+            &note_save_id,
+            &snap2,
+            target.clone(),
+            3_000,
+        );
+        assert!(attempt2.is_none());
+
+        let (intents2, saved_prev2) = ctrl
+            .borrow_mut()
+            .scratchpad
+            .resolve_send_conflict(
+                ScratchpadConflictResolution::SaveCurrentAndReplace,
+                &snap2,
+                Some("P1-1 替换清理会话".into()),
+                3_100,
+            )
+            .expect("resolve SaveCurrentAndReplace");
+        assert!(saved_prev2);
+        for intent in intents2 {
+            handle_intent(&ui, intent);
+        }
+
+        {
+            let model = ui.model.borrow();
+            assert_eq!(
+                model.draft_payload_for(Some("thr-p1-1")).text,
+                "备份并替换后的新正文"
+            );
+            assert_eq!(model.draft_files_for(Some("thr-p1-1")).len(), 1);
+            assert!(
+                model.draft_annotations_for(Some("thr-p1-1")).is_empty(),
+                "SaveCurrentAndReplace MUST clear prior draft annotations"
+            );
+            assert!(
+                model.draft_references_for(Some("thr-p1-1")).is_empty(),
+                "SaveCurrentAndReplace MUST clear prior draft references"
+            );
+        }
+        assert!(
+            ctrl.borrow()
+                .scratchpad
+                .notes
+                .iter()
+                .any(|n| n.content == "需备份的旧输入框正文"),
+            "previous composer text must be backed up as a scratchpad note"
+        );
+
+        // 3. Empty scratchpad note cannot be sent (P2-8 backend guard).
+        let empty_id = ctrl
+            .borrow_mut()
+            .scratchpad
+            .create_note(Some("空草稿".into()), None, 4_000);
+        assert!(
+            ctrl.borrow_mut()
+                .scratchpad
+                .request_send_note_to_composer(
+                    &empty_id,
+                    &ComposerContentSnapshot::default(),
+                    target,
+                    4_100,
+                )
+                .is_none(),
+            "empty scratchpad note must not replace composer"
+        );
+    });
+}
+
+#[test]
+fn save_composer_to_scratchpad_preserves_composer_on_external_conflict_and_clears_on_success() {
+    with_reactive_runtime(|| {
+        let dir = temp_test_dir("save-composer-conflict");
+        let store_path = dir.join("scratchpad_notes.json");
+
+        let model = make_store_with_threads(
+            vec![make_thread("thr-save-sp", "保存草稿会话", "正文")],
+            Some("thr-save-sp"),
+        );
+        let (ui, cx) = make_feature_ctx(model);
+        let ctrl = install_with_persistence(
+            &cx,
+            ScratchpadPersistence::with_file_path(store_path.clone()),
+        );
+
+        // Seed initial persisted scratchpad snapshot so `last_synced_fingerprint` is populated.
+        {
+            let mut guard = ctrl.borrow_mut();
+            let _ = guard
+                .scratchpad
+                .edit_active_content("初始落盘内容".into(), 1_000);
+            assert!(matches!(
+                guard.scratchpad.flush_now(1_500),
+                ScratchpadFlushOutcome::Saved { .. }
+            ));
+        }
+
+        // External process modifies `scratchpad_notes.json` on disk.
+        let external_snapshot = ScratchpadDiskSnapshot {
+            active_note_id: Some("ext-1".to_owned()),
+            notes: vec![ScratchpadNote {
+                id: "ext-1".to_owned(),
+                title: "外部改动".to_owned(),
+                content: "外部写入的新内容".to_owned(),
+                images: Vec::new(),
+                files: Vec::new(),
+                source_thread_title: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+            }],
+        };
+        std::fs::write(
+            &store_path,
+            external_snapshot.to_json_bytes().expect("serialize"),
+        )
+        .expect("external write");
+
+        // User has unsent text in main composer and invokes `save_composer_to_scratchpad`.
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-save-sp".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::SetText("绝不能丢失的主输入框正文".to_owned()),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::Custom {
+                domain: AUX_DOMAIN_ID,
+                action: "save_composer_to_scratchpad".to_owned(),
+                payload: None,
+            },
+        );
+
+        // P1-2 assertions: composer MUST NOT be cleared, no Success toast, conflict flag MUST be active!
+        assert_eq!(
+            ui.model
+                .borrow()
+                .draft_payload_for(Some("thr-save-sp"))
+                .text,
+            "绝不能丢失的主输入框正文",
+            "external conflict MUST NOT clear the main composer"
+        );
+        assert!(ctrl.borrow().scratchpad.external_conflict.is_some());
+        assert!(
+            ui.overlays.borrow().scratchpad_conflict_open,
+            "external conflict MUST arm overlays.scratchpad_conflict_open"
+        );
+        let toast = ui
+            .toast
+            .borrow()
+            .current()
+            .cloned()
+            .expect("warning toast expected");
+        assert_eq!(toast.tone, ToastTone::Warning);
+
+        // Now resolve external conflict with KeepLocal, then verify a clean save clears composer text
+        // while preserving annotations (baseline `clear_annotations_and_refs = false`).
+        handle_intent(
+            &ui,
+            UiIntent::Custom {
+                domain: AUX_DOMAIN_ID,
+                action: "keep_local_scratchpad".to_owned(),
+                payload: None,
+            },
+        );
+        assert!(!ui.overlays.borrow().scratchpad_conflict_open);
+
+        handle_intent(
+            &ui,
+            UiIntent::MutateDraft {
+                target_owner: Some("thr-save-sp".to_owned()),
+                expected_version: None,
+                mutation: DraftMutation::UpsertAnnotation(DraftAnnotation::new(
+                    "ann-keep",
+                    "a-1",
+                    0..4,
+                    "保留批注",
+                    "说明",
+                )),
+            },
+        );
+        handle_intent(
+            &ui,
+            UiIntent::Custom {
+                domain: AUX_DOMAIN_ID,
+                action: "save_composer_to_scratchpad".to_owned(),
+                payload: None,
+            },
+        );
+
+        assert_eq!(
+            ui.model
+                .borrow()
+                .draft_payload_for(Some("thr-save-sp"))
+                .text,
+            "",
+            "successful save_composer_to_scratchpad must clear composer text"
+        );
+        assert_eq!(
+            ui.model
+                .borrow()
+                .draft_annotations_for(Some("thr-save-sp"))
+                .len(),
+            1,
+            "save_composer_to_scratchpad preserves existing annotations (baseline parity)"
+        );
+        assert_eq!(
+            ui.toast.borrow().current().map(|t| t.tone),
+            Some(ToastTone::Success)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn scratchpad_flush_now_detects_external_file_created_before_first_sync() {
+    let dir = temp_test_dir("first-sync-conflict");
+    let store_path = dir.join("scratchpad_notes.json");
+
+    // Start before `store_path` exists -> `last_synced_fingerprint == None`.
+    let mut mgr = ScratchpadManager::new(ScratchpadPersistence::with_file_path(store_path.clone()));
+    assert!(mgr.last_synced_fingerprint.is_none());
+
+    let _ = mgr.edit_active_content("本地首次编辑".into(), 1_000);
+    assert!(mgr.dirty);
+
+    // Another instance creates `store_path` externally before our first flush.
+    let external = ScratchpadDiskSnapshot {
+        active_note_id: Some("ext-first".to_owned()),
+        notes: vec![ScratchpadNote {
+            id: "ext-first".to_owned(),
+            title: "外部新建".to_owned(),
+            content: "外部进程率先创建的草稿".into(),
+            images: Vec::new(),
+            files: Vec::new(),
+            source_thread_title: None,
+            created_at_ms: 900,
+            updated_at_ms: 950,
+        }],
+    };
+    std::fs::write(&store_path, external.to_json_bytes().expect("serialize"))
+        .expect("write external file");
+
+    // P2-1: flush_now MUST detect external conflict rather than silently overwriting!
+    assert_eq!(
+        mgr.flush_now(2_000),
+        ScratchpadFlushOutcome::ExternalConflictDetected
+    );
+    assert!(mgr.external_conflict.is_some());
+    let disk_after = mgr
+        .persistence
+        .read_disk()
+        .expect("read")
+        .expect("disk file");
+    assert_eq!(
+        disk_after.snapshot.notes[0].content,
+        "外部进程率先创建的草稿"
+    );
+
+    // P2-2: when non-dirty and external writes empty notes array, reloading still preserves an active note.
+    let _ = mgr
+        .resolve_external_conflict(ScratchpadExternalConflictAction::ReloadFromDisk)
+        .expect("reload");
+    assert!(!mgr.dirty);
+    let empty_disk = ScratchpadDiskSnapshot {
+        active_note_id: None,
+        notes: Vec::new(),
+    };
+    std::fs::write(&store_path, empty_disk.to_json_bytes().expect("serialize"))
+        .expect("write empty disk");
+    assert!(mgr.check_external_disk_change(3_000).expect("check"));
+    assert_eq!(mgr.notes.len(), 1);
+    assert!(mgr.active_note().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn btw_follow_up_retry_stop_close_and_observer_wrong_thread_drop() {
+    with_reactive_runtime(|| {
+        let model = make_store_with_threads(
+            vec![make_thread("thr-flow", "多轮旁白会话", "初始上下文")],
+            Some("thr-flow"),
+        );
+        let (ui, cx) = make_feature_ctx(model);
+        let ctrl = install_with_persistence(&cx, ScratchpadPersistence::in_memory());
+
+        // Palette commands registered by `install`.
+        let cmd_ids: Vec<&str> = cx
+            .ports
+            .palette_commands
+            .list()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(cmd_ids.contains(&"aux.open_btw"));
+        assert!(cmd_ids.contains(&"aux.open_scratchpad"));
+        assert!(cmd_ids.contains(&"aux.save_composer_to_scratchpad"));
+
+        let scope = BtwOwnerScope::from_store(&ui.model.borrow());
+        let owner_key = scope.storage_key();
+
+        // 1. Start initial explain.
+        let req1 = {
+            let mut guard = ctrl.borrow_mut();
+            guard.btw.ensure_session(&scope).queue_question_text = "第一轮提问".into();
+            let model = ui.model.borrow();
+            match guard
+                .btw
+                .start_explain(&scope, &model)
+                .expect("start")
+                .ask_command
+                .expect("ask")
+            {
+                UiCommand::AskBtwSideExplain { request_id, .. } => request_id,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+
+        // Wrong thread_id arriving through real `reduce` -> `event_observer("aux-212")` is dropped!
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainDelta {
+                request_id: req1.clone(),
+                thread_id: "thr-wrong".to_owned(),
+                delta: "错误会话污染".to_owned(),
+            },
+        );
+        assert_eq!(
+            ctrl.borrow()
+                .btw
+                .session_for(&owner_key)
+                .unwrap()
+                .latest_assistant_conclusion(),
+            None
+        );
+
+        // Fail turn 1 -> retry succeeds.
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainFinished {
+                request_id: req1,
+                thread_id: "thr-flow".to_owned(),
+                ok: false,
+                error: Some("临时超时".to_owned()),
+            },
+        );
+        assert_eq!(
+            ctrl.borrow()
+                .btw
+                .session_for(&owner_key)
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("临时超时")
+        );
+
+        let req_retry = {
+            let mut guard = ctrl.borrow_mut();
+            let model = ui.model.borrow();
+            match guard
+                .btw
+                .retry_explain(&owner_key, &model)
+                .expect("retry")
+                .ask_command
+                .expect("ask")
+            {
+                UiCommand::AskBtwSideExplain { request_id, .. } => request_id,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainDelta {
+                request_id: req_retry.clone(),
+                thread_id: "thr-flow".to_owned(),
+                delta: "重试成功结论".to_owned(),
+            },
+        );
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainFinished {
+                request_id: req_retry,
+                thread_id: "thr-flow".to_owned(),
+                ok: true,
+                error: None,
+            },
+        );
+        assert_eq!(
+            ctrl.borrow()
+                .btw
+                .session_for(&owner_key)
+                .unwrap()
+                .latest_assistant_conclusion()
+                .as_deref(),
+            Some("重试成功结论")
+        );
+
+        // 2. Follow-up turn -> stop mid-stream -> late delta dropped via observer.
+        let req_follow = {
+            let mut guard = ctrl.borrow_mut();
+            guard
+                .btw
+                .session_for_mut(&owner_key)
+                .unwrap()
+                .follow_up_text = "第二轮追问".into();
+            let model = ui.model.borrow();
+            match guard
+                .btw
+                .submit_follow_up(&owner_key, &model)
+                .expect("follow up")
+                .ask_command
+                .expect("ask")
+            {
+                UiCommand::AskBtwSideExplain { request_id, .. } => request_id,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        let stopped_id = ctrl.borrow_mut().btw.stop_explain(&owner_key);
+        assert_eq!(stopped_id.as_deref(), Some(req_follow.as_str()));
+
+        dispatch_core_event_through_reducer(
+            &ui,
+            CoreEvent::BtwExplainDelta {
+                request_id: req_follow,
+                thread_id: "thr-flow".to_owned(),
+                delta: "已停止后的迟到片段".to_owned(),
+            },
+        );
+        assert_eq!(
+            ctrl.borrow()
+                .btw
+                .session_for(&owner_key)
+                .unwrap()
+                .latest_assistant_conclusion()
+                .as_deref(),
+            Some("重试成功结论"),
+            "late delta after stop_explain must be dropped"
+        );
+
+        // 3. Start another follow-up then close_and_clear -> cancels in-flight & resets to Queue.
+        let req_close = {
+            let mut guard = ctrl.borrow_mut();
+            guard
+                .btw
+                .session_for_mut(&owner_key)
+                .unwrap()
+                .follow_up_text = "第三轮追问".into();
+            let model = ui.model.borrow();
+            match guard
+                .btw
+                .submit_follow_up(&owner_key, &model)
+                .expect("follow up 2")
+                .ask_command
+                .expect("ask")
+            {
+                UiCommand::AskBtwSideExplain { request_id, .. } => request_id,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        let cancelled = ctrl.borrow_mut().btw.close_and_clear(&owner_key);
+        assert_eq!(cancelled.as_deref(), Some(req_close.as_str()));
+        let sess = ctrl.borrow().btw.session_for(&owner_key).unwrap().clone();
+        assert_eq!(sess.mode, BtwPanelMode::Queue);
+        assert!(sess.messages.is_empty());
+        assert!(!sess.is_streaming());
+    });
 }

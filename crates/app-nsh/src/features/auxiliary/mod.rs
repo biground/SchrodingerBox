@@ -18,21 +18,19 @@ use nsh_core::prelude::*;
 use workbench_core::command::CoreEvent;
 
 use crate::contracts::{
-    AuxSlotPort, FeatureCtx, OverlayDismissTarget, PaletteCommandSpec, UiIntent,
-    UnfocusedSelectionAction,
+    AuxSlotPort, FeatureCtx, OverlayDismissTarget, PaletteCommandSpec, RightPanelRoute,
+    SessionSubTab, UiIntent, UnfocusedSelectionAction,
 };
 use crate::store::UiStore;
 use crate::theme::ToastTone;
 
 use self::btw::{
-    BtwManager, BtwOwnerScope, BtwReplyDisposition, BtwSelectionInput, open_btw_route_on_store,
-    show_aux_toast,
+    BtwManager, BtwOwnerScope, BtwReplyDisposition, BtwSelectionInput, show_aux_toast,
 };
 use self::scratchpad::{
     ComposerContentSnapshot, ScratchpadExternalConflictAction, ScratchpadFlushOutcome,
     ScratchpadManager, ScratchpadPersistence, build_replace_composer_intents, now_epoch_ms,
-    open_scratchpad_route_on_store, schedule_debounced_scratchpad_flush,
-    sync_conflict_overlay_flag,
+    schedule_debounced_scratchpad_flush, sync_conflict_overlay_flag,
 };
 
 /// Observer / intent-handler registration identifier for WO-212.
@@ -168,6 +166,12 @@ pub fn install_with_persistence(
     ctrl
 }
 
+fn open_aux_right_route(ui: &UiStore, emit: &Rc<dyn Fn(UiIntent)>, route: RightPanelRoute) {
+    emit(UiIntent::OpenRightRoute(route));
+    let next_aux = ui.signals.aux_rev.get_untracked().saturating_add(1);
+    ui.signals.aux_rev.set(next_aux);
+}
+
 fn handle_aux_intent(
     ui: &UiStore,
     intent: &UiIntent,
@@ -205,7 +209,7 @@ fn handle_aux_intent(
             };
 
             ui.overlays.borrow_mut().has_clearable_selection = false;
-            open_btw_route_on_store(ui);
+            open_aux_right_route(ui, emit, RightPanelRoute::Session(SessionSubTab::Btw));
             show_aux_toast(ui, ToastTone::Info, toast_msg);
             ctrl.borrow().bump_local();
             true
@@ -243,7 +247,7 @@ fn handle_custom_aux_action(
         "open_btw" => {
             let scope = BtwOwnerScope::from_store(&ui.model.borrow());
             ctrl.borrow_mut().btw.ensure_session(&scope);
-            open_btw_route_on_store(ui);
+            open_aux_right_route(ui, emit, RightPanelRoute::Session(SessionSubTab::Btw));
             ctrl.borrow().bump_local();
             true
         }
@@ -261,7 +265,7 @@ fn handle_custom_aux_action(
                 guard.btw.enqueue_selection(&scope, &model, sel)
             };
             ui.overlays.borrow_mut().has_clearable_selection = false;
-            open_btw_route_on_store(ui);
+            open_aux_right_route(ui, emit, RightPanelRoute::Session(SessionSubTab::Btw));
             let msg = if duplicate {
                 format!("该片段已在侧栏解释队列中（共 {total} 条）· 尚未发送")
             } else {
@@ -302,6 +306,8 @@ fn handle_custom_aux_action(
             if let Some(intent) = intent {
                 emit(intent);
                 show_aux_toast(ui, ToastTone::Success, "已将旁白结论正文插入原会话输入框");
+            } else {
+                show_aux_toast(ui, ToastTone::Info, "暂无可插入的旁白结论");
             }
             true
         }
@@ -313,15 +319,10 @@ fn handle_custom_aux_action(
                 guard.scratchpad.has_any_conflict_open()
             };
             sync_conflict_overlay_flag(ui, open_conflict);
-            open_scratchpad_route_on_store(ui);
+            open_aux_right_route(ui, emit, RightPanelRoute::Scratchpad);
             true
         }
         "save_composer_to_scratchpad" => {
-            let composer = ComposerContentSnapshot::capture_from_store(ui);
-            if !composer.has_savable_draft_content() {
-                show_aux_toast(ui, ToastTone::Info, "主输入框为空，暂无可保存内容");
-                return true;
-            }
             let (source_title, target) = {
                 let model = ui.model.borrow();
                 let title = model
@@ -331,33 +332,67 @@ fn handle_custom_aux_action(
                 let target = BtwOwnerScope::from_store(&model).draft_target;
                 (title, target)
             };
-            let saved = {
+            let composer = ComposerContentSnapshot::capture_for_target(ui, &target);
+            if !composer.has_savable_draft_content() {
+                show_aux_toast(ui, ToastTone::Info, "主输入框为空，暂无可保存内容");
+                return true;
+            }
+            let (outcome, conflict_open) = {
                 let mut guard = ctrl.borrow_mut();
-                let note = guard.scratchpad.save_composer_snapshot(
+                let prev_active = guard.scratchpad.active_note_id.clone();
+                let prev_dirty = guard.scratchpad.dirty;
+                let prev_due = guard.scratchpad.next_flush_due_ms;
+                let Some(saved_note) = guard.scratchpad.save_composer_snapshot(
                     &composer,
                     source_title,
                     now_epoch_ms(),
-                );
-                if note.is_some() {
-                    let _ = guard.scratchpad.flush_now(now_epoch_ms());
-                    guard.bump_local();
-                }
-                note
-            };
-            if saved.is_some() {
-                let empty_draft = workbench_core::store::GlobalScratchpadDraft {
-                    id: String::new(),
-                    content: String::new(),
-                    images: Vec::new(),
-                    files: Vec::new(),
-                    source_thread_title: None,
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
+                ) else {
+                    return true;
                 };
-                for intent in build_replace_composer_intents(&target, &composer, &empty_draft) {
-                    emit(intent);
+                let out = guard.scratchpad.flush_now(now_epoch_ms());
+                if matches!(out, ScratchpadFlushOutcome::Error(_)) {
+                    // Roll back in-memory insertion on I/O error so composer + scratchpad stay atomic.
+                    guard.scratchpad.notes.retain(|n| n.id != saved_note.id);
+                    guard.scratchpad.active_note_id = prev_active
+                        .filter(|id| guard.scratchpad.notes.iter().any(|n| n.id == *id))
+                        .or_else(|| guard.scratchpad.notes.first().map(|n| n.id.clone()));
+                    guard.scratchpad.dirty = prev_dirty;
+                    guard.scratchpad.next_flush_due_ms = prev_due;
                 }
-                show_aux_toast(ui, ToastTone::Success, "已保存到全局草稿纸");
+                let open = guard.scratchpad.has_any_conflict_open();
+                guard.bump_local();
+                (out, open)
+            };
+            sync_conflict_overlay_flag(ui, conflict_open);
+            match outcome {
+                ScratchpadFlushOutcome::Saved { .. } => {
+                    let empty_draft = workbench_core::store::GlobalScratchpadDraft {
+                        id: String::new(),
+                        content: String::new(),
+                        images: Vec::new(),
+                        files: Vec::new(),
+                        source_thread_title: None,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    };
+                    for intent in
+                        build_replace_composer_intents(&target, &composer, &empty_draft, false)
+                    {
+                        emit(intent);
+                    }
+                    show_aux_toast(ui, ToastTone::Success, "已保存到全局草稿纸");
+                }
+                ScratchpadFlushOutcome::ExternalConflictDetected => {
+                    show_aux_toast(
+                        ui,
+                        ToastTone::Warning,
+                        "检测到草稿纸文件被外部修改，请先处理冲突后再保存（主输入框内容已保留）",
+                    );
+                }
+                ScratchpadFlushOutcome::Error(err) => {
+                    show_aux_toast(ui, ToastTone::Error, err);
+                }
+                ScratchpadFlushOutcome::NotDue => {}
             }
             true
         }
@@ -376,32 +411,38 @@ fn handle_custom_aux_action(
             true
         }
         "keep_local_scratchpad" => {
-            let (res, open) = {
+            let (had_conflict, res, open) = {
                 let mut guard = ctrl.borrow_mut();
+                let had = guard.scratchpad.external_conflict.is_some();
                 let r = guard
                     .scratchpad
                     .resolve_external_conflict(ScratchpadExternalConflictAction::KeepLocal);
                 guard.bump_local();
-                (r, guard.scratchpad.has_any_conflict_open())
+                (had, r, guard.scratchpad.has_any_conflict_open())
             };
             sync_conflict_overlay_flag(ui, open);
-            match res {
-                Ok(_) => show_aux_toast(ui, ToastTone::Success, "已保留本地版本并覆盖磁盘草稿"),
-                Err(e) => show_aux_toast(ui, ToastTone::Error, e),
+            if had_conflict {
+                match res {
+                    Ok(_) => show_aux_toast(ui, ToastTone::Success, "已保留本地版本并覆盖磁盘草稿"),
+                    Err(e) => show_aux_toast(ui, ToastTone::Error, e),
+                }
             }
             true
         }
         "reload_scratchpad_from_disk" => {
-            let open = {
+            let (had_conflict, open) = {
                 let mut guard = ctrl.borrow_mut();
+                let had = guard.scratchpad.external_conflict.is_some();
                 let _ = guard
                     .scratchpad
                     .resolve_external_conflict(ScratchpadExternalConflictAction::ReloadFromDisk);
                 guard.bump_local();
-                guard.scratchpad.has_any_conflict_open()
+                (had, guard.scratchpad.has_any_conflict_open())
             };
             sync_conflict_overlay_flag(ui, open);
-            show_aux_toast(ui, ToastTone::Info, "已重新加载磁盘草稿内容");
+            if had_conflict {
+                show_aux_toast(ui, ToastTone::Info, "已重新加载磁盘草稿内容");
+            }
             true
         }
         _ => false,

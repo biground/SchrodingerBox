@@ -29,7 +29,7 @@ use workbench_core::model::{
 use workbench_core::store::{GlobalScratchpadDraft, WorkbenchDb};
 
 use crate::config::default_sqlite_db_path;
-use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, RightPanelRoute, UiIntent};
+use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::runtime::bootstrap_snapshot;
 use crate::store::UiStore;
 use crate::theme::{NshTheme, ToastTone, current_theme};
@@ -539,12 +539,15 @@ pub enum ScratchpadFlushOutcome {
     Error(String),
 }
 
-/// Snapshot of the active main composer's pending content used for conflict detection (`WO-138`).
+/// Snapshot of a main composer target's pending content used for conflict detection and safe
+/// replacement (`WO-138`, `R-212` P1-1 / P2-3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposerContentSnapshot {
     pub text: String,
     pub images: Vec<ImageAttachment>,
     pub files: Vec<FilePathAttachment>,
+    pub annotation_ids: Vec<String>,
+    pub reference_uris: Vec<String>,
     pub annotation_count: usize,
     pub reference_count: usize,
     pub has_confirmed_slash: bool,
@@ -558,7 +561,9 @@ impl ComposerContentSnapshot {
             && self.images.is_empty()
             && self.files.is_empty()
             && self.annotation_count == 0
+            && self.annotation_ids.is_empty()
             && self.reference_count == 0
+            && self.reference_uris.is_empty()
             && !self.has_confirmed_slash
     }
 
@@ -575,20 +580,42 @@ impl ComposerContentSnapshot {
         }
     }
 
-    /// Captures the active main composer's pending content from `UiStore`.
-    pub fn capture_from_store(ui: &UiStore) -> Self {
+    /// Captures pending composer content for an explicit [`DraftTarget`] (`P2-3`).
+    pub fn capture_for_target(ui: &UiStore, target: &DraftTarget) -> Self {
         let model = ui.model.borrow();
-        let active_key = model.active_composer_draft_key();
-        let owner = active_key.as_deref();
+        let resolved_owner: Option<String> = match target {
+            DraftTarget::Current => model.active_composer_draft_key(),
+            DraftTarget::LocalNewThread => None,
+            DraftTarget::Thread(owner) => Some(owner.clone()),
+        };
+        let owner = resolved_owner.as_deref();
         let payload = model.draft_payload_for(owner);
+        let annotation_ids: Vec<String> = model
+            .draft_annotations_for(owner)
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        let reference_uris: Vec<String> = model
+            .draft_references_for(owner)
+            .iter()
+            .map(|r| r.uri.clone())
+            .collect();
+        // Cross-domain note: frozen NSH contracts do not yet expose confirmed-slash state from 208.
         Self {
             text: payload.text,
             images: model.draft_images_for(owner).to_vec(),
             files: model.draft_files_for(owner).to_vec(),
-            annotation_count: model.draft_annotations_for(owner).len(),
-            reference_count: model.draft_references_for(owner).len(),
+            annotation_count: annotation_ids.len(),
+            reference_count: reference_uris.len(),
+            annotation_ids,
+            reference_uris,
             has_confirmed_slash: false,
         }
+    }
+
+    /// Captures the active main composer's pending content from `UiStore`.
+    pub fn capture_from_store(ui: &UiStore) -> Self {
+        Self::capture_for_target(ui, &DraftTarget::Current)
     }
 }
 
@@ -692,7 +719,7 @@ pub fn apply_scratchpad_conflict_resolution(
         }
         ScratchpadConflictResolution::SaveCurrentAndReplace
         | ScratchpadConflictResolution::DirectReplace => None,
-        ScratchpadConflictResolution::Cancel => unreachable!(),
+        ScratchpadConflictResolution::Cancel => return None,
     };
 
     Some(ScratchpadConflictOutcome {
@@ -1177,6 +1204,11 @@ impl ScratchpadManager {
             .active_note_id
             .filter(|id| self.notes.iter().any(|n| n.id == *id))
             .or_else(|| self.notes.first().map(|n| n.id.clone()));
+        if self.notes.is_empty() {
+            let fresh = ScratchpadNote::new(next_scratchpad_draft_id(), "草稿 1", now_ms);
+            self.active_note_id = Some(fresh.id.clone());
+            self.notes.push(fresh);
+        }
         self.last_synced_fingerprint = Some(disk.fingerprint);
         self.external_conflict = None;
         Ok(true)
@@ -1196,7 +1228,8 @@ impl ScratchpadManager {
     }
 
     /// Immediately attempts to flush dirty edits to disk, performing external modification conflict
-    /// detection BEFORE writing so external disk edits are never silently overwritten.
+    /// detection BEFORE writing so external disk edits (including files created externally before
+    /// first sync, `P2-1`) are never silently overwritten.
     pub fn flush_now(&mut self, now_ms: i64) -> ScratchpadFlushOutcome {
         if !self.dirty {
             return ScratchpadFlushOutcome::NotDue;
@@ -1208,9 +1241,11 @@ impl ScratchpadManager {
         // Conflict check against on-disk fingerprint before writing.
         match self.persistence.read_disk() {
             Ok(Some(disk)) => {
-                if let Some(ref synced) = self.last_synced_fingerprint
-                    && !synced.matches_content(&disk.fingerprint)
-                {
+                let matches_synced = self
+                    .last_synced_fingerprint
+                    .as_ref()
+                    .is_some_and(|synced| synced.matches_content(&disk.fingerprint));
+                if !matches_synced {
                     let summary = format!(
                         "草稿纸文件已被外部修改（磁盘 {} 条，当前本地有未落盘修改）",
                         disk.snapshot.notes.len()
@@ -1301,8 +1336,9 @@ impl ScratchpadManager {
     }
 
     /// Evaluates sending `note_id` to `target` (the currently active session's explicit
-    /// [`DraftTarget`]). If the main composer is empty, removes the note (keeping at least one
-    /// empty note if needed) and returns the ordered `Vec<UiIntent>` of `MutateDraft` mutations.
+    /// [`DraftTarget`]). Empty notes are ignored (`P2-8`). If the main composer is empty, removes
+    /// the note (keeping at least one empty note if needed) and returns the ordered `Vec<UiIntent>`
+    /// of `MutateDraft` mutations (clearing prior annotations/references per `P1-1`).
     /// If non-empty, populates `self.send_conflict` and returns `None`.
     pub fn request_send_note_to_composer(
         &mut self,
@@ -1312,11 +1348,16 @@ impl ScratchpadManager {
         now_ms: i64,
     ) -> Option<Vec<UiIntent>> {
         let note = self.notes.iter().find(|n| n.id == note_id)?.clone();
+        if note.is_empty() {
+            return None;
+        }
         let draft = note.to_global_draft();
         match evaluate_send_draft_to_composer(&draft, composer, target.clone()) {
             ScratchpadSendDecision::ApplyDirectly { draft } => {
                 self.remove_note_after_send(&draft.id, now_ms);
-                Some(build_replace_composer_intents(&target, composer, &draft))
+                Some(build_replace_composer_intents(
+                    &target, composer, &draft, true,
+                ))
             }
             ScratchpadSendDecision::NeedsConfirmation(conflict) => {
                 self.send_conflict = Some(conflict);
@@ -1326,7 +1367,8 @@ impl ScratchpadManager {
     }
 
     /// Resolves a pending 3-way main-composer send conflict, returning the `MutateDraft` intents
-    /// targeting the captured explicit [`DraftTarget`] (or `None` on `Cancel`).
+    /// targeting the captured explicit [`DraftTarget`] (clearing prior annotations/references per
+    /// `P1-1`, or `None` on `Cancel`).
     pub fn resolve_send_conflict(
         &mut self,
         resolution: ScratchpadConflictResolution,
@@ -1359,8 +1401,12 @@ impl ScratchpadManager {
             self.notes.insert(0, prev_note);
         }
         self.remove_note_after_send(&outcome.applied_draft.id, now_ms);
-        let intents =
-            build_replace_composer_intents(&conflict.target, composer, &outcome.applied_draft);
+        let intents = build_replace_composer_intents(
+            &conflict.target,
+            composer,
+            &outcome.applied_draft,
+            true,
+        );
         Some((intents, saved_prev))
     }
 
@@ -1408,11 +1454,17 @@ impl ScratchpadManager {
 }
 
 /// Builds the ordered sequence of explicit-target [`UiIntent::MutateDraft`] intents replacing
-/// `target`'s composer text, images, and files with `draft` (never auto-submitting).
+/// `target`'s composer content with `draft` (never auto-submitting).
+///
+/// When `clear_annotations_and_refs` is `true` (Scratchpad send / 3-way conflict replacement,
+/// matching GPUI baseline `WO-138`), prior `DraftAnnotation`s and `ThreadReference`s are removed
+/// before writing the replacement text/attachments (`P1-1`). When `false` (clearing after
+/// `save_composer_to_scratchpad`), existing annotations and references are preserved.
 pub fn build_replace_composer_intents(
     target: &DraftTarget,
     previous_composer: &ComposerContentSnapshot,
     draft: &GlobalScratchpadDraft,
+    clear_annotations_and_refs: bool,
 ) -> Vec<UiIntent> {
     let owner = target.clone().into_target_owner();
     let mut intents = Vec::new();
@@ -1429,6 +1481,22 @@ pub fn build_replace_composer_intents(
             expected_version: None,
             mutation: DraftMutation::RemoveFile(old_file.path.clone()),
         });
+    }
+    if clear_annotations_and_refs {
+        for ann_id in &previous_composer.annotation_ids {
+            intents.push(UiIntent::MutateDraft {
+                target_owner: owner.clone(),
+                expected_version: None,
+                mutation: DraftMutation::RemoveAnnotation(ann_id.clone()),
+            });
+        }
+        for ref_uri in &previous_composer.reference_uris {
+            intents.push(UiIntent::MutateDraft {
+                target_owner: owner.clone(),
+                expected_version: None,
+                mutation: DraftMutation::RemoveReference(ref_uri.clone()),
+            });
+        }
     }
     for img in &draft.images {
         intents.push(UiIntent::MutateDraft {
@@ -1524,25 +1592,6 @@ pub(crate) fn schedule_debounced_scratchpad_flush(
 
 fn ui_font_size(theme: &NshTheme) -> Points {
     px(theme.typo.ui_size.max(SCRATCHPAD_MIN_UI_FONT_PX))
-}
-
-/// Opens the right panel directly to `RightPanelRoute::Scratchpad`.
-pub(crate) fn open_scratchpad_route_on_store(ui: &UiStore) {
-    let vw = ui.signals.viewport_width.get_untracked();
-    let vh = ui.signals.viewport_height.get_untracked();
-    let visible = {
-        let mut layout = ui.layout.borrow_mut();
-        layout.right_panel_tab = RightPanelRoute::Scratchpad.tab();
-        crate::shell::layout::open_right_panel_with_intent(&mut layout, vw, vh)
-    };
-    batch(|| {
-        ui.signals
-            .right_panel_route
-            .set(RightPanelRoute::Scratchpad);
-        ui.signals.right_panel_open.set(visible);
-        let next_aux = ui.signals.aux_rev.get_untracked().saturating_add(1);
-        ui.signals.aux_rev.set(next_aux);
-    });
 }
 
 /// Renders the global Scratchpad tab (`WO-212`) with zero `< 15px` UI text and no model/thinking
@@ -2541,6 +2590,8 @@ pub fn render_scratchpad_view(
         } else {
             for (ix, note) in filtered.into_iter().enumerate() {
                 let is_active = active_note_id.as_deref() == Some(note.id.as_str());
+                let note_has_content = !note.is_empty();
+                let note_has_text = !note.content.trim().is_empty();
                 let title_str = note.display_title();
                 let time_label = format_scratchpad_relative_time(note.updated_at_ms, now_ms);
                 let source_label = note
@@ -2662,28 +2713,43 @@ pub fn render_scratchpad_view(
                                         .h(px(32.))
                                         .px(px(10.))
                                         .rounded(theme.r_control)
-                                        .bg(theme.brand.opacity(0.16))
-                                        .border_1()
-                                        .border_color(theme.brand.opacity(0.35))
-                                        .cursor_pointer()
-                                        .hover({
-                                            let bg = theme.brand.opacity(0.24);
-                                            move |s| s.bg(bg)
+                                        .bg(if note_has_content {
+                                            theme.brand.opacity(0.16)
+                                        } else {
+                                            theme.inset
                                         })
+                                        .border_1()
+                                        .border_color(if note_has_content {
+                                            theme.brand.opacity(0.35)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .when(note_has_content, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover({
+                                                    let bg = theme.brand.opacity(0.24);
+                                                    move |s| s.bg(bg)
+                                                })
+                                                .on_press(move || {
+                                                    dispatch_send_note_action(
+                                                        &cx_send,
+                                                        Rc::clone(&ctrl_send),
+                                                        &send_id,
+                                                    );
+                                                })
+                                        })
+                                        .when(!note_has_content, |btn| btn.opacity(0.45))
                                         .flex()
                                         .items_center()
-                                        .on_press(move || {
-                                            dispatch_send_note_action(
-                                                &cx_send,
-                                                Rc::clone(&ctrl_send),
-                                                &send_id,
-                                            );
-                                        })
                                         .child(
                                             text("送到主输入框")
                                                 .text_size(font_px)
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.brand),
+                                                .text_color(if note_has_content {
+                                                    theme.brand
+                                                } else {
+                                                    theme.text_ghost
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -2692,32 +2758,39 @@ pub fn render_scratchpad_view(
                                         .h(px(32.))
                                         .px(px(8.))
                                         .rounded(theme.r_control)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover_bg))
+                                        .when(note_has_text, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_press(move || {
+                                                    let target = BtwOwnerScope::from_store(
+                                                        &cx_quote.store.model.borrow(),
+                                                    )
+                                                    .draft_target;
+                                                    let intent = ctrl_quote
+                                                        .borrow_mut()
+                                                        .scratchpad
+                                                        .build_quote_note_intent(&quote_id, target);
+                                                    if let Some(intent) = intent {
+                                                        cx_quote.dispatch(intent);
+                                                        show_aux_toast(
+                                                            &cx_quote.store,
+                                                            ToastTone::Success,
+                                                            "已将草稿作为引用加入当前会话输入框",
+                                                        );
+                                                    }
+                                                })
+                                        })
+                                        .when(!note_has_text, |btn| btn.opacity(0.45))
                                         .flex()
                                         .items_center()
-                                        .on_press(move || {
-                                            let target = BtwOwnerScope::from_store(
-                                                &cx_quote.store.model.borrow(),
-                                            )
-                                            .draft_target;
-                                            let intent = ctrl_quote
-                                                .borrow_mut()
-                                                .scratchpad
-                                                .build_quote_note_intent(&quote_id, target);
-                                            if let Some(intent) = intent {
-                                                cx_quote.dispatch(intent);
-                                                show_aux_toast(
-                                                    &cx_quote.store,
-                                                    ToastTone::Success,
-                                                    "已将草稿作为引用加入当前会话输入框",
-                                                );
-                                            }
-                                        })
                                         .child(
                                             text("引用")
                                                 .text_size(font_px)
-                                                .text_color(theme.text_muted),
+                                                .text_color(if note_has_text {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_ghost
+                                                }),
                                         ),
                                 )
                                 .child(view().flex_1())
@@ -2825,8 +2898,8 @@ fn dispatch_send_note_action(
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
     note_id: &str,
 ) {
-    let composer = ComposerContentSnapshot::capture_from_store(&cx.store);
     let target = BtwOwnerScope::from_store(&cx.store.model.borrow()).draft_target;
+    let composer = ComposerContentSnapshot::capture_for_target(&cx.store, &target);
     let (intents, conflict_open, rev) = {
         let mut guard = ctrl.borrow_mut();
         let intents = guard.scratchpad.request_send_note_to_composer(
@@ -3058,7 +3131,16 @@ fn apply_send_conflict_choice(
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
     resolution: ScratchpadConflictResolution,
 ) {
-    let composer = ComposerContentSnapshot::capture_from_store(&cx.store);
+    let conflict_target = ctrl
+        .borrow()
+        .scratchpad
+        .send_conflict
+        .as_ref()
+        .map(|c| c.target.clone());
+    let Some(target) = conflict_target else {
+        return;
+    };
+    let composer = ComposerContentSnapshot::capture_for_target(&cx.store, &target);
     let source_title = cx
         .store
         .model

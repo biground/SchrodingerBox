@@ -29,9 +29,7 @@ use workbench_core::model::{
 };
 use workbench_core::theme::SignalPriority;
 
-use crate::contracts::{
-    DraftMutation, DraftTarget, FeatureCtx, RightPanelRoute, SessionSubTab, UiIntent,
-};
+use crate::contracts::{DraftMutation, DraftTarget, FeatureCtx, UiIntent};
 use crate::store::UiStore;
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
@@ -782,6 +780,9 @@ impl BtwManager {
         let before = list.len();
         list.retain(|it| it.id != item_id);
         let removed = list.len() != before;
+        if list.is_empty() {
+            self.queues.remove(owner_key);
+        }
         if removed
             && let Some(sess) = self.sessions.get_mut(owner_key)
             && sess.editing_item_id.as_deref() == Some(item_id)
@@ -1334,7 +1335,8 @@ fn dispatch_btw_plan(cx: &FeatureCtx, plan: BtwDispatchPlan) {
 }
 
 /// Renders the two-stage `/btw` sidebar explain panel with zero `< 15px` UI text and fine-grained
-/// reactive subscriptions (`aux_rev`, `active_thread`, `theme_mode`, and local controller revision).
+/// reactive subscriptions (`aux_rev`, `active_thread`, `composer_rev`, `workspace_rev`, `theme_mode`,
+/// and local controller revision).
 pub fn render_btw_view(
     cx: &FeatureCtx,
     ctrl: Rc<std::cell::RefCell<super::AuxController>>,
@@ -1343,6 +1345,8 @@ pub fn render_btw_view(
     dynamic(move || {
         let _ = cx_dyn.store.signals.aux_rev.get();
         let _ = cx_dyn.store.signals.active_thread.get();
+        let _ = cx_dyn.store.signals.composer_rev.get();
+        let _ = cx_dyn.store.signals.workspace_rev.get();
         let _ = cx_dyn.store.signals.theme_mode.get();
         let local_rev = ctrl.borrow().local_rev;
         let _ = local_rev.get();
@@ -2873,23 +2877,4 @@ fn render_btw_badge(theme: &NshTheme, label: &str, emphasize: bool) -> AnyElemen
                 .text_color(if emphasize { aside } else { theme.text_muted }),
         )
         .into_element()
-}
-
-/// Opens the right panel directly to `Session(Btw)` on `UiStore`.
-pub(crate) fn open_btw_route_on_store(ui: &UiStore) {
-    let vw = ui.signals.viewport_width.get_untracked();
-    let vh = ui.signals.viewport_height.get_untracked();
-    let visible = {
-        let mut layout = ui.layout.borrow_mut();
-        layout.right_panel_tab = RightPanelRoute::Session(SessionSubTab::Btw).tab();
-        crate::shell::layout::open_right_panel_with_intent(&mut layout, vw, vh)
-    };
-    batch(|| {
-        ui.signals
-            .right_panel_route
-            .set(RightPanelRoute::Session(SessionSubTab::Btw));
-        ui.signals.right_panel_open.set(visible);
-        let next_aux = ui.signals.aux_rev.get_untracked().saturating_add(1);
-        ui.signals.aux_rev.set(next_aux);
-    });
 }
