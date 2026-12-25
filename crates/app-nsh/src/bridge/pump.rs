@@ -23,8 +23,8 @@ use workbench_core::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE;
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::contracts::{
-    LatencyContentKey, LatencyFlushKind, LatencyPresentState, RenderLatencySample, UiIntent,
-    lookup_replay_enqueued_at, record_render_latency,
+    LatencyContentKey, LatencyFlushKind, LatencyPresentState, PageConsumer, RenderLatencySample,
+    UiIntent, lookup_replay_enqueued_at, record_render_latency,
 };
 use crate::store::{
     DirtyFlags, LatestSelectionTarget, Origin, PageDirection, ReadTrackMeta, UiStore,
@@ -35,7 +35,8 @@ use crate::window::TrayCommand;
 use super::dispatch::{
     build_page_command, check_pending_thread_create_timeout, dispatch_core_command,
     dispatch_recovery_command, dispatch_tracked_read_command, fail_all_reads_on_disconnect,
-    handle_intent, mark_pending_thread_create_uncertain_on_recovery, retry_backpressured_commands,
+    fail_reads_on_unconfirmed_recovery_abort, handle_intent,
+    mark_pending_thread_create_uncertain_on_recovery, retry_backpressured_commands,
 };
 use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands_with_options};
 use super::recovery::{
@@ -222,15 +223,17 @@ impl PumpDriver {
             &mut outcome.commands,
             &mut outcome.command_read_metas,
         );
+        sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
     }
 
     /// Evaluates the active recovery stage's bounded deadline (`R2-05`). If timed out, lifts
-    /// isolation, marks unaligned targets `NeedsPageReload`, fails any fenced read requests,
-    /// sets `recovery_error`, and shows Toast.
+    /// isolation, marks unaligned targets `NeedsPageReload`, fails any fenced read requests while
+    /// preserving `unconfirmed_live_channel_lag` when no snapshot was confirmed (`R2-04`), sets
+    /// `recovery_error`, and shows Toast.
     pub fn check_recovery_timeout(&mut self, ui: &UiStore, now: Instant) -> Option<String> {
         let isolated = self.recovery.isolated_targets();
         let err = self.recovery.check_stage_timeout(now)?;
-        fail_fenced_reads_on_recovery_abort(ui, &err);
+        fail_fenced_reads_on_recovery_abort(ui, "RecoveryTimeout", &err);
         let mut dirty = DirtyFlags::default();
         mark_isolated_targets_needs_reload(ui, isolated, &mut dirty);
         ui.signals.recovery_error.set(Some(err.clone()));
@@ -247,6 +250,53 @@ impl PumpDriver {
         dirty.toast = true;
         ui.commit_dirty(&dirty);
         Some(err)
+    }
+
+    /// Handles closure of the Core event subscription channel regardless of whether recovery is
+    /// currently active or `Idle`, unconditionally failing and draining all Search/Page readers
+    /// (`R2-04`) and exiting any in-progress recovery cleanly (`R2-05`).
+    pub fn handle_event_channel_closed(&mut self, ui: &UiStore) {
+        fail_all_reads_on_disconnect(ui, "事件通道已关闭");
+        let isolated = self.recovery.isolated_targets();
+        if let Some(msg) = self
+            .recovery
+            .on_recovery_failure("CoreDisconnected", "事件通道已关闭")
+        {
+            let mut dirty = DirtyFlags::default();
+            mark_isolated_targets_needs_reload(ui, isolated, &mut dirty);
+            ui.signals.recovery_error.set(Some(msg));
+            dirty.app = true;
+            ui.commit_dirty(&dirty);
+        }
+    }
+
+    /// Starts a controlled `LoadInitialState` recovery resync when the user issues a fresh read
+    /// while `unconfirmed_live_channel_lag` is armed after an unconfirmed recovery abort (`R2-04`).
+    pub fn request_unconfirmed_read_resync(&mut self, ui: &UiStore) -> Option<RecoveryCommand> {
+        if self.recovery.is_recovering() {
+            return None;
+        }
+        let any_unconfirmed = ui.search_coordinator.borrow().unconfirmed_live_channel_lag
+            || ui.page_coordinator.borrow().unconfirmed_live_channel_lag;
+        if !any_unconfirmed {
+            return None;
+        }
+        ui.search_coordinator
+            .borrow_mut()
+            .lagged_fence_until_initial_snapshot = true;
+        {
+            let mut pc = ui.page_coordinator.borrow_mut();
+            pc.lagged_fence_until_initial_snapshot = true;
+            pc.deferred_until_active_reload_thread = None;
+        }
+        let prefs_snapshot = ui.preferences.get_untracked();
+        let _ = ui.arm_hydration_guard(&prefs_snapshot);
+        let (active_local, active_remote) = active_reload_targets(ui);
+        let mut metrics = ui.metrics.borrow_mut();
+        Some(
+            self.recovery
+                .begin_resync(None, active_local, active_remote, &mut metrics),
+        )
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -905,6 +955,9 @@ impl PumpDriver {
                                 self.recovery.stage,
                                 RecoveryStage::AwaitingInitialState { .. }
                             );
+                            let had_isolated_reads =
+                                ui.search_coordinator.borrow().is_read_isolated()
+                                    || ui.page_coordinator.borrow().is_read_isolated();
                             let prefs_snapshot = ui.preferences.get_untracked();
                             if let Some(rcmd) = self
                                 .recovery
@@ -915,11 +968,14 @@ impl PumpDriver {
                                 }
                                 outcome.recovery_commands.push(rcmd);
                             }
-                            // R2-04: confirmed post-Lagged `InitialStateLoaded` accepted! Core's
-                            // FIFO command queue guarantees all pre-Lagged synchronous local reads
-                            // have finished; lift the fence and dispatch latest queued successors.
-                            if was_awaiting_initial {
-                                release_lagged_read_fence_and_promote(ui, outcome);
+                            // R2-04: confirmed post-Lagged `InitialStateLoaded` proves all
+                            // pre-Lagged synchronous local reads have drained on Core's FIFO
+                            // queue. Lift the Search fence immediately and lift the Page old-reply
+                            // fence while deferring `PageConsumer::Transcript` pagination for any
+                            // local active thread still awaiting `PinnedThreadsHydrated` /
+                            // `ThreadSelected(T)` reload!
+                            if was_awaiting_initial || had_isolated_reads {
+                                release_lagged_read_fence_and_promote(ui, &self.recovery, outcome);
                             }
                             ui.signals.recovery_error.set(None);
                         }
@@ -928,6 +984,7 @@ impl PumpDriver {
                             {
                                 outcome.recovery_commands.push(rcmd);
                             }
+                            sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
                         }
                         InBandRecoveryAdvance::ActiveThread { local_id, remote } => {
                             let remote_ref = remote.as_ref().map(|(h, t)| (h.as_str(), t.as_str()));
@@ -938,13 +995,14 @@ impl PumpDriver {
                             ) {
                                 ui.signals.recovery_error.set(None);
                             }
+                            sync_deferred_page_reload_and_promote(ui, &self.recovery, outcome);
                         }
                         InBandRecoveryAdvance::Failure { operation, message } => {
                             let isolated = self.recovery.isolated_targets();
                             if let Some(err) =
                                 self.recovery.on_recovery_failure(&operation, &message)
                             {
-                                fail_fenced_reads_on_recovery_abort(ui, &err);
+                                fail_fenced_reads_on_recovery_abort(ui, &operation, &err);
                                 mark_isolated_targets_needs_reload(ui, isolated, dirty);
                                 ui.signals.recovery_error.set(Some(err));
                                 dirty.app = true;
@@ -1242,6 +1300,7 @@ fn reset_in_flight_reads_on_lagged(
     {
         let mut coord = ui.page_coordinator.borrow_mut();
         coord.lagged_fence_until_initial_snapshot = true;
+        coord.deferred_until_active_reload_thread = None;
         if let Some(lost) = coord.older_in_flight.take() {
             let prev_gen = coord.current_generation(lost.consumer, PageDirection::Older);
             let next_gen = coord.bump_generation(lost.consumer, PageDirection::Older);
@@ -1347,16 +1406,25 @@ fn reset_in_flight_reads_on_lagged(
     }
 }
 
-/// Lifts the post-`Lagged` FIFO snapshot fence once the confirmed `InitialStateLoaded` is
-/// accepted, clears any transient fence notice, and dispatches at most one latest valid queued
-/// search + one `Older` + one `Newer` page request (`R2-04`).
-fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOutcome) {
+/// Lifts the post-`Lagged` FIFO snapshot fence (and any `unconfirmed_live_channel_lag`) once
+/// confirmed `InitialStateLoaded` is accepted:
+/// - `SearchCoordinatorState` promotes immediately (never overwritten by `ThreadSelected`);
+/// - `PageCoordinatorState` lifts old-reply isolation immediately, but sets
+///   `deferred_until_active_reload_thread` whenever a local active thread still awaits
+///   `PinnedThreadsHydrated` / `ThreadSelected(T)` reload so `T`'s transcript pagination is held
+///   until `recovery.stage == RecoveryStage::Idle` and `T`'s tail page has landed (`R2-04`).
+fn release_lagged_read_fence_and_promote(
+    ui: &UiStore,
+    recovery: &RecoveryCoordinator,
+    outcome: &mut PumpStepOutcome,
+) {
     let next_search = {
         let mut coord = ui.search_coordinator.borrow_mut();
-        if !coord.lagged_fence_until_initial_snapshot {
+        if !coord.is_read_isolated() {
             None
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.unconfirmed_live_channel_lag = false;
             coord.fence_notice_active = false;
             coord.last_error = None;
             if !coord.is_busy() {
@@ -1389,36 +1457,21 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
         );
     }
 
+    let pending_local_reload = recovery.pending_local_reload_thread().map(str::to_owned);
     let next_pages = {
         let mut coord = ui.page_coordinator.borrow_mut();
-        if !coord.lagged_fence_until_initial_snapshot {
+        if !coord.is_read_isolated() {
             Vec::new()
         } else {
             coord.lagged_fence_until_initial_snapshot = false;
+            coord.unconfirmed_live_channel_lag = false;
+            coord.deferred_until_active_reload_thread = pending_local_reload;
             coord.fence_notice_active = false;
             coord.last_error = None;
-            let mut promoted = Vec::new();
-            if coord.older_in_flight.is_none()
-                && coord.older_pending_dispatch.is_none()
-                && let Some(next) = coord.take_next_queued(PageDirection::Older)
-            {
-                coord.older_pending_dispatch = Some(next.clone());
-                promoted.push(next);
+            if coord.deferred_until_active_reload_thread.is_none() {
+                refresh_queued_transcript_cursors_from_model(ui, &mut coord, None);
             }
-            if coord.newer_in_flight.is_none()
-                && coord.newer_pending_dispatch.is_none()
-                && let Some(next) = coord.take_next_queued(PageDirection::Newer)
-            {
-                coord.newer_pending_dispatch = Some(next.clone());
-                promoted.push(next);
-            }
-            *ui.active_page_request.borrow_mut() = coord
-                .older_in_flight
-                .clone()
-                .or_else(|| coord.older_pending_dispatch.clone())
-                .or_else(|| coord.newer_in_flight.clone())
-                .or_else(|| coord.newer_pending_dispatch.clone());
-            promoted
+            promote_available_pages_locked(ui, &mut coord)
         }
     };
     for next in next_pages {
@@ -1431,9 +1484,145 @@ fn release_lagged_read_fence_and_promote(ui: &UiStore, outcome: &mut PumpStepOut
     }
 }
 
+/// Refreshes queued `PageConsumer::Transcript` cursors against the latest authoritative tail page
+/// resident in `ui.model` once an active thread reload completes (`R2-04`), dropping requests
+/// already satisfied by the newly landed tail page (e.g. `UntilSeq` with `earliest <= target_seq`
+/// or `Newer` when `!has_newer_history && latest >= cursor_seq`).
+fn refresh_queued_transcript_cursors_from_model(
+    ui: &UiStore,
+    coord: &mut crate::store::PageCoordinatorState,
+    only_thread_id: Option<&str>,
+) {
+    let model = ui.model.borrow();
+    if let Some(ref mut req) = coord.queued_older_transcript
+        && only_thread_id.is_none_or(|tid| req.thread_id == tid)
+        && let Some(thr) = model.threads.iter().find(|t| t.id == req.thread_id)
+        && let Some(earliest) = thr.earliest_loaded_seq
+    {
+        if let Some(target_seq) = req.until_seq
+            && earliest <= target_seq
+        {
+            coord.queued_older_transcript = None;
+        } else {
+            req.cursor_seq = earliest;
+        }
+    }
+    if let Some(ref mut req) = coord.queued_newer_transcript
+        && only_thread_id.is_none_or(|tid| req.thread_id == tid)
+        && let Some(thr) = model.threads.iter().find(|t| t.id == req.thread_id)
+        && let Some(latest) = thr.latest_loaded_seq
+    {
+        if !thr.has_newer_history && latest >= req.cursor_seq {
+            coord.queued_newer_transcript = None;
+        } else {
+            req.cursor_seq = latest;
+        }
+    }
+}
+
+fn promote_available_pages_locked(
+    ui: &UiStore,
+    coord: &mut crate::store::PageCoordinatorState,
+) -> Vec<crate::store::ActivePageRequest> {
+    let mut promoted = Vec::new();
+    if coord.older_in_flight.is_none()
+        && coord.older_pending_dispatch.is_none()
+        && let Some(next) = coord.take_next_queued(PageDirection::Older)
+    {
+        coord.older_pending_dispatch = Some(next.clone());
+        promoted.push(next);
+    }
+    if coord.newer_in_flight.is_none()
+        && coord.newer_pending_dispatch.is_none()
+        && let Some(next) = coord.take_next_queued(PageDirection::Newer)
+    {
+        coord.newer_pending_dispatch = Some(next.clone());
+        promoted.push(next);
+    }
+    *ui.active_page_request.borrow_mut() = coord
+        .older_in_flight
+        .clone()
+        .or_else(|| coord.older_pending_dispatch.clone())
+        .or_else(|| coord.newer_in_flight.clone())
+        .or_else(|| coord.newer_pending_dispatch.clone());
+    promoted
+}
+
+/// Synchronizes `page_coordinator.deferred_until_active_reload_thread` with `recovery`'s current
+/// pending local reload target and promotes newly unfrozen transcript pagination with refreshed
+/// cursors once active tail reload lands or recovery reaches `Idle` (`R2-04`).
+fn sync_deferred_page_reload_and_promote(
+    ui: &UiStore,
+    recovery: &RecoveryCoordinator,
+    outcome: &mut PumpStepOutcome,
+) {
+    let next_deferred = recovery.pending_local_reload_thread().map(str::to_owned);
+    let next_pages = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        if coord.is_read_isolated() {
+            return;
+        }
+        let prev_deferred = coord.deferred_until_active_reload_thread.clone();
+        if prev_deferred == next_deferred {
+            return;
+        }
+        coord.deferred_until_active_reload_thread = next_deferred;
+        if let Some(ref prev_tid) = prev_deferred {
+            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid));
+        }
+        promote_available_pages_locked(ui, &mut coord)
+    };
+    for next in next_pages {
+        let meta = ReadTrackMeta::Page {
+            consumer: next.consumer,
+            direction: next.direction,
+            generation: next.generation,
+        };
+        outcome.push_tracked_read(build_page_command(&next), meta);
+    }
+}
+
+/// Synchronizes `page_coordinator.deferred_until_active_reload_thread` outside a pump batch (e.g.
+/// when a user target switch via `recovery_target_hook` completes recovery to `Idle`) and
+/// dispatches any newly unfrozen page requests directly (`R2-04`).
+fn sync_deferred_page_reload_outside_batch(ui: &UiStore, recovery: &RecoveryCoordinator) {
+    let next_deferred = recovery.pending_local_reload_thread().map(str::to_owned);
+    let next_pages = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        if coord.is_read_isolated() {
+            return;
+        }
+        let prev_deferred = coord.deferred_until_active_reload_thread.clone();
+        if prev_deferred == next_deferred {
+            return;
+        }
+        coord.deferred_until_active_reload_thread = next_deferred;
+        if let Some(ref prev_tid) = prev_deferred {
+            refresh_queued_transcript_cursors_from_model(ui, &mut coord, Some(prev_tid));
+        }
+        promote_available_pages_locked(ui, &mut coord)
+    };
+    for next in next_pages {
+        let meta = ReadTrackMeta::Page {
+            consumer: next.consumer,
+            direction: next.direction,
+            generation: next.generation,
+        };
+        let _ = dispatch_tracked_read_command(ui, build_page_command(&next), meta);
+    }
+}
+
 /// Explicitly fails and clears any read requests held behind the post-`Lagged` fence when recovery
-/// fails, times out, or disconnects back to `Idle` without ever obtaining `InitialStateLoaded` (`R2-04`).
-fn fail_fenced_reads_on_recovery_abort(ui: &UiStore, reason: &str) {
+/// fails, times out, or disconnects back to `Idle` without ever obtaining `InitialStateLoaded`
+/// (`R2-04`). Distinguishes true transport disconnects (which reset the channel) from live-channel
+/// aborts (timeout/error), which keep `unconfirmed_live_channel_lag = true` so pre-`Lagged` replies
+/// still sitting in Core's queue can never claim freshly issued reads!
+fn fail_fenced_reads_on_recovery_abort(ui: &UiStore, operation: &str, reason: &str) {
+    let (base_op, _) = super::recovery::parse_operation_and_target(operation);
+    if base_op == "CoreDisconnected" {
+        fail_all_reads_on_disconnect(ui, reason);
+        return;
+    }
     let any_fenced = ui
         .search_coordinator
         .borrow()
@@ -1443,7 +1632,54 @@ fn fail_fenced_reads_on_recovery_abort(ui: &UiStore, reason: &str) {
             .borrow()
             .lagged_fence_until_initial_snapshot;
     if any_fenced {
-        fail_all_reads_on_disconnect(ui, reason);
+        fail_reads_on_unconfirmed_recovery_abort(ui, reason);
+    } else {
+        // R-205f P2-2: if `InitialStateLoaded` already succeeded but `AwaitingPinnedHydration` or
+        // `AwaitingActiveThreadReload` aborted (timeout/error), explicitly fail and drain any
+        // Transcript pagination requests that were deferred for that thread instead of leaving
+        // them silently stranded in the queue!
+        let failed_deferred = {
+            let mut coord = ui.page_coordinator.borrow_mut();
+            let deferred_tid = coord.deferred_until_active_reload_thread.take();
+            let mut dropped = false;
+            if let Some(ref tid) = deferred_tid {
+                if coord
+                    .queued_older_transcript
+                    .as_ref()
+                    .is_some_and(|req| req.thread_id == *tid)
+                {
+                    coord.queued_older_transcript = None;
+                    let _ = coord.bump_generation(PageConsumer::Transcript, PageDirection::Older);
+                    dropped = true;
+                }
+                if coord
+                    .queued_newer_transcript
+                    .as_ref()
+                    .is_some_and(|req| req.thread_id == *tid)
+                {
+                    coord.queued_newer_transcript = None;
+                    let _ = coord.bump_generation(PageConsumer::Transcript, PageDirection::Newer);
+                    dropped = true;
+                }
+            }
+            if dropped {
+                coord.fence_notice_active = false;
+                coord.last_error = Some(reason.to_owned());
+                *ui.active_page_request.borrow_mut() = coord
+                    .older_in_flight
+                    .clone()
+                    .or_else(|| coord.older_pending_dispatch.clone())
+                    .or_else(|| coord.newer_in_flight.clone())
+                    .or_else(|| coord.newer_pending_dispatch.clone());
+            }
+            dropped
+        };
+        if failed_deferred {
+            let mut dirty = DirtyFlags::default();
+            dirty.workspace = true;
+            dirty.transient = true;
+            ui.commit_dirty(&dirty);
+        }
     }
 }
 
@@ -1715,6 +1951,120 @@ pub fn install_core_pump(ingress: CoreIngress, ui: Rc<UiStore>) {
     });
 }
 
+/// Installs the full set of `PumpDriver` recovery & read-resync hooks onto `ui` (`R2-04`, `R2-05`).
+/// Shared verbatim between `spawn_event_pump` and deterministic tests so hook wiring never diverges.
+pub(crate) fn install_driver_recovery_hooks(
+    driver: &Rc<RefCell<PumpDriver>>,
+    ui: &Rc<UiStore>,
+    recovery_timeout_task: Option<&Rc<RefCell<Option<Spawned<()>>>>>,
+) {
+    // Register recovery target update hook using `Weak<UiStore>` so user thread switches during
+    // active recovery refresh the expected reload target immediately (or remain buffered in
+    // `pending_recovery_target` if `PumpDriver` is momentarily borrowed; `F4`, `R2-05`).
+    {
+        let drv_target = Rc::clone(driver);
+        let ui_weak = Rc::downgrade(ui);
+        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, remote| {
+            let sync_recovery = if let Ok(mut drv) = drv_target.try_borrow_mut() {
+                drv.recovery.update_user_target(local, remote);
+                Some(drv.recovery.clone())
+            } else {
+                None
+            };
+            if let Some(rec_snap) = sync_recovery
+                && let Some(ui_live) = ui_weak.upgrade()
+            {
+                *ui_live.pending_recovery_target.borrow_mut() = None;
+                sync_deferred_page_reload_outside_batch(&ui_live, &rec_snap);
+            }
+        }));
+    }
+
+    // R2-05: read-only active-reload metadata query hook so ordinary `SelectThread` /
+    // `SelectThreadAtSeq` / `OpenRemoteThread` switches mid-recovery attach matching
+    // `RecoveryCommandMeta` and participate in unified acceptance & backpressure tracking.
+    {
+        let drv_meta = Rc::clone(driver);
+        *ui.recovery_active_reload_meta_hook.borrow_mut() = Some(Rc::new(move |_ui| {
+            drv_meta
+                .try_borrow()
+                .ok()
+                .and_then(|drv| drv.recovery.active_reload_meta())
+        }));
+    }
+
+    // R2-05: register recovery metadata validator, accept tracker, backpressure tracker, and
+    // failure hook so queued backpressure retries always respect generation/phase/target and
+    // report exhaustion/disconnect.
+    {
+        let drv_val = Rc::clone(driver);
+        *ui.recovery_validator_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            drv_val
+                .try_borrow()
+                .is_ok_and(|drv| drv.recovery.is_meta_valid(meta))
+        }));
+    }
+    {
+        let drv_acc = Rc::clone(driver);
+        *ui.recovery_accepted_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            if let Ok(mut drv) = drv_acc.try_borrow_mut() {
+                drv.recovery.record_command_accepted(meta);
+            }
+        }));
+    }
+    {
+        let drv_bp = Rc::clone(driver);
+        *ui.recovery_backpressured_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            if let Ok(mut drv) = drv_bp.try_borrow_mut() {
+                drv.recovery.record_command_backpressured(meta);
+            }
+        }));
+    }
+    {
+        let drv_fail = Rc::clone(driver);
+        let ui_weak = Rc::downgrade(ui);
+        *ui.recovery_failure_hook.borrow_mut() = Some(Rc::new(move |operation, message| {
+            let Some(ui_live) = ui_weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut drv) = drv_fail.try_borrow_mut() {
+                let isolated = drv.recovery.isolated_targets();
+                if let Some(err) = drv.recovery.on_recovery_failure(operation, message) {
+                    fail_fenced_reads_on_recovery_abort(&ui_live, operation, &err);
+                    let mut dirty = DirtyFlags::default();
+                    mark_isolated_targets_needs_reload(&ui_live, isolated, &mut dirty);
+                    ui_live.signals.recovery_error.set(Some(err));
+                    dirty.app = true;
+                    ui_live.commit_dirty(&dirty);
+                }
+            }
+        }));
+    }
+
+    // R2-04: trigger a controlled `LoadInitialState` recovery resync whenever a fresh read is
+    // requested while `unconfirmed_live_channel_lag` is armed after an unconfirmed recovery abort.
+    {
+        let drv_resync = Rc::clone(driver);
+        let timeout_opt = recovery_timeout_task.map(Rc::clone);
+        let ui_weak = Rc::downgrade(ui);
+        *ui.read_resync_hook.borrow_mut() = Some(Rc::new(move |ui_ref| {
+            let rcmd = if let Ok(mut drv) = drv_resync.try_borrow_mut() {
+                drv.request_unconfirmed_read_resync(ui_ref)
+            } else {
+                None
+            };
+            if let Some(rcmd) = rcmd {
+                let _ = dispatch_recovery_command(ui_ref, rcmd);
+                if let (Some(timeout_slot), Some(ui_live)) =
+                    (timeout_opt.as_ref(), ui_weak.upgrade())
+                {
+                    sync_recovery_timeout_timer(&drv_resync, timeout_slot, &ui_live);
+                }
+            }
+        }));
+    }
+}
+
 /// Spawns the zero-idle-redraw NSH event pump consuming `rx` on the engine thread.
 pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) {
     let driver = Rc::new(RefCell::new(PumpDriver::new()));
@@ -1740,68 +2090,7 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
         }));
     }
 
-    // Register recovery target update hook using `Weak<UiStore>` so user thread switches during
-    // active recovery refresh the expected reload target immediately (or remain buffered in
-    // `pending_recovery_target` if `PumpDriver` is momentarily borrowed; `F4`, `R2-05`).
-    {
-        let drv_target = Rc::clone(&driver);
-        let ui_weak = Rc::downgrade(&ui);
-        *ui.recovery_target_hook.borrow_mut() = Some(Rc::new(move |local, remote| {
-            if let Ok(mut drv) = drv_target.try_borrow_mut() {
-                drv.recovery.update_user_target(local, remote);
-                if let Some(ui_live) = ui_weak.upgrade() {
-                    *ui_live.pending_recovery_target.borrow_mut() = None;
-                }
-            }
-        }));
-    }
-
-    // R2-05: register recovery metadata validator, accept tracker, and failure hook so queued
-    // backpressure retries always respect generation/phase/target and report exhaustion/disconnect.
-    {
-        let drv_val = Rc::clone(&driver);
-        *ui.recovery_validator_hook.borrow_mut() = Some(Rc::new(move |meta| {
-            drv_val
-                .try_borrow()
-                .is_ok_and(|drv| drv.recovery.is_meta_valid(meta))
-        }));
-    }
-    {
-        let drv_acc = Rc::clone(&driver);
-        *ui.recovery_accepted_hook.borrow_mut() = Some(Rc::new(move |meta| {
-            if let Ok(mut drv) = drv_acc.try_borrow_mut() {
-                drv.recovery.record_command_accepted(meta);
-            }
-        }));
-    }
-    {
-        let drv_bp = Rc::clone(&driver);
-        *ui.recovery_backpressured_hook.borrow_mut() = Some(Rc::new(move |meta| {
-            if let Ok(mut drv) = drv_bp.try_borrow_mut() {
-                drv.recovery.record_command_backpressured(meta);
-            }
-        }));
-    }
-    {
-        let drv_fail = Rc::clone(&driver);
-        let ui_weak = Rc::downgrade(&ui);
-        *ui.recovery_failure_hook.borrow_mut() = Some(Rc::new(move |operation, message| {
-            let Some(ui_live) = ui_weak.upgrade() else {
-                return;
-            };
-            if let Ok(mut drv) = drv_fail.try_borrow_mut() {
-                let isolated = drv.recovery.isolated_targets();
-                if let Some(err) = drv.recovery.on_recovery_failure(operation, message) {
-                    fail_fenced_reads_on_recovery_abort(&ui_live, &err);
-                    let mut dirty = DirtyFlags::default();
-                    mark_isolated_targets_needs_reload(&ui_live, isolated, &mut dirty);
-                    ui_live.signals.recovery_error.set(Some(err));
-                    dirty.app = true;
-                    ui_live.commit_dirty(&dirty);
-                }
-            }
-        }));
-    }
+    install_driver_recovery_hooks(&driver, &ui, Some(&recovery_timeout_task));
 
     // Register backpressure retry hook using `Weak<UiStore>` and App root owner (`F3`).
     {
@@ -1876,22 +2165,9 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                     match rx.recv_async().await {
                         Some(frame) => (frame, Instant::now()),
                         None => {
-                            let (isolated, err) = {
-                                let mut drv = driver_loop.borrow_mut();
-                                let iso = drv.recovery.isolated_targets();
-                                let err = drv
-                                    .recovery
-                                    .on_recovery_failure("CoreDisconnected", "事件通道已关闭");
-                                (iso, err)
-                            };
-                            if let Some(msg) = err {
-                                fail_fenced_reads_on_recovery_abort(&ui_loop, &msg);
-                                let mut dirty = DirtyFlags::default();
-                                mark_isolated_targets_needs_reload(&ui_loop, isolated, &mut dirty);
-                                ui_loop.signals.recovery_error.set(Some(msg));
-                                dirty.app = true;
-                                ui_loop.commit_dirty(&dirty);
-                            }
+                            driver_loop
+                                .borrow_mut()
+                                .handle_event_channel_closed(&ui_loop);
                             break;
                         }
                     }

@@ -12,7 +12,7 @@ use workbench_core::model::{
 };
 use workbench_core::peer::RemoteInteractionAction;
 
-use crate::bridge::recovery::{RecoveryCommand, RecoveryCommandMeta};
+use crate::bridge::recovery::{RecoveryCommand, RecoveryCommandMeta, RecoveryTarget};
 use crate::contracts::{
     ApprovalDecision, DraftMutation, DraftMutationResult, DraftSubmitSource, DraftTarget,
     FilesSubTab, OverlayDismissTarget, PageConsumer, PreflightReviewOutcome,
@@ -122,6 +122,7 @@ pub fn dispatch_core_command(
     cmd: UiCommand,
 ) -> Result<SendDisposition, CommandSendError> {
     if !has_live_command_transport(ui) {
+        fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
         return Err(CommandSendError::Disconnected);
     }
     dispatch_core_command_with(ui, cmd, |c| try_send_to_transport(ui, c))
@@ -134,9 +135,141 @@ pub fn dispatch_recovery_command(
     rcmd: RecoveryCommand,
 ) -> Result<SendDisposition, CommandSendError> {
     if !has_live_command_transport(ui) {
+        fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
         return Err(CommandSendError::Disconnected);
     }
     dispatch_recovery_command_with(ui, rcmd, |c| try_send_to_transport(ui, c))
+}
+
+/// Queries the active `AwaitingActiveThreadReload` metadata from `PumpDriver` (via read-only
+/// hook) and returns `Some(meta)` strictly when `cmd` targets that exact local or remote thread
+/// (`R2-05`).
+pub(crate) fn query_active_reload_recovery_meta(
+    ui: &UiStore,
+    cmd: &UiCommand,
+) -> Option<RecoveryCommandMeta> {
+    let hook = ui.recovery_active_reload_meta_hook.borrow().clone()?;
+    let meta = hook(ui)?;
+    let matches = match (cmd, &meta.target) {
+        (
+            UiCommand::SelectThread { thread_id, .. }
+            | UiCommand::SelectThreadAtSeq { thread_id, .. },
+            RecoveryTarget::LocalThread(expected_tid),
+        ) => thread_id == expected_tid,
+        (
+            UiCommand::OpenRemoteThread {
+                host_id, thread_id, ..
+            },
+            RecoveryTarget::RemoteThread {
+                host_id: expected_host,
+                thread_id: expected_tid,
+            },
+        ) => host_id == expected_host && thread_id == expected_tid,
+        _ => false,
+    };
+    matches.then_some(meta)
+}
+
+/// Dispatches an ordinary navigation command (`SelectThread`, `SelectThreadAtSeq`, or
+/// `OpenRemoteThread`), automatically attaching matching active-reload [`RecoveryCommandMeta`]
+/// when mid-recovery so acceptance, backpressure validation, and bounded confirmation re-fetch
+/// stay unified with recovery-originated commands (`R2-05`).
+fn dispatch_navigation_command(
+    ui: &UiStore,
+    cmd: UiCommand,
+) -> Result<SendDisposition, CommandSendError> {
+    if !has_live_command_transport(ui) {
+        fail_all_reads_on_disconnect(ui, "后台核心命令通道不可用");
+        return Err(CommandSendError::Disconnected);
+    }
+    let recovery_meta = query_active_reload_recovery_meta(ui, &cmd);
+    dispatch_core_command_with_tracking(ui, cmd, recovery_meta, None, None, |c| {
+        try_send_to_transport(ui, c)
+    })
+}
+
+/// Validates whether an ordinary (non-recovery, non-read-tracked) queued navigation command still
+/// targets a valid, non-revoked, non-archived active selection (`R2-06`).
+///
+/// Non-navigation commands (all mutating writes, config updates, non-navigation reads) always
+/// return `true` so write ordering and unrelated commands are never disturbed.
+pub(crate) fn is_ordinary_navigation_command_valid(ui: &UiStore, cmd: &UiCommand) -> bool {
+    match cmd {
+        UiCommand::OpenRemoteThread {
+            host_id, thread_id, ..
+        } => {
+            let peer_valid = {
+                let model = ui.model.borrow();
+                model.paired_peers.is_empty()
+                    || model
+                        .paired_peers
+                        .iter()
+                        .any(|p| p.host_id == *host_id && !p.revoked)
+            };
+            if !peer_valid {
+                return false;
+            }
+            match ui.latest_selection.borrow().as_ref() {
+                Some(sel) => sel.matches_remote(host_id, thread_id),
+                None => ui
+                    .model
+                    .borrow()
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| v.host_id == *host_id && v.summary.thread_id == *thread_id),
+            }
+        }
+        UiCommand::SelectThread { thread_id, .. }
+        | UiCommand::SelectThreadAtSeq { thread_id, .. } => {
+            if ui.model.borrow().is_thread_archived(thread_id) {
+                return false;
+            }
+            match ui.latest_selection.borrow().as_ref() {
+                Some(sel) => sel.matches_local(thread_id),
+                None => {
+                    let model = ui.model.borrow();
+                    model.active_remote_thread.is_none()
+                        && model.active_thread_id.as_deref() == Some(thread_id.as_str())
+                }
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Synchronously prunes invalidated ordinary navigation commands (`OpenRemoteThread`,
+/// `SelectThread`, `SelectThreadAtSeq`) from `ui.pending_backpressure` and cleans up their
+/// `in_flight_remote_opens` entries without touching writes or unrelated commands (`R2-06`).
+pub(crate) fn prune_invalid_navigation_backpressure(ui: &UiStore) -> usize {
+    let mut removed_remote_opens: Vec<(String, String)> = Vec::new();
+    let removed = {
+        let mut pending = ui.pending_backpressure.borrow_mut();
+        let before = pending.len();
+        pending.retain(|entry| {
+            if entry.recovery.is_some() || entry.read_track.is_some() {
+                return true;
+            }
+            if is_ordinary_navigation_command_valid(ui, &entry.command) {
+                true
+            } else {
+                if let UiCommand::OpenRemoteThread {
+                    host_id, thread_id, ..
+                } = &entry.command
+                {
+                    removed_remote_opens.push((host_id.clone(), thread_id.clone()));
+                }
+                false
+            }
+        });
+        before.saturating_sub(pending.len())
+    };
+    if !removed_remote_opens.is_empty() {
+        let mut opens = ui.in_flight_remote_opens.borrow_mut();
+        for pair in removed_remote_opens {
+            opens.remove(&pair);
+        }
+    }
+    removed
 }
 
 /// Dispatches a tracked single-flight read command (`SearchThreads` / transcript pagination),
@@ -184,17 +317,63 @@ pub(crate) fn fail_all_reads_on_disconnect(ui: &UiStore, reason: &str) {
     }
 }
 
+/// Explicitly fails and drains all in-flight, pending-dispatch, and queued Search/Page slots
+/// on a non-disconnect recovery abort (timeout / error / retry exhaustion) when no confirmed
+/// post-`Lagged` `InitialStateLoaded` arrived on the still-live channel (`R2-04`). Clears stale
+/// fence notices while preserving `unconfirmed_live_channel_lag = true` so late pre-`Lagged`
+/// replies still sitting in Core's queue cannot hijack freshly issued reads!
+pub(crate) fn fail_reads_on_unconfirmed_recovery_abort(ui: &UiStore, reason: &str) {
+    let search_had_work = {
+        let mut coord = ui.search_coordinator.borrow_mut();
+        let had = coord.clear_work_on_unconfirmed_abort(reason);
+        *ui.active_search.borrow_mut() = None;
+        had
+    };
+    let page_had_work = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        let had = coord.clear_work_on_unconfirmed_abort(reason);
+        *ui.active_page_request.borrow_mut() = None;
+        had
+    };
+    ui.pending_backpressure
+        .borrow_mut()
+        .retain(|entry| entry.read_track.is_none());
+    if search_had_work || page_had_work {
+        let mut dirty = DirtyFlags::default();
+        dirty.sidebar = search_had_work;
+        dirty.overlay = search_had_work;
+        dirty.workspace = page_had_work;
+        dirty.transient = true;
+        ui.commit_dirty(&dirty);
+    }
+}
+
 fn is_read_track_fenced(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
     match meta {
-        ReadTrackMeta::Search { .. } => {
-            ui.search_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
-        }
-        ReadTrackMeta::Page { .. } => {
-            ui.page_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
+        ReadTrackMeta::Search { .. } => ui.search_coordinator.borrow().is_read_isolated(),
+        ReadTrackMeta::Page {
+            consumer,
+            direction,
+            generation,
+        } => {
+            let coord = ui.page_coordinator.borrow();
+            if coord.is_read_isolated() {
+                return true;
+            }
+            if *consumer == PageConsumer::Transcript {
+                let slot = match direction {
+                    PageDirection::Older => coord.older_pending_dispatch.as_ref(),
+                    PageDirection::Newer => coord.newer_pending_dispatch.as_ref(),
+                };
+                if slot.is_some_and(|r| {
+                    r.consumer == PageConsumer::Transcript
+                        && r.generation == *generation
+                        && coord.is_transcript_deferred(&r.thread_id)
+                }) {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -349,7 +528,7 @@ fn on_read_track_released(
                 coord.last_error = Some(msg.to_owned());
             }
             if allow_promote_queued
-                && !coord.lagged_fence_until_initial_snapshot
+                && !coord.is_read_isolated()
                 && !coord.is_busy()
                 && let Some(next) = coord.take_next_queued()
             {
@@ -423,7 +602,7 @@ fn on_read_track_released(
                 }
             };
             if allow_promote_queued
-                && !coord.lagged_fence_until_initial_snapshot
+                && !coord.is_read_isolated()
                 && !dir_busy
                 && let Some(next) = coord.take_next_queued(*direction)
             {
@@ -464,7 +643,7 @@ fn invalidate_search_consumer_and_pump(ui: &UiStore, consumer: SearchConsumer) {
         } else {
             None
         };
-        let promoted = if !coord.lagged_fence_until_initial_snapshot && !coord.is_busy() {
+        let promoted = if !coord.is_read_isolated() && !coord.is_busy() {
             coord.take_next_queued().map(|next| {
                 let meta = ReadTrackMeta::Search {
                     consumer: next.consumer,
@@ -526,7 +705,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             cancelled.push((PageDirection::Newer, req.generation));
         }
         let mut promoted = Vec::new();
-        if !coord.lagged_fence_until_initial_snapshot
+        if !coord.is_read_isolated()
             && coord.older_in_flight.is_none()
             && coord.older_pending_dispatch.is_none()
             && let Some(next) = coord.take_next_queued(PageDirection::Older)
@@ -540,7 +719,7 @@ fn invalidate_page_consumer_and_pump(ui: &UiStore, consumer: PageConsumer) {
             coord.older_pending_dispatch = Some(next);
             promoted.push((cmd, meta));
         }
-        if !coord.lagged_fence_until_initial_snapshot
+        if !coord.is_read_isolated()
             && coord.newer_in_flight.is_none()
             && coord.newer_pending_dispatch.is_none()
             && let Some(next) = coord.take_next_queued(PageDirection::Newer)
@@ -792,9 +971,9 @@ where
             if let Some(cid) = pending_create_id {
                 clear_pending_create_if_matches(ui, cid);
             }
-            if read_track.is_some() {
-                fail_all_reads_on_disconnect(ui, "后台核心命令通道已断开");
-            }
+            // R2-04: any command observing transport disconnect (even a non-read command in Idle)
+            // immediately fails and drains all in-flight / queued Search & Page readers!
+            fail_all_reads_on_disconnect(ui, "后台核心命令通道已断开");
             if recovery.is_some()
                 && let Some(hook) = ui.recovery_failure_hook.borrow().clone()
             {
@@ -892,6 +1071,14 @@ where
         if let Some(ref meta) = entry.recovery
             && !is_recovery_meta_valid(ui, meta)
         {
+            if let UiCommand::OpenRemoteThread {
+                host_id, thread_id, ..
+            } = &entry.command
+            {
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .remove(&(host_id.clone(), thread_id.clone()));
+            }
             continue;
         }
         // R2-04: drop fenced or superseded/cancelled read commands immediately without sending.
@@ -903,6 +1090,22 @@ where
                 stale_reads_dropped.push(rmeta.clone());
                 continue;
             }
+        }
+        // R2-06: drop invalidated ordinary navigation commands before retrying so revoked,
+        // removed, archived, or superseded targets are NEVER sent at batch tail or timer retry.
+        if entry.recovery.is_none()
+            && entry.read_track.is_none()
+            && !is_ordinary_navigation_command_valid(ui, &entry.command)
+        {
+            if let UiCommand::OpenRemoteThread {
+                host_id, thread_id, ..
+            } = &entry.command
+            {
+                ui.in_flight_remote_opens
+                    .borrow_mut()
+                    .remove(&(host_id.clone(), thread_id.clone()));
+            }
+            continue;
         }
         // R2-02: head-of-line block ALL mutating commands while any earlier mutating write is
         // waiting for manual retry or cancellation.
@@ -1854,9 +2057,22 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
     {
         return;
     }
-    if let UiIntent::Custom { domain, action, .. } = &intent {
+    if let UiIntent::Custom {
+        domain,
+        action,
+        payload,
+    } = &intent
+    {
         if *domain == "composer" && action == "finish_expired_create_verification" {
             let _ = finish_expired_pending_create_verification(ui);
+        } else if *domain == "composer" && action == "acknowledge_unresolved_remote_creates" {
+            let target = match payload.as_deref() {
+                Some(raw) => parse_remote_workspace_payload(Some(raw)),
+                None => current_remote_draft_workspace_target(ui),
+            };
+            if let Some((host_id, shared_workspace_id)) = target {
+                let _ = acknowledge_unresolved_remote_creates(ui, &host_id, &shared_workspace_id);
+            }
         }
         let _ = ui.intent_handlers.dispatch(ui, &intent);
         return;
@@ -1918,7 +2134,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 ui.in_flight_remote_opens
                     .borrow_mut()
                     .insert((host_id.clone(), thread_id.clone()));
-                let send_res = dispatch_core_command(
+                let send_res = dispatch_navigation_command(
                     ui,
                     UiCommand::OpenRemoteThread {
                         host_id: host_id.clone(),
@@ -1936,7 +2152,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                         .remove(&(host_id.clone(), thread_id.clone()));
                 }
             } else if let Some(seq) = target_seq {
-                let _ = dispatch_core_command(
+                let _ = dispatch_navigation_command(
                     ui,
                     UiCommand::SelectThreadAtSeq {
                         thread_id: thread_id.clone(),
@@ -1945,7 +2161,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     },
                 );
             } else {
-                let _ = dispatch_core_command(
+                let _ = dispatch_navigation_command(
                     ui,
                     UiCommand::SelectThread {
                         thread_id: thread_id.clone(),
@@ -1980,10 +2196,11 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 host_id: clean_host.clone(),
                 shared_workspace_id: clean_sw.clone(),
             });
-            // R2-03 / R2-05: entering blank local/remote new-thread composer cancels stale thread
-            // recovery reload and invalidates Transcript pagination.
-            ui.notify_recovery_target(None, None);
+            // R2-03 / R2-05 / R2-04: invalidate Transcript pagination BEFORE cancelling stale
+            // thread recovery reload so `recovery_target_hook` never promotes a deferred page for
+            // the old session during the transition to blank NewThread.
             invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
+            ui.notify_recovery_target(None, None);
             {
                 let mut model = ui.model.borrow_mut();
                 if let (Some(hid), Some(sw_id)) = (clean_host, clean_sw) {
@@ -2712,6 +2929,9 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     None,
                 );
             }
+            UiCommand::SelectThread { .. } | UiCommand::SelectThreadAtSeq { .. } => {
+                let _ = dispatch_navigation_command(ui, (**cmd).clone());
+            }
             UiCommand::OpenRemoteThread {
                 host_id,
                 thread_id,
@@ -2734,7 +2954,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     ui.in_flight_remote_opens
                         .borrow_mut()
                         .insert((host_id.clone(), thread_id.clone()));
-                    let send_res = dispatch_core_command(ui, (**cmd).clone());
+                    let send_res = dispatch_navigation_command(ui, (**cmd).clone());
                     if matches!(send_res, Err(CommandSendError::Disconnected))
                         && has_live_command_transport(ui)
                     {
@@ -3177,6 +3397,12 @@ pub fn finish_expired_pending_create_verification(ui: &UiStore) -> bool {
     true
 }
 
+fn is_remote_create_verification_reminder(msg: &str) -> bool {
+    msg.contains("已保留待核验保护")
+        || msg.contains("已保留防误认保护")
+        || msg.contains("未确认的旧创建结果")
+}
+
 /// Explicitly acknowledges and clears all queued [`crate::store::UnresolvedExpiredRemoteCreate`]
 /// entries for `(host_id, shared_workspace_id)` once the user has confirmed the sidebar has no
 /// remaining orphaned creations, restoring clean automatic creation claiming (`R2-03`, `R3-1`).
@@ -3191,14 +3417,109 @@ pub fn acknowledge_unresolved_remote_creates(
         .borrow_mut()
         .remove(&key)
         .map_or(0, |q| q.len());
-    if cleared > 0 {
+    let cleared_notice = if cleared > 0 {
         ui.transient.borrow_mut().last_submit_rejection = None;
+        true
+    } else {
+        let mut tr = ui.transient.borrow_mut();
+        if tr
+            .last_submit_rejection
+            .as_deref()
+            .is_some_and(is_remote_create_verification_reminder)
+        {
+            tr.last_submit_rejection = None;
+            true
+        } else {
+            false
+        }
+    };
+    if cleared > 0 || cleared_notice {
         let mut dirty = DirtyFlags::default();
         dirty.composer = true;
         dirty.transient = true;
         ui.commit_dirty(&dirty);
     }
     cleared
+}
+
+/// Parses `(host_id, shared_workspace_id)` from a `UiIntent::Custom` payload supporting either
+/// JSON (`{"host_id":"...","shared_workspace_id":"..."}`) or `host_id/shared_workspace_id` /
+/// `host_id:shared_workspace_id` (`R2-03`).
+fn parse_remote_workspace_payload(payload: Option<&str>) -> Option<(String, String)> {
+    let raw = payload?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(host_id) = val
+            .get("host_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let sw_id = val
+            .get("shared_workspace_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        return Some((host_id.to_owned(), sw_id.to_owned()));
+    }
+    if let Some((host, sw)) = raw.split_once('/').or_else(|| raw.split_once(':')) {
+        let host = host.trim();
+        if !host.is_empty() {
+            return Some((host.to_owned(), sw.trim().to_owned()));
+        }
+    }
+    None
+}
+
+/// Resolves the active remote composer/selection target `(host_id, shared_workspace_id)` when
+/// `acknowledge_unresolved_remote_creates` is invoked without an explicit payload (`R2-03`).
+fn current_remote_draft_workspace_target(ui: &UiStore) -> Option<(String, String)> {
+    if let Some(draft) = ui.model.borrow().remote_new_thread_draft.as_ref()
+        && !draft.host_id.trim().is_empty()
+    {
+        return Some((
+            draft.host_id.trim().to_owned(),
+            draft.shared_workspace_id.trim().to_owned(),
+        ));
+    }
+    if let Some(sel) = ui.latest_selection.borrow().as_ref() {
+        match sel {
+            LatestSelectionTarget::NewThread {
+                host_id: Some(h),
+                shared_workspace_id,
+                ..
+            }
+            | LatestSelectionTarget::Thread {
+                host_id: Some(h),
+                shared_workspace_id,
+                ..
+            } if !h.trim().is_empty() => {
+                return Some((
+                    h.trim().to_owned(),
+                    shared_workspace_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    ui.model
+        .borrow()
+        .active_remote_thread
+        .as_ref()
+        .filter(|v| !v.host_id.trim().is_empty())
+        .map(|v| {
+            (
+                v.host_id.trim().to_owned(),
+                v.shared_workspace_id.trim().to_owned(),
+            )
+        })
 }
 
 fn enqueue_or_dispatch_search(
@@ -3212,7 +3533,7 @@ fn enqueue_or_dispatch_search(
     // R2-04: normalize `page_size == 0` -> `1` at shared coordinator entry to match Core's
     // `K/store/search.rs` so search replies can never fail parameter matching permanently.
     let page_size = page_size.max(1);
-    let (cancelled_gen, to_send) = {
+    let (cancelled_gen, to_send, trigger_resync) = {
         let mut coord = ui.search_coordinator.borrow_mut();
         // R2-04: if this same consumer already has an unaccepted request waiting for capacity,
         // cancel it immediately so the newer query can dispatch without waiting.
@@ -3234,16 +3555,18 @@ fn enqueue_or_dispatch_search(
             page_size,
             generation,
         };
-        if !coord.lagged_fence_until_initial_snapshot && !coord.is_busy() {
+        if !coord.is_read_isolated() && !coord.is_busy() {
             coord.pending_dispatch = Some(req.clone());
             *ui.active_search.borrow_mut() = Some(req.clone());
-            (cancelled, Some(req))
+            (cancelled, Some(req), false)
         } else {
+            let needs_resync =
+                coord.unconfirmed_live_channel_lag && !coord.lagged_fence_until_initial_snapshot;
             match consumer {
                 SearchConsumer::Sidebar => coord.queued_sidebar = Some(req),
                 SearchConsumer::Palette => coord.queued_palette = Some(req),
             }
-            (cancelled, None)
+            (cancelled, None, needs_resync)
         }
     };
     if let Some(gen_id) = cancelled_gen {
@@ -3256,6 +3579,9 @@ fn enqueue_or_dispatch_search(
                 }) if c == consumer && g == gen_id
             )
         });
+    }
+    if trigger_resync && let Some(hook) = ui.read_resync_hook.borrow().clone() {
+        hook(ui);
     }
     if let Some(req) = to_send {
         let meta = ReadTrackMeta::Search {
@@ -3286,7 +3612,7 @@ fn enqueue_or_dispatch_page(
     limit: usize,
     until_seq: Option<i64>,
 ) {
-    let (cancelled_gen, to_send) = {
+    let (cancelled_gen, to_send, trigger_resync) = {
         let mut coord = ui.page_coordinator.borrow_mut();
         let coord = &mut *coord;
         // R2-04: if this same (consumer, direction) already has an unaccepted request waiting for
@@ -3326,6 +3652,11 @@ fn enqueue_or_dispatch_page(
             until_seq,
             generation,
         };
+        let isolated = coord.is_read_isolated();
+        let deferred =
+            consumer == PageConsumer::Transcript && coord.is_transcript_deferred(&req.thread_id);
+        let needs_resync =
+            coord.unconfirmed_live_channel_lag && !coord.lagged_fence_until_initial_snapshot;
         let (in_flight_slot, pending_slot) = match direction {
             PageDirection::Older => (
                 &mut coord.older_in_flight,
@@ -3336,13 +3667,10 @@ fn enqueue_or_dispatch_page(
                 &mut coord.newer_pending_dispatch,
             ),
         };
-        if !coord.lagged_fence_until_initial_snapshot
-            && in_flight_slot.is_none()
-            && pending_slot.is_none()
-        {
+        if !isolated && !deferred && in_flight_slot.is_none() && pending_slot.is_none() {
             *pending_slot = Some(req.clone());
             *ui.active_page_request.borrow_mut() = Some(req.clone());
-            (cancelled, Some(req))
+            (cancelled, Some(req), false)
         } else {
             match (direction, consumer) {
                 (PageDirection::Older, PageConsumer::Transcript) => {
@@ -3358,7 +3686,7 @@ fn enqueue_or_dispatch_page(
                     coord.queued_newer_inspector = Some(req);
                 }
             }
-            (cancelled, None)
+            (cancelled, None, needs_resync)
         }
     };
     if let Some(gen_id) = cancelled_gen {
@@ -3372,6 +3700,9 @@ fn enqueue_or_dispatch_page(
                 }) if c == consumer && d == direction && g == gen_id
             )
         });
+    }
+    if trigger_resync && let Some(hook) = ui.read_resync_hook.borrow().clone() {
+        hook(ui);
     }
     if let Some(req) = to_send {
         let meta = ReadTrackMeta::Page {
@@ -3570,7 +3901,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
         });
         invalidate_page_consumer_and_pump(ui, PageConsumer::Transcript);
         ui.notify_recovery_target(Some(local_id.to_owned()), None);
-        let _ = dispatch_core_command(
+        let _ = dispatch_navigation_command(
             ui,
             UiCommand::SelectThread {
                 thread_id: local_id.to_owned(),
@@ -3603,7 +3934,7 @@ fn dispatch_select_for_tab_key(ui: &UiStore, tab_key: &str) {
         ui.in_flight_remote_opens
             .borrow_mut()
             .insert((host_id.to_owned(), thread_id.to_owned()));
-        let send_res = dispatch_core_command(
+        let send_res = dispatch_navigation_command(
             ui,
             UiCommand::OpenRemoteThread {
                 host_id: host_id.to_owned(),

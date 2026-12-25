@@ -226,11 +226,12 @@ pub fn reduce(
                 ui.session_tabs.borrow_mut().sync_from_preferences(&synced);
             }
 
-            // R2-03: if an expired remote creation is awaiting verification or queued in
-            // `unresolved_expired_remote_creates` and this authoritative snapshot reveals a newly
-            // created remote thread on the same `(H, W)`, auto-reconcile & drain WITHOUT clearing
-            // any current draft or focus.
+            // R2-03: list snapshots (`InitialStateLoaded` / `RemoteHostThreadsLoaded`) can reveal
+            // older pages or different search filters and therefore MUST NEVER auto-clear
+            // `ExpiredAwaitingVerification` or auto-pop `unresolved_expired_remote_creates`; emit
+            // a non-destructive verification reminder only.
             if maybe_reconcile_expired_remote_create_from_model(ui) {
+                dirty.composer = true;
                 dirty.transient = true;
             }
 
@@ -506,13 +507,9 @@ pub fn reduce(
             }
         }
         CoreEvent::SearchResults(page) => {
-            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving `SearchResults`
-            // is 100% from before `LoadInitialState` — drop immediately without touching any slot.
-            if ui
-                .search_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
-            {
+            // R2-04: while post-Lagged FIFO snapshot fence or unconfirmed live-channel lag is
+            // active, any arriving `SearchResults` cannot prove post-Lagged freshness — drop!
+            if ui.search_coordinator.borrow().is_read_isolated() {
                 return;
             }
             // F4 / R2-04: verify consumer ownership, active generation, and `(query, inbox, page,
@@ -606,13 +603,10 @@ pub fn reduce(
             }
         }
         CoreEvent::OlderTranscriptPageLoaded(page) => {
-            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving older/until-seq
-            // page (including overlapping cursors or empty pages) is 100% pre-Lagged — drop!
-            if ui
-                .page_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
-            {
+            // R2-04: while post-Lagged FIFO snapshot fence or unconfirmed live-channel lag is
+            // active, any arriving older/until-seq page (including overlapping cursors or empty
+            // pages) cannot prove post-Lagged freshness — drop!
+            if ui.page_coordinator.borrow().is_read_isolated() {
                 return;
             }
             let tid = page.thread_id.clone();
@@ -709,13 +703,10 @@ pub fn reduce(
             }
         }
         CoreEvent::NewerTranscriptPageLoaded(page) => {
-            // R2-04: while post-Lagged FIFO snapshot fence is active, any arriving newer page
-            // (including reverse-overlapping cursors or empty pages) is 100% pre-Lagged — drop!
-            if ui
-                .page_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
-            {
+            // R2-04: while post-Lagged FIFO snapshot fence or unconfirmed live-channel lag is
+            // active, any arriving newer page (including reverse-overlapping cursors or empty
+            // pages) cannot prove post-Lagged freshness — drop!
+            if ui.page_coordinator.borrow().is_read_isolated() {
                 return;
             }
             let tid = page.thread_id.clone();
@@ -1726,6 +1717,7 @@ pub fn reduce(
                     effects,
                 );
             }
+            let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             dirty.peers = true;
             dirty.sidebar = true;
             dirty.settings = true;
@@ -1811,6 +1803,7 @@ pub fn reduce(
                     effects,
                 );
             }
+            let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             dirty.evict_non_resident_rows = true;
             dirty.peers = true;
             dirty.sidebar = true;
@@ -1875,9 +1868,10 @@ pub fn reduce(
         }
         CoreEvent::RemoteHostThreadsLoaded(page) => {
             ui.model.borrow_mut().apply_remote_host_threads_loaded(page);
-            // R2-03 / R3 P2-1: auto-reconcile `ExpiredAwaitingVerification` and queued unresolved
-            // entries when this authoritative remote host thread list reveals a non-preexisting,
-            // not-yet-reconciled thread on `(H, W)` (never clears v2 draft or changes selection).
+            // R2-03 (R5 §2.1): list snapshots / pagination pages can reveal previously unloaded
+            // old threads (`U` on page 2 or after a search filter change) and therefore MUST NEVER
+            // auto-clear `ExpiredAwaitingVerification` or auto-pop `unresolved_expired_remote_creates`.
+            // Surface a non-destructive verification reminder only.
             if maybe_reconcile_expired_remote_create_from_model(ui) {
                 dirty.composer = true;
                 dirty.transient = true;
@@ -2649,6 +2643,7 @@ pub fn reduce(
                     effects,
                 );
             }
+            let _ = super::dispatch::prune_invalid_navigation_backpressure(ui);
             dirty.sidebar = true;
             dirty.session_tabs = true;
             dirty.settings = true;
@@ -2786,23 +2781,16 @@ pub fn reduce(
             // the pending creation's origin & target (never let an unrelated `SubmitPrompt` error
             // on another session clear a remote pending create!).
             let (base_op, target_arg) = super::recovery::parse_operation_and_target(&operation);
-            // R2-04: while post-Lagged FIFO snapshot fence is active, drop stale pre-Lagged read
-            // errors completely without touching coordinator slots or showing misleading toasts.
-            if base_op == "SearchThreads"
-                && ui
-                    .search_coordinator
-                    .borrow()
-                    .lagged_fence_until_initial_snapshot
-            {
+            // R2-04: while post-Lagged FIFO snapshot fence or unconfirmed live-channel lag is
+            // active, drop stale pre-Lagged read errors completely without touching coordinator
+            // slots or showing misleading toasts.
+            if base_op == "SearchThreads" && ui.search_coordinator.borrow().is_read_isolated() {
                 return;
             }
             if matches!(
                 base_op,
                 "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" | "LoadNewerTranscriptPage"
-            ) && ui
-                .page_coordinator
-                .borrow()
-                .lagged_fence_until_initial_snapshot
+            ) && ui.page_coordinator.borrow().is_read_isolated()
             {
                 return;
             }
@@ -3066,27 +3054,19 @@ fn has_queued_read_backpressure(ui: &UiStore, meta: &ReadTrackMeta) -> bool {
         .any(|e| e.read_track.as_ref() == Some(meta))
 }
 
-/// Auto-reconciles a remote `ExpiredAwaitingVerification` creation AND safely drains matching
-/// entries in `unresolved_expired_remote_creates` once an authoritative `RemoteHostThreadsLoaded`
-/// or `InitialStateLoaded` snapshot reveals newly created remote thread(s) on `(host_id,
-/// shared_workspace_id)` not present in `preexisting_remote_thread_ids` or
-/// `reconciled_expired_remote_ids` (`R2-03`).
+/// Non-destructively inspects newly listed remote threads on `(host_id, shared_workspace_id)`
+/// when `InitialStateLoaded` or `RemoteHostThreadsLoaded` arrives (`R2-03`, `R5 §2.1`).
 ///
-/// Safety guards:
-/// - Refuses to drain `unresolved_expired_remote_creates[(H, W)]` while an active
-///   `QueuedUnaccepted` / `AcceptedAwaitingReply` remote creation exists on the same `(H, W)`,
-///   preventing an in-flight `Y`'s own newly listed thread from prematurely popping `X`.
-/// - Records every matched `(H, W, thread_id)` in `reconciled_expired_remote_ids` so a thread
-///   already consumed for an earlier expired `X1` can never pop a second queued `X2`.
-/// - Never touches current drafts or active selection.
+/// Iron law: list snapshots and paginated/filtered pages can surface older threads `U` that were
+/// absent from page 0 `preexisting_remote_thread_ids`. Therefore this helper MUST NEVER clear
+/// `ExpiredAwaitingVerification`, MUST NEVER `pop_front()` `unresolved_expired_remote_creates`,
+/// and MUST NEVER mutate `reconciled_expired_remote_ids`, drafts, or active selection. It only
+/// records a non-destructive verification reminder when a candidate thread appears, leaving
+/// protection intact until explicit user confirmation (`finish_expired_pending_create_verification`
+/// + `acknowledge_unresolved_remote_creates`), a matching `CoreEvent::Error`, or arrival
+/// conservation on `RemoteThreadOpened`.
 fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
-    let mut reconciled = false;
-
-    // R3 P2-4: intentionally skip thread IDs already present in `reconciled_expired_remote_ids`
-    // (conservative safeguard: a thread already consumed by an earlier reconciliation/suppression
-    // must never prematurely clear an unrelated `ExpiredAwaitingVerification` slot, even if that
-    // defers clearance until a fresh unconsumed reply/snapshot or manual `finish`).
-    let matched_slot_triple: Option<(String, String, String)> = {
+    let slot_has_candidate = {
         let slot = ui.pending_thread_create.borrow();
         if let Some(p) = slot.as_ref()
             && p.origin == PendingCreateOrigin::Remote
@@ -3095,75 +3075,53 @@ fn maybe_reconcile_expired_remote_create_from_model(ui: &UiStore) -> bool {
         {
             let sw_id = p.shared_workspace_id.as_deref().unwrap_or("");
             let model = ui.model.borrow();
-            model.remote_host_states.get(hid).and_then(|st| {
-                st.threads
-                    .iter()
-                    .find(|t| {
-                        t.shared_workspace_id == sw_id
-                            && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
-                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
-                    })
-                    .map(|t| (hid.to_owned(), sw_id.to_owned(), t.thread_id.clone()))
+            model.remote_host_states.get(hid).is_some_and(|st| {
+                st.threads.iter().any(|t| {
+                    t.shared_workspace_id == sw_id
+                        && !p.preexisting_remote_thread_ids.contains(&t.thread_id)
+                        && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
+                })
             })
         } else {
-            None
+            false
         }
     };
-    if let Some((hid, sw_id, tid)) = matched_slot_triple {
-        *ui.pending_thread_create.borrow_mut() = None;
-        ui.transient.borrow_mut().last_submit_rejection = None;
-        ui.record_reconciled_expired_remote_id(&hid, &sw_id, &tid);
-        reconciled = true;
+    if slot_has_candidate {
+        ui.transient.borrow_mut().last_submit_rejection = Some(
+            "远端列表已加载到候选会话，已保留待核验保护；请核对侧栏后手动确认退出核验".to_owned(),
+        );
+        return true;
     }
 
-    let active_pending_remote_key: Option<(String, String)> = {
-        let slot = ui.pending_thread_create.borrow();
-        slot.as_ref().and_then(|p| {
-            if p.origin == PendingCreateOrigin::Remote && !p.is_expired_awaiting_verification() {
-                p.host_id
-                    .as_ref()
-                    .map(|h| (h.clone(), p.shared_workspace_id.clone().unwrap_or_default()))
-            } else {
-                None
-            }
+    let unresolved_has_candidate = {
+        let model = ui.model.borrow();
+        let unresolved = ui.unresolved_expired_remote_creates.borrow();
+        unresolved.iter().any(|((hid, sw_id), queue)| {
+            let Some(front) = queue.front() else {
+                return false;
+            };
+            let Some(st) = model.remote_host_states.get(hid) else {
+                return false;
+            };
+            st.threads.iter().any(|t| {
+                t.shared_workspace_id == *sw_id
+                    && !front.preexisting_remote_thread_ids.contains(&t.thread_id)
+                    && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
+            })
         })
     };
-
-    {
-        let model = ui.model.borrow();
-        let mut unresolved = ui.unresolved_expired_remote_creates.borrow_mut();
-        let keys: Vec<(String, String)> = unresolved.keys().cloned().collect();
-        for key in keys {
-            if active_pending_remote_key.as_ref() == Some(&key) {
-                continue;
-            }
-            let (ref hid, ref sw_id) = key;
-            let Some(st) = model.remote_host_states.get(hid) else {
-                continue;
-            };
-            if let Some(queue) = unresolved.get_mut(&key) {
-                while let Some(front) = queue.front() {
-                    let newly_seen = st.threads.iter().find(|t| {
-                        t.shared_workspace_id == *sw_id
-                            && !front.preexisting_remote_thread_ids.contains(&t.thread_id)
-                            && !ui.is_reconciled_expired_remote_id(hid, sw_id, &t.thread_id)
-                    });
-                    if let Some(t) = newly_seen {
-                        ui.record_reconciled_expired_remote_id(hid, sw_id, &t.thread_id);
-                        let _ = queue.pop_front();
-                        reconciled = true;
-                    } else {
-                        break;
-                    }
-                }
-                if queue.is_empty() {
-                    unresolved.remove(&key);
-                }
-            }
+    if unresolved_has_candidate {
+        let mut tr = ui.transient.borrow_mut();
+        if tr.last_submit_rejection.is_none() {
+            tr.last_submit_rejection = Some(
+                "远端列表出现未在创建前记录的候选会话，已保留防误认保护；请核对侧栏后手动确认无残留"
+                    .to_owned(),
+            );
         }
+        return true;
     }
 
-    reconciled
+    false
 }
 
 #[derive(Debug, Clone)]
