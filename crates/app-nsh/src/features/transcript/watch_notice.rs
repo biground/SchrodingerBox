@@ -10,8 +10,9 @@ use workbench_core::model::{
     is_watch_wake_user_message,
 };
 
-use crate::contracts::{FeatureCtx, UiIntent};
-use crate::theme::NshTheme;
+use crate::contracts::{FeatureCtx, ReviewSubTab, RightPanelRoute, UiIntent};
+use crate::store::DirtyFlags;
+use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone};
 
 use super::links::{dispatch_transcript_link, parse_notice_uri_target};
 
@@ -597,6 +598,205 @@ pub fn append_live_branches(store: &WorkbenchStore, parent: &str, branches: &mut
     branches.sort_by_key(|b| b.number);
 }
 
+/// Returns the latest `UserMessage` item ID when and only when the most recent user turn in
+/// `items` is a `[workbench thread watch]` wake notice (`WO-024`, GPUI `current_wake` 1:1).
+///
+/// Historical wake messages preceding a later ordinary user prompt return `None`, ensuring live
+/// branches are NEVER appended to stale historical wake cards.
+pub fn current_wake_item_id(items: &[TranscriptItem]) -> Option<&str> {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TranscriptItem::UserMessage { id, content, .. } => {
+                Some(is_watch_wake_user_message(content).then_some(id.as_str()))
+            }
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Resolved click action for a Watch Scheme A branch row (`P1-7`, GPUI 1:1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchTargetAction {
+    InspectApproval {
+        host: Option<String>,
+        workspace: Option<String>,
+        thread: String,
+        interaction: String,
+    },
+    OpenLocalThread {
+        thread_id: String,
+    },
+    OpenRemoteThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    Warn(&'static str),
+}
+
+/// Resolves whether clicking a watch branch opens the pending-approval inspector, selects a
+/// verified local/remote child thread, or warns that the target is missing/revoked (`P1-7`).
+pub fn resolve_watch_target_action(
+    store: &WorkbenchStore,
+    has_core_handle: bool,
+    target: &WatchTarget,
+    inspect_approval: bool,
+) -> WatchTargetAction {
+    if inspect_approval {
+        return match target
+            .interaction
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(interaction) => WatchTargetAction::InspectApproval {
+                host: target.host.clone(),
+                workspace: target.workspace.clone(),
+                thread: target.thread.clone(),
+                interaction: interaction.to_string(),
+            },
+            None => WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表"),
+        };
+    }
+
+    if let Some(host_id) = target.host.as_deref().filter(|h| !h.trim().is_empty()) {
+        if target.thread.trim().is_empty()
+            || store
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && p.revoked)
+        {
+            return WatchTargetAction::Warn("未找到该远端子会话，可能已被移除或离线");
+        }
+        if let Some(remote) = store.remote_host_states.get(host_id).and_then(|st| {
+            st.threads.iter().find(|t| {
+                t.thread_id == target.thread
+                    && target
+                        .workspace
+                        .as_deref()
+                        .is_none_or(|w| w == t.shared_workspace_id)
+            })
+        }) {
+            return WatchTargetAction::OpenRemoteThread {
+                host_id: host_id.to_string(),
+                thread_id: remote.thread_id.clone(),
+                shared_workspace_id: target
+                    .workspace
+                    .clone()
+                    .or_else(|| Some(remote.shared_workspace_id.clone())),
+            };
+        }
+        if has_core_handle
+            && store
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && !p.revoked)
+        {
+            return WatchTargetAction::OpenRemoteThread {
+                host_id: host_id.to_string(),
+                thread_id: target.thread.clone(),
+                shared_workspace_id: target.workspace.clone(),
+            };
+        }
+        return WatchTargetAction::Warn("未找到该远端子会话，可能已被移除或离线");
+    }
+
+    if let Some(thread) = store.threads.iter().find(|t| {
+        t.id == target.thread
+            && target
+                .workspace
+                .as_deref()
+                .is_none_or(|w| w == t.workspace_id)
+    }) {
+        WatchTargetAction::OpenLocalThread {
+            thread_id: thread.id.clone(),
+        }
+    } else {
+        WatchTargetAction::Warn("未找到该子会话，可能已被归档或移除")
+    }
+}
+
+/// Dispatches a Watch Scheme A branch click using [`resolve_watch_target_action`], routing pending
+/// approvals to the right-panel Pending inspector and showing a warning Toast for missing/revoked
+/// targets instead of blindly emitting `SelectThread` (`P1-7`).
+pub fn dispatch_watch_branch_click(cx: &FeatureCtx, branch: &WatchBranch) -> WatchTargetAction {
+    let Some(target) = branch.target.as_ref() else {
+        let msg = "未找到该子会话目标";
+        show_watch_warning_toast(cx, msg);
+        return WatchTargetAction::Warn(msg);
+    };
+    let inspect_approval = branch.fact == BranchFact::Pending;
+    let action = {
+        let model = cx.store.model.borrow();
+        resolve_watch_target_action(&model, cx.store.core.is_some(), target, inspect_approval)
+    };
+    match &action {
+        WatchTargetAction::InspectApproval {
+            host,
+            workspace,
+            thread,
+            interaction,
+        } => {
+            {
+                let mut model = cx.store.model.borrow_mut();
+                model.focused_interaction_id = Some(interaction.clone());
+            }
+            cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Pending,
+            )));
+            cx.dispatch(UiIntent::Custom {
+                domain: "cards",
+                action: "inspect_approval".to_owned(),
+                payload: Some(format!(
+                    "{}|{}|{}|{}",
+                    host.as_deref().unwrap_or(""),
+                    workspace.as_deref().unwrap_or(""),
+                    thread,
+                    interaction
+                )),
+            });
+        }
+        WatchTargetAction::OpenLocalThread { thread_id } => {
+            cx.dispatch(UiIntent::SelectThread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: thread_id.clone(),
+                target_seq: None,
+            });
+        }
+        WatchTargetAction::OpenRemoteThread {
+            host_id,
+            thread_id,
+            shared_workspace_id,
+        } => {
+            cx.dispatch(UiIntent::SelectThread {
+                host_id: Some(host_id.clone()),
+                shared_workspace_id: shared_workspace_id.clone(),
+                thread_id: thread_id.clone(),
+                target_seq: None,
+            });
+        }
+        WatchTargetAction::Warn(msg) => {
+            show_watch_warning_toast(cx, msg);
+        }
+    }
+    action
+}
+
+fn show_watch_warning_toast(cx: &FeatureCtx, msg: &str) {
+    let id = cx
+        .store
+        .toast
+        .borrow_mut()
+        .show(ToastTone::Warning, msg.to_owned());
+    cx.store.signals.toast_action.set(None);
+    cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+    let mut dirty = DirtyFlags::default();
+    dirty.toast = true;
+    cx.store.commit_dirty(&dirty);
+}
+
 /// Renders a `[workbench child stall check]` rail in NSH (`>= 15px` UI text).
 pub fn render_child_stall_check(
     cx: &FeatureCtx,
@@ -777,26 +977,29 @@ pub fn render_watch_wake_notice(
         );
     }
 
+    let has_raw = !raw.trim().is_empty();
     controls = controls
-        .child(
-            view()
-                .test_id(&format!("watch-notice-toggle-raw-{item_id}"))
-                .px(px(8.))
-                .py(px(2.))
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_press(on_toggle_raw)
-                .child(
-                    text(if raw_expanded {
-                        "隐藏原文"
-                    } else {
-                        "原文"
-                    })
-                    .text_size(ui_font)
-                    .text_color(theme.text_faint),
-                ),
-        )
+        .when(has_raw, |row| {
+            row.child(
+                view()
+                    .test_id(&format!("watch-notice-toggle-raw-{item_id}"))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_press(on_toggle_raw)
+                    .child(
+                        text(if raw_expanded {
+                            "隐藏原文"
+                        } else {
+                            "原文"
+                        })
+                        .text_size(ui_font)
+                        .text_color(theme.text_faint),
+                    ),
+            )
+        })
         .when(!timestamp.trim().is_empty(), |row| {
             row.child(
                 text(SharedString::from(timestamp.to_owned()))
@@ -830,9 +1033,10 @@ pub fn render_watch_wake_notice(
             };
             let status_ink = branch.fact.ink_color(theme);
             let title = clean_watch_display_title(&branch.title);
-            let target = branch.target.clone();
+            let branch_for_click = branch.clone();
             let click_cx = cx.clone();
             let row_hover = theme.hover;
+            let has_target = branch.target.is_some();
 
             let row = view()
                 .test_id(&format!("watch-branch-{item_id}-{pos}"))
@@ -846,18 +1050,11 @@ pub fn render_watch_wake_notice(
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .when(target.is_some(), |el| {
+                .when(has_target, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(row_hover))
                         .on_press(move || {
-                            if let Some(t) = target.clone() {
-                                click_cx.dispatch(UiIntent::SelectThread {
-                                    host_id: t.host,
-                                    shared_workspace_id: t.workspace,
-                                    thread_id: t.thread,
-                                    target_seq: None,
-                                });
-                            }
+                            let _ = dispatch_watch_branch_click(&click_cx, &branch_for_click);
                         })
                 })
                 .child(
@@ -912,7 +1109,7 @@ pub fn render_watch_wake_notice(
         container = container.child(branch_list);
     }
 
-    if raw_expanded {
+    if raw_expanded && has_raw {
         container = container.child(
             view()
                 .test_id(&format!("watch-notice-raw-{item_id}"))
@@ -932,4 +1129,29 @@ pub fn render_watch_wake_notice(
     }
 
     container.into_element()
+}
+
+/// Renders the live tail watch deck when active child branches exist and the current turn is NOT
+/// anchored on a watch wake user message (`P1-7`, GPUI `crates/app/src/thread/mod.rs:4787-4789`).
+pub fn render_live_watch_deck(
+    cx: &FeatureCtx,
+    theme: &NshTheme,
+    thread_id: &str,
+    branches: &[WatchBranch],
+    entries_collapsed: bool,
+    on_toggle_entries: impl Fn() + 'static,
+) -> AnyElement {
+    let deck_id = format!("live-watch-{thread_id}");
+    render_watch_wake_notice(
+        cx,
+        theme,
+        &deck_id,
+        "",
+        "",
+        branches,
+        entries_collapsed,
+        false,
+        on_toggle_entries,
+        || {},
+    )
 }

@@ -6,14 +6,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::Discriminant;
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nsh_base::TextViewAnnotations;
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{DraftAnnotation, HarnessKind, ThreadSummary};
+use workbench_core::model::{DraftAnnotation, ThreadSummary, TranscriptItem, WorkbenchStore};
 use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
 use crate::contracts::{
@@ -33,16 +34,21 @@ use super::pagination::{
     should_auto_load_newer_on_scroll, sign_visible_transcript_latency,
 };
 use super::row::{
-    InlineEditSession, RowCallbacks, RowHostMeta, TranscriptDisplayProjection,
-    build_transcript_display_projection, copy_text_safe, format_running_footer_text,
-    is_thread_turn_active, make_row_key, migrate_expanded_tool_groups_for_prepend,
+    DisplayListPatch, InlineEditSession, RowCallbacks, RowHostMeta, TranscriptDisplayProjection,
+    build_transcript_display_projection, can_show_user_message_edit_button,
+    compute_display_list_patch, copy_text_safe, estimate_intra_row_offset_for_display_row,
+    format_running_footer_text, make_row_key, migrate_expanded_tool_groups_for_prepend,
     migrate_expanded_turn_processes_for_prepend, render_display_row_host,
-    resolve_running_footer_state, submit_inline_edit_intent, tool_group_state_key,
-    turn_process_state_key,
+    resolve_running_footer_state, snapshot_volatile_thread_meta, submit_inline_edit_intent,
+    tool_group_state_key, turn_process_state_key,
+};
+use super::watch_notice::{
+    append_live_branches, current_wake_item_id, effective_entries_collapsed, render_live_watch_deck,
 };
 use super::watchdog::{
-    FloatingTailBubble, WatchdogRecoveredNotice, detect_watchdog_recovered_notice,
-    render_watchdog_inline_timeline, resolve_floating_tail_bubble,
+    FloatingTailBubble, WATCHDOG_RECOVERED_NOTICE_TTL, WatchdogRecoveredNotice,
+    detect_watchdog_recovered_notice, render_watchdog_inline_timeline,
+    resolve_floating_tail_bubble,
 };
 
 thread_local! {
@@ -94,6 +100,9 @@ pub struct TranscriptController {
     pub outer_selection: RefCell<OuterTranscriptSelection>,
     pub active_reveal: Rc<RefCell<Option<RevealHandle>>>,
     pub reveal_cancelled: Signal<bool>,
+    pub last_seen_reveal_req_id: Cell<u64>,
+    pub reveal_mount_trigger_count: Cell<u64>,
+    pub structural_patch_count: Cell<u64>,
     pub edit_session: Rc<RefCell<Option<InlineEditSession>>>,
     pub expanded_tool_groups: Rc<RefCell<BTreeSet<String>>>,
     pub expanded_turn_processes: Rc<RefCell<BTreeSet<String>>>,
@@ -104,11 +113,14 @@ pub struct TranscriptController {
     pub ignored_watchdog_alerts: RefCell<HashSet<(String, Discriminant<WatchdogEntryPhase>)>>,
     pub prev_watchdog_alerts: RefCell<Vec<WatchdogAlertEntry>>,
     pub watchdog_recovered_notice: RefCell<Option<WatchdogRecoveredNotice>>,
+    pub watchdog_notice_timer: RefCell<Option<Spawned<()>>>,
+    pub copied_reset_timer: RefCell<Option<Spawned<()>>>,
     pub mounted_annotations: RefCell<HashMap<RowKey, TextViewAnnotations>>,
     pub last_projection: RefCell<TranscriptDisplayProjection>,
     pub last_active_origin_thread: RefCell<Option<(Origin, String)>>,
     pub copied_key: Signal<Option<String>>,
     pub projection_rev: Signal<u64>,
+    pub thread_meta_rev: Signal<u64>,
     pub watchdog_rev: Signal<u64>,
     pub banner_rev: Signal<u64>,
     pub running_footer_rev: Signal<u64>,
@@ -127,6 +139,9 @@ impl TranscriptController {
             outer_selection: RefCell::new(OuterTranscriptSelection::default()),
             active_reveal: Rc::new(RefCell::new(None)),
             reveal_cancelled: signal(false),
+            last_seen_reveal_req_id: Cell::new(0),
+            reveal_mount_trigger_count: Cell::new(0),
+            structural_patch_count: Cell::new(0),
             edit_session: Rc::new(RefCell::new(None)),
             expanded_tool_groups: Rc::new(RefCell::new(BTreeSet::new())),
             expanded_turn_processes: Rc::new(RefCell::new(BTreeSet::new())),
@@ -137,11 +152,14 @@ impl TranscriptController {
             ignored_watchdog_alerts: RefCell::new(HashSet::new()),
             prev_watchdog_alerts: RefCell::new(Vec::new()),
             watchdog_recovered_notice: RefCell::new(None),
+            watchdog_notice_timer: RefCell::new(None),
+            copied_reset_timer: RefCell::new(None),
             mounted_annotations: RefCell::new(HashMap::new()),
             last_projection: RefCell::new(TranscriptDisplayProjection::default()),
             last_active_origin_thread: RefCell::new(None),
             copied_key: signal(None),
             projection_rev: signal(0),
+            thread_meta_rev: signal(0),
             watchdog_rev: signal(0),
             banner_rev: signal(0),
             running_footer_rev: signal(0),
@@ -176,13 +194,42 @@ impl TranscriptController {
         self.mounted_active.get()
     }
 
+    fn can_edit_local_user_message(ui: &UiStore, thread_id: &str, item_id: &str) -> bool {
+        let volatile = snapshot_volatile_thread_meta(ui, &Origin::Local, thread_id);
+        let model = ui.model.borrow();
+        if model.active_remote_thread.is_some() || model.is_viewing_archived_thread() {
+            return false;
+        }
+        let Some(thread) = model.threads.iter().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let Some(TranscriptItem::UserMessage { content, .. }) =
+            thread.transcript.iter().find(|it| it.id() == item_id)
+        else {
+            return false;
+        };
+        can_show_user_message_edit_button(
+            thread_id,
+            volatile.harness,
+            volatile.is_remote,
+            volatile.is_archived,
+            volatile.is_idle,
+            content,
+        )
+    }
+
     pub fn begin_inline_edit(
         &self,
         ui: &UiStore,
         thread_id: String,
         item_id: String,
         original_content: String,
-    ) {
+    ) -> bool {
+        // Re-validate full edit guard live against `UiStore::model` (`P1-2`): refuse edits on
+        // running, archived, remote, non-Agy, optimistic, or watch-wake messages.
+        if !Self::can_edit_local_user_message(ui, &thread_id, &item_id) {
+            return false;
+        }
         let session = ui.app_owner.run(|| InlineEditSession {
             thread_id,
             item_id,
@@ -196,6 +243,7 @@ impl TranscriptController {
         dirty.overlay = true;
         ui.commit_dirty(&dirty);
         Self::bump(self.edit_rev);
+        true
     }
 
     pub fn cancel_inline_edit(&self, ui: &UiStore) -> bool {
@@ -222,6 +270,13 @@ impl TranscriptController {
         let Some(session) = session else {
             return false;
         };
+        // Re-validate full edit guard at submit time (`P1-2`): if the thread started running,
+        // became archived, or switched to remote while the edit box was open, cancel cleanly
+        // without dispatching an illegal `SubmitRollbackEdit`.
+        if !Self::can_edit_local_user_message(&cx.store, &session.thread_id, &session.item_id) {
+            let _ = self.cancel_inline_edit(&cx.store);
+            return false;
+        }
         if submit_inline_edit_intent(cx, &session) {
             let _ = self.cancel_inline_edit(&cx.store);
             true
@@ -369,7 +424,23 @@ impl TranscriptController {
         cancel_and_release_reveal(ui, &mut slot);
     }
 
+    /// Single idempotent reveal start entry shared by the intent handler and reactive Effect 2
+    /// (`P1-6`): deduplicates by `request_id` so the same reveal request is NEVER started twice.
+    pub fn start_reveal_request_once(
+        &self,
+        cx: &FeatureCtx,
+        req: &RevealAnnotationRequest,
+    ) -> bool {
+        if req.request_id != 0 && self.last_seen_reveal_req_id.get() == req.request_id {
+            return false;
+        }
+        self.start_reveal_request(cx, req)
+    }
+
     pub fn start_reveal_request(&self, cx: &FeatureCtx, req: &RevealAnnotationRequest) -> bool {
+        if req.request_id != 0 {
+            self.last_seen_reveal_req_id.set(req.request_id);
+        }
         // Release any previous reveal protection before arming the new target.
         self.cancel_active_reveal(&cx.store);
 
@@ -387,17 +458,83 @@ impl TranscriptController {
         is_resident
     }
 
-    pub fn scroll_to_resident_item(&self, cx: &FeatureCtx, target_key: &RowKey) -> bool {
-        let Some((display_ix, turn_key, group_key)) = ({
+    /// Re-evaluates a pending `active_reveal` after `ThreadSelected`, `ThreadTailPageLoaded`,
+    /// `OlderTranscriptPageLoaded`, `RemoteThreadOpened`, or `RemoteThreadResynced` (`P1-6`).
+    ///
+    /// - If the target thread is now active and the item is resident -> expands enclosing groups
+    ///   and scrolls to the item (with intra-row offset).
+    /// - If the target thread is now active but the item is still in older history -> dispatches
+    ///   older history page load under `PageConsumer::Transcript`.
+    pub fn resume_pending_reveal_if_matching(&self, cx: &FeatureCtx) -> bool {
+        let Some(handle) = self
+            .active_reveal
+            .borrow()
+            .as_ref()
+            .filter(|r| !r.is_cancelled())
+            .cloned()
+        else {
+            return false;
+        };
+
+        let active_pair = {
             let model = cx.store.model.borrow();
-            let thread = model.active_display_thread();
+            if let Some(r) = model.active_remote_thread.as_ref() {
+                Some((
+                    Origin::Remote {
+                        host: r.host_id.clone(),
+                    },
+                    r.summary.thread_id.clone(),
+                ))
+            } else {
+                model
+                    .active_thread_id
+                    .as_ref()
+                    .map(|tid| (Origin::Local, tid.clone()))
+            }
+        };
+        if active_pair != Some((handle.row_key.origin.clone(), handle.row_key.thread.clone())) {
+            return false;
+        }
+
+        let (is_resident, has_older) = {
+            let model = cx.store.model.borrow();
+            match lookup_thread_ref(&model, &handle.row_key.origin, &handle.row_key.thread) {
+                Some(t) => (
+                    t.find_transcript_item_index(&handle.row_key.item).is_some(),
+                    t.has_more_history(),
+                ),
+                None => (false, false),
+            }
+        };
+
+        if is_resident {
+            return self.scroll_to_resident_item(cx, &handle.row_key);
+        }
+
+        if has_older {
+            let mut pag = self.pagination.borrow_mut();
+            if dispatch_load_older_for_active_thread(cx, &mut pag).is_some() {
+                Self::bump(self.pagination_rev);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_to_resident_item(&self, cx: &FeatureCtx, target_key: &RowKey) -> bool {
+        let Some((display_ix, turn_key, group_key, intra_offset)) = ({
+            let model = cx.store.model.borrow();
+            let thread = lookup_thread_ref(&model, &target_key.origin, &target_key.thread)
+                .or_else(|| model.active_display_thread());
             thread.and_then(|t| {
                 if t.id != target_key.thread {
                     return None;
                 }
                 let raw_ix = t.find_transcript_item_index(&target_key.item)?;
                 let proj = build_transcript_display_projection(&t.transcript);
-                proj.enclosing_groups_for_transcript_index(raw_ix)
+                let (disp_ix, tk, gk) = proj.enclosing_groups_for_transcript_index(raw_ix)?;
+                let offset = estimate_intra_row_offset_for_display_row(&proj, disp_ix, raw_ix);
+                Some((disp_ix, tk, gk, offset))
             })
         }) else {
             return false;
@@ -423,14 +560,17 @@ impl TranscriptController {
         if let Some(el) = *self.list_ref.borrow()
             && try_os().is_some()
         {
-            el.scroll_to_index(display_ix as u32, percentage(0.3), px(0.), true);
+            el.scroll_to_index(display_ix as u32, percentage(0.25), px(intra_offset), true);
         }
 
         if let Some(ann) = self.mounted_annotations.borrow().get(target_key)
             && let Some(req_id) = self.active_reveal.borrow().as_ref().map(|r| r.request_id)
-            && try_os().is_some()
         {
-            ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+            self.reveal_mount_trigger_count
+                .set(self.reveal_mount_trigger_count.get().saturating_add(1));
+            if try_os().is_some() {
+                ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+            }
         }
 
         true
@@ -593,16 +733,9 @@ impl TranscriptController {
                 }
                 Self::bump(self.projection_rev);
                 Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
 
-                let pending_reveal_key = self
-                    .active_reveal
-                    .borrow()
-                    .as_ref()
-                    .filter(|r| !r.is_cancelled() && r.row_key.thread == tid)
-                    .map(|r| r.row_key.clone());
-                if let Some(rk) = pending_reveal_key {
-                    let _ = self.scroll_to_resident_item(cx, &rk);
-                }
+                let _ = self.resume_pending_reveal_if_matching(cx);
             }
             CoreEvent::NewerTranscriptPageLoaded(page) => {
                 {
@@ -613,16 +746,153 @@ impl TranscriptController {
                 }
                 Self::bump(self.projection_rev);
                 Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
             }
-            CoreEvent::ThreadSelected { .. }
-            | CoreEvent::ThreadTailPageLoaded { .. }
-            | CoreEvent::RemoteThreadOpened { .. }
-            | CoreEvent::RemoteThreadResynced { .. }
-            | CoreEvent::RemoteThreadClosed { .. } => {
+            CoreEvent::RemoteThreadResynced {
+                host_id,
+                thread_id,
+                reason,
+                ..
+            } => {
+                // P1-3: clear remote bidirectional pagination pending markers using the exact
+                // remote draft key & `RemoteResyncReason` so consecutive remote page loads never
+                // stall permanently in "loading".
+                let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
+                let matches_key = |k: &str| k == draft_key || k == thread_id;
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    match reason {
+                        RemoteResyncReason::OlderHistoryPage { .. } => {
+                            if pag
+                                .pending_older
+                                .as_ref()
+                                .is_some_and(|p| matches_key(&p.thread_key))
+                            {
+                                pag.pending_older = None;
+                            }
+                            if pag
+                                .pending_until_seq
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches_key(t))
+                            {
+                                pag.pending_until_seq = None;
+                            }
+                        }
+                        RemoteResyncReason::NewerHistoryPage { .. } => {
+                            if pag
+                                .pending_newer_thread_key
+                                .as_deref()
+                                .is_some_and(matches_key)
+                            {
+                                pag.pending_newer_thread_key = None;
+                            }
+                        }
+                        RemoteResyncReason::Lagged { .. } | RemoteResyncReason::Reconnected => {
+                            if pag
+                                .pending_older
+                                .as_ref()
+                                .is_some_and(|p| matches_key(&p.thread_key))
+                            {
+                                pag.pending_older = None;
+                            }
+                            if pag
+                                .pending_newer_thread_key
+                                .as_deref()
+                                .is_some_and(matches_key)
+                            {
+                                pag.pending_newer_thread_key = None;
+                            }
+                            if pag
+                                .pending_until_seq
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches_key(t))
+                            {
+                                pag.pending_until_seq = None;
+                            }
+                        }
+                    }
+                }
+                if matches!(reason, RemoteResyncReason::OlderHistoryPage { .. })
+                    && let Some(items) = ui
+                        .model
+                        .borrow()
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| r.host_id == *host_id && r.summary.thread_id == *thread_id)
+                        .map(|r| r.thread.transcript.clone())
+                {
+                    let proj = build_transcript_display_projection(&items);
+                    migrate_expanded_tool_groups_for_prepend(
+                        &mut self.expanded_tool_groups.borrow_mut(),
+                        thread_id,
+                        &items,
+                        &proj.rows,
+                    );
+                    migrate_expanded_turn_processes_for_prepend(
+                        &mut self.expanded_turn_processes.borrow_mut(),
+                        thread_id,
+                        &items,
+                        &proj.rows,
+                    );
+                }
                 Self::bump(self.projection_rev);
                 Self::bump(self.banner_rev);
                 Self::bump(self.running_footer_rev);
                 Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let draft_key = WorkbenchStore::remote_draft_key(host_id, thread_id);
+                let matches_key = |k: &str| k == draft_key || k == thread_id;
+                {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag
+                        .pending_older
+                        .as_ref()
+                        .is_some_and(|p| matches_key(&p.thread_key))
+                    {
+                        pag.pending_older = None;
+                    }
+                    if pag
+                        .pending_newer_thread_key
+                        .as_deref()
+                        .is_some_and(matches_key)
+                    {
+                        pag.pending_newer_thread_key = None;
+                    }
+                    if pag
+                        .pending_until_seq
+                        .as_ref()
+                        .is_some_and(|(t, _)| matches_key(t))
+                    {
+                        pag.pending_until_seq = None;
+                    }
+                }
+                self.release_all_protections_for_thread(
+                    ui,
+                    &Origin::Remote {
+                        host: host_id.clone(),
+                    },
+                    thread_id,
+                );
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::ThreadSelected { .. }
+            | CoreEvent::ThreadTailPageLoaded { .. }
+            | CoreEvent::RemoteThreadOpened { .. } => {
+                Self::bump(self.projection_rev);
+                Self::bump(self.banner_rev);
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+
+                let _ = self.resume_pending_reveal_if_matching(cx);
             }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {
                 let is_active = ui
@@ -689,6 +959,22 @@ impl TranscriptController {
                         Self::bump(self.pagination_rev);
                     }
                 }
+                // P1-5: remote run state / metrics / interaction updates MUST refresh the running
+                // footer, floating tail bubble, and volatile thread metadata.
+                match update {
+                    RemoteThreadViewUpdate::ThreadStateUpdated { .. }
+                    | RemoteThreadViewUpdate::TurnMetricsUpdated { .. }
+                    | RemoteThreadViewUpdate::InteractionRequested { .. }
+                    | RemoteThreadViewUpdate::InteractionResolved { .. } => {
+                        Self::bump(self.running_footer_rev);
+                        Self::bump(self.pagination_rev);
+                        Self::bump(self.thread_meta_rev);
+                    }
+                    RemoteThreadViewUpdate::ThreadTitleUpdated { .. } => {
+                        Self::bump(self.thread_meta_rev);
+                    }
+                    _ => {}
+                }
                 Self::bump(self.projection_rev);
             }
             CoreEvent::ThreadArchived {
@@ -707,17 +993,77 @@ impl TranscriptController {
                     let _ = self.cancel_inline_edit(ui);
                 }
                 Self::bump(self.projection_rev);
+                Self::bump(self.thread_meta_rev);
+            }
+            CoreEvent::ThreadUnarchived { .. }
+            | CoreEvent::ThreadConfigUpdated { .. }
+            | CoreEvent::RemoteThreadConfigUpdated { .. } => {
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
             }
             CoreEvent::WatchdogStatusUpdated { alerts } => {
                 let now = Instant::now();
+                // Detect recovered notice using the previous ignored set BEFORE pruning it so
+                // manually-ignored alerts that disappear do not emit false recovery dividers.
                 let recovered = {
                     let prev = self.prev_watchdog_alerts.borrow();
                     let ignored = self.ignored_watchdog_alerts.borrow();
                     detect_watchdog_recovered_notice(&prev, alerts, &ignored, now)
                 };
-                if let Some(notice) = recovered {
-                    *self.watchdog_recovered_notice.borrow_mut() = Some(notice);
+
+                // P1-4 / P2-5: prune ignored & expanded sets strictly to still-active alerts so
+                // future recurrences of `(thread_id, phase)` are NEVER permanently muted.
+                self.ignored_watchdog_alerts
+                    .borrow_mut()
+                    .retain(|(tid, phase_disc)| {
+                        alerts.iter().any(|a| {
+                            a.thread_id == *tid && std::mem::discriminant(&a.phase) == *phase_disc
+                        })
+                    });
+                self.expanded_watchdog_alerts
+                    .borrow_mut()
+                    .retain(|tid| alerts.iter().any(|a| a.thread_id == *tid));
+
+                // Clear expired recovered notice or any recovered notice whose thread re-alerted.
+                {
+                    let mut notice_slot = self.watchdog_recovered_notice.borrow_mut();
+                    if let Some(existing) = notice_slot.as_ref()
+                        && (existing.is_expired(now)
+                            || alerts.iter().any(|a| a.thread_id == existing.thread_id))
+                    {
+                        *notice_slot = None;
+                        if let Some(prev_timer) = self.watchdog_notice_timer.borrow_mut().take() {
+                            prev_timer.cancel();
+                        }
+                    }
+                    if let Some(notice) = recovered {
+                        *notice_slot = Some(notice);
+                        if let Some(prev_timer) = self.watchdog_notice_timer.borrow_mut().take() {
+                            prev_timer.cancel();
+                        }
+                        if try_os().is_some()
+                            && let Some(ctrl_rc) = lookup_controller(ui)
+                        {
+                            let ctrl_weak = Rc::downgrade(&ctrl_rc);
+                            let handle = ui.app_owner.run(move || {
+                                set_timeout(WATCHDOG_RECOVERED_NOTICE_TTL, move || {
+                                    if let Some(c) = ctrl_weak.upgrade() {
+                                        let mut slot = c.watchdog_recovered_notice.borrow_mut();
+                                        if slot
+                                            .as_ref()
+                                            .is_some_and(|n| n.is_expired(Instant::now()))
+                                        {
+                                            *slot = None;
+                                            Self::bump(c.watchdog_rev);
+                                        }
+                                    }
+                                })
+                            });
+                            *self.watchdog_notice_timer.borrow_mut() = Some(handle);
+                        }
+                    }
                 }
+
                 *self.prev_watchdog_alerts.borrow_mut() = alerts.clone();
                 Self::bump(self.watchdog_rev);
                 Self::bump(self.pagination_rev);
@@ -730,6 +1076,7 @@ impl TranscriptController {
             CoreEvent::ThreadStateUpdated { .. } | CoreEvent::TurnMetricsUpdated { .. } => {
                 Self::bump(self.running_footer_rev);
                 Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
             }
             _ => {}
         }
@@ -781,7 +1128,7 @@ pub fn install_transcript_hooks(cx: &FeatureCtx) {
             UiIntent::DismissOverlay(_) => ctrl_int.cancel_inline_edit(ui),
             UiIntent::RevealAnnotation { .. } => {
                 if let Some(req) = ui.signals.pending_reveal_annotation.get_untracked() {
-                    let _ = ctrl_int.start_reveal_request(&cx_int, &req);
+                    let _ = ctrl_int.start_reveal_request_once(&cx_int, &req);
                 }
                 true
             }
@@ -841,6 +1188,7 @@ pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
     // Effect 1: track active thread changes -> release old protections, reset pagination/edit/selection.
     {
         let ctrl_sw = Rc::clone(&ctrl);
+        let cx_sw = cx.clone();
         let ui_sw = Rc::clone(&cx.store);
         effect(move || {
             let active = ui_sw.signals.active_thread.get();
@@ -850,7 +1198,22 @@ pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
                 if let Some((prev_origin, prev_tid)) = prev_pair {
                     ctrl_sw.release_all_protections_for_thread(&ui_sw, &prev_origin, &prev_tid);
                 }
-                ctrl_sw.cancel_active_reveal(&ui_sw);
+                // Preserve an in-flight cross-thread reveal when switching TO its target thread
+                // (`P1-6`); cancel only when switching away to an unrelated thread.
+                let switching_to_reveal_target =
+                    ctrl_sw.active_reveal.borrow().as_ref().is_some_and(|r| {
+                        !r.is_cancelled()
+                            && next_pair.as_ref()
+                                == Some(&(r.row_key.origin.clone(), r.row_key.thread.clone()))
+                    });
+                if !switching_to_reveal_target {
+                    ctrl_sw.cancel_active_reveal(&ui_sw);
+                }
+                // Clear recovered watchdog divider on thread switch (`P1-4`).
+                *ctrl_sw.watchdog_recovered_notice.borrow_mut() = None;
+                if let Some(prev_timer) = ctrl_sw.watchdog_notice_timer.borrow_mut().take() {
+                    prev_timer.cancel();
+                }
                 let _ = ctrl_sw.cancel_inline_edit(&ui_sw);
                 ctrl_sw.clear_outer_selection(&ui_sw);
                 ctrl_sw.pagination.borrow_mut().reset_for_thread_switch();
@@ -862,24 +1225,26 @@ pub fn mount_transcript_stream(cx: FeatureCtx) -> AnyElement {
                         .ensure_thread_keys_signal(origin, tid);
                 }
                 TranscriptController::bump(ctrl_sw.projection_rev);
+                TranscriptController::bump(ctrl_sw.thread_meta_rev);
                 TranscriptController::bump(ctrl_sw.pagination_rev);
                 TranscriptController::bump(ctrl_sw.banner_rev);
                 TranscriptController::bump(ctrl_sw.running_footer_rev);
+                TranscriptController::bump(ctrl_sw.watchdog_rev);
+                if switching_to_reveal_target {
+                    let _ = ctrl_sw.resume_pending_reveal_if_matching(&cx_sw);
+                }
             }
         });
     }
 
-    // Effect 2: react to `signals.pending_reveal_annotation` updates.
+    // Effect 2: react to `signals.pending_reveal_annotation` updates via the single idempotent
+    // `start_reveal_request_once` entry (`P1-6`: never double-starts after the intent handler).
     {
         let ctrl_rev = Rc::clone(&ctrl);
         let cx_rev = cx.clone();
-        let last_seen_req_id = std::cell::Cell::new(0u64);
         effect(move || {
-            if let Some(req) = cx_rev.store.signals.pending_reveal_annotation.get()
-                && req.request_id != last_seen_req_id.get()
-            {
-                last_seen_req_id.set(req.request_id);
-                let _ = ctrl_rev.start_reveal_request(&cx_rev, &req);
+            if let Some(req) = cx_rev.store.signals.pending_reveal_annotation.get() {
+                let _ = ctrl_rev.start_reveal_request_once(&cx_rev, &req);
             }
         });
     }
@@ -979,6 +1344,15 @@ fn render_active_transcript_view(
         let _rev = ctrl_proj.projection_rev.get();
         let items = snapshot_thread_items(&ui_proj, &origin_proj, &tid_proj);
         let proj = build_transcript_display_projection(&items);
+        let patch = {
+            let prev = ctrl_proj.last_projection.borrow();
+            compute_display_list_patch(&prev.rows, &proj.rows)
+        };
+        if !matches!(patch, DisplayListPatch::Noop) {
+            ctrl_proj
+                .structural_patch_count
+                .set(ctrl_proj.structural_patch_count.get().saturating_add(1));
+        }
         *ctrl_proj.last_projection.borrow_mut() = proj.clone();
         proj
     });
@@ -1114,6 +1488,59 @@ fn render_active_transcript_view(
 
             let wd_el = render_watchdog_host(&cx_f, &ctrl_f, Some(tid_f.clone()));
 
+            // P1-7: render live tail watch branch deck when the current turn is NOT anchored on a
+            // watch wake notice and active child branches exist.
+            let live_watch_el = {
+                let cx_lw = cx_f.clone();
+                let ctrl_lw = Rc::clone(&ctrl_f);
+                let origin_lw = origin_f.clone();
+                let tid_lw = tid_f.clone();
+                dynamic(move || {
+                    let _ = ctrl_lw.projection_rev.get();
+                    let _ = ctrl_lw.running_footer_rev.get();
+                    let _ = ctrl_lw.expand_rev.get();
+                    let _ = cx_lw.store.signals.theme_mode.get();
+                    if origin_lw != Origin::Local {
+                        return view().w_full().into_element();
+                    }
+                    let branches = {
+                        let model = cx_lw.store.model.borrow();
+                        let is_wake_turn = lookup_thread_ref(&model, &origin_lw, &tid_lw)
+                            .and_then(|t| current_wake_item_id(&t.transcript))
+                            .is_some();
+                        if is_wake_turn {
+                            Vec::new()
+                        } else {
+                            let mut live = Vec::new();
+                            append_live_branches(&model, &tid_lw, &mut live);
+                            live
+                        }
+                    };
+                    if branches.is_empty() {
+                        return view().w_full().into_element();
+                    }
+                    let deck_key = format!("live-watch-{tid_lw}");
+                    let toggled = ctrl_lw.toggled_watch_entries.borrow().contains(&deck_key);
+                    let collapsed = effective_entries_collapsed(&branches, toggled);
+                    let toggle_ctrl = Rc::clone(&ctrl_lw);
+                    let theme_lw = current_theme();
+                    render_live_watch_deck(
+                        &cx_lw,
+                        &theme_lw,
+                        &tid_lw,
+                        &branches,
+                        collapsed,
+                        move || {
+                            let mut set = toggle_ctrl.toggled_watch_entries.borrow_mut();
+                            if !set.remove(&deck_key) {
+                                set.insert(deck_key.clone());
+                            }
+                            TranscriptController::bump(toggle_ctrl.expand_rev);
+                        },
+                    )
+                })
+            };
+
             view()
                 .test_id("transcript-list-footer")
                 .w_full()
@@ -1122,6 +1549,7 @@ fn render_active_transcript_view(
                 .flex()
                 .flex_col()
                 .gap(px(10.))
+                .child(live_watch_el)
                 .when_some(running_footer, |col, rf| {
                     let status_label = if rf.waiting_user {
                         "等待你确认交互…".to_string()
@@ -1297,7 +1725,12 @@ fn render_active_transcript_view(
         })
     };
 
-    // Virtualized `List` driven by `projection`.
+    // Virtualized `List` driven by `projection` (`P0-1`):
+    // - Cell content reads BOTH `at.index()` and `projection` inside `dynamic(...)` so cell
+    //   recycling, same-count `Single -> ToolGroup` merges, same-count page replacements, and
+    //   prepend index shifts ALWAYS render the live row for the current position;
+    // - `key_at` uses tracked `projection.with(...)` + structural keys (`S:`, `G:`, `T:`) so NSH
+    //   always detects structural/range diffs even when `rows.len()` is unchanged.
     let count_memo = computed(move || projection.with(|p| p.rows.len()));
     let cx_row = cx.clone();
     let ctrl_row = Rc::clone(&ctrl);
@@ -1305,36 +1738,55 @@ fn render_active_transcript_view(
     let tid_row = thread_id.clone();
 
     let mut vlist = list(count_memo, move |at: Position| {
-        let idx = at.index();
-        let row_opt = projection.with(|p| p.rows.get(idx).cloned());
-        let Some(display_row) = row_opt else {
-            return view().w_full().into_element();
-        };
-        let meta = build_row_host_meta(
-            &cx_row.store,
-            &ctrl_row,
-            &origin_row,
-            &tid_row,
-            callbacks.clone(),
-        );
-        view()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(20.))
-            .child(
-                view()
-                    .w_full()
-                    .max_w(px(content_width))
-                    .child(render_display_row_host(cx_row.clone(), meta, display_row)),
-            )
-            .into_element()
+        let cx_cell = cx_row.clone();
+        let ctrl_cell = Rc::clone(&ctrl_row);
+        let origin_cell = origin_row.clone();
+        let tid_cell = tid_row.clone();
+        let cbs_cell = callbacks.clone();
+        // Per-cell Memo keyed on BOTH `(row, structural_key)`:
+        // - Unchanged rows stay memo-equal across appends & 60 tok/s streaming (zero rebuilds);
+        // - Cell recycling (`at.index()`), same-count `Single -> ToolGroup`, same-count page
+        //   replacement (`S:u-1 -> S:u-9`), and prepend shifts immediately trigger re-render.
+        let row_memo = computed(move || {
+            let idx = at.index();
+            projection.with(|p| {
+                (
+                    p.rows.get(idx).cloned(),
+                    p.structural_keys.get(idx).cloned(),
+                )
+            })
+        });
+        dynamic(move || {
+            let (row_opt, _structural_key) = row_memo.get();
+            let Some(display_row) = row_opt else {
+                return view().w_full().into_element();
+            };
+            let meta = build_row_host_meta(
+                &cx_cell.store,
+                &ctrl_cell,
+                &origin_cell,
+                &tid_cell,
+                cbs_cell.clone(),
+            );
+            view()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(20.))
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(content_width))
+                        .child(render_display_row_host(cx_cell.clone(), meta, display_row)),
+                )
+                .into_element()
+        })
     })
     .test_id("transcript-virtual-list")
     .key_at(move |idx| {
-        projection.with_untracked(|p| {
-            p.row_keys
+        projection.with(|p| {
+            p.structural_keys
                 .get(idx)
                 .cloned()
                 .unwrap_or_else(|| format!("row-{idx}"))
@@ -1400,6 +1852,7 @@ fn render_active_transcript_view(
                     .parse::<usize>()
                     .ok()
                     .filter(|&i| i < proj.rows.len())
+                    .or_else(|| proj.structural_keys.iter().position(|k| k == ep_key))
                     .or_else(|| proj.row_keys.iter().position(|k| k == ep_key))?;
                 let raw_idx = proj.rows.get(display_idx)?.first_transcript_index();
                 let item_id = items.get(raw_idx)?.id();
@@ -1508,7 +1961,13 @@ fn render_active_transcript_view(
             let visible_ids = ctrl_vis
                 .last_projection
                 .borrow()
-                .collect_visible_item_ids(&items, report.viewable);
+                .collect_visible_item_ids_with_expansion(
+                    &items,
+                    report.viewable,
+                    &tid_vis,
+                    &ctrl_vis.expanded_tool_groups.borrow(),
+                    &ctrl_vis.expanded_turn_processes.borrow(),
+                );
             let mut pag = ctrl_vis.pagination.borrow_mut();
             pag.viewport.visible_display_rows = report.viewable;
             pag.viewport.visible_item_ids = visible_ids;
@@ -1740,6 +2199,7 @@ fn build_row_callbacks(
     thread_id: &str,
 ) -> RowCallbacks {
     let ctrl_copy = Rc::clone(ctrl);
+    let ui_copy = Rc::clone(&cx.store);
     let ctrl_edit = Rc::clone(ctrl);
     let ui_edit = Rc::clone(&cx.store);
     let ctrl_cancel = Rc::clone(ctrl);
@@ -1762,10 +2222,27 @@ fn build_row_callbacks(
     RowCallbacks {
         on_copy_text: Rc::new(move |feedback_key: String, payload: String| {
             copy_text_safe(&payload);
-            ctrl_copy.copied_key.set(Some(feedback_key));
+            ctrl_copy.copied_key.set(Some(feedback_key.clone()));
+            if let Some(prev_timer) = ctrl_copy.copied_reset_timer.borrow_mut().take() {
+                prev_timer.cancel();
+            }
+            if try_os().is_some() {
+                let copied_sig = ctrl_copy.copied_key;
+                let expected = feedback_key;
+                let handle = ui_copy.app_owner.run(move || {
+                    set_timeout(Duration::from_secs(2), move || {
+                        if untracked(|| copied_sig.try_get()).flatten().as_deref()
+                            == Some(expected.as_str())
+                        {
+                            copied_sig.set(None);
+                        }
+                    })
+                });
+                *ctrl_copy.copied_reset_timer.borrow_mut() = Some(handle);
+            }
         }),
         on_begin_edit: Rc::new(move |tid: String, item_id: String, orig: String| {
-            ctrl_edit.begin_inline_edit(&ui_edit, tid, item_id, orig);
+            let _ = ctrl_edit.begin_inline_edit(&ui_edit, tid, item_id, orig);
         }),
         on_cancel_edit: Rc::new(move || {
             let _ = ctrl_cancel.cancel_inline_edit(&ui_cancel);
@@ -1825,7 +2302,27 @@ fn build_row_callbacks(
             let _ = ctrl_focus.focus_transcript(&ui_focus);
         }),
         on_register_annotations: Rc::new(move |rk: RowKey, ann: TextViewAnnotations| {
-            ctrl_reg.mounted_annotations.borrow_mut().insert(rk, ann);
+            ctrl_reg
+                .mounted_annotations
+                .borrow_mut()
+                .insert(rk.clone(), ann.clone());
+            // P1-6: if this newly mounted row matches an active, non-cancelled reveal request,
+            // trigger `reveal_precise` immediately upon mount so off-screen/virtualized targets
+            // complete reveal without stalling.
+            let pending_req_id = ctrl_reg
+                .active_reveal
+                .borrow()
+                .as_ref()
+                .filter(|r| !r.is_cancelled() && r.row_key == rk)
+                .map(|r| r.request_id);
+            if let Some(req_id) = pending_req_id {
+                ctrl_reg
+                    .reveal_mount_trigger_count
+                    .set(ctrl_reg.reveal_mount_trigger_count.get().saturating_add(1));
+                if try_os().is_some() {
+                    ann.reveal_precise(nsh_base::TextViewRange::new(0, 0), req_id);
+                }
+            }
         }),
         on_unregister_annotations: Rc::new(move |rk: RowKey| {
             ctrl_unreg.mounted_annotations.borrow_mut().remove(&rk);
@@ -1840,72 +2337,31 @@ fn build_row_host_meta(
     thread_id: &str,
     callbacks: RowCallbacks,
 ) -> RowHostMeta {
-    let model = ui.model.borrow();
-    let (
-        shared_workspace_id,
-        harness,
-        model_label,
-        remote_host_label,
-        is_remote,
-        is_archived,
-        is_idle,
-        allow_fork,
-        thread_active,
-    ) = match origin {
-        Origin::Remote { host } => {
-            let remote = model
-                .active_remote_thread
-                .as_ref()
-                .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id);
-            let h = remote
-                .map(|r| r.thread.harness)
-                .unwrap_or(HarnessKind::Codex);
-            let ml = remote
-                .and_then(|r| r.thread.model_id.clone())
-                .unwrap_or_else(|| h.label().to_string());
-            let host_lbl = remote
-                .map(|r| format!("@{}", r.host_display_name))
-                .or_else(|| Some(format!("@{host}")));
-            let active = remote.is_some_and(|r| is_thread_turn_active(&r.thread));
-            (
-                remote.map(|r| r.shared_workspace_id.clone()),
-                h,
-                ml,
-                host_lbl,
-                true,
-                false,
-                false,
-                true,
-                active,
-            )
-        }
-        Origin::Local => {
-            let archived = model.is_thread_archived(thread_id);
-            let thread = lookup_thread_ref(&model, origin, thread_id);
-            let h = thread.map(|t| t.harness).unwrap_or(HarnessKind::Codex);
-            let ml = thread
-                .and_then(|t| t.model_id.clone())
-                .unwrap_or_else(|| h.label().to_string());
-            let active = thread.is_some_and(is_thread_turn_active);
-            let idle = thread.is_some_and(|t| !active && !t.has_pending_interactions());
-            let allow_fork = !archived
-                && !workbench_core::model::WorkbenchStore::is_optimistic_thread_id(thread_id);
-            (None, h, ml, None, false, archived, idle, allow_fork, active)
-        }
+    let volatile = snapshot_volatile_thread_meta(ui, origin, thread_id);
+    let shared_workspace_id = match origin {
+        Origin::Remote { host } => ui
+            .model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id)
+            .map(|r| r.shared_workspace_id.clone()),
+        Origin::Local => None,
     };
 
     RowHostMeta {
         origin: origin.clone(),
         shared_workspace_id,
         thread_id: thread_id.to_owned(),
-        harness,
-        model_label,
-        remote_host_label,
-        is_remote,
-        is_archived,
-        is_idle,
-        allow_fork,
-        thread_active,
+        harness: volatile.harness,
+        model_label: volatile.model_label,
+        remote_host_label: volatile.remote_host_label,
+        is_remote: volatile.is_remote,
+        is_archived: volatile.is_archived,
+        is_idle: volatile.is_idle,
+        allow_fork: volatile.allow_fork,
+        thread_active: volatile.thread_active,
+        thread_meta_rev: ctrl.thread_meta_rev,
         copied_key: ctrl.copied_key,
         edit_session: Rc::clone(&ctrl.edit_session),
         edit_rev: ctrl.edit_rev,

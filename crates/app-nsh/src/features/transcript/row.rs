@@ -29,8 +29,8 @@ use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 use super::coords::{format_user_message_markdown, resolve_display_user_message_annotations};
 use super::links::dispatch_transcript_link;
 use super::watch_notice::{
-    append_live_branches, effective_entries_collapsed, parse_watch_wake_notice, project_branches,
-    render_child_stall_check, render_watch_wake_notice,
+    append_live_branches, current_wake_item_id, effective_entries_collapsed,
+    parse_watch_wake_notice, project_branches, render_child_stall_check, render_watch_wake_notice,
 };
 
 const AGY_BACKGROUND_SETTLEMENT_ID_PREFIX: &str = "agy-bg-settled-";
@@ -102,7 +102,93 @@ impl TranscriptDisplayRow {
 pub struct TranscriptDisplayProjection {
     pub rows: Vec<TranscriptDisplayRow>,
     pub row_keys: Vec<String>,
+    /// Structural keys encoding row kind, raw range, member count, and tail item ID (`P0-1`)
+    /// so NSH's `List::key_at` reliably detects same-count `Single -> ToolGroup` merges,
+    /// same-count page replacements, and prepend index shifts while preserving cell identity
+    /// across streaming token updates to a `Single` row.
+    pub structural_keys: Vec<String>,
     pub item_to_row: Vec<usize>,
+}
+
+/// Computes the deterministic structural key for a display row (`P0-1`).
+pub fn structural_row_key(row: &TranscriptDisplayRow, items: &[TranscriptItem]) -> String {
+    match row {
+        TranscriptDisplayRow::Single { transcript_index } => {
+            let id = items
+                .get(*transcript_index)
+                .map(TranscriptItem::id)
+                .unwrap_or("");
+            format!("S:{id}")
+        }
+        TranscriptDisplayRow::ToolGroup { group_key, range } => {
+            let last_id = range
+                .end
+                .checked_sub(1)
+                .and_then(|ix| items.get(ix))
+                .map(TranscriptItem::id)
+                .unwrap_or("");
+            format!("G:{group_key}:{}:{}:{last_id}", range.start, range.len())
+        }
+        TranscriptDisplayRow::TurnProcess {
+            turn_key,
+            range,
+            items: sub_items,
+        } => {
+            let last_id = range
+                .end
+                .checked_sub(1)
+                .and_then(|ix| items.get(ix))
+                .map(TranscriptItem::id)
+                .unwrap_or("");
+            format!(
+                "T:{turn_key}:{}:{}:{}:{last_id}",
+                range.start,
+                range.len(),
+                sub_items.len()
+            )
+        }
+    }
+}
+
+/// Estimates the vertical intra-row pixel offset (in points) for a target `raw_index` inside an
+/// expanded `ToolGroup` or `TurnProcess` display row so reveal jumps bring the exact subitem into
+/// view rather than stopping at the top header of a tall process container (`P1-6`).
+pub fn estimate_intra_row_offset_for_display_row(
+    proj: &TranscriptDisplayProjection,
+    display_ix: usize,
+    raw_index: usize,
+) -> f32 {
+    const GROUP_HEADER_PX: f32 = 42.0;
+    const SUB_ITEM_STRIDE_PX: f32 = 64.0;
+    match proj.rows.get(display_ix) {
+        Some(TranscriptDisplayRow::ToolGroup { range, .. }) => {
+            let rel = raw_index.saturating_sub(range.start);
+            GROUP_HEADER_PX + (rel as f32) * SUB_ITEM_STRIDE_PX
+        }
+        Some(TranscriptDisplayRow::TurnProcess { range, items, .. }) => {
+            let mut offset = GROUP_HEADER_PX;
+            for sub in items {
+                match sub {
+                    ProcessDisplayItem::Single { transcript_index } => {
+                        if *transcript_index == raw_index {
+                            return offset;
+                        }
+                        offset += SUB_ITEM_STRIDE_PX;
+                    }
+                    ProcessDisplayItem::ToolGroup { range: g_range, .. } => {
+                        if g_range.contains(&raw_index) {
+                            let rel = raw_index.saturating_sub(g_range.start);
+                            return offset + GROUP_HEADER_PX + (rel as f32) * SUB_ITEM_STRIDE_PX;
+                        }
+                        offset += GROUP_HEADER_PX + (g_range.len() as f32) * 32.0;
+                    }
+                }
+            }
+            let rel = raw_index.saturating_sub(range.start);
+            GROUP_HEADER_PX + (rel as f32) * SUB_ITEM_STRIDE_PX
+        }
+        _ => 0.0,
+    }
 }
 
 impl TranscriptDisplayProjection {
@@ -180,16 +266,21 @@ impl TranscriptDisplayProjection {
         }
     }
 
-    /// Collects all visible raw transcript item IDs covered by `display_range` (`first..=last`).
-    pub fn collect_visible_item_ids(
+    /// Collects visible raw transcript item IDs covered by `display_range` (`first..=last`),
+    /// respecting collapsed `ToolGroup` / `TurnProcess` expansion state so hidden collapsed children
+    /// are NEVER signed as painted, and safely guarding against out-of-bounds `first` (`P2-2`).
+    pub fn collect_visible_item_ids_with_expansion(
         &self,
         items: &[TranscriptItem],
         display_range: Option<(usize, usize)>,
+        thread_id: &str,
+        expanded_tool_groups: &BTreeSet<String>,
+        expanded_turn_processes: &BTreeSet<String>,
     ) -> Vec<String> {
         let Some((first, last)) = display_range else {
             return Vec::new();
         };
-        if self.rows.is_empty() || first > last {
+        if self.rows.is_empty() || first > last || first >= self.rows.len() {
             return Vec::new();
         }
         let end = last.min(self.rows.len().saturating_sub(1));
@@ -201,19 +292,88 @@ impl TranscriptDisplayProjection {
                         out.push(it.id().to_string());
                     }
                 }
-                TranscriptDisplayRow::ToolGroup { range, .. }
-                | TranscriptDisplayRow::TurnProcess { range, .. } => {
-                    for idx in range.clone() {
-                        if let Some(it) = items.get(idx)
-                            && !is_hidden_background_task_settlement_notice(it)
-                        {
-                            out.push(it.id().to_string());
+                TranscriptDisplayRow::ToolGroup { group_key, range } => {
+                    let expanded =
+                        expanded_tool_groups.contains(&tool_group_state_key(thread_id, group_key));
+                    if expanded {
+                        for idx in range.clone() {
+                            if let Some(it) = items.get(idx)
+                                && !is_hidden_background_task_settlement_notice(it)
+                            {
+                                out.push(it.id().to_string());
+                            }
                         }
+                    } else if let Some(lead) = range
+                        .clone()
+                        .filter_map(|idx| items.get(idx))
+                        .find(|it| !is_hidden_background_task_settlement_notice(it))
+                    {
+                        out.push(lead.id().to_string());
+                    }
+                }
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key,
+                    range,
+                    items: sub_items,
+                } => {
+                    let expanded = expanded_turn_processes
+                        .contains(&turn_process_state_key(thread_id, turn_key));
+                    if expanded {
+                        for sub in sub_items {
+                            match sub {
+                                ProcessDisplayItem::Single { transcript_index } => {
+                                    if let Some(it) = items.get(*transcript_index)
+                                        && !is_hidden_background_task_settlement_notice(it)
+                                    {
+                                        out.push(it.id().to_string());
+                                    }
+                                }
+                                ProcessDisplayItem::ToolGroup {
+                                    group_key,
+                                    range: g_range,
+                                } => {
+                                    let g_expanded = expanded_tool_groups
+                                        .contains(&tool_group_state_key(thread_id, group_key));
+                                    if g_expanded {
+                                        for idx in g_range.clone() {
+                                            if let Some(it) = items.get(idx)
+                                                && !is_hidden_background_task_settlement_notice(it)
+                                            {
+                                                out.push(it.id().to_string());
+                                            }
+                                        }
+                                    } else if let Some(lead) = g_range
+                                        .clone()
+                                        .filter_map(|idx| items.get(idx))
+                                        .find(|it| !is_hidden_background_task_settlement_notice(it))
+                                    {
+                                        out.push(lead.id().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(lead) = range
+                        .clone()
+                        .filter_map(|idx| items.get(idx))
+                        .find(|it| !is_hidden_background_task_settlement_notice(it))
+                    {
+                        out.push(lead.id().to_string());
                     }
                 }
             }
         }
         out
+    }
+
+    /// Collects visible raw transcript item IDs covered by `display_range` (`first..=last`) assuming
+    /// collapsed defaults for folded groups/processes (`P2-2`: bounds-safe against `first >= len`).
+    pub fn collect_visible_item_ids(
+        &self,
+        items: &[TranscriptItem],
+        display_range: Option<(usize, usize)>,
+    ) -> Vec<String> {
+        let empty = BTreeSet::new();
+        self.collect_visible_item_ids_with_expansion(items, display_range, "", &empty, &empty)
     }
 }
 
@@ -434,9 +594,15 @@ pub fn build_transcript_display_projection(
         turn_start = turn_end;
     }
 
+    let structural_keys = rows
+        .iter()
+        .map(|row| structural_row_key(row, items))
+        .collect();
+
     TranscriptDisplayProjection {
         rows,
         row_keys,
+        structural_keys,
         item_to_row,
     }
 }
@@ -937,7 +1103,103 @@ pub struct RowCallbacks {
     pub on_unregister_annotations: Rc<dyn Fn(RowKey)>,
 }
 
+/// Live volatile thread metadata read dynamically inside mounted row `dynamic` scopes so
+/// `Idle <-> Running`, archival, optimistic-to-persisted promotion, and `ThreadConfigUpdated`
+/// model changes immediately reflect on already-mounted cells without stale caches (`P1-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolatileThreadMeta {
+    pub harness: HarnessKind,
+    pub model_label: String,
+    pub remote_host_label: Option<String>,
+    pub is_remote: bool,
+    pub is_archived: bool,
+    pub is_idle: bool,
+    pub allow_fork: bool,
+    pub thread_active: bool,
+    pub thread_waiting_user: bool,
+}
+
+/// Reads the live [`VolatileThreadMeta`] for `(origin, thread_id)` from `UiStore::model` (`P1-2`).
+pub fn snapshot_volatile_thread_meta(
+    ui: &crate::store::UiStore,
+    origin: &Origin,
+    thread_id: &str,
+) -> VolatileThreadMeta {
+    let model = ui.model.borrow();
+    match origin {
+        Origin::Remote { host } => {
+            let remote = model
+                .active_remote_thread
+                .as_ref()
+                .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id);
+            let harness = remote
+                .map(|r| r.thread.harness)
+                .unwrap_or(HarnessKind::Codex);
+            let model_label = remote
+                .and_then(|r| r.thread.model_id.clone())
+                .unwrap_or_else(|| harness.label().to_string());
+            let remote_host_label = remote
+                .map(|r| format!("@{}", r.host_display_name))
+                .or_else(|| Some(format!("@{host}")));
+            let thread_active = remote.is_some_and(|r| is_thread_turn_active(&r.thread));
+            let thread_waiting_user = remote.is_some_and(|r| is_thread_waiting_user(&r.thread));
+            VolatileThreadMeta {
+                harness,
+                model_label,
+                remote_host_label,
+                is_remote: true,
+                is_archived: false,
+                is_idle: false,
+                allow_fork: true,
+                thread_active,
+                thread_waiting_user,
+            }
+        }
+        Origin::Local => {
+            let is_archived = model.is_thread_archived(thread_id)
+                || model
+                    .viewing_archived_thread
+                    .as_ref()
+                    .is_some_and(|t| t.id == thread_id);
+            let thread = model
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .or_else(|| {
+                    model
+                        .viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == thread_id)
+                });
+            let harness = thread.map(|t| t.harness).unwrap_or(HarnessKind::Codex);
+            let model_label = thread
+                .and_then(|t| t.model_id.clone())
+                .unwrap_or_else(|| harness.label().to_string());
+            let thread_active = thread.is_some_and(is_thread_turn_active);
+            let thread_waiting_user = thread.is_some_and(is_thread_waiting_user);
+            let is_idle = thread.is_some_and(|t| !thread_active && !t.has_pending_interactions());
+            let allow_fork = !is_archived && !WorkbenchStore::is_optimistic_thread_id(thread_id);
+            VolatileThreadMeta {
+                harness,
+                model_label,
+                remote_host_label: None,
+                is_remote: false,
+                is_archived,
+                is_idle,
+                allow_fork,
+                thread_active,
+                thread_waiting_user,
+            }
+        }
+    }
+}
+
 /// Per-row context passed into [`render_display_row_host`].
+///
+/// Static row identity (`origin`, `shared_workspace_id`, `thread_id`) lives directly on the
+/// struct, while volatile thread state (`is_idle`, `is_archived`, `allow_fork`, `model_label`,
+/// `thread_active`) is refreshed reactively via [`Self::thread_meta_rev`] +
+/// [`snapshot_volatile_thread_meta`] (`P1-2`).
 #[derive(Clone)]
 pub struct RowHostMeta {
     pub origin: Origin,
@@ -951,6 +1213,7 @@ pub struct RowHostMeta {
     pub is_idle: bool,
     pub allow_fork: bool,
     pub thread_active: bool,
+    pub thread_meta_rev: Signal<u64>,
     pub copied_key: Signal<Option<String>>,
     pub edit_session: Rc<std::cell::RefCell<Option<InlineEditSession>>>,
     pub edit_rev: Signal<u64>,
@@ -1066,6 +1329,19 @@ pub fn render_single_item_slot(
     item_id: String,
     transcript_index: usize,
 ) -> AnyElement {
+    render_single_item_slot_with_flags(cx, meta, item_id, transcript_index, false)
+}
+
+/// Inner implementation shared by top-level single rows and expanded `TurnProcess` subitems
+/// (`P1-1`: gives every expanded subitem its own stable `RowSlot`, real `content_rev`, streaming
+/// protection, and registered `TextViewAnnotations`).
+pub fn render_single_item_slot_with_flags(
+    cx: FeatureCtx,
+    meta: RowHostMeta,
+    item_id: String,
+    transcript_index: usize,
+    inside_turn_process: bool,
+) -> AnyElement {
     let row_key = make_row_key(&meta.origin, &meta.thread_id, &item_id);
     let slot = cx.store.rows.borrow_mut().ensure_slot(row_key.clone());
     let annotations = TextViewAnnotations::new();
@@ -1131,6 +1407,7 @@ pub fn render_single_item_slot(
     dynamic(move || {
         let content_rev = slot.content_rev.try_get().unwrap_or(0);
         let _meta_rev = slot.meta_rev.try_get().unwrap_or(0);
+        let _ = meta.thread_meta_rev.get();
         let _ = cx.store.signals.theme_mode.get();
         let _ = meta.edit_rev.get();
         let _ = meta.expand_rev.get();
@@ -1152,7 +1429,7 @@ pub fn render_single_item_slot(
             transcript_index,
             &annotations,
             copied.as_deref(),
-            false,
+            inside_turn_process,
         )
     })
     .into_element()
@@ -1181,20 +1458,46 @@ pub fn render_display_row_host(
     }
 }
 
+pub(crate) fn ensure_range_member_slots(
+    cx: &FeatureCtx,
+    origin: &Origin,
+    thread_id: &str,
+    range: &Range<usize>,
+    fallback_key: &str,
+) -> Vec<crate::store::RowSlot> {
+    let items = slice_transcript_items(cx, origin, thread_id, range.clone());
+    let mut rows = cx.store.rows.borrow_mut();
+    let mut slots = Vec::with_capacity(items.len().max(1));
+    for item in &items {
+        if !is_hidden_background_task_settlement_notice(item) {
+            let rk = make_row_key(origin, thread_id, item.id());
+            slots.push(rows.ensure_slot(rk));
+        }
+    }
+    if slots.is_empty() {
+        let rk = make_row_key(origin, thread_id, fallback_key);
+        slots.push(rows.ensure_slot(rk));
+    }
+    slots
+}
+
 fn render_tool_group_row(
     cx: FeatureCtx,
     meta: RowHostMeta,
     group_key: String,
     range: Range<usize>,
 ) -> AnyElement {
-    let lead_id = lookup_item_id_at(&cx, &meta.origin, &meta.thread_id, range.start)
-        .unwrap_or_else(|| group_key.clone());
-    let lead_key = make_row_key(&meta.origin, &meta.thread_id, &lead_id);
-    let slot = cx.store.rows.borrow_mut().ensure_slot(lead_key);
+    // Subscribe to ALL member `RowSlot`s in `range` (`P1-1`) so incremental status/output updates
+    // on the 2nd+ tool call immediately refresh the group header and expanded cards.
+    let member_slots =
+        ensure_range_member_slots(&cx, &meta.origin, &meta.thread_id, &range, &group_key);
 
     dynamic(move || {
-        let _ = slot.content_rev.try_get();
-        let _ = slot.meta_rev.try_get();
+        for slot in &member_slots {
+            let _ = slot.content_rev.try_get();
+            let _ = slot.meta_rev.try_get();
+        }
+        let _ = meta.thread_meta_rev.get();
         let _ = cx.store.signals.theme_mode.get();
         let _ = meta.expand_rev.get();
         let theme = current_theme();
@@ -1303,14 +1606,17 @@ fn render_turn_process_row(
     range: Range<usize>,
     sub_items: Vec<ProcessDisplayItem>,
 ) -> AnyElement {
-    let lead_id = lookup_item_id_at(&cx, &meta.origin, &meta.thread_id, range.start)
-        .unwrap_or_else(|| turn_key.clone());
-    let lead_key = make_row_key(&meta.origin, &meta.thread_id, &lead_id);
-    let slot = cx.store.rows.borrow_mut().ensure_slot(lead_key);
+    // Subscribe to ALL member `RowSlot`s in `range` (`P1-1`) so any reasoning/tool/interaction
+    // update inside the turn immediately updates the collapsed summary and expanded view.
+    let member_slots =
+        ensure_range_member_slots(&cx, &meta.origin, &meta.thread_id, &range, &turn_key);
 
     dynamic(move || {
-        let _ = slot.content_rev.try_get();
-        let _ = slot.meta_rev.try_get();
+        for slot in &member_slots {
+            let _ = slot.content_rev.try_get();
+            let _ = slot.meta_rev.try_get();
+        }
+        let _ = meta.thread_meta_rev.get();
         let _ = cx.store.signals.theme_mode.get();
         let _ = meta.expand_rev.get();
         let theme = current_theme();
@@ -1413,30 +1719,22 @@ fn render_turn_process_row(
             );
 
         if expanded {
-            let copied = meta.copied_key.get();
             for sub in &sub_items {
                 match sub {
                     ProcessDisplayItem::Single { transcript_index } => {
                         if let Some(sub_id) =
                             lookup_item_id_at(&cx, &meta.origin, &meta.thread_id, *transcript_index)
-                            && let Some(sub_item) =
-                                lookup_transcript_item(&cx, &meta.origin, &meta.thread_id, &sub_id)
                         {
-                            let sub_rk = make_row_key(&meta.origin, &meta.thread_id, &sub_id);
-                            let sub_ann = TextViewAnnotations::new();
-                            let el = render_transcript_item_body(
-                                &cx,
-                                &theme,
-                                &meta,
-                                &sub_rk,
-                                0,
-                                &sub_item,
+                            // Each expanded subitem gets its own stable `RowSlot`, real
+                            // `content_rev`, streaming protection, and registered
+                            // `TextViewAnnotations` (`P1-1`).
+                            container = container.child(render_single_item_slot_with_flags(
+                                cx.clone(),
+                                meta.clone(),
+                                sub_id,
                                 *transcript_index,
-                                &sub_ann,
-                                copied.as_deref(),
                                 true,
-                            );
-                            container = container.child(el);
+                            ));
                         }
                     }
                     ProcessDisplayItem::ToolGroup {
@@ -1493,15 +1791,20 @@ pub(crate) fn render_transcript_item_body(
             if is_watch_wake_user_message(content)
                 && let Some(notice) = parse_watch_wake_notice(content)
             {
-                let mut branches = {
+                let branches = {
                     let model = cx.store.model.borrow();
                     let mut list = project_branches(&model, &meta.thread_id, &notice);
-                    append_live_branches(&model, &meta.thread_id, &mut list);
+                    // Only append live child branches to the active current wake card (`P1-7`),
+                    // never to historical older wake notices.
+                    let is_current_wake =
+                        lookup_thread_items_ref(&model, &meta.origin, &meta.thread_id)
+                            .and_then(current_wake_item_id)
+                            == Some(id.as_str());
+                    if is_current_wake {
+                        append_live_branches(&model, &meta.thread_id, &mut list);
+                    }
                     list
                 };
-                if branches.is_empty() {
-                    branches = project_branches(&cx.store.model.borrow(), &meta.thread_id, &notice);
-                }
                 let toggled = meta.toggled_watch_entries.borrow().contains(id);
                 let entries_collapsed = effective_entries_collapsed(&branches, toggled);
                 let raw_expanded = meta.expanded_watch_raw.borrow().contains(id);
@@ -1788,12 +2091,13 @@ fn render_user_message_card(
     let user_expanded = meta.expanded_user_messages.borrow().contains(item_id);
     let is_folded = fold_stats.is_some() && !user_expanded;
 
+    let live_meta = snapshot_volatile_thread_meta(&cx.store, &meta.origin, &meta.thread_id);
     let show_edit = can_show_user_message_edit_button(
         &meta.thread_id,
-        meta.harness,
-        meta.is_remote,
-        meta.is_archived,
-        meta.is_idle,
+        live_meta.harness,
+        live_meta.is_remote,
+        live_meta.is_archived,
+        live_meta.is_idle,
         content,
     );
 
@@ -2047,12 +2351,13 @@ fn render_assistant_message_card(
     copied_key: Option<&str>,
     inside_turn_process: bool,
 ) -> AnyElement {
+    let live_meta = snapshot_volatile_thread_meta(&cx.store, &meta.origin, &meta.thread_id);
     let ui_font = px(theme.typo.ui_sm_size.max(15.0));
     let body_font = px(theme.typo.prose_size.max(15.0));
     let hover_bg = theme.hover;
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
-    let accent = harness_accent_color(theme, meta.harness);
+    let accent = harness_accent_color(theme, live_meta.harness);
 
     let reveal_request_id = meta
         .active_reveal
@@ -2108,7 +2413,7 @@ fn render_assistant_message_card(
                     text(SharedString::from(if inside_turn_process {
                         "过程说明".to_string()
                     } else {
-                        meta.harness.label().to_string()
+                        live_meta.harness.label().to_string()
                     }))
                     .text_size(ui_font)
                     .font_weight(FontWeight::MEDIUM)
@@ -2117,7 +2422,7 @@ fn render_assistant_message_card(
         )
         .when(!inside_turn_process, |row| {
             row.child(
-                text(SharedString::from(meta.model_label.clone()))
+                text(SharedString::from(live_meta.model_label.clone()))
                     .text_size(ui_font)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text),
@@ -2132,7 +2437,7 @@ fn render_assistant_message_card(
         );
     }
 
-    if let Some(host_label) = meta.remote_host_label.as_deref() {
+    if let Some(host_label) = live_meta.remote_host_label.as_deref() {
         header = header.child(
             view()
                 .px(px(8.))
@@ -2191,8 +2496,8 @@ fn render_assistant_message_card(
                 ),
         );
 
-    // Strictly assistant-only "从此分叉" action (WO-019).
-    if !inside_turn_process && !is_streaming && meta.allow_fork {
+    // Strictly assistant-only "从此分叉" action (WO-019) using live volatile thread state (`P1-2`).
+    if !inside_turn_process && !is_streaming && live_meta.allow_fork {
         actions = actions.child(
             view()
                 .test_id(&format!("btn-fork-from-msg-{item_id}"))
@@ -2507,14 +2812,12 @@ fn lookup_item_id_at(
     }
 }
 
-fn slice_transcript_items(
-    cx: &FeatureCtx,
+fn lookup_thread_items_ref<'a>(
+    model: &'a WorkbenchStore,
     origin: &Origin,
     thread_id: &str,
-    range: Range<usize>,
-) -> Vec<TranscriptItem> {
-    let model = cx.store.model.borrow();
-    let transcript = match origin {
+) -> Option<&'a [TranscriptItem]> {
+    match origin {
         Origin::Local => model
             .threads
             .iter()
@@ -2531,8 +2834,17 @@ fn slice_transcript_items(
             .as_ref()
             .filter(|r| r.host_id == *host && r.summary.thread_id == thread_id)
             .map(|r| r.thread.transcript.as_slice()),
-    };
-    transcript
+    }
+}
+
+fn slice_transcript_items(
+    cx: &FeatureCtx,
+    origin: &Origin,
+    thread_id: &str,
+    range: Range<usize>,
+) -> Vec<TranscriptItem> {
+    let model = cx.store.model.borrow();
+    lookup_thread_items_ref(&model, origin, thread_id)
         .and_then(|slice| slice.get(range))
         .map(|s| s.to_vec())
         .unwrap_or_default()

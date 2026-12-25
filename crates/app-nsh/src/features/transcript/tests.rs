@@ -34,12 +34,14 @@ use workbench_core::harness::pi::PI_NOT_SIGNED_IN_PREFIX;
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
     ActiveRemoteThreadState, ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard,
-    InteractionPayload, ScrollAnchorState, SequencedTranscriptItem, ThreadRunState, ThreadSummary,
-    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-    WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX, WorkbenchStore,
+    InteractionPayload, PendingInteractionKind, PendingInteractionRef, ScrollAnchorState,
+    SequencedTranscriptItem, ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload,
+    ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, WORKBENCH_CHILD_STALL_CHECK_PREFIX,
+    WORKBENCH_WATCH_WAKE_PREFIX, WorkbenchStore,
 };
-use workbench_core::peer::RemoteThreadViewUpdate;
+use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::peer::rpc::RemoteThreadSummary;
+use workbench_core::peer::{PairedPeerRecord, RemoteThreadViewUpdate};
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
 
@@ -47,9 +49,10 @@ use crate::contracts::{
     CardRenderPort, CardTargetContext, FeatureCtx, FeaturePorts, LatencyContentKey,
     LatencyFlushKind, LatencyPresentState, LightboxOpenRequest, MessageExtrasPort,
     MessageHostContext, OverlayDismissTarget, PageConsumer, PaletteCommandRegistry,
-    RenderLatencySample, RevealAnnotationRequest, RollbackEditPayload, UiIntent,
-    UnfocusedSelectionAction, WindowScope, record_render_latency, reset_render_latency_telemetry,
-    set_table_viewport_context_hook, wrap_table_scroll_with_viewport_hook,
+    RenderLatencySample, RevealAnnotationRequest, ReviewSubTab, RightPanelRoute,
+    RollbackEditPayload, UiIntent, UnfocusedSelectionAction, WindowScope, record_render_latency,
+    reset_render_latency_telemetry, set_table_viewport_context_hook,
+    wrap_table_scroll_with_viewport_hook,
 };
 use crate::features::build_feature_ports;
 use crate::shell::shortcuts::ShellFocusRegion;
@@ -70,16 +73,21 @@ use super::pagination::{
     sign_visible_transcript_latency,
 };
 use super::row::{
-    RowCallbacks, RowHostMeta, TranscriptDisplayRow, build_annotated_message_view,
-    build_card_target_context, build_transcript_display_projection,
-    can_show_user_message_edit_button, is_hidden_background_task_settlement_notice, make_row_key,
-    migrate_expanded_tool_groups_for_prepend, migrate_expanded_turn_processes_for_prepend,
-    parse_pi_not_signed_in_notice, render_display_row_host, render_single_item_slot,
-    render_transcript_item_body, tool_group_state_key, turn_process_state_key,
+    DisplayListPatch, RowCallbacks, RowHostMeta, TranscriptDisplayRow,
+    build_annotated_message_view, build_card_target_context, build_transcript_display_projection,
+    can_show_user_message_edit_button, compute_display_list_patch, ensure_range_member_slots,
+    estimate_intra_row_offset_for_display_row, is_hidden_background_task_settlement_notice,
+    make_row_key, migrate_expanded_tool_groups_for_prepend,
+    migrate_expanded_turn_processes_for_prepend, parse_pi_not_signed_in_notice,
+    render_display_row_host, render_single_item_slot, render_single_item_slot_with_flags,
+    render_transcript_item_body, resolve_running_footer_state, snapshot_volatile_thread_meta,
+    structural_row_key, tool_group_state_key, turn_process_state_key,
 };
 use super::stream::{ensure_controller, install_transcript_hooks, mount_transcript_stream};
 use super::watch_notice::{
-    WatchNoticeOutcome, effective_entries_collapsed, is_default_collapsed, ordered_branch_indices,
+    BranchFact, WatchBranch, WatchNoticeOutcome, WatchTarget, WatchTargetAction,
+    append_live_branches, current_wake_item_id, dispatch_watch_branch_click,
+    effective_entries_collapsed, is_default_collapsed, ordered_branch_indices,
     parse_child_stall_check, parse_watch_wake_notice, project_branches,
 };
 use super::watchdog::{
@@ -257,6 +265,7 @@ fn make_test_row_meta(
         is_idle: true,
         allow_fork: true,
         thread_active: false,
+        thread_meta_rev: signal(0),
         copied_key: signal(None),
         edit_session: Rc::new(RefCell::new(None)),
         edit_rev: signal(0),
@@ -499,12 +508,12 @@ fn thread_archive_releases_protections_and_inline_edit() {
             .borrow_mut()
             .insert(key.clone(), TextViewAnnotations::new());
         ui.rows.borrow_mut().protect_row(key.clone());
-        ctrl.begin_inline_edit(
+        assert!(ctrl.begin_inline_edit(
             &ui,
             "t-arch".to_owned(),
             "u-1".to_owned(),
             "editable".to_owned(),
-        );
+        ));
         assert!(ui.overlays.borrow().editing_user_message);
         assert!(row_survives_eviction_sweep(&ui, &key));
 
@@ -903,12 +912,12 @@ fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
             let ctrl = ensure_controller(&cx);
 
             let rev_before = ui.signals.overlay_rev.get_untracked();
-            ctrl.begin_inline_edit(
+            assert!(ctrl.begin_inline_edit(
                 &ui,
                 "thr-agy".to_owned(),
                 "u-1".to_owned(),
                 "旧提问".to_owned(),
-            );
+            ));
             assert!(ui.overlays.borrow().editing_user_message);
             assert!(ui.signals.overlay_rev.get_untracked() > rev_before);
 
@@ -921,12 +930,12 @@ fn user_message_edit_guard_inline_edit_lifecycle_and_no_user_fork() {
             assert!(ctrl.edit_session.borrow().is_none());
 
             // Start again, modify draft, and submit -> dispatches `SubmitRollbackEdit`.
-            ctrl.begin_inline_edit(
+            assert!(ctrl.begin_inline_edit(
                 &ui,
                 "thr-agy".to_owned(),
                 "u-1".to_owned(),
                 "旧提问".to_owned(),
-            );
+            ));
             if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
                 sess.draft_text.set("新提问".to_owned());
             }
@@ -1709,4 +1718,1017 @@ fn transcript_domain_source_has_no_sub_15px_ui_font_and_no_sidebar_or_workspace_
             }
         }
     }
+}
+
+#[test]
+fn p0_1_structural_keys_detect_single_to_tool_group_same_count_replace_and_prepend_shift() {
+    // 1. Same row count `Single -> ToolGroup` merge: `[User, ToolCall t1]` (2 rows) ->
+    //    `[User, ToolGroup(t1..t2)]` (still 2 rows!). Structural key MUST change so NSH `key_at`
+    //    never leaves index 1 stuck on the old single cell.
+    let before_items = vec![
+        TranscriptItem::user("u-1", "run tools", "10:00"),
+        make_tool_call("t-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+    ];
+    let after_merge_items = vec![
+        TranscriptItem::user("u-1", "run tools", "10:00"),
+        make_tool_call("t-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+        make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+    ];
+    let proj_before = build_transcript_display_projection(&before_items);
+    let proj_merged = build_transcript_display_projection(&after_merge_items);
+    assert_eq!(proj_before.rows.len(), 2);
+    assert_eq!(proj_merged.rows.len(), 2);
+    assert_eq!(proj_before.structural_keys[1], "S:t-1");
+    assert_eq!(proj_merged.structural_keys[1], "G:t-1:1:2:t-2");
+    assert_ne!(
+        proj_before.structural_keys[1],
+        proj_merged.structural_keys[1]
+    );
+    assert!(!matches!(
+        compute_display_list_patch(&proj_before.rows, &proj_merged.rows),
+        DisplayListPatch::Noop
+    ));
+
+    // 2. Same-count full page replacement (`[u-1, a-1]` -> `[u-9, a-9]`): structural keys change.
+    let page_a = vec![
+        TranscriptItem::user("u-1", "old q", "10:00"),
+        TranscriptItem::assistant("a-1", "old a", "10:01", false),
+    ];
+    let page_b = vec![
+        TranscriptItem::user("u-9", "new q", "11:00"),
+        TranscriptItem::assistant("a-9", "new a", "11:01", false),
+    ];
+    let proj_a = build_transcript_display_projection(&page_a);
+    let proj_b = build_transcript_display_projection(&page_b);
+    assert_eq!(proj_a.rows.len(), proj_b.rows.len());
+    assert_ne!(proj_a.structural_keys, proj_b.structural_keys);
+
+    // 3. Prepend shifts `ToolGroup` raw range (`1..3` -> `3..5`): structural key updates.
+    let prepended_items = vec![
+        TranscriptItem::user("u-0", "earlier", "09:50"),
+        TranscriptItem::assistant("a-0", "earlier reply", "09:51", false),
+        TranscriptItem::user("u-1", "run tools", "10:00"),
+        make_tool_call("t-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+        make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+    ];
+    let proj_prepended = build_transcript_display_projection(&prepended_items);
+    assert_eq!(proj_prepended.structural_keys[3], "G:t-1:3:2:t-2");
+    assert_ne!(
+        proj_merged.structural_keys[1],
+        proj_prepended.structural_keys[3]
+    );
+
+    // 4. Streaming token updates on an existing `Single` assistant row keep the exact same
+    //    structural key (`S:a-1`) so 60 tok/s streaming NEVER recreates the cell.
+    let streaming_a = vec![TranscriptItem::assistant("a-1", "hel", "10:01", true)];
+    let streaming_b = vec![TranscriptItem::assistant("a-1", "hello!", "10:01", true)];
+    assert_eq!(
+        structural_row_key(
+            &TranscriptDisplayRow::Single {
+                transcript_index: 0
+            },
+            &streaming_a
+        ),
+        structural_row_key(
+            &TranscriptDisplayRow::Single {
+                transcript_index: 0
+            },
+            &streaming_b
+        )
+    );
+
+    // 5. Reactive NSH stream mount verifies `projection` + `structural_keys` update on same-count
+    //    `Single -> ToolGroup` merge and same-count page replacement, while `StreamTextDelta`
+    //    leaves `projection_rev` untouched.
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-p0",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        before_items,
+    ));
+    model.active_thread_id = Some("t-p0".to_owned());
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    let (mount_owner, ()) = create_root(|| {
+        let _stream_el = mount_transcript_stream(&cx);
+    });
+
+    // Trigger same-count `Single -> ToolGroup` merge (`2 rows -> 2 rows`).
+    ui.model.borrow_mut().threads[0].transcript = after_merge_items;
+    let rev_before_merge = ctrl.projection_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::TranscriptItemUpserted {
+            thread_id: "t-p0".to_owned(),
+            item: make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+        },
+    );
+    assert!(ctrl.projection_rev.get_untracked() > rev_before_merge);
+
+    // Trigger same-count page replacement (`[u-1, t-1..t-2]` (2 rows) -> `[u-9, a-9]` (2 rows)).
+    ui.model.borrow_mut().threads[0].transcript = page_b;
+    let rev_before_replace = ctrl.projection_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::TranscriptItemUpserted {
+            thread_id: "t-p0".to_owned(),
+            item: TranscriptItem::assistant("a-9", "new a", "11:01", false),
+        },
+    );
+    assert!(ctrl.projection_rev.get_untracked() > rev_before_replace);
+
+    // Streaming delta on `a-9` MUST NOT bump `projection_rev`.
+    let rev_before_delta = ctrl.projection_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::StreamTextDelta {
+            thread_id: "t-p0".to_owned(),
+            item_id: "a-9".to_owned(),
+            delta: " more".to_owned(),
+            timestamp: "11:01".to_owned(),
+        },
+    );
+    assert_eq!(ctrl.projection_rev.get_untracked(), rev_before_delta);
+    mount_owner.dispose();
+}
+
+#[test]
+fn p1_1_aggregate_rows_subscribe_all_member_slots_and_expanded_turn_subitems_register_annotations()
+{
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-agg",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        vec![
+            TranscriptItem::user("u-1", "inspect", "10:00"),
+            make_tool_call("tc-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+            make_tool_call("tc-2", "exec", ToolCategory::Exec, ToolStatus::Running),
+            TranscriptItem::assistant("proc-note", "intermediate thought", "10:00", false),
+            TranscriptItem::assistant("a-final", "done", "10:01", false),
+        ],
+    ));
+    model.active_thread_id = Some("t-agg".to_owned());
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    // 1. All members in range `1..4` (`tc-1`, `tc-2`, `proc-note`) get their own `RowSlot`s.
+    let member_slots = ensure_range_member_slots(&cx, &Origin::Local, "t-agg", &(1..4), "turn:u-1");
+    assert_eq!(member_slots.len(), 3);
+
+    let second_hits = Rc::new(Cell::new(0usize));
+    let third_hits = Rc::new(Cell::new(0usize));
+    let s2 = Rc::clone(&second_hits);
+    let s3 = Rc::clone(&third_hits);
+    let slot_tc2 = member_slots[1];
+    let slot_note = member_slots[2];
+    let (eff_owner, ()) = create_root(|| {
+        effect(move || {
+            let _ = slot_tc2.content_rev.get();
+            s2.set(s2.get() + 1);
+        });
+        effect(move || {
+            let _ = slot_note.meta_rev.get();
+            s3.set(s3.get() + 1);
+        });
+    });
+    assert_eq!(second_hits.get(), 1);
+    assert_eq!(third_hits.get(), 1);
+
+    // Updating the 2nd & 3rd (non-lead) member RowKeys fires their respective slots.
+    let rk_tc2 = make_row_key(&Origin::Local, "t-agg", "tc-2");
+    let rk_note = make_row_key(&Origin::Local, "t-agg", "proc-note");
+    batch(|| {
+        ui.rows.borrow_mut().bump_content(&rk_tc2);
+        ui.rows.borrow_mut().bump_meta(&rk_note);
+    });
+    assert_eq!(second_hits.get(), 2);
+    assert_eq!(third_hits.get(), 2);
+    eff_owner.dispose();
+
+    // 2. Expanded `TurnProcess` single subitem mounts via `render_single_item_slot_with_flags`,
+    //    registering its real `TextViewAnnotations` in `ctrl.mounted_annotations` and releasing
+    //    it on dispose.
+    let mut meta = make_test_row_meta(Origin::Local, None, "t-agg", HarnessKind::Codex);
+    let ctrl_reg = Rc::clone(&ctrl);
+    let ctrl_unreg = Rc::clone(&ctrl);
+    meta.callbacks.on_register_annotations = Rc::new(move |rk, ann| {
+        ctrl_reg.mounted_annotations.borrow_mut().insert(rk, ann);
+    });
+    meta.callbacks.on_unregister_annotations = Rc::new(move |rk| {
+        ctrl_unreg.mounted_annotations.borrow_mut().remove(&rk);
+    });
+
+    let (sub_owner, ()) = create_root(|| {
+        let _el =
+            render_single_item_slot_with_flags(cx.clone(), meta, "proc-note".to_owned(), 3, true);
+    });
+    assert!(ctrl.mounted_annotations.borrow().contains_key(&rk_note));
+    sub_owner.dispose();
+    assert!(!ctrl.mounted_annotations.borrow().contains_key(&rk_note));
+}
+
+#[test]
+fn p1_2_volatile_thread_meta_updates_live_and_edit_guards_block_illegal_rollback() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-agy",
+        HarnessKind::Agy,
+        ThreadRunState::Idle,
+        vec![
+            TranscriptItem::user("u-1", "editable prompt", "10:00"),
+            TranscriptItem::user(
+                "u-wake",
+                format!(
+                    "{WORKBENCH_WATCH_WAKE_PREFIX} wake\n- [child](thread://c-1): succeeded. ok"
+                ),
+                "10:01",
+            ),
+        ],
+    ));
+    model.threads.push(make_thread(
+        "t-codex",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        vec![TranscriptItem::user("u-c", "codex prompt", "10:00")],
+    ));
+    model.active_thread_id = Some("t-agy".to_owned());
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    // 1. Live volatile metadata reflects `ThreadConfigUpdated` & `Idle -> Running` transitions.
+    let v0 = snapshot_volatile_thread_meta(&ui, &Origin::Local, "t-agy");
+    assert!(v0.is_idle);
+    assert!(v0.allow_fork);
+    assert_eq!(v0.model_label, "gpt-5");
+
+    let meta_rev_0 = ctrl.thread_meta_rev.get_untracked();
+    ui.model.borrow_mut().threads[0].model_id = Some("o4-mini".to_owned());
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::ThreadConfigUpdated {
+            thread_id: "t-agy".to_owned(),
+            model_id: Some("o4-mini".to_owned()),
+            thinking_level: None,
+        },
+    );
+    assert!(ctrl.thread_meta_rev.get_untracked() > meta_rev_0);
+    assert_eq!(
+        snapshot_volatile_thread_meta(&ui, &Origin::Local, "t-agy").model_label,
+        "o4-mini"
+    );
+
+    // 2. `begin_inline_edit` rejects non-Agy and watch-wake user messages.
+    assert!(!ctrl.begin_inline_edit(
+        &ui,
+        "t-codex".to_owned(),
+        "u-c".to_owned(),
+        "codex prompt".to_owned(),
+    ));
+    assert!(!ctrl.begin_inline_edit(
+        &ui,
+        "t-agy".to_owned(),
+        "u-wake".to_owned(),
+        "wake".to_owned(),
+    ));
+    assert!(!ui.overlays.borrow().editing_user_message);
+
+    // 3. Begin edit while idle, then thread transitions to Running -> `submit_inline_edit` MUST
+    //    refuse, cancel editing, and emit ZERO `SubmitRollbackEdit`.
+    assert!(ctrl.begin_inline_edit(
+        &ui,
+        "t-agy".to_owned(),
+        "u-1".to_owned(),
+        "editable prompt".to_owned(),
+    ));
+    if let Some(sess) = ctrl.edit_session.borrow().as_ref() {
+        sess.draft_text.set("changed while running".to_owned());
+    }
+    ui.model.borrow_mut().threads[0].state = ThreadRunState::Running {
+        action_summary: "executing".to_owned(),
+    };
+    assert!(!snapshot_volatile_thread_meta(&ui, &Origin::Local, "t-agy").is_idle);
+    assert!(!ctrl.submit_inline_edit(&cx));
+    assert!(!ui.overlays.borrow().editing_user_message);
+    assert!(
+        !dispatched
+            .borrow()
+            .iter()
+            .any(|i| matches!(i, UiIntent::SubmitRollbackEdit(_)))
+    );
+
+    // 4. `begin_inline_edit` also refuses while Running or Archived.
+    assert!(!ctrl.begin_inline_edit(
+        &ui,
+        "t-agy".to_owned(),
+        "u-1".to_owned(),
+        "editable prompt".to_owned(),
+    ));
+}
+
+#[test]
+fn p1_3_remote_bidirectional_pagination_resync_clears_pending_for_consecutive_pages() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let summary = RemoteThreadSummary {
+        host_id: "peer-1".to_owned(),
+        shared_workspace_id: "sws-1".to_owned(),
+        thread_id: "rt-1".to_owned(),
+        title: "Remote Paged".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 100,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let snapshot = TranscriptPage {
+        thread_id: "rt-1".to_owned(),
+        items: vec![SequencedTranscriptItem {
+            item_seq: 50,
+            item: TranscriptItem::assistant("rm-50", "middle", "10:00", false),
+        }],
+        earliest_seq: Some(50),
+        latest_seq: Some(50),
+        total_items: 100,
+        has_more: true,
+        has_newer: true,
+        payload_blobs: Vec::new(),
+    };
+    let mut active_remote = ActiveRemoteThreadState::from_opened(
+        "peer-1".to_owned(),
+        "PeerOne".to_owned(),
+        summary,
+        snapshot,
+        1,
+    );
+    active_remote.thread.has_older_history = true;
+    active_remote.thread.has_newer_history = true;
+    let draft_key = active_remote.draft_key();
+    model.active_remote_thread = Some(active_remote);
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    // 1. First older remote page marks pending and blocks duplicate concurrent request.
+    assert_eq!(
+        dispatch_load_older_for_active_thread(&cx, &mut ctrl.pagination.borrow_mut()),
+        Some(TranscriptPageKind::Older)
+    );
+    assert!(ctrl.pagination.borrow().is_loading_older_for(&draft_key));
+    assert_eq!(
+        dispatch_load_older_for_active_thread(&cx, &mut ctrl.pagination.borrow_mut()),
+        None
+    );
+
+    // 2. `RemoteThreadResynced(OlderHistoryPage)` clears pending -> 2nd consecutive older page works!
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadResynced {
+            host_id: "peer-1".to_owned(),
+            thread_id: "rt-1".to_owned(),
+            items: Vec::new(),
+            latest_seq: Some(50),
+            thread: None,
+            pending_interactions: Vec::new(),
+            reason: RemoteResyncReason::OlderHistoryPage { has_more: true },
+        },
+    );
+    assert!(!ctrl.pagination.borrow().is_loading_older_for(&draft_key));
+    assert_eq!(
+        dispatch_load_older_for_active_thread(&cx, &mut ctrl.pagination.borrow_mut()),
+        Some(TranscriptPageKind::Older)
+    );
+
+    // 3. Same consecutive round-trip for `NewerHistoryPage`.
+    assert_eq!(
+        dispatch_load_newer_for_active_thread(&cx, &mut ctrl.pagination.borrow_mut()),
+        Some(TranscriptPageKind::Newer)
+    );
+    assert!(ctrl.pagination.borrow().is_loading_newer_for(&draft_key));
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadResynced {
+            host_id: "peer-1".to_owned(),
+            thread_id: "rt-1".to_owned(),
+            items: Vec::new(),
+            latest_seq: Some(60),
+            thread: None,
+            pending_interactions: Vec::new(),
+            reason: RemoteResyncReason::NewerHistoryPage { has_more: true },
+        },
+    );
+    assert!(!ctrl.pagination.borrow().is_loading_newer_for(&draft_key));
+    assert_eq!(
+        dispatch_load_newer_for_active_thread(&cx, &mut ctrl.pagination.borrow_mut()),
+        Some(TranscriptPageKind::Newer)
+    );
+
+    // 4. `RemoteThreadClosed` clears both pending markers cleanly.
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadClosed {
+            host_id: "peer-1".to_owned(),
+            thread_id: "rt-1".to_owned(),
+        },
+    );
+    assert!(!ctrl.pagination.borrow().is_loading_older_for(&draft_key));
+    assert!(!ctrl.pagination.borrow().is_loading_newer_for(&draft_key));
+}
+
+#[test]
+fn p1_4_watchdog_ignored_set_pruned_on_disappear_and_reappears_on_recurrence() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let ui = make_ui_store(WorkbenchStore::empty_state());
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    let alert = WatchdogAlertEntry {
+        thread_id: "child-stall".to_owned(),
+        parent_thread_id: None,
+        title: "Stalled Child".to_owned(),
+        is_parent: false,
+        stalled_secs: 90,
+        phase: WatchdogEntryPhase::Observing { remaining_secs: 25 },
+        detail: "observing".to_owned(),
+    };
+
+    // 1. Alert arrives, user expands and ignores it.
+    *ui.watchdog_alerts.borrow_mut() = vec![alert.clone()];
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::WatchdogStatusUpdated {
+            alerts: vec![alert.clone()],
+        },
+    );
+    ctrl.expanded_watchdog_alerts
+        .borrow_mut()
+        .insert(alert.thread_id.clone());
+    ctrl.ignored_watchdog_alerts.borrow_mut().insert((
+        alert.thread_id.clone(),
+        std::mem::discriminant(&alert.phase),
+    ));
+    assert!(ctrl.visible_watchdog_alerts(&ui).is_empty());
+
+    // 2. Alert disappears -> ignored & expanded sets MUST be pruned (and no false recovered notice).
+    *ui.watchdog_alerts.borrow_mut() = Vec::new();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::WatchdogStatusUpdated { alerts: Vec::new() },
+    );
+    assert!(ctrl.ignored_watchdog_alerts.borrow().is_empty());
+    assert!(ctrl.expanded_watchdog_alerts.borrow().is_empty());
+    assert!(ctrl.watchdog_recovered_notice.borrow().is_none());
+
+    // 3. Same `(thread_id, Observing)` recurs later -> MUST be visible again (never muted forever).
+    let alert_again = WatchdogAlertEntry {
+        stalled_secs: 70,
+        phase: WatchdogEntryPhase::Observing { remaining_secs: 30 },
+        ..alert.clone()
+    };
+    *ui.watchdog_alerts.borrow_mut() = vec![alert_again.clone()];
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::WatchdogStatusUpdated {
+            alerts: vec![alert_again.clone()],
+        },
+    );
+    assert_eq!(ctrl.visible_watchdog_alerts(&ui).len(), 1);
+
+    // 4. Non-ignored alert recovers -> sets `watchdog_recovered_notice`; if same thread re-alerts,
+    //    `watchdog_recovered_notice` clears immediately.
+    *ui.watchdog_alerts.borrow_mut() = Vec::new();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::WatchdogStatusUpdated { alerts: Vec::new() },
+    );
+    assert!(ctrl.watchdog_recovered_notice.borrow().is_some());
+
+    *ui.watchdog_alerts.borrow_mut() = vec![alert_again.clone()];
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::WatchdogStatusUpdated {
+            alerts: vec![alert_again],
+        },
+    );
+    assert!(ctrl.watchdog_recovered_notice.borrow().is_none());
+}
+
+#[test]
+fn p1_5_remote_thread_updated_refreshes_running_footer_across_running_waiting_and_idle() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let summary = RemoteThreadSummary {
+        host_id: "peer-rf".to_owned(),
+        shared_workspace_id: "sws-rf".to_owned(),
+        thread_id: "rt-rf".to_owned(),
+        title: "Remote Running".to_owned(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".to_owned(),
+        updated_at_ms: 1_700_000_000_000,
+        total_transcript_items: 0,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let snapshot = TranscriptPage {
+        thread_id: "rt-rf".to_owned(),
+        items: Vec::new(),
+        earliest_seq: None,
+        latest_seq: None,
+        total_items: 0,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    model.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-rf".to_owned(),
+        "PeerRF".to_owned(),
+        summary,
+        snapshot,
+        1,
+    ));
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    let rev0 = ctrl.running_footer_rev.get_untracked();
+    {
+        let mut m = ui.model.borrow_mut();
+        let remote = m.active_remote_thread.as_mut().unwrap();
+        remote.thread.state = ThreadRunState::Running {
+            action_summary: "思考中".to_owned(),
+        };
+        remote.thread.turn_metrics.elapsed_secs = Some(12);
+    }
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadUpdated {
+            host_id: "peer-rf".to_owned(),
+            thread_id: "rt-rf".to_owned(),
+            update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Running {
+                    action_summary: "思考中".to_owned(),
+                },
+                turn_metrics: TurnMetrics::empty(),
+            },
+            latest_seq: Some(1),
+        },
+    );
+    let rev1 = ctrl.running_footer_rev.get_untracked();
+    assert!(rev1 > rev0);
+    let rf_running = resolve_running_footer_state(
+        &ui.model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .unwrap()
+            .thread,
+    )
+    .expect("running remote thread must show footer");
+    assert!(!rf_running.waiting_user);
+    assert_eq!(rf_running.elapsed_secs, 12);
+
+    // Waiting user interaction bumps footer rev again.
+    {
+        let mut m = ui.model.borrow_mut();
+        let remote = m.active_remote_thread.as_mut().unwrap();
+        remote.thread.state = ThreadRunState::NeedsAttention;
+        remote
+            .thread
+            .pending_interactions
+            .push(PendingInteractionRef {
+                id: "appr-rf-1".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "等待审批".to_owned(),
+            });
+    }
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadUpdated {
+            host_id: "peer-rf".to_owned(),
+            thread_id: "rt-rf".to_owned(),
+            update: RemoteThreadViewUpdate::TurnMetricsUpdated {
+                turn_metrics: TurnMetrics::empty(),
+            },
+            latest_seq: Some(2),
+        },
+    );
+    let rev2 = ctrl.running_footer_rev.get_untracked();
+    assert!(rev2 > rev1);
+    let rf_wait = resolve_running_footer_state(
+        &ui.model
+            .borrow()
+            .active_remote_thread
+            .as_ref()
+            .unwrap()
+            .thread,
+    )
+    .expect("waiting remote thread must show footer");
+    assert!(rf_wait.waiting_user);
+
+    // Idle clears footer cleanly.
+    {
+        let mut m = ui.model.borrow_mut();
+        let remote = m.active_remote_thread.as_mut().unwrap();
+        remote.thread.state = ThreadRunState::Idle;
+        remote.thread.pending_interactions.clear();
+    }
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteThreadUpdated {
+            host_id: "peer-rf".to_owned(),
+            thread_id: "rt-rf".to_owned(),
+            update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Idle,
+                turn_metrics: TurnMetrics::empty(),
+            },
+            latest_seq: Some(3),
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > rev2);
+    assert!(
+        resolve_running_footer_state(
+            &ui.model
+                .borrow()
+                .active_remote_thread
+                .as_ref()
+                .unwrap()
+                .thread,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn p1_6_reveal_dedup_cross_thread_resume_post_mount_and_folded_intra_row_offset() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-src",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        vec![TranscriptItem::user("u-src", "source", "10:00")],
+    ));
+    let mut target_thread = make_thread(
+        "t-dst",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        vec![TranscriptItem::assistant("a-tail", "tail", "10:10", false)],
+    );
+    target_thread.has_older_history = true;
+    target_thread.earliest_loaded_seq = Some(20);
+    target_thread.latest_loaded_seq = Some(20);
+    let target_thread_clone = target_thread.clone();
+    model.threads.push(target_thread);
+    model.active_thread_id = Some("t-src".to_owned());
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    let req = RevealAnnotationRequest {
+        request_id: 99,
+        host_id: None,
+        thread_id: "t-dst".to_owned(),
+        item_id: "sub-2".to_owned(),
+        annotation_id: "ann-99".to_owned(),
+    };
+
+    // 1. Single idempotent entry: calling `start_reveal_request_once` twice with the same
+    //    `request_id` only dispatches ONE `SelectThread` (eliminating handler + Effect2 double-start).
+    let _ = ctrl.start_reveal_request_once(&cx, &req);
+    let count_after_first = dispatched.borrow().len();
+    assert_eq!(count_after_first, 1);
+    assert!(matches!(
+        &dispatched.borrow()[0],
+        UiIntent::SelectThread { thread_id, .. } if thread_id == "t-dst"
+    ));
+    assert!(!ctrl.start_reveal_request_once(&cx, &req));
+    assert_eq!(dispatched.borrow().len(), count_after_first);
+
+    // 2. Switching to `t-dst` + `ThreadSelected` resumes the pending reveal and dispatches older
+    //    page load because `sub-2` is not yet resident!
+    ui.model.borrow_mut().active_thread_id = Some("t-dst".to_owned());
+    let mut dirty = DirtyFlags::default();
+    dirty.active_thread_changed = true;
+    ui.commit_dirty(&dirty);
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::ThreadSelected {
+            thread: target_thread_clone,
+            tail_page: TranscriptPage {
+                thread_id: "t-dst".to_owned(),
+                items: Vec::new(),
+                earliest_seq: Some(20),
+                latest_seq: Some(20),
+                total_items: 20,
+                has_more: true,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            draft: None,
+            usage: None,
+        },
+    );
+    assert!(dispatched.borrow().iter().any(|i| matches!(
+        i,
+        UiIntent::LoadOlderTranscript {
+            consumer: PageConsumer::Transcript,
+            thread_id,
+            ..
+        } if thread_id == "t-dst"
+    )));
+
+    // 3. Older page arrives with `sub-2` inside a folded `TurnProcess` -> `OlderTranscriptPageLoaded`
+    //    expands the enclosing `TurnProcess` AND intra-row offset is > 0 for the nested subitem.
+    {
+        let mut m = ui.model.borrow_mut();
+        let dst = m.threads.iter_mut().find(|t| t.id == "t-dst").unwrap();
+        dst.has_older_history = false;
+        dst.transcript = vec![
+            TranscriptItem::user("u-dst", "ask", "10:00"),
+            make_tool_call("sub-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+            TranscriptItem::assistant("sub-2", "nested target", "10:01", false),
+            TranscriptItem::assistant("a-tail", "final reply", "10:02", false),
+        ];
+    }
+    let proj = build_transcript_display_projection(&ui.model.borrow().threads[1].transcript);
+    let (disp_ix, tk, _) = proj
+        .enclosing_groups_for_transcript_index(2)
+        .expect("sub-2 should lie inside TurnProcess");
+    assert_eq!(tk.as_deref(), Some("turn:u-dst"));
+    assert!(estimate_intra_row_offset_for_display_row(&proj, disp_ix, 2) > 42.0);
+
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "t-dst".to_owned(),
+            items: Vec::new(),
+            earliest_seq: Some(1),
+            latest_seq: Some(20),
+            total_items: 4,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+    assert!(
+        ctrl.expanded_turn_processes
+            .borrow()
+            .contains(&turn_process_state_key("t-dst", "turn:u-dst"))
+    );
+
+    // 4. When the newly un-folded row mounts and registers its `TextViewAnnotations`, reveal
+    //    triggers immediately (`reveal_mount_trigger_count` increments).
+    let target_rk = make_row_key(&Origin::Local, "t-dst", "sub-2");
+    let before_mount_triggers = ctrl.reveal_mount_trigger_count.get();
+    let ctrl_reg = Rc::clone(&ctrl);
+    let mut meta = make_test_row_meta(Origin::Local, None, "t-dst", HarnessKind::Codex);
+    meta.callbacks.on_register_annotations = Rc::new(move |rk, ann| {
+        ctrl_reg
+            .mounted_annotations
+            .borrow_mut()
+            .insert(rk.clone(), ann);
+        if ctrl_reg
+            .active_reveal
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| !r.is_cancelled() && r.row_key == rk)
+        {
+            ctrl_reg
+                .reveal_mount_trigger_count
+                .set(ctrl_reg.reveal_mount_trigger_count.get().saturating_add(1));
+        }
+    });
+    let (sub_owner, ()) = create_root(|| {
+        let _ = render_single_item_slot_with_flags(cx.clone(), meta, "sub-2".to_owned(), 2, true);
+    });
+    assert!(ctrl.reveal_mount_trigger_count.get() > before_mount_triggers);
+    assert!(ctrl.mounted_annotations.borrow().contains_key(&target_rk));
+
+    // 5. Manual scroll cancels reveal and releases protection cleanly.
+    ctrl.cancel_active_reveal(&ui);
+    assert!(ctrl.reveal_cancelled.get_untracked());
+    assert!(!row_survives_eviction_sweep(&ui, &target_rk));
+    sub_owner.dispose();
+}
+
+#[test]
+fn p1_7_watch_scheme_a_historical_wake_scope_tail_live_deck_and_branch_click_actions() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let wake_old = format!(
+        "{WORKBENCH_WATCH_WAKE_PREFIX} wake 1\n- [old child](thread://child-old): succeeded. done"
+    );
+    let wake_latest = format!(
+        "{WORKBENCH_WATCH_WAKE_PREFIX} wake 2\n- [new child](thread://child-new): succeeded. done"
+    );
+
+    // 1. Historical wake followed by ordinary user prompt -> `current_wake_item_id` is `None`
+    //    (so neither old wake appends live branches; instead the tail live deck displays them).
+    let items_after_prompt = vec![
+        TranscriptItem::user("w-1", wake_old.clone(), "10:00"),
+        TranscriptItem::assistant("a-1", "noted", "10:01", false),
+        TranscriptItem::user("u-2", "continue next task", "10:02"),
+    ];
+    assert_eq!(current_wake_item_id(&items_after_prompt), None);
+
+    // 2. When `w-2` is the latest user message, ONLY `w-2` is `current_wake_item_id` (`w-1` is not!).
+    let items_on_wake2 = vec![
+        TranscriptItem::user("w-1", wake_old, "10:00"),
+        TranscriptItem::assistant("a-1", "noted", "10:01", false),
+        TranscriptItem::user("w-2", wake_latest, "10:05"),
+    ];
+    assert_eq!(current_wake_item_id(&items_on_wake2), Some("w-2"));
+    assert_ne!(current_wake_item_id(&items_on_wake2), Some("w-1"));
+
+    // 3. Tail live branches collect pending approval child thread when `current_wake_item_id` is `None`.
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "parent-w",
+        HarnessKind::Codex,
+        ThreadRunState::Idle,
+        items_after_prompt,
+    ));
+    let mut child_pending = make_thread(
+        "child-pend",
+        HarnessKind::Codex,
+        ThreadRunState::NeedsAttention,
+        Vec::new(),
+    );
+    child_pending.parent_thread_id = Some("parent-w".to_owned());
+    child_pending
+        .pending_interactions
+        .push(PendingInteractionRef {
+            id: "appr-7".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "cargo test".to_owned(),
+        });
+    model.threads.push(child_pending);
+    model.paired_peers.push(PairedPeerRecord {
+        host_id: "revoked-peer".to_owned(),
+        display_name: "Revoked".to_owned(),
+        cert_sha256: "deadbeef".to_owned(),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: true,
+        updated_at_ms: 1,
+    });
+
+    let mut live_branches = Vec::new();
+    append_live_branches(&model, "parent-w", &mut live_branches);
+    assert_eq!(live_branches.len(), 1);
+    assert_eq!(live_branches[0].fact, BranchFact::Pending);
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+
+    // 4. Clicking Pending approval branch opens Pending approval inspector (NOT plain SelectThread).
+    let action_appr = dispatch_watch_branch_click(&cx, &live_branches[0]);
+    assert!(matches!(
+        action_appr,
+        WatchTargetAction::InspectApproval {
+            ref interaction, ..
+        } if interaction == "appr-7"
+    ));
+    assert!(
+        dispatched
+            .borrow()
+            .contains(&UiIntent::OpenRightRoute(RightPanelRoute::Review(
+                ReviewSubTab::Pending
+            )))
+    );
+    assert!(
+        !dispatched
+            .borrow()
+            .iter()
+            .any(|i| matches!(i, UiIntent::SelectThread { .. }))
+    );
+
+    // 5. Clicking a missing local thread or revoked remote peer emits Warning Toast & ZERO SelectThread.
+    let missing_branch = WatchBranch {
+        number: 2,
+        title: "Missing".to_owned(),
+        engine: "Codex".to_owned(),
+        fact: BranchFact::Delivered,
+        reason: None,
+        target: Some(WatchTarget {
+            host: None,
+            workspace: Some("ws-1".to_owned()),
+            thread: "gone-thread".to_owned(),
+            interaction: None,
+        }),
+        is_live: false,
+    };
+    assert!(matches!(
+        dispatch_watch_branch_click(&cx, &missing_branch),
+        WatchTargetAction::Warn(_)
+    ));
+    let revoked_branch = WatchBranch {
+        target: Some(WatchTarget {
+            host: Some("revoked-peer".to_owned()),
+            workspace: None,
+            thread: "rt-gone".to_owned(),
+            interaction: None,
+        }),
+        ..missing_branch
+    };
+    assert!(matches!(
+        dispatch_watch_branch_click(&cx, &revoked_branch),
+        WatchTargetAction::Warn(_)
+    ));
+    assert!(
+        !dispatched
+            .borrow()
+            .iter()
+            .any(|i| matches!(i, UiIntent::SelectThread { .. }))
+    );
+}
+
+#[test]
+fn p2_2_collect_visible_item_ids_guards_oob_first_and_respects_collapse_state() {
+    let items = vec![
+        TranscriptItem::user("u-1", "hello", "10:00"),
+        make_tool_call("t-1", "read", ToolCategory::Read, ToolStatus::Succeeded),
+        make_tool_call("t-2", "read", ToolCategory::Read, ToolStatus::Succeeded),
+        TranscriptItem::assistant("a-1", "done", "10:01", false),
+    ];
+    let proj = build_transcript_display_projection(&items);
+    assert_eq!(proj.rows.len(), 3);
+
+    // 1. Out-of-bounds `first >= rows.len()` MUST return empty instead of panicking.
+    assert!(
+        proj.collect_visible_item_ids(&items, Some((10, 20)))
+            .is_empty()
+    );
+
+    // 2. Collapsed TurnProcess only reports visible lead item (`t-1`), NOT hidden child `t-2`.
+    let collapsed = proj.collect_visible_item_ids(&items, Some((1, 1)));
+    assert_eq!(collapsed, vec!["t-1".to_owned()]);
+
+    // 3. Expanded TurnProcess + expanded inner ToolGroup reports both visible children (`t-1`, `t-2`).
+    let mut expanded_turns = BTreeSet::new();
+    expanded_turns.insert(turn_process_state_key("thr-1", "turn:u-1"));
+    let mut expanded_groups = BTreeSet::new();
+    expanded_groups.insert(tool_group_state_key("thr-1", "t-1"));
+    let expanded = proj.collect_visible_item_ids_with_expansion(
+        &items,
+        Some((1, 1)),
+        "thr-1",
+        &expanded_groups,
+        &expanded_turns,
+    );
+    assert_eq!(expanded, vec!["t-1".to_owned(), "t-2".to_owned()]);
 }
