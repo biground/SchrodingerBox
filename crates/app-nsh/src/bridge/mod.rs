@@ -12185,6 +12185,7 @@ mod tests {
         // must neither prematurely finish an accepted `AwaitingActiveThreadReload` nor re-emit a
         // duplicate recovery `SelectThread` command!
         {
+            update_ui_preferences(|p| *p = UiPreferences::default());
             let ui_dup = make_test_ui_store(make_active_thread_store("thr-same"));
             ui_dup.model.borrow_mut().threads[0].transcript_loaded = true;
             *ui_dup.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
@@ -12202,17 +12203,26 @@ mod tests {
             drv_dup
                 .recovery
                 .record_command_accepted(&l_out.post_ack_commands[0].meta());
+            let mut snap_dup = empty_initial_snapshot();
+            let mut thr_same_unloaded = make_active_thread_store("thr-same").threads.remove(0);
+            thr_same_unloaded.transcript_loaded = false;
+            thr_same_unloaded.transcript.clear();
+            snap_dup.threads_page.threads.push(thr_same_unloaded);
             let snap_out = drv_dup.process_frames(
                 &ui_dup,
                 vec![SubscriberFrame::Event(SequencedEvent {
                     seq: 2,
-                    event: CoreEvent::InitialStateLoaded(empty_initial_snapshot()),
+                    event: CoreEvent::InitialStateLoaded(snap_dup),
                 })],
                 1,
             );
             assert!(matches!(
                 drv_dup.recovery.stage,
-                RecoveryStage::AwaitingActiveThreadReload { .. }
+                RecoveryStage::AwaitingActiveThreadReload {
+                    target_local_thread: Some(ref tid),
+                    target_remote: None,
+                    ..
+                } if tid == "thr-same"
             ));
             assert_eq!(snap_out.recovery_commands.len(), 1);
             drv_dup
@@ -12222,6 +12232,31 @@ mod tests {
             // trigger `complete_active_reload_already_resident()`.
             ui_dup.model.borrow_mut().threads = make_active_thread_store("thr-same").threads;
             ui_dup.model.borrow_mut().threads[0].transcript_loaded = true;
+            // Verify BOTH the intra-batch `consume_pending_recovery_target_in_batch` path AND
+            // a subsequent `process_frames` tick against duplicate same-target notification.
+            ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None);
+            let mut dup_effects = Vec::new();
+            let mut dup_batch_out = PumpStepOutcome::default();
+            drv_dup.consume_pending_recovery_target_in_batch(
+                &ui_dup,
+                &mut dup_effects,
+                &mut dup_batch_out,
+            );
+            assert!(
+                matches!(
+                    drv_dup.recovery.stage,
+                    RecoveryStage::AwaitingActiveThreadReload {
+                        target_local_thread: Some(ref tid),
+                        target_remote: None,
+                        ..
+                    } if tid == "thr-same"
+                ),
+                "duplicate same-target intra-batch notification must NOT prematurely end active reload"
+            );
+            assert!(
+                dup_batch_out.recovery_commands.is_empty(),
+                "duplicate same-target intra-batch notification must NOT emit duplicate recovery SelectThread"
+            );
             ui_dup.notify_recovery_target(Some("thr-same".to_owned()), None);
             let dup_out = drv_dup.process_frames(&ui_dup, vec![], 2);
             assert!(
@@ -12229,6 +12264,7 @@ mod tests {
                     drv_dup.recovery.stage,
                     RecoveryStage::AwaitingActiveThreadReload {
                         target_local_thread: Some(ref tid),
+                        target_remote: None,
                         ..
                     } if tid == "thr-same"
                 ),
