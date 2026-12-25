@@ -224,7 +224,7 @@ pub fn install(cx: &FeatureCtx) {
             } => {
                 obs_state.prune_archived_threads(ui, archived_thread_ids);
             }
-            CoreEvent::ThreadDescendantsCounted { .. }
+            CoreEvent::ThreadDescendantCount { .. }
             | CoreEvent::RemoteDelegationsReconciled { .. } => {
                 obs_state.bump_local_rev();
             }
