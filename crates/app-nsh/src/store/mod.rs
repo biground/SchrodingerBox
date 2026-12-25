@@ -8,7 +8,7 @@ pub mod rows;
 pub mod selectors;
 pub mod signals;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -289,6 +289,11 @@ pub struct ActivePageRequest {
     pub limit: usize,
     pub until_seq: Option<i64>,
     pub generation: u64,
+    /// Resident window boundaries (`earliest_loaded_seq`, `latest_loaded_seq`) on `thread_id`
+    /// when this request was created or refreshed (`R2-04`), enabling exact window-shift
+    /// detection without rejecting explicit cursor requests on an unchanged window.
+    pub origin_window_earliest: Option<i64>,
+    pub origin_window_latest: Option<i64>,
 }
 
 /// Consumer-isolated single-flight coordinator for transcript pagination (`R2-04`).
@@ -827,6 +832,7 @@ pub enum LatestSelectionTarget {
         host_id: Option<String>,
         shared_workspace_id: Option<String>,
         thread_id: String,
+        target_local_seq: Option<i64>,
         generation: u64,
     },
     /// User explicitly navigated to the blank local or remote new-thread composer (`UiIntent::NewThread`);
@@ -918,6 +924,9 @@ pub struct TransientPayloads {
     pub last_draft_mutation: Option<DraftMutationResult>,
     /// Visible reason when preflight review or remote parameter validation blocked a send (`F2`).
     pub last_submit_rejection: Option<String>,
+    /// Typed `(host_id, shared_workspace_id)` marker when `last_submit_rejection` holds a
+    /// non-destructive remote-create verification reminder (`R2-03`, `R-205f R2 P2`).
+    pub remote_create_verification_notice: Option<(String, String)>,
     /// Active non-ready preflight review snapshot bound to the real `SendDraft` `request_id` (`Prep-B`).
     pub pending_preflight_review: Option<PendingPreflightReview>,
     /// Latest thread run-state transition with `prev_running`, `prev_state` & `was_user_stop` (`F2`, `Prep-A`).
@@ -1055,8 +1064,17 @@ impl OverlayFlags {
     }
 }
 
+/// Buffered user recovery target queued while `PumpDriver` was momentarily borrowed (`R2-05`, `R2-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRecoveryTarget {
+    pub local_thread: Option<String>,
+    pub target_local_seq: Option<i64>,
+    pub remote_thread: Option<(String, String, Option<String>)>,
+}
+
 /// Type alias for the recovery target update hook invoked when the user switches threads mid-recovery.
-pub type RecoveryTargetHook = Rc<dyn Fn(Option<String>, Option<(String, String, Option<String>)>)>;
+pub type RecoveryTargetHook =
+    Rc<dyn Fn(Option<String>, Option<i64>, Option<(String, String, Option<String>)>)>;
 
 /// Root NSH reactive store shared across `workbench` and `settings` windows.
 pub struct UiStore {
@@ -1118,11 +1136,17 @@ pub struct UiStore {
     /// second queued `X2` on subsequent snapshots or replies.
     pub reconciled_expired_remote_ids: RefCell<ReconciledExpiredRemoteIdRing>,
     /// In-flight `(host_id, thread_id)` remote opens dispatched prior to receiving
-    /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-P2-01`).
+    /// `RemoteThreadOpened` or `CoreEvent::Error("OpenRemoteThread(...)")` (`R2-03`, `R2-P2-01`).
     pub in_flight_remote_opens: RefCell<HashSet<(String, String)>>,
+    /// Subset of [`Self::in_flight_remote_opens`] confirmed accepted by Core, so pruning a later
+    /// unaccepted backpressured open never erases an already-accepted open's origin marker (`R2-03`).
+    pub accepted_remote_opens: RefCell<HashSet<(String, String)>>,
+    /// True once an authoritative paired-peer list/snapshot (`InitialStateLoaded`,
+    /// `PairedPeersLoaded`, `PairedPeerRevocationUpdated`, `PairedPeerRemoved`, `PeerPaired`) has
+    /// been applied, distinguishing startup unknown peers from an authoritative empty list (`R2-06`).
+    pub paired_peers_authoritative: Cell<bool>,
     /// Pending user recovery target buffered if `PumpDriver` was momentarily borrowed (`R2-05`).
-    pub pending_recovery_target:
-        RefCell<Option<(Option<String>, Option<(String, String, Option<String>)>)>>,
+    pub pending_recovery_target: RefCell<Option<PendingRecoveryTarget>>,
     /// True while persisted pinned/tab local IDs are still awaiting `PinnedThreadsHydrated` (`F6`, `R2-06`).
     pub pending_initial_hydration: RefCell<bool>,
     /// Set when the Core command channel reports `CommandSendError::Disconnected`; halts automatic
@@ -1370,6 +1394,8 @@ impl UiStore {
             unresolved_expired_remote_creates: RefCell::new(BTreeMap::new()),
             reconciled_expired_remote_ids: RefCell::new(ReconciledExpiredRemoteIdRing::default()),
             in_flight_remote_opens: RefCell::new(HashSet::new()),
+            accepted_remote_opens: RefCell::new(HashSet::new()),
+            paired_peers_authoritative: Cell::new(false),
             pending_recovery_target: RefCell::new(None),
             pending_initial_hydration: RefCell::new(needs_hydration),
             hydration_guard_gen: RefCell::new(u64::from(needs_hydration)),
@@ -1670,20 +1696,22 @@ impl UiStore {
     pub fn notify_recovery_target(
         &self,
         local_thread: Option<String>,
+        target_local_seq: Option<i64>,
         remote_thread: Option<(String, String, Option<String>)>,
     ) {
         let _ = crate::bridge::dispatch::prune_invalid_navigation_backpressure(self);
-        *self.pending_recovery_target.borrow_mut() =
-            Some((local_thread.clone(), remote_thread.clone()));
+        *self.pending_recovery_target.borrow_mut() = Some(PendingRecoveryTarget {
+            local_thread: local_thread.clone(),
+            target_local_seq,
+            remote_thread: remote_thread.clone(),
+        });
         if let Some(hook) = self.recovery_target_hook.borrow().clone() {
-            hook(local_thread, remote_thread);
+            hook(local_thread, target_local_seq, remote_thread);
         }
     }
 
     /// Consumes any buffered pending recovery target queued while `PumpDriver` was borrowed (`R2-06`).
-    pub fn take_pending_recovery_target(
-        &self,
-    ) -> Option<(Option<String>, Option<(String, String, Option<String>)>)> {
+    pub fn take_pending_recovery_target(&self) -> Option<PendingRecoveryTarget> {
         self.pending_recovery_target.borrow_mut().take()
     }
 
@@ -1933,6 +1961,8 @@ impl UiStore {
         *self.recovery_accepted_hook.borrow_mut() = None;
         *self.recovery_backpressured_hook.borrow_mut() = None;
         *self.recovery_failure_hook.borrow_mut() = None;
+        *self.recovery_active_reload_meta_hook.borrow_mut() = None;
+        *self.read_resync_hook.borrow_mut() = None;
         *self.toast_expiry_hook.borrow_mut() = None;
         *self.quit_executor.borrow_mut() = None;
         *self.core_shutdown_runner.borrow_mut() = None;
