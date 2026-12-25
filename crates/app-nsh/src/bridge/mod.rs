@@ -10116,7 +10116,7 @@ mod tests {
                     seq: 3,
                     event: CoreEvent::NativeSessionFileUpdated {
                         thread_id: "thr-act".to_owned(),
-                        native_session_file: "/tmp/s1".to_owned(),
+                        native_session_file: Some("/tmp/s1".to_owned()),
                     },
                 },
             );
@@ -10575,7 +10575,7 @@ mod tests {
 
                     // Ensure PinnedThreadsHydrated stage is always entered even when b_mode == 2
                     // (by pinning an unrelated local thread `thr-pin` if needed, NOT in tabs!).
-                    prefs.pinned_threads.push("local:thr-pin".to_owned());
+                    prefs.pinned_threads.insert("local:thr-pin".to_owned());
                     let mut thr_b = make_active_thread_store("thr-b").threads.remove(0);
                     if b_mode == 1 {
                         thr_b.transcript_loaded = false;

@@ -1201,11 +1201,12 @@ fn reset_in_flight_reads_on_lagged(ui: &UiStore) {
                 consumer: pending.consumer,
                 generation: pending.generation,
             });
+            let current_gen = coord.current_generation(pending.consumer);
             let slot = match pending.consumer {
                 crate::contracts::SearchConsumer::Sidebar => &mut coord.queued_sidebar,
                 crate::contracts::SearchConsumer::Palette => &mut coord.queued_palette,
             };
-            if slot.is_none() && pending.generation == coord.current_generation(pending.consumer) {
+            if slot.is_none() && pending.generation == current_gen {
                 *slot = Some(pending);
             }
         }
