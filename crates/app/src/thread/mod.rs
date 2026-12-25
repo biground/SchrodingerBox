@@ -497,6 +497,19 @@ fn push_live_slice_rows(
 ///   message form the initial turn).
 /// - While a turn has not started its final assistant reply, emits live rows with consecutive runs
 ///   of `>= 2` [`TranscriptItem::ToolCall`] items grouped into [`TranscriptDisplayRow::ToolGroup`].
+/// Extracts the stitched handoff episode prefix (`"hoff-ep0"`, `"hoff-ep1"`, ...) from a
+/// historical item ID, or returns `None` for items belonging to the live tail episode (`WO-154`).
+///
+/// Adjacent items with different tags MUST NEVER be merged into the same `TurnProcess` or
+/// `ToolGroup` row so cross-engine handoff divider capsules (especially `ContinueFromPartial`)
+/// always anchor cleanly on a row start boundary.
+fn handoff_episode_tag(item_id: &str) -> Option<&str> {
+    item_id
+        .starts_with("hoff-ep")
+        .then(|| item_id.split_once("::").map(|(tag, _)| tag))
+        .flatten()
+}
+
 /// - Once a turn's final assistant reply appears (streaming or finished) and has preceding process
 ///   items, folds those process items into [`TranscriptDisplayRow::TurnProcess`] above the isolated
 ///   final reply row.
@@ -509,6 +522,7 @@ pub fn build_transcript_display_projection(
 
     let mut turn_start = 0usize;
     while turn_start < items.len() {
+        let segment_tag = handoff_episode_tag(items[turn_start].id());
         let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
             let row_idx = rows.len();
             rows.push(TranscriptDisplayRow::Single {
@@ -524,6 +538,7 @@ pub fn build_transcript_display_projection(
         let mut turn_end = body_start;
         while turn_end < items.len()
             && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+            && handoff_episode_tag(items[turn_end].id()) == segment_tag
         {
             turn_end += 1;
         }
@@ -800,6 +815,7 @@ fn projection_matches_transcript(
     let mut row_cursor = 0usize;
     let mut turn_start = 0usize;
     while turn_start < items.len() {
+        let segment_tag = handoff_episode_tag(items[turn_start].id());
         let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
             let Some(TranscriptDisplayRow::Single { transcript_index }) =
                 projection.rows.get(row_cursor)
@@ -820,6 +836,7 @@ fn projection_matches_transcript(
         let mut turn_end = body_start;
         while turn_end < items.len()
             && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+            && handoff_episode_tag(items[turn_end].id()) == segment_tag
         {
             turn_end += 1;
         }
@@ -4856,6 +4873,9 @@ fn render_thread_transcript_body(
                         {
                             let proj = handoff::build_rate_limit_card_projection(
                                 rl_notice,
+                                shell_ref
+                                    .store()
+                                    .handoff_chain_for_thread(&active_thread.id),
                                 &shell_ref.store().available_models,
                                 &shell_ref.store().harness_defaults,
                                 workbench_core::store::unix_epoch_ms(),
@@ -9100,6 +9120,82 @@ mod tests {
                 new_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn wo_154_p1_1_continue_from_partial_handoff_splits_turn_process_and_exposes_divider_anchor() {
+        use workbench_core::model::stitched_prior_item_id;
+
+        // Episode 0 (Codex) hit rate limit mid-turn after partial assistant output + tool call;
+        // Episode 1 (Pi, ContinueFromPartial) appends NO duplicate UserMessage and finishes with
+        // two tool calls + final assistant reply.
+        let ep0_u = stitched_prior_item_id(0, "thr-codex", "u-1");
+        let ep0_partial_a = stitched_prior_item_id(0, "thr-codex", "a-partial");
+        let ep0_partial_tool = stitched_prior_item_id(0, "thr-codex", "tool-partial");
+        let items = vec![
+            TranscriptItem::user(&ep0_u, "排查并修复构建脚本", "10:00"),
+            TranscriptItem::assistant(&ep0_partial_a, "我先检查了 Makefile…", "10:01", false),
+            make_tool(&ep0_partial_tool, ToolCategory::Read, "read_file"),
+            // Handoff boundary: live tail Episode 1 starts at index 3 (`tool-pi-1`).
+            make_tool("tool-pi-1", ToolCategory::Read, "read_file"),
+            make_tool("tool-pi-2", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("asst-pi-final", "已修复完成。", "10:03", false),
+        ];
+
+        let proj = build_transcript_display_projection(&items);
+        assert!(
+            projection_matches_transcript(&proj, &items),
+            "fast-path structural check must stay isomorphic with episode-segmented projection"
+        );
+
+        // Episode 1's anchor item (`tool-pi-1`, index 3) MUST be the exact `first_transcript_index()`
+        // of its display row so `stitched_divider_before_item.get(first_item.id())` ALWAYS renders!
+        let anchor_row_idx = proj.item_to_row[3];
+        assert_ne!(anchor_row_idx, usize::MAX);
+        let anchor_row = &proj.rows[anchor_row_idx];
+        assert_eq!(
+            anchor_row.first_transcript_index(),
+            3,
+            "ContinueFromPartial handoff anchor must never be swallowed inside a prior episode TurnProcess"
+        );
+        assert_eq!(
+            *anchor_row,
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:tool-pi-1".to_string(),
+                range: 3..5,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "tool-pi-1".to_string(),
+                    range: 3..5,
+                }],
+            }
+        );
+
+        // Episode 0's partial items stay strictly before the handoff boundary (indices 0..3).
+        for prev_row in &proj.rows[..anchor_row_idx] {
+            assert!(prev_row.first_transcript_index() < 3);
+            if let TranscriptDisplayRow::TurnProcess { range, .. }
+            | TranscriptDisplayRow::ToolGroup { range, .. } = prev_row
+            {
+                assert!(range.end <= 3);
+            }
+        }
+        assert_eq!(
+            proj.rows[anchor_row_idx + 1],
+            TranscriptDisplayRow::Single {
+                transcript_index: 5,
+            }
+        );
+
+        // ReplayCleanTurn (Ep0 ends directly at UserMessage, Ep1 starts with tool + final reply)
+        // must also keep Ep1's first item (`tool-clean-1`) at its row start boundary.
+        let clean_items = vec![
+            TranscriptItem::user(&ep0_u, "请帮我写测试", "10:00"),
+            make_tool("tool-clean-1", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("asst-clean-final", "测试已补充。", "10:01", false),
+        ];
+        let clean_proj = build_transcript_display_projection(&clean_items);
+        assert!(projection_matches_transcript(&clean_proj, &clean_items));
+        assert_eq!(clean_proj.rows[clean_proj.item_to_row[1]].first_transcript_index(), 1);
     }
 
     #[test]

@@ -5353,7 +5353,7 @@ impl WorkbenchDb {
             let mut stmt = self.conn.prepare(
                 "SELECT id, project_id, title, harness, status_kind, updated_at_ms
                  FROM threads
-                 WHERE archived_at_ms IS NULL AND project_id = ?1
+                 WHERE archived_at_ms IS NULL AND is_handoff_head = 1 AND project_id = ?1
                  ORDER BY updated_at_ms DESC
                  LIMIT ?2",
             )?;
@@ -5365,7 +5365,7 @@ impl WorkbenchDb {
             let mut stmt = self.conn.prepare(
                 "SELECT id, project_id, title, harness, status_kind, updated_at_ms
                  FROM threads
-                 WHERE archived_at_ms IS NULL
+                 WHERE archived_at_ms IS NULL AND is_handoff_head = 1
                  ORDER BY updated_at_ms DESC
                  LIMIT ?1",
             )?;

@@ -625,3 +625,203 @@ fn wo_154_workbench_store_stitched_view_and_payload_target_routing() {
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
+
+#[test]
+fn wo_154_p1_2_tail_over_40_items_older_page_inserts_after_stitched_prefix_and_moves_divider() {
+    let db_path = temp_handoff_db("p1-2-older-page");
+    let ws_dir = db_path.parent().unwrap().join("ws-p12");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let t0 = 1_770_000_500_000_i64;
+
+    let mut db = WorkbenchDb::open(&db_path).unwrap();
+    let ws = db
+        .open_or_create_project(&ws_dir.to_string_lossy(), t0)
+        .unwrap();
+    let t1 = db
+        .create_thread(
+            &ws.id,
+            "长尾翻页测试",
+            HarnessKind::Codex,
+            Some("gpt-5.4"),
+            Some(ThinkingLevel::High),
+            Some("codex-p12-sid"),
+            t0,
+        )
+        .unwrap();
+    // Episode 0 on T1: 2 items (seq 1..=2).
+    db.append_transcript_item(
+        &t1.id,
+        &TranscriptItem::user("ep0-u1", "第一段 Codex 提问", "10:00"),
+        t0 + 10,
+    )
+    .unwrap();
+    db.append_transcript_item(
+        &t1.id,
+        &TranscriptItem::assistant("ep0-a1", "第一段 Codex 回复", "10:01", false),
+        t0 + 20,
+    )
+    .unwrap();
+
+    // Hop 1: T1(Codex) -> T2(Pi), Episode 1 has 2 items.
+    let hop1 = db
+        .commit_cross_harness_handoff(
+            &CommitHandoffParams {
+                source_thread_id: t1.id.clone(),
+                target_harness: HarnessKind::Pi,
+                target_model_id: Some("claude-sonnet-4".into()),
+                target_thinking_level: Some(ThinkingLevel::High),
+                trigger_kind: HandoffTriggerKind::ManualSwitch,
+                handoff_mode: HandoffMode::FreshThread,
+                resume_target_thread_id: None,
+                source_user_item_id: None,
+                from_cwd: None,
+                from_git_branch: None,
+                from_git_head_sha: None,
+                carried_bytes: 128,
+                omitted_turns: 0,
+                drift_summary: None,
+                carried_preview: None,
+                append_user_message: Some(HandoffUserPromptAppend {
+                    content: "第二段 Pi 提问".into(),
+                    origin: SubmitOrigin::user(Some(&t1.id), 1),
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                }),
+            },
+            t0 + 100,
+        )
+        .unwrap();
+    let t2_id = hop1.new_head_thread.id.clone();
+    db.append_transcript_item(
+        &t2_id,
+        &TranscriptItem::assistant("ep1-a1", "第二段 Pi 回复", "10:02", false),
+        t0 + 110,
+    )
+    .unwrap();
+
+    // Hop 2: ResumeExisting back to T1(Codex); Episode 2 starts at seq 3 (`to_start_item_seq = 3`).
+    let hop2 = db
+        .commit_cross_harness_handoff(
+            &CommitHandoffParams {
+                source_thread_id: t2_id,
+                target_harness: HarnessKind::Codex,
+                target_model_id: Some("gpt-5.4".into()),
+                target_thinking_level: Some(ThinkingLevel::High),
+                trigger_kind: HandoffTriggerKind::QuotaRecoveredReturn,
+                handoff_mode: HandoffMode::ResumeExisting,
+                resume_target_thread_id: Some(t1.id.clone()),
+                source_user_item_id: None,
+                from_cwd: None,
+                from_git_branch: None,
+                from_git_head_sha: None,
+                carried_bytes: 256,
+                omitted_turns: 0,
+                drift_summary: None,
+                carried_preview: None,
+                append_user_message: Some(HandoffUserPromptAppend {
+                    content: "第三段开篇消息".into(),
+                    origin: SubmitOrigin::user(None, 0),
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: Vec::new(),
+                }),
+            },
+            t0 + 200,
+        )
+        .unwrap();
+    let ep2_first_id = hop2
+        .user_item
+        .as_ref()
+        .expect("ep2 first item")
+        .item
+        .id()
+        .to_string();
+
+    // Append 49 more items into Episode 2 so Episode 2 has 50 items total (seq 3..=52, > 40).
+    for i in 1..=49 {
+        db.append_transcript_item(
+            &t1.id,
+            &TranscriptItem::assistant(
+                format!("ep2-item-{i:02}"),
+                format!("尾段第 {i} 条输出"),
+                "10:05",
+                false,
+            ),
+            t0 + 200 + i as i64 * 10,
+        )
+        .unwrap();
+    }
+
+    let chain = db.load_handoff_chain_snapshot(&t1.id).unwrap().unwrap();
+    let tail_page = db
+        .load_active_tail_episode_page(&chain, 40, t0 + 1000)
+        .unwrap();
+    assert_eq!(tail_page.items.len(), 40);
+    assert_eq!(tail_page.earliest_seq, Some(13));
+    assert!(tail_page.has_more);
+    let initial_first_tail_id = tail_page.items[0].item.id().to_string();
+
+    let prefix_episodes = db
+        .load_stitched_prefix_episodes(&chain, t0 + 1000)
+        .unwrap();
+    let prefix_count: usize = prefix_episodes.iter().map(|e| e.items.len()).sum();
+    assert_eq!(prefix_count, 4, "Episode 0 (2) + Episode 1 (2) = 4 prefix items");
+
+    let head_meta = db.get_thread_metadata(&t1.id, t0 + 1000).unwrap().unwrap();
+    let mut store = WorkbenchStore::empty_state();
+    store.workspaces = vec![ws];
+    store.threads = vec![head_meta.clone()];
+    store.active_thread_id = Some(t1.id.clone());
+    store.apply_thread_handoff_committed(
+        &t1.id,
+        chain.clone(),
+        head_meta,
+        tail_page,
+        prefix_episodes,
+        None,
+    );
+
+    assert!(
+        store
+            .stitched_divider_before_item
+            .contains_key(&initial_first_tail_id),
+        "tail-entry handoff divider initially anchors on seq 13 item"
+    );
+
+    // Upward pagination loads ONLY seq 3..=12 (10 items) and NEVER crosses into Episode 0 (seq 1..=2).
+    let older_page = db
+        .load_active_tail_episode_page_before(&chain, 13, 40, t0 + 1100)
+        .unwrap();
+    assert_eq!(older_page.items.len(), 10);
+    assert_eq!(older_page.earliest_seq, Some(3));
+    assert_eq!(older_page.latest_seq, Some(12));
+    assert!(!older_page.has_more);
+    assert_eq!(older_page.items[0].item.id(), ep2_first_id);
+
+    let inserted = store.apply_older_transcript_page(older_page);
+    assert_eq!(inserted, 10);
+
+    let active = store.active_thread().unwrap();
+    assert_eq!(active.transcript.len(), prefix_count + 50);
+    // Prefix items (Episode 0 + Episode 1) MUST remain strictly at indices 0..4!
+    assert!(active.transcript[0].id().starts_with("hoff-ep0::"));
+    assert!(active.transcript[1].id().starts_with("hoff-ep0::"));
+    assert!(active.transcript[2].id().starts_with("hoff-ep1::"));
+    assert!(active.transcript[3].id().starts_with("hoff-ep1::"));
+    // Newly loaded Episode 2 older items (seq 3..=12) MUST appear at indices 4..14,
+    // immediately followed by the previously loaded seq 13 item at index 14!
+    assert_eq!(active.transcript[4].id(), ep2_first_id);
+    assert_eq!(active.transcript[14].id(), initial_first_tail_id);
+    assert!(!active.has_older_history);
+
+    // Tail-entry handoff divider MUST have shifted from seq 13 onto seq 3 (`ep2_first_id`).
+    assert!(!store
+        .stitched_divider_before_item
+        .contains_key(&initial_first_tail_id));
+    assert!(store
+        .stitched_divider_before_item
+        .contains_key(&ep2_first_id));
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}

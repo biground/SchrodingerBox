@@ -13,9 +13,9 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    HandoffMode, HarnessDefaultConfig, HarnessKind, ModelOption, RateLimitActionMode,
-    RateLimitNoticeState, ThinkingLevel, ThreadHandoffEdge, display_harness_name,
-    short_harness_badge, strip_sb1_markers,
+    HandoffChainSnapshot, HandoffMode, HarnessDefaultConfig, HarnessKind, ModelOption,
+    RateLimitActionMode, RateLimitNoticeState, ThinkingLevel, ThreadHandoffEdge,
+    display_harness_name, short_harness_badge, strip_sb1_markers,
 };
 
 use crate::layout::WorkbenchShell;
@@ -134,6 +134,7 @@ pub struct RateLimitBackupCandidate {
     pub default_model_id: Option<String>,
     pub default_model_label: String,
     pub default_thinking: ThinkingLevel,
+    pub handoff_mode: HandoffMode,
     pub quota_badge: Option<String>,
     pub blocked_reason: Option<String>,
 }
@@ -178,6 +179,7 @@ pub fn format_handoff_countdown_label(resets_at_ms: i64, now_ms: i64) -> Option<
 /// and projects the complete [`RateLimitCardProjection`].
 pub fn build_rate_limit_card_projection(
     notice: &RateLimitNoticeState,
+    chain: Option<&HandoffChainSnapshot>,
     available_models: &[ModelOption],
     harness_defaults: &std::collections::BTreeMap<HarnessKind, HarnessDefaultConfig>,
     now_ms: i64,
@@ -198,31 +200,53 @@ pub fn build_rate_limit_card_projection(
                     .find(|m| m.harness == harness)
                     .map(|m| m.id.clone())
             });
-            let default_model_label = default_model_id
-                .as_deref()
-                .and_then(|mid| {
-                    available_models
-                        .iter()
-                        .find(|m| m.harness == harness && m.id == mid)
-                        .map(|m| m.label.clone())
-                        .or_else(|| Some(mid.to_string()))
-                })
+            let resolved_model_opt = default_model_id.as_deref().and_then(|mid| {
+                available_models
+                    .iter()
+                    .find(|m| m.harness == harness && m.id == mid)
+            });
+            let default_model_label = resolved_model_opt
+                .map(|m| m.label.clone())
+                .or_else(|| default_model_id.clone())
                 .unwrap_or_else(|| format!("{} 默认", short_harness_badge(harness)));
             let default_thinking = cfg
                 .and_then(|c| c.thinking_level)
                 .unwrap_or(ThinkingLevel::High);
+            // P2-3: Respect existing resumable segment on this chain when no file drift occurred.
+            let can_resume_earlier = chain
+                .and_then(|c| c.earlier_segment_for(harness))
+                .is_some_and(|seg| seg.has_native_session)
+                && notice.partial_changed_files.is_empty();
+            let handoff_mode = if can_resume_earlier {
+                HandoffMode::ResumeExisting
+            } else {
+                HandoffMode::FreshThread
+            };
+            // P2-4: Guard image-carrying source turns when default model is known text-only.
+            let blocked_reason = if notice.source_has_images
+                && resolved_model_opt.is_some_and(|m| m.supports_image == Some(false))
+            {
+                Some("含图片消息，请改选支持视觉的模型".to_string())
+            } else {
+                None
+            };
             RateLimitBackupCandidate {
                 harness,
                 default_model_id,
                 default_model_label,
                 default_thinking,
+                handoff_mode,
                 quota_badge: None,
-                blocked_reason: None,
+                blocked_reason,
             }
         })
         .collect();
 
-    let primary_backup = alternatives.first().cloned();
+    let primary_backup = alternatives
+        .iter()
+        .find(|c| c.blocked_reason.is_none())
+        .or_else(|| alternatives.first())
+        .cloned();
     let is_partial_or_verify = !matches!(notice.action_mode, RateLimitActionMode::ReplayCleanTurn { .. });
 
     let kind_badge = match &notice.action_mode {
@@ -270,15 +294,22 @@ pub fn build_rate_limit_card_projection(
         (RateLimitActionMode::ReplayCleanTurn { .. }, Some(backup))
             if backup.blocked_reason.is_none() =>
         {
-            Some(format!("用 {} 重试", short_harness_badge(backup.harness)))
+            let verb = if backup.handoff_mode == HandoffMode::ResumeExisting {
+                "恢复重试"
+            } else {
+                "重试"
+            };
+            Some(format!("用 {} {verb}", short_harness_badge(backup.harness)))
         }
         (RateLimitActionMode::ContinueFromPartial, Some(backup))
             if backup.blocked_reason.is_none() =>
         {
-            Some(format!(
-                "用 {} 接力继续",
-                short_harness_badge(backup.harness)
-            ))
+            let verb = if backup.handoff_mode == HandoffMode::ResumeExisting {
+                "恢复继续"
+            } else {
+                "接力继续"
+            };
+            Some(format!("用 {} {verb}", short_harness_badge(backup.harness)))
         }
         _ => None,
     };
@@ -764,6 +795,7 @@ pub(crate) fn render_rate_limit_notice_card(
                                 let backup_h = backup.harness;
                                 let backup_model = backup.default_model_id.clone();
                                 let backup_th = backup.default_thinking;
+                                let backup_mode = backup.handoff_mode;
                                 row.child(
                                     div()
                                         .id("btn-rate-limit-primary-handoff")
@@ -787,7 +819,7 @@ pub(crate) fn render_rate_limit_notice_card(
                                                             backup_h,
                                                             m,
                                                             Some(backup_th),
-                                                            HandoffMode::FreshThread,
+                                                            backup_mode,
                                                             cx,
                                                         );
                                                     });
@@ -948,9 +980,23 @@ pub(crate) fn render_rate_limit_notice_card(
                                             )
                                             .child(
                                                 div()
-                                                    .text_color(theme.text_muted)
+                                                    .text_color(if cand.blocked_reason.is_some() {
+                                                        theme
+                                                            .signal(
+                                                                workbench_core::theme::SignalPriority::Pending,
+                                                            )
+                                                            .ink
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
                                                     .truncate()
-                                                    .child(cand.default_model_label.clone()),
+                                                    .child(
+                                                        cand.blocked_reason
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                cand.default_model_label.clone()
+                                                            }),
+                                                    ),
                                             )
                                     })),
                             )
@@ -1120,7 +1166,7 @@ mod tests {
             source_has_images: false,
             detected_at_ms: now,
         };
-        let clean = build_rate_limit_card_projection(&clean_notice, &models, &defaults, now);
+        let clean = build_rate_limit_card_projection(&clean_notice, None, &models, &defaults, now);
         assert!(clean.min_font_px >= 15.0);
         assert_eq!(clean.countdown_label.as_deref(), Some("02:05"));
         assert_eq!(clean.honest_note, None);
@@ -1128,16 +1174,95 @@ mod tests {
             clean.primary_backup.as_ref().map(|b| b.harness),
             Some(HarnessKind::Pi)
         );
+        assert_eq!(
+            clean.primary_backup.as_ref().map(|b| b.handoff_mode),
+            Some(HandoffMode::FreshThread)
+        );
         assert!(clean
             .alternative_engines
             .iter()
             .all(|b| b.harness != HarnessKind::Codex));
         assert!(clean.primary_button_label.is_some());
 
+        // P2-3: When an earlier resumable Pi segment exists on the chain, primary backup selects
+        // `ResumeExisting` instead of hardcoding `FreshThread`.
+        let chain_with_earlier_pi = HandoffChainSnapshot {
+            chain_id: "ch-rl".into(),
+            head_thread_id: "t1".into(),
+            title: "RL".into(),
+            segments: vec![
+                workbench_core::model::HandoffSegmentSummary {
+                    thread_id: "t-pi-old".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: Some("claude-sonnet-4".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                    has_native_session: true,
+                    is_head: false,
+                    turn_count: 1,
+                    updated_at_ms: now - 1000,
+                },
+                workbench_core::model::HandoffSegmentSummary {
+                    thread_id: "t1".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: Some("gpt-5.4".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                    has_native_session: true,
+                    is_head: true,
+                    turn_count: 1,
+                    updated_at_ms: now,
+                },
+            ],
+            edges: Vec::new(),
+            episodes: Vec::new(),
+        };
+        let resumed = build_rate_limit_card_projection(
+            &clean_notice,
+            Some(&chain_with_earlier_pi),
+            &models,
+            &defaults,
+            now,
+        );
+        assert_eq!(
+            resumed.primary_backup.as_ref().map(|b| b.handoff_mode),
+            Some(HandoffMode::ResumeExisting)
+        );
+        assert_eq!(resumed.primary_button_label.as_deref(), Some("用 Pi 恢复重试"));
+
+        // P2-4: Source turn carrying images blocks a known text-only default model and promotes
+        // the vision-capable fallback candidate.
+        let text_only_models = vec![
+            ModelOption {
+                id: "deepseek-r1-text-only".into(),
+                label: "DeepSeek R1".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(128_000),
+                supports_image: Some(false),
+                supported_thinking_levels: vec![ThinkingLevel::High],
+            },
+            ModelOption {
+                id: "gemini-2.5-pro".into(),
+                label: "Gemini 2.5 Pro".into(),
+                harness: HarnessKind::Agy,
+                context_window_tokens: Some(1_000_000),
+                supports_image: Some(true),
+                supported_thinking_levels: vec![ThinkingLevel::High],
+            },
+        ];
+        let mut img_notice = clean_notice.clone();
+        img_notice.source_has_images = true;
+        let img_proj =
+            build_rate_limit_card_projection(&img_notice, None, &text_only_models, &defaults, now);
+        assert!(img_proj.alternative_engines[0].blocked_reason.is_some());
+        assert_eq!(
+            img_proj.primary_backup.as_ref().map(|b| b.harness),
+            Some(HarnessKind::Agy)
+        );
+
         let mut partial_notice = clean_notice.clone();
         partial_notice.action_mode = RateLimitActionMode::ContinueFromPartial;
         partial_notice.partial_changed_files = vec!["src/main.rs".into()];
-        let partial = build_rate_limit_card_projection(&partial_notice, &models, &defaults, now);
+        let partial =
+            build_rate_limit_card_projection(&partial_notice, None, &models, &defaults, now);
         assert!(partial.is_partial_or_verify);
         let note = partial.honest_note.expect("partial card must carry honest no-rollback note");
         assert!(note.contains("绝不自动回滚"));
@@ -1145,7 +1270,8 @@ mod tests {
 
         let mut verify_notice = clean_notice;
         verify_notice.action_mode = RateLimitActionMode::VerifyOnly;
-        let verify = build_rate_limit_card_projection(&verify_notice, &models, &defaults, now);
+        let verify =
+            build_rate_limit_card_projection(&verify_notice, None, &models, &defaults, now);
         assert_eq!(verify.primary_button_label, None);
         assert!(verify.honest_note.is_some());
     }

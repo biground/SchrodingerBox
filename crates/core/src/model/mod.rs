@@ -6889,8 +6889,26 @@ impl WorkbenchStore {
             .filter(|item| !existing_ids.contains(item.id()))
             .collect();
         let count = older_items.len();
+        // WO-154 P1-2: When historical handoff episodes are stitched at the front of the active
+        // chain head, older items of the live tail episode MUST be spliced strictly AFTER the
+        // stitched prefix (never before Episode 0!), and the tail-entry handoff divider anchor
+        // MUST shift from the previous first tail item onto the newly loaded earliest tail item.
+        let insert_pos = if is_active && !self.stitched_item_origins.is_empty() {
+            thread
+                .transcript
+                .iter()
+                .take_while(|item| self.stitched_item_origins.contains_key(item.id()))
+                .count()
+        } else {
+            0
+        };
+        let old_first_tail_id = thread
+            .transcript
+            .get(insert_pos)
+            .map(|item| item.id().to_string());
+        let new_first_tail_id = older_items.first().map(|item| item.id().to_string());
         if count > 0 {
-            thread.transcript.splice(0..0, older_items);
+            thread.transcript.splice(insert_pos..insert_pos, older_items);
         }
         if let Some(seq) = page.earliest_seq {
             thread.earliest_loaded_seq = Some(
@@ -6907,6 +6925,17 @@ impl WorkbenchStore {
 
         for meta in page.payload_blobs {
             self.payload_blob_metas.insert(meta.item_id.clone(), meta);
+        }
+        if is_active && count > 0 && let Some(ref new_id) = new_first_tail_id {
+            if let Some(ref old_id) = old_first_tail_id
+                && old_id != new_id
+                && let Some(edge) = self.stitched_divider_before_item.remove(old_id)
+            {
+                self.stitched_divider_before_item
+                    .insert(new_id.clone(), edge);
+            } else if old_first_tail_id.is_none() {
+                self.anchor_trailing_handoff_divider_if_needed(&page.thread_id, new_id);
+            }
         }
         count
     }

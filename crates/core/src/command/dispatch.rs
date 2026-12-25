@@ -1757,11 +1757,25 @@ impl CoreWorker {
                 thread_id,
                 before_seq,
                 limit,
-            } => self
-                .db
-                .load_transcript_before(&thread_id, before_seq, limit)
-                .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
-                .map_err(|e| e.to_string()),
+            } => {
+                let handoff_chain = self
+                    .db
+                    .load_handoff_chain_snapshot(&thread_id)
+                    .ok()
+                    .flatten();
+                let res = if let Some(ref chain) = handoff_chain
+                    && chain.head_thread_id == thread_id
+                    && chain.episodes.len() > 1
+                {
+                    self.db
+                        .load_active_tail_episode_page_before(chain, before_seq, limit, now)
+                } else {
+                    self.db
+                        .load_transcript_before(&thread_id, before_seq, limit)
+                };
+                res.map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
+                    .map_err(|e| e.to_string())
+            }
             UiCommand::LoadNewerTranscriptPage {
                 thread_id,
                 after_seq,

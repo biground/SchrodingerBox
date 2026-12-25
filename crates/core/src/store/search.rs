@@ -286,9 +286,9 @@ impl WorkbenchDb {
         let mut exact_params = fts_params.clone();
         let title_where_exact = build_title_where_clause(&terms, &mut exact_params);
         let inbox_pred = if inbox_only {
-            "t.archived_at_ms IS NULL AND t.pending_count > 0 AND "
+            "t.archived_at_ms IS NULL AND t.is_handoff_head = 1 AND t.pending_count > 0 AND "
         } else {
-            "t.archived_at_ms IS NULL AND "
+            "t.archived_at_ms IS NULL AND t.is_handoff_head = 1 AND "
         };
         let exact_sql = format!(
             "SELECT t.id, t.updated_at_ms
@@ -324,9 +324,9 @@ impl WorkbenchDb {
         // 2. Bounded fuzzy & cross-message multi-term pass over `threads.title` + `transcript_fts`.
         let mut fuzzy_acc: BTreeMap<String, FuzzyThreadAccumulator> = BTreeMap::new();
         let inbox_where = if inbox_only {
-            "WHERE t.archived_at_ms IS NULL AND t.pending_count > 0"
+            "WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1 AND t.pending_count > 0"
         } else {
-            "WHERE t.archived_at_ms IS NULL"
+            "WHERE t.archived_at_ms IS NULL AND t.is_handoff_head = 1"
         };
         {
             let title_sql = format!(

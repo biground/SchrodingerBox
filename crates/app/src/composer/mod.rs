@@ -10,7 +10,7 @@ pub mod usage_bar;
 
 pub use handoff::{
     ComposerHandoffState, ReturnDualChoiceState, StagedHandoffTarget,
-    evaluate_switch_availability_gate, filter_searchable_models,
+    evaluate_switch_availability_gate,
 };
 pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerLongSessionState,

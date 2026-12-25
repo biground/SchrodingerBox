@@ -496,6 +496,72 @@ impl WorkbenchDb {
         })
     }
 
+    /// Loads an older page strictly within the active tail episode's sequence window
+    /// (`[tail_ep.seq_start, before_seq)`) so paging upward on a chain head with >40 tail items
+    /// never crosses backward into an earlier resumed episode of the same physical thread (`WO-154`).
+    pub fn load_active_tail_episode_page_before(
+        &self,
+        chain: &HandoffChainSnapshot,
+        before_seq: i64,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<TranscriptPage, StoreError> {
+        let Some(tail_ep) = chain.episodes.last() else {
+            return self.load_transcript_before(&chain.head_thread_id, before_seq, limit);
+        };
+        let min_seq = tail_ep.seq_start.max(1);
+        let limit = limit.max(1);
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1 AND item_seq >= ?2",
+            params![&tail_ep.thread_id, min_seq],
+            |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json, created_at_ms
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3
+             ORDER BY item_seq DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![&tail_ep.thread_id, min_seq, before_seq, limit as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (item_seq, json, created_at_ms) = row?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+        items.reverse();
+
+        let earliest_seq = items.first().map(|s| s.item_seq);
+        let latest_seq = items.last().map(|s| s.item_seq);
+        let has_more = earliest_seq.is_some_and(|e| e > min_seq);
+        let mut payload_blobs = Vec::new();
+        for seq_item in &items {
+            if let Some(meta) = self.get_payload_blob_meta(&tail_ep.thread_id, seq_item.item.id())? {
+                payload_blobs.push(meta);
+            }
+        }
+        Ok(TranscriptPage {
+            thread_id: tail_ep.thread_id.clone(),
+            items,
+            earliest_seq,
+            latest_seq,
+            total_items,
+            has_more,
+            has_newer: false,
+            payload_blobs,
+        })
+    }
+
     /// Collects confirmed modified file paths from `threads.turn_changes_json` for all episodes
     /// strictly following `since_thread_id`'s most recent appearance in `chain`.
     pub fn collect_intervening_changed_files(

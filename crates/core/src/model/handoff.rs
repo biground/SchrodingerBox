@@ -1160,10 +1160,81 @@ pub fn pack_cross_harness_handover(
     }
 
     // Tier 2: Three-band deterministic folded summary (strictly <= `tier2_ceiling`).
+    // Budget allocation prioritizes `header` + Band 3 (newest dialogue tail) FIRST, then fills
+    // Band 1 (anchor) and Band 2 (folded middle) strictly from the remaining byte budget so the
+    // newest turns are NEVER clipped off the bottom (`WO-154` P2-2).
     let inner_budget = tier2_ceiling.saturating_sub(tag_overhead);
-    let mut sections: Vec<String> = vec![header_block];
+    let header_capped = truncate_utf8_ellipsis(&header_block, inner_budget / 3);
 
-    // Band 1 (<= 3 KiB): Initial goal anchor + workspace fact snapshot + aggregated changed files.
+    // Band 3 (priority, up to 11 KiB): Pack newest complete turns in reverse order first so we
+    // know exact tail size and exact omitted middle turn count.
+    let tail_section_prefix = "### 3. 最近完整对话尾部\n";
+    let max_tail_total = HANDOFF_TIER2_TAIL_MAX_BYTES
+        .min(inner_budget.saturating_sub(header_capped.len() + 2));
+    let tail_budget = max_tail_total.saturating_sub(tail_section_prefix.len());
+    let mut tail_indices: Vec<usize> = Vec::new();
+    let mut tail_used = 0usize;
+    for idx in (0..turns.len()).rev() {
+        let is_last = idx + 1 == turns.len();
+        let entry = format_turn_verbatim(
+            &turns[idx],
+            HANDOFF_SINGLE_USER_MAX_BYTES,
+            if is_last {
+                HANDOFF_SINGLE_ASSISTANT_MAX_BYTES
+            } else {
+                3 * 1024
+            },
+        );
+        if entry.trim().is_empty() {
+            continue;
+        }
+        let add_len = if tail_indices.is_empty() {
+            entry.len()
+        } else {
+            entry.len() + 2
+        };
+        if tail_indices.is_empty() || tail_used + add_len <= tail_budget {
+            tail_used = tail_used.saturating_add(add_len);
+            tail_indices.push(idx);
+        } else {
+            break;
+        }
+    }
+    tail_indices.reverse();
+    let first_tail_idx = tail_indices.first().copied().unwrap_or(turns.len());
+    let omitted_turns = first_tail_idx;
+
+    let band3_opt = if !tail_indices.is_empty() {
+        let tail_entries: Vec<String> = tail_indices
+            .iter()
+            .map(|&idx| {
+                let is_last = idx + 1 == turns.len();
+                format_turn_verbatim(
+                    &turns[idx],
+                    HANDOFF_SINGLE_USER_MAX_BYTES,
+                    if is_last {
+                        HANDOFF_SINGLE_ASSISTANT_MAX_BYTES
+                    } else {
+                        3 * 1024
+                    },
+                )
+            })
+            .collect();
+        Some(format!(
+            "{tail_section_prefix}{}",
+            truncate_utf8_ellipsis(&tail_entries.join("\n\n"), tail_budget)
+        ))
+    } else {
+        None
+    };
+
+    let reserved_for_header_and_tail = header_capped.len()
+        + band3_opt
+            .as_ref()
+            .map_or(0, |b3| b3.len().saturating_add(2));
+    let mut remaining_budget = inner_budget.saturating_sub(reserved_for_header_and_tail);
+
+    // Band 1 (<= 3 KiB, bounded by remaining budget): Initial goal anchor + workspace fact + files.
     let mut anchor_parts = Vec::new();
     if let Some(first) = turns.first() {
         let goal = strip_sb1_markers(first.user_text.trim());
@@ -1201,51 +1272,23 @@ pub fn pack_cross_harness_handover(
             anchor_parts.push(cleaned);
         }
     }
-    if !anchor_parts.is_empty() {
+    let band1_prefix = "### 1. 全局锚点与工作区事实\n";
+    let band1_opt = if !anchor_parts.is_empty() && remaining_budget > band1_prefix.len() + 32 {
+        let cap = HANDOFF_TIER2_ANCHOR_MAX_BYTES
+            .min(remaining_budget.saturating_sub(band1_prefix.len() + 2));
         let band1 = format!(
-            "### 1. 全局锚点与工作区事实\n{}",
-            truncate_utf8_ellipsis(&anchor_parts.join("\n"), HANDOFF_TIER2_ANCHOR_MAX_BYTES)
+            "{band1_prefix}{}",
+            truncate_utf8_ellipsis(&anchor_parts.join("\n"), cap)
         );
-        sections.push(band1);
-    }
+        remaining_budget = remaining_budget.saturating_sub(band1.len() + 2);
+        Some(band1)
+    } else {
+        None
+    };
 
-    // Band 3 (<= 11 KiB): Pack newest complete turns in reverse order first so we know exactly
-    // which middle turns were omitted.
-    let tail_budget = HANDOFF_TIER2_TAIL_MAX_BYTES.min(inner_budget.saturating_mul(11) / 16);
-    let mut tail_indices: Vec<usize> = Vec::new();
-    let mut tail_used = 0usize;
-    for idx in (0..turns.len()).rev() {
-        let is_last = idx + 1 == turns.len();
-        let entry = format_turn_verbatim(
-            &turns[idx],
-            HANDOFF_SINGLE_USER_MAX_BYTES,
-            if is_last {
-                HANDOFF_SINGLE_ASSISTANT_MAX_BYTES
-            } else {
-                3 * 1024
-            },
-        );
-        if entry.trim().is_empty() {
-            continue;
-        }
-        let add_len = if tail_indices.is_empty() {
-            entry.len()
-        } else {
-            entry.len() + 2
-        };
-        if tail_indices.is_empty() || tail_used + add_len <= tail_budget {
-            tail_used = tail_used.saturating_add(add_len);
-            tail_indices.push(idx);
-        } else {
-            break;
-        }
-    }
-    tail_indices.reverse();
-    let first_tail_idx = tail_indices.first().copied().unwrap_or(turns.len());
-    let omitted_turns = first_tail_idx;
-
-    // Band 2 (<= 2 KiB): Folded middle skeleton + CLI lookup guidance.
-    if omitted_turns > 0 {
+    // Band 2 (<= 2 KiB, bounded by remaining budget): Folded middle skeleton + CLI lookup hint.
+    let band2_prefix = format!("### 2. 中间折叠摘要（已折叠 {omitted_turns} 轮）\n");
+    let band2_opt = if omitted_turns > 0 && remaining_budget > band2_prefix.len() + 32 {
         let mut middle_lines = Vec::new();
         let mut omitted_tids = BTreeSet::new();
         for (i, turn) in turns.iter().take(omitted_turns).enumerate() {
@@ -1271,37 +1314,33 @@ pub fn pack_cross_harness_handover(
                 "按需回查命令：`$SB_CLI_PATH thread read --thread-id {tid} --view messages`"
             ));
         }
-        let band2 = format!(
-            "### 2. 中间折叠摘要（已折叠 {omitted_turns} 轮）\n{}",
-            truncate_utf8_ellipsis(&middle_lines.join("\n"), HANDOFF_TIER2_MIDDLE_MAX_BYTES)
-        );
-        sections.push(band2);
+        let cap = HANDOFF_TIER2_MIDDLE_MAX_BYTES
+            .min(remaining_budget.saturating_sub(band2_prefix.len() + 2));
+        Some(format!(
+            "{band2_prefix}{}",
+            truncate_utf8_ellipsis(&middle_lines.join("\n"), cap)
+        ))
+    } else {
+        None
+    };
+
+    let mut sections: Vec<String> = vec![header_capped];
+    if let Some(b1) = band1_opt {
+        sections.push(b1);
+    }
+    if let Some(b2) = band2_opt {
+        sections.push(b2);
+    }
+    if let Some(b3) = band3_opt {
+        sections.push(b3);
     }
 
-    if !tail_indices.is_empty() {
-        let tail_entries: Vec<String> = tail_indices
-            .iter()
-            .map(|&idx| {
-                let is_last = idx + 1 == turns.len();
-                format_turn_verbatim(
-                    &turns[idx],
-                    HANDOFF_SINGLE_USER_MAX_BYTES,
-                    if is_last {
-                        HANDOFF_SINGLE_ASSISTANT_MAX_BYTES
-                    } else {
-                        3 * 1024
-                    },
-                )
-            })
-            .collect();
-        let band3 = format!(
-            "### 3. 最近完整对话尾部\n{}",
-            truncate_utf8_ellipsis(&tail_entries.join("\n\n"), tail_budget)
-        );
-        sections.push(band3);
-    }
-
-    let assembled = truncate_utf8_ellipsis(&sections.join("\n\n"), inner_budget);
+    let assembled = sections.join("\n\n");
+    let assembled = if assembled.len() > inner_budget {
+        truncate_utf8_ellipsis(&assembled, inner_budget)
+    } else {
+        assembled
+    };
     let wire_block = format!(
         "{CROSS_HARNESS_HANDOVER_OPEN_TAG}{assembled}{CROSS_HARNESS_HANDOVER_CLOSE_TAG}"
     );
@@ -1483,8 +1522,9 @@ mod tests {
         assert!(!tier1.wire_block.contains("⟦SB1"));
         assert!(!tier1.audit_preview.contains("⟦SB1"));
 
-        // Build a long history exceeding 12 KiB to verify Tier 2 three-band folding <= 16 KiB.
-        let long_turns: Vec<HandoffTurnInput> = (0..18)
+        // Build a long history exceeding 12 KiB to verify Tier 2 three-band folding <= 16 KiB
+        // while strictly preserving the newest final turn's tail (P2-2).
+        let mut long_turns: Vec<HandoffTurnInput> = (0..18)
             .map(|i| HandoffTurnInput {
                 physical_thread_id: "thr_codex_1".into(),
                 harness: HarnessKind::Codex,
@@ -1499,6 +1539,16 @@ mod tests {
                 is_partial_interrupted: false,
             })
             .collect();
+        long_turns.push(HandoffTurnInput {
+            physical_thread_id: "thr_codex_1".into(),
+            harness: HarnessKind::Codex,
+            user_item_id: Some("u-final".into()),
+            user_text: "最后一步收尾需求".into(),
+            assistant_text: "TAIL_SENTINEL_MUST_SURVIVE_TIER2".into(),
+            tools: Vec::new(),
+            changed_files: Vec::new(),
+            is_partial_interrupted: false,
+        });
 
         let tier2 = pack_cross_harness_handover(
             HarnessKind::Codex,
@@ -1506,7 +1556,7 @@ mod tests {
             HandoffMode::FreshThread,
             HandoffTriggerKind::ManualSwitch,
             &long_turns,
-            None,
+            Some(&"workspace_fact_padding ".repeat(80)),
             None,
             Some(200_000),
         );
@@ -1514,6 +1564,10 @@ mod tests {
         assert!(tier2.carried_bytes <= HANDOFF_TIER2_MAX_BYTES);
         assert!(tier2.omitted_turns > 0);
         assert!(!tier2.wire_block.contains("⟦SB1"));
+        assert!(
+            tier2.wire_block.contains("TAIL_SENTINEL_MUST_SURVIVE_TIER2"),
+            "Tier 2 budget allocation must prioritize preserving Band 3 latest dialogue tail"
+        );
 
         // Verify 15% target context window cap on small-window models (e.g. 8k tokens -> <= 4800 B).
         let capped = pack_cross_harness_handover(
