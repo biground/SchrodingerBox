@@ -538,13 +538,18 @@ pub fn install(cx: &FeatureCtx) {
                         .import_sessions
                         .borrow_mut()
                         .apply_late_import_outcome_non_settling(outcome);
-                    let (tone, notice) =
-                        import_modal::format_import_outcome_toast_with_tone(outcome);
-                    show_local_toast(
-                        ui,
-                        tone,
-                        format!("前序导入批次已在后台完成（{notice}），当前批次仍在导入中"),
-                    );
+                    // J13: ONLY display the in-progress late-batch toast while `modal_importing`
+                    // is still active; if active batch `B` already settled and closed in the same
+                    // batch (`[B, A]`), preserve `B`'s completion toast verbatim!
+                    if modal_importing {
+                        let (tone, notice) =
+                            import_modal::format_import_outcome_toast_with_tone(outcome);
+                        show_local_toast(
+                            ui,
+                            tone,
+                            format!("前序导入批次已在后台完成（{notice}），当前批次仍在导入中"),
+                        );
+                    }
                     state.bump_ui();
                 };
                 match attribution {

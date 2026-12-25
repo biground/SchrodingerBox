@@ -3652,6 +3652,21 @@ fn g05_g06_g07_h08_import_multibatch_same_batch_backpressure_ambiguity_and_scan_
                 vec!["thr-g05-b".to_owned()],
                 "G05(reverse={reverse_order}): must navigate strictly to B's thread, NEVER A"
             );
+            // J13: when `[B, A]` arrives in reverse order, late A arrives after B already closed
+            // (`modal_importing == false`) and MUST NOT overwrite B's completion toast with
+            // `"当前批次仍在导入中"`.
+            if reverse_order {
+                let toast_msg =
+                    h.ui.toast
+                        .borrow()
+                        .current()
+                        .map(|t| t.message.clone())
+                        .unwrap_or_default();
+                assert!(
+                    !toast_msg.contains("当前批次仍在导入中"),
+                    "J13: late A arriving after B settled must NOT overwrite B's completion toast: {toast_msg}"
+                );
+            }
         });
     }
 
@@ -3811,6 +3826,102 @@ fn g05_g06_g07_h08_import_multibatch_same_batch_backpressure_ambiguity_and_scan_
                         .any(|i| matches!(i, UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-g06-b"))
                 );
             }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2b (J10): Non-uncertain Core-accepted old batch A (`ActiveBatch`) completes while
+    // newer batch B is queued unaccepted in backpressure -> B's `last_import_dispatch_receipt`
+    // MUST remain completely intact!
+    // -------------------------------------------------------------------------
+    {
+        let mut store = WorkbenchStore::empty_state();
+        store
+            .workspaces
+            .push(WorkspaceProject::from_local_path("ws-1", "/repo/j10"));
+        store.active_workspace_id = "ws-1".to_owned();
+
+        with_test_harness(store, |h| {
+            let state = state_for_store(&h.ui);
+            let bp_on = Rc::new(Cell::new(false));
+            {
+                let bp_c = Rc::clone(&bp_on);
+                *h.ui.command_sink.borrow_mut() = Some(Rc::new(move |cmd| {
+                    if bp_c.get() {
+                        return Err(CommandSendError::Backpressure {
+                            command: Box::new(cmd),
+                            capacity: 1,
+                        });
+                    }
+                    Ok(SendDisposition::Queued)
+                }));
+            }
+            let drv = Rc::new(RefCell::new(PumpDriver::new()));
+            install_driver_recovery_hooks(&drv, &h.ui, None);
+
+            h.cx.dispatch(UiIntent::OpenImportModal);
+            sync_overlay_transitions(&h.cx, &state);
+            let scan_ab = LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(HarnessKind::Codex, "ext-a", "A", "/repo/j10", false, None),
+                    sample_discovered(HarnessKind::Codex, "ext-b", "B", "/repo/j10", false, None),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            };
+            deliver_core_event(&h.ui, CoreEvent::LocalSessionsScanned(scan_ab));
+
+            // 1. Accept A directly as a non-uncertain `ActiveBatch`.
+            state
+                .import_sessions
+                .borrow_mut()
+                .toggle_selection(HarnessKind::Codex, "ext-a");
+            submit_import_selected_sessions(&h.cx, &state);
+            assert!(
+                h.ui.transient
+                    .borrow()
+                    .accepted_import_batches
+                    .iter()
+                    .any(|b| !b.marked_uncertain)
+            );
+
+            // 2. Unlock modal client-side to queue newer batch B under backpressure while A is still
+            //    tracked as non-uncertain `ActiveBatch`.
+            bp_on.set(true);
+            {
+                let mut imp = state.import_sessions.borrow_mut();
+                imp.importing = false;
+                imp.active_import_batch_seq = None;
+                imp.selected_keys.clear();
+                imp.toggle_selection(HarnessKind::Codex, "ext-b");
+            }
+            submit_import_selected_sessions(&h.cx, &state);
+            let b_seq = state
+                .import_sessions
+                .borrow()
+                .active_import_batch_seq
+                .expect("J10: queued B seq");
+            assert!(h.ui.is_import_batch_queued_unaccepted(b_seq));
+            let receipt_before = h.ui.transient.borrow().last_import_dispatch_receipt.clone();
+            assert_eq!(receipt_before.as_ref().map(|r| r.seq), Some(b_seq));
+
+            // 3. A's completion (`ActiveBatch`) arrives while B is still queued unaccepted ->
+            //    `last_import_dispatch_receipt` for B MUST remain intact!
+            let _ = drv.borrow_mut().process_frames(
+                &h.ui,
+                vec![SubscriberFrame::Event(SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::LocalSessionsImported(make_outcome("thr-j10-a", "ext-a")),
+                })],
+                1,
+            );
+            assert_eq!(
+                h.ui.transient.borrow().last_import_dispatch_receipt,
+                receipt_before,
+                "J10: completing non-uncertain ActiveBatch A must preserve queued B's last_import_dispatch_receipt"
+            );
+            assert!(h.ui.is_import_batch_queued_unaccepted(b_seq));
+            assert!(state.import_sessions.borrow().importing);
         });
     }
 
@@ -3976,5 +4087,38 @@ fn g05_g06_g07_h08_import_multibatch_same_batch_backpressure_ambiguity_and_scan_
                 .is_some_and(|m| m.contains("中断")),
             "H08: interruption notice must be surfaced in modal"
         );
+
+        // 7. J14: evicting an uncertain batch at capacity 16 clamps `ambiguous_import_terminal_credits`
+        //    to at most the remaining uncertain batch count!
+        {
+            let mut tr = h.ui.transient.borrow_mut();
+            tr.accepted_import_batches.clear();
+            tr.ambiguous_import_terminal_credits = 16;
+            for idx in 1..=16u64 {
+                tr.accepted_import_batches
+                    .push_back(crate::store::AcceptedImportBatch {
+                        seq: 100 + idx,
+                        item_count: 1,
+                        session_keys: std::collections::BTreeSet::new(),
+                        external_ids: std::collections::BTreeSet::new(),
+                        marked_uncertain: true,
+                    });
+            }
+        }
+        h.ui.mark_import_batch_accepted_with_items(200, &[]);
+        {
+            let tr = h.ui.transient.borrow();
+            let remaining_uncertain = tr
+                .accepted_import_batches
+                .iter()
+                .filter(|b| b.marked_uncertain)
+                .count();
+            assert_eq!(remaining_uncertain, 15);
+            assert!(
+                tr.ambiguous_import_terminal_credits <= remaining_uncertain,
+                "J14: ambiguous_import_terminal_credits ({}) must be clamped <= remaining_uncertain ({remaining_uncertain})",
+                tr.ambiguous_import_terminal_credits
+            );
+        }
     });
 }

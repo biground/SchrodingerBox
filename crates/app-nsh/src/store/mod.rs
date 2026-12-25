@@ -369,6 +369,11 @@ pub struct PageCoordinatorState {
     /// Count of accepted confirmation reads per `(host_id, thread_id)` whose duplicate twin reply
     /// may still arrive after the original request settles (`E02`).
     pub remote_duplicate_twin_counts: HashMap<(String, String), usize>,
+    /// Bounded per-`(host_id, thread_id)` set of remote transcript item sequences received from
+    /// isolated out-of-window / non-adjacent late history pages that must be shielded from
+    /// contaminating `WorkbenchStore`'s contiguous cursor bounds until pagination reaches their
+    /// adjacent boundary (`I01`).
+    pub isolated_remote_history_seqs: HashMap<(String, String), BTreeSet<i64>>,
     /// Set to `true` when `bridge::reducer::reduce` isolated/suppressed the current frame's page
     /// reply or pagination error without emitting a terminal `PageOutcomeNotice` (`E03`).
     pub last_page_event_isolated: bool,
@@ -501,7 +506,7 @@ impl PageCoordinatorState {
     }
 
     /// Records an explicitly invalidated local page generation while enforcing a strict 256-entry
-    /// cap by evicting the oldest generation for the same `(consumer, direction)` first (`H10`).
+    /// cap by evicting the oldest generation for the same `(consumer, direction)` first (`H10`, `J11`).
     pub fn record_invalidated_generation(
         &mut self,
         consumer: PageConsumer,
@@ -509,18 +514,19 @@ impl PageCoordinatorState {
         generation: u64,
     ) {
         const MAX_INVALIDATED_GENERATIONS: usize = 256;
-        self.invalidated_generations
-            .insert((consumer, direction, generation));
+        let inserted = (consumer, direction, generation);
+        self.invalidated_generations.insert(inserted);
         while self.invalidated_generations.len() > MAX_INVALIDATED_GENERATIONS {
             let victim = self
                 .invalidated_generations
                 .iter()
-                .filter(|(c, d, _)| *c == consumer && *d == direction)
+                .filter(|key| **key != inserted && key.0 == consumer && key.1 == direction)
                 .min_by_key(|(_, _, g)| *g)
                 .copied()
                 .or_else(|| {
                     self.invalidated_generations
                         .iter()
+                        .filter(|key| **key != inserted)
                         .min_by_key(|(_, _, g)| *g)
                         .copied()
                 });
@@ -755,6 +761,104 @@ impl PageCoordinatorState {
                 }
             }
         }
+        if self.isolated_remote_history_seqs.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+            let mut inactive: Vec<(String, String)> = self
+                .isolated_remote_history_seqs
+                .keys()
+                .filter(|(h, t)| {
+                    !self.has_active_remote_slot_for(h, t)
+                        && !self.remote_queued_pages.iter().any(|(r, _)| {
+                            r.host_id.as_deref() == Some(h.as_str()) && r.thread_id == *t
+                        })
+                })
+                .cloned()
+                .collect();
+            inactive.sort();
+            let excess = self
+                .isolated_remote_history_seqs
+                .len()
+                .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+            for key in inactive.into_iter().take(excess) {
+                self.isolated_remote_history_seqs.remove(&key);
+            }
+            if self.isolated_remote_history_seqs.len() > MAX_REMOTE_AUX_TARGET_KEYS {
+                let mut all_keys: Vec<(String, String)> =
+                    self.isolated_remote_history_seqs.keys().cloned().collect();
+                all_keys.sort();
+                let rem_excess = self
+                    .isolated_remote_history_seqs
+                    .len()
+                    .saturating_sub(MAX_REMOTE_AUX_TARGET_KEYS);
+                for key in all_keys.into_iter().take(rem_excess) {
+                    self.isolated_remote_history_seqs.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Records out-of-window remote history item sequences from an isolated non-adjacent page
+    /// under a strict per-target cap of 4096 sequences and 32 targets (`I01`).
+    pub fn record_isolated_remote_history_seqs(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        seqs: &[i64],
+    ) {
+        if seqs.is_empty() {
+            return;
+        }
+        const MAX_ISOLATED_SEQS_PER_TARGET: usize = 4096;
+        let set = self
+            .isolated_remote_history_seqs
+            .entry((host_id.to_owned(), thread_id.to_owned()))
+            .or_default();
+        for &seq in seqs {
+            set.insert(seq);
+        }
+        while set.len() > MAX_ISOLATED_SEQS_PER_TARGET {
+            let _ = set.pop_first();
+        }
+        self.prune_remote_aux_maps();
+    }
+
+    /// Returns a snapshot of currently shielded isolated remote history sequences for `(host_id, thread_id)` (`I01`).
+    pub fn isolated_remote_history_seqs_for(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> BTreeSet<i64> {
+        self.isolated_remote_history_seqs
+            .iter()
+            .find(|((h, t), _)| h == host_id && t == thread_id)
+            .map(|(_, set)| set.clone())
+            .unwrap_or_default()
+    }
+
+    /// Removes explicitly unblocked adjacent remote history sequences for `(host_id, thread_id)` (`I01`).
+    pub fn remove_isolated_remote_history_seqs(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        seqs: &BTreeSet<i64>,
+    ) {
+        if seqs.is_empty() {
+            return;
+        }
+        let key = (host_id.to_owned(), thread_id.to_owned());
+        if let Some(set) = self.isolated_remote_history_seqs.get_mut(&key) {
+            for seq in seqs {
+                set.remove(seq);
+            }
+            if set.is_empty() {
+                self.isolated_remote_history_seqs.remove(&key);
+            }
+        }
+    }
+
+    /// Clears all isolated remote history sequences for `(host_id, thread_id)` (`I01`).
+    pub fn clear_isolated_remote_history_seqs(&mut self, host_id: &str, thread_id: &str) {
+        self.isolated_remote_history_seqs
+            .remove(&(host_id.to_owned(), thread_id.to_owned()));
     }
 
     pub fn note_abandoned_remote_in_flight(&mut self, host_id: String, thread_id: String) {
@@ -1020,6 +1124,8 @@ impl PageCoordinatorState {
 
         self.remote_duplicate_twin_counts
             .retain(|(h, t), _| keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt));
+        self.isolated_remote_history_seqs
+            .retain(|(h, t), _| keep.is_some_and(|(kh, kt)| h.as_str() == kh && t.as_str() == kt));
 
         drained
     }
@@ -1089,6 +1195,8 @@ impl PageCoordinatorState {
 
         self.remote_duplicate_twin_counts
             .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+        self.isolated_remote_history_seqs
+            .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
 
         drained
     }
@@ -1149,6 +1257,7 @@ impl PageCoordinatorState {
         }
         self.remote_queued_pages = kept_queued;
         self.clear_remote_duplicate_twins(host_id, thread_id);
+        self.clear_isolated_remote_history_seqs(host_id, thread_id);
 
         drained
     }
@@ -1215,6 +1324,7 @@ impl PageCoordinatorState {
         self.remote_disambiguation_keys.clear();
         self.remote_disambiguating_pending_gens.clear();
         self.remote_duplicate_twin_counts.clear();
+        self.isolated_remote_history_seqs.clear();
         self.last_page_event_isolated = false;
         self.request_workspace_scopes.clear();
         self.invalidated_generations.clear();
@@ -2537,6 +2647,19 @@ pub enum ImportOutcomeAttribution {
     Unattributed,
 }
 
+/// Provenance of a protected remote interaction write awaiting authoritative confirmation (`I03`, `I04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedRemoteWriteOrigin {
+    /// Accepted before `Lagged` / forward gap; its local RPC task has not yet emitted a
+    /// terminal event, so removing it via snapshot reconciliation (`to_clear` or `to_fail`)
+    /// must reserve 1 late-error absorption budget.
+    PreLagUnobservedRpc,
+    /// Promoted after `Lagged` and absorbed 1 ambiguous ID-less `ResolveRemoteInteraction`
+    /// error (which may have belonged either to an earlier slow write `A` or to this write `Q`
+    /// itself). Manual card refresh can unlock it cleanly without reserving new error budget.
+    AbsorbedAmbiguousError,
+}
+
 /// All Stage 2 transient/domain event payloads preserved verbatim by `205` (`P1-8`, `F2`, `F4`)
 /// so `206` / `208` / `211` / `213` / `215` never need to edit `bridge/reducer.rs`.
 #[derive(Debug, Clone, Default)]
@@ -2614,19 +2737,24 @@ pub struct TransientPayloads {
     /// Remaining expected recovery thread IDs confirmed absent/archived by the completing
     /// `AwaitingPinnedHydration` frame so their lingering local locks can be cleared (`G03`).
     pub current_frame_recovery_absent_ids: Vec<String>,
+    /// True when `AwaitingPinnedHydration` reached the bounded partial refetch cap without
+    /// proving remaining expected threads absent (`I02`: preserve unconfirmed caches/tabs/locks).
+    pub current_frame_recovery_unconfirmed_exit: bool,
     /// Authoritative page-0 local thread IDs delivered by the most recent `InitialStateLoaded`
     /// snapshot (`G03`: separates page-0 covered tabs from off-page recovery targets and confirms
     /// truly absent threads during recovery hydration).
     pub last_initial_state_page0_local_ids: BTreeSet<String>,
-    /// Core-accepted remote interaction keys whose outcome became uncertain due to `Lagged` /
-    /// forward gap (`G04`): automatic recovery reopen snapshots MUST NOT unlock these while still
-    /// pending (because the async remote write may still be flying on the wire).
-    pub lag_uncertain_remote_keys: HashSet<SharedInteractionKey>,
+    /// Core-accepted remote interaction keys protected from automatic reopen unlock, tagged with
+    /// their exact provenance (`PreLagUnobservedRpc` vs `AbsorbedAmbiguousError`, `I03`, `I04`).
+    pub protected_remote_writes: HashMap<SharedInteractionKey, ProtectedRemoteWriteOrigin>,
     /// Explicit reconcile tickets initiated by user-triggered manual card refresh (`G04`).
     pub manual_reconcile_tickets: HashSet<u64>,
     /// Per-`(host_id, thread_id)` budget of late `ResolveRemoteInteraction` errors expected from
-    /// previously `Lagged` slow writes unlocked manually via card refresh (`G04`).
+    /// previously `Lagged` slow writes removed by snapshot reconciliation (`G04`, `I03`, `I04`).
     pub abandoned_lag_remote_write_errors: HashMap<(String, String), usize>,
+    /// Preserves active-view ownership across Core's `RemoteThreadClosed -> RemoteThreadOpened`
+    /// reopen sequence when `latest_selection` is `None` and an accepted open is in flight (`J12`).
+    pub reopening_active_remote_without_selection: Option<(String, String)>,
     /// Per-`(host_id, thread_id)` queue of `(skip_prior_opens, ticket)` for Core-accepted remote
     /// reconcile `OpenRemoteThread` reads, ensuring pre-existing in-flight opens never unlock newer
     /// uncertain interactions (`C06`).
@@ -2852,7 +2980,7 @@ impl TransientPayloads {
             self.shared_interaction_attempt_tokens.remove(&rem_key);
             self.accepted_interaction_attempts.remove(&rem_key);
             self.uncertain_accepted_interactions.remove(&rem_key);
-            self.lag_uncertain_remote_keys.remove(&rem_key);
+            self.protected_remote_writes.remove(&rem_key);
             self.shared_interaction_kinds.remove(&rem_key);
             if matches!(
                 self.shared_interaction_submissions.get(&rem_key),
@@ -3987,6 +4115,8 @@ impl UiStore {
         tr.current_frame_matched_hydrate_permit = None;
         tr.current_frame_partial_recovery_hydrate = false;
         tr.current_frame_recovery_absent_ids.clear();
+        tr.current_frame_recovery_unconfirmed_exit = false;
+        tr.reopening_active_remote_without_selection = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
         tr.deferred_remote_reconcile_tickets.clear();
@@ -3995,28 +4125,46 @@ impl UiStore {
     }
 
     /// Returns `true` strictly when the user is currently viewing remote thread `(host_id, thread_id)`
-    /// (`E05`: background reconciliation MUST NEVER issue `OpenRemoteThread` for a non-active view).
+    /// (`E05`, `J12`: background reconciliation MUST NEVER issue `OpenRemoteThread` for a non-active view).
     pub fn is_currently_viewing_remote_thread(&self, host_id: &str, thread_id: &str) -> bool {
         if let Some(sel) = self.latest_selection.borrow().as_ref() {
             return sel.matches_remote(host_id, thread_id);
         }
         let model = self.model.borrow();
-        model.active_thread_id.is_none()
-            && model
-                .active_remote_thread
+        if model.active_thread_id.is_some() {
+            return false;
+        }
+        if model
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+        {
+            return true;
+        }
+        model.active_remote_thread.is_none()
+            && self
+                .transient
+                .borrow()
+                .reopening_active_remote_without_selection
                 .as_ref()
-                .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+                .is_some_and(|(h, t)| h == host_id && t == thread_id)
     }
 
     /// Defers remote reconciliation for `(host_id, thread_id)` until the user explicitly navigates
-    /// back to that remote thread (`E05`).
+    /// back to that remote thread (`E05`, `J09`, `J10`).
     pub fn defer_remote_reconcile_ticket(&self, host_id: String, thread_id: String, ticket: u64) {
         let mut tr = self.transient.borrow_mut();
-        let entry = tr
-            .deferred_remote_reconcile_tickets
-            .entry((host_id, thread_id))
-            .or_insert(0);
-        *entry = (*entry).max(ticket);
+        let key = (host_id, thread_id);
+        let prev = tr.deferred_remote_reconcile_tickets.get(&key).copied();
+        let merged_t = prev.map_or(ticket, |old_t| old_t.max(ticket));
+        tr.deferred_remote_reconcile_tickets.insert(key, merged_t);
+        if let Some(old_t) = prev {
+            let old_manual = tr.manual_reconcile_tickets.remove(&old_t);
+            let new_manual = tr.manual_reconcile_tickets.remove(&ticket);
+            if old_manual || new_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
+        }
     }
 
     /// Consumes any deferred remote reconciliation ticket for `(host_id, thread_id)` (`E05`).
@@ -4042,20 +4190,34 @@ impl UiStore {
     }
 
     /// Moves any backpressured remote reconcile open tickets for `(host_id, thread_id)` into
-    /// `deferred_remote_reconcile_tickets` when the user switches to another session (`E05`).
+    /// `deferred_remote_reconcile_tickets` when the user switches to another session (`E05`, `J09`, `J10`).
     pub fn defer_queued_remote_reconcile_opens_for_target(&self, host_id: &str, thread_id: &str) {
         let key = (host_id.to_owned(), thread_id.to_owned());
         let mut tr = self.transient.borrow_mut();
         if let Some(queue) = tr.queued_remote_reconcile_opens.remove(&key)
-            && let Some(max_ticket) = queue.into_iter().max()
+            && !queue.is_empty()
         {
-            let entry = tr.deferred_remote_reconcile_tickets.entry(key).or_insert(0);
-            *entry = (*entry).max(max_ticket);
+            let mut merged_t = tr
+                .deferred_remote_reconcile_tickets
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            let mut any_manual = merged_t > 0 && tr.manual_reconcile_tickets.remove(&merged_t);
+            for t in queue {
+                if tr.manual_reconcile_tickets.remove(&t) {
+                    any_manual = true;
+                }
+                merged_t = merged_t.max(t);
+            }
+            tr.deferred_remote_reconcile_tickets.insert(key, merged_t);
+            if any_manual {
+                tr.manual_reconcile_tickets.insert(merged_t);
+            }
         }
     }
 
     /// Re-arms a reconcile ticket at the front of `accepted_remote_reconcile_opens` with `skip = 0`
-    /// when an earlier snapshot arrived while unsettled remote writes were still in flight (`E06`).
+    /// when an earlier snapshot arrived while unsettled remote writes were still in flight (`E06`, `J09`).
     pub fn preserve_remote_reconcile_open_ticket(
         &self,
         host_id: String,
@@ -4083,9 +4245,9 @@ impl UiStore {
             }
         };
         if let Some((old_t, merged_t)) = coalesced {
-            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
-                || tr.manual_reconcile_tickets.contains(&ticket);
-            if was_manual {
+            let old_manual = tr.manual_reconcile_tickets.remove(&old_t);
+            let new_manual = tr.manual_reconcile_tickets.remove(&ticket);
+            if old_manual || new_manual {
                 tr.manual_reconcile_tickets.insert(merged_t);
             }
         }
@@ -4101,6 +4263,28 @@ impl UiStore {
             tr.manual_reconcile_tickets.remove(&oldest);
         }
         tr.manual_reconcile_tickets.insert(ticket);
+    }
+
+    /// Removes `ticket` from `manual_reconcile_tickets` when its remote reconcile open could not
+    /// be dispatched (`J09`).
+    pub fn remove_manual_reconcile_ticket(&self, ticket: u64) {
+        self.transient
+            .borrow_mut()
+            .manual_reconcile_tickets
+            .remove(&ticket);
+    }
+
+    /// Merges two remote reconcile tickets into `a.max(b)` while transferring any manual refresh
+    /// privilege and purging both source ticket marks (`J09`, `J10`).
+    pub fn merge_remote_reconcile_tickets(&self, a: u64, b: u64) -> u64 {
+        let merged = a.max(b);
+        let mut tr = self.transient.borrow_mut();
+        let a_manual = tr.manual_reconcile_tickets.remove(&a);
+        let b_manual = tr.manual_reconcile_tickets.remove(&b);
+        if a_manual || b_manual {
+            tr.manual_reconcile_tickets.insert(merged);
+        }
+        merged
     }
 
     /// Returns `true` when `(host_id, thread_id)` already has at least one Core-accepted in-flight
@@ -4397,9 +4581,9 @@ impl UiStore {
             }
         };
         if let Some((old_t, merged_t)) = coalesced {
-            let was_manual = tr.manual_reconcile_tickets.remove(&old_t)
-                || tr.manual_reconcile_tickets.contains(&ticket);
-            if was_manual {
+            let old_manual = tr.manual_reconcile_tickets.remove(&old_t);
+            let new_manual = tr.manual_reconcile_tickets.remove(&ticket);
+            if old_manual || new_manual {
                 tr.manual_reconcile_tickets.insert(merged_t);
             }
         }
@@ -4460,6 +4644,13 @@ impl UiStore {
     pub fn on_remote_open_error(&self, host_id: &str, thread_id: &str) {
         let key = (host_id.to_owned(), thread_id.to_owned());
         let mut tr = self.transient.borrow_mut();
+        if tr
+            .reopening_active_remote_without_selection
+            .as_ref()
+            .is_some_and(|(h, t)| h == host_id && t == thread_id)
+        {
+            tr.reopening_active_remote_without_selection = None;
+        }
         let Some(queue) = tr.accepted_remote_reconcile_opens.get_mut(&key) else {
             return;
         };
@@ -4613,7 +4804,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
-            tr.lag_uncertain_remote_keys.remove(key);
+            tr.protected_remote_writes.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts
                 .retain(|(k, tok)| !(k == key && *tok == expected_attempt));
@@ -4658,7 +4849,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
-            tr.lag_uncertain_remote_keys.remove(key);
+            tr.protected_remote_writes.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.queued_approval_attempts.retain(|(k, _)| k != key);
             tr.shared_interaction_submissions
@@ -4678,7 +4869,7 @@ impl UiStore {
         tr.shared_interaction_attempt_tokens.remove(key);
         tr.accepted_interaction_attempts.remove(key);
         tr.uncertain_accepted_interactions.remove(key);
-        tr.lag_uncertain_remote_keys.remove(key);
+        tr.protected_remote_writes.remove(key);
         tr.shared_interaction_kinds.remove(key);
         tr.queued_approval_attempts.retain(|(k, _)| k != key);
         let removed = tr.shared_interaction_submissions.remove(key).is_some();
@@ -4705,14 +4896,15 @@ impl UiStore {
         let lag_ticket = tr.reconcile_ticket_seq;
         for key in keys {
             if key.host_id.is_some() {
-                tr.lag_uncertain_remote_keys.insert(key.clone());
+                tr.protected_remote_writes
+                    .insert(key.clone(), ProtectedRemoteWriteOrigin::PreLagUnobservedRpc);
             }
             tr.uncertain_accepted_interactions.insert(key, lag_ticket);
         }
-        // E06 + G04: wire-write counters cannot be relied upon after `Lagged`, while remote
-        // accepted writes recorded in `lag_uncertain_remote_keys` remain protected from premature
-        // auto-unlock on recovery reopen snapshots (only disappearance, real result, or explicit
-        // manual refresh unlocks them).
+        // E06 + G04 + I03 + I04: wire-write counters cannot be relied upon after `Lagged`, while
+        // remote accepted writes recorded in `protected_remote_writes` remain protected from
+        // premature auto-unlock on recovery reopen snapshots (only disappearance, real result, or
+        // explicit manual refresh unlocks them).
         tr.remote_unsettled_write_counts.clear();
         tr.remote_unattributed_error_counts.clear();
         tr.deferred_wire_reconcile_snapshots.clear();
@@ -4731,7 +4923,7 @@ impl UiStore {
         for key in keys {
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
-            tr.lag_uncertain_remote_keys.remove(&key);
+            tr.protected_remote_writes.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
             let kind = tr.shared_interaction_kinds.remove(&key);
             if matches!(
@@ -4759,10 +4951,12 @@ impl UiStore {
         tr.current_frame_matched_hydrate_permit = None;
         tr.current_frame_partial_recovery_hydrate = false;
         tr.current_frame_recovery_absent_ids.clear();
+        tr.current_frame_recovery_unconfirmed_exit = false;
         tr.last_initial_state_page0_local_ids.clear();
-        tr.lag_uncertain_remote_keys.clear();
+        tr.protected_remote_writes.clear();
         tr.manual_reconcile_tickets.clear();
         tr.abandoned_lag_remote_write_errors.clear();
+        tr.reopening_active_remote_without_selection = None;
         tr.accepted_remote_reconcile_opens.clear();
         tr.queued_remote_reconcile_opens.clear();
         tr.deferred_remote_reconcile_tickets.clear();
@@ -4932,12 +5126,12 @@ impl UiStore {
                 still_pending_tracked.push((key, marked_ticket));
             }
         }
-        // E06 + G04: Pass 1 deducts cleared interactions from `remote_unsettled_write_counts`;
-        // Pass 2 NEVER unlocks still-pending uncertain interactions while any accepted write is
-        // flying on the wire (`remaining_in_flight > 0`) OR when the key is a post-`Lagged` remote
-        // slow write (`lag_uncertain_remote_keys`) and `confirmed_ticket` is NOT an explicit
-        // user-initiated manual refresh ticket!
-        let (remaining_in_flight, is_manual_ticket, lag_remote_flags) = {
+        // E06 + G04 + I03 + I04: Pass 1 deducts cleared interactions from
+        // `remote_unsettled_write_counts`; Pass 2 NEVER unlocks still-pending protected remote
+        // writes on non-manual snapshots (`!is_manual_ticket`). On explicit manual refresh
+        // (`is_manual_ticket == true`), `AbsorbedAmbiguousError` (or `remaining_in_flight == 0`)
+        // unlocks cleanly to `Failed` so the user can retry and queued successors advance.
+        let (remaining_in_flight, is_manual_ticket, protected_origins) = {
             let rt_key = (host_id.to_owned(), thread_id.to_owned());
             let mut tr = self.transient.borrow_mut();
             if !to_clear.is_empty()
@@ -4955,28 +5149,30 @@ impl UiStore {
                 .unwrap_or(0);
             let is_manual =
                 confirmed_ticket.is_some_and(|t| tr.manual_reconcile_tickets.remove(&t));
-            let flags: Vec<bool> = still_pending_tracked
+            let origins: Vec<Option<ProtectedRemoteWriteOrigin>> = still_pending_tracked
                 .iter()
-                .map(|(k, _)| tr.lag_uncertain_remote_keys.contains(k))
+                .map(|(k, _)| tr.protected_remote_writes.get(k).copied())
                 .collect();
-            (rem, is_manual, flags)
+            (rem, is_manual, origins)
         };
         let mut to_fail = Vec::new();
         let mut blocked_by_in_flight = false;
-        for ((key, marked_ticket), is_lag_remote) in still_pending_tracked
+        for ((key, marked_ticket), protected_origin) in still_pending_tracked
             .into_iter()
-            .zip(lag_remote_flags.into_iter())
+            .zip(protected_origins.into_iter())
         {
             let ticket_ready = matches!(
                 (marked_ticket, confirmed_ticket),
                 (Some(marked), Some(confirmed)) if confirmed >= marked
             );
-            if is_lag_remote && !is_manual_ticket {
-                // G04: auto recovery reopen snapshot CANNOT distinguish a dropped error from an
-                // async remote write still flying on the wire — keep `InFlight + uncertain`!
+            if protected_origin.is_some() && !is_manual_ticket {
+                // G04 + I03 + I04: auto recovery reopen snapshot CANNOT distinguish a dropped
+                // error from an async remote write still flying on the wire — keep `InFlight + uncertain`!
                 continue;
             }
-            if remaining_in_flight == 0 && ticket_ready {
+            let manual_absorbed_ready = is_manual_ticket
+                && protected_origin == Some(ProtectedRemoteWriteOrigin::AbsorbedAmbiguousError);
+            if (remaining_in_flight == 0 || manual_absorbed_ready) && ticket_ready {
                 to_fail.push(key);
             } else if remaining_in_flight > 0 && ticket_ready {
                 blocked_by_in_flight = true;
@@ -5078,15 +5274,28 @@ impl UiStore {
         let mut failed_remote_counts: HashMap<(String, String), usize> = HashMap::new();
         let mut tr = self.transient.borrow_mut();
         for key in to_clear {
-            if let Some(ref h) = key.host_id {
-                touched_remotes.insert((h.clone(), key.thread_id.clone()));
+            let remote_target = key.host_id.clone().map(|h| (h, key.thread_id.clone()));
+            if let Some(ref rt) = remote_target {
+                touched_remotes.insert(rt.clone());
             }
+            let protected_origin = tr.protected_remote_writes.remove(&key);
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
-            tr.lag_uncertain_remote_keys.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
+                // I04: even when an earlier pre-`Lagged` remote write `A` has already disappeared
+                // from the remote snapshot (`to_clear`), its local RPC worker may still emit 1 late
+                // ID-less `Error("ResolveRemoteInteraction(H/T)")` — reserve 1 budget to shield `Q`!
+                if let Some(rt) = remote_target
+                    && protected_origin == Some(ProtectedRemoteWriteOrigin::PreLagUnobservedRpc)
+                {
+                    const MAX_ABANDONED_LAG_REMOTE_ERRORS: usize = 16;
+                    let budget = tr.abandoned_lag_remote_write_errors.entry(rt).or_insert(0);
+                    *budget = budget
+                        .saturating_add(1)
+                        .min(MAX_ABANDONED_LAG_REMOTE_ERRORS);
+                }
                 changed += 1;
             }
         }
@@ -5095,7 +5304,7 @@ impl UiStore {
             if let Some(ref rt) = remote_target {
                 touched_remotes.insert(rt.clone());
             }
-            let was_lag_remote = tr.lag_uncertain_remote_keys.remove(&key);
+            let protected_origin = tr.protected_remote_writes.remove(&key);
             tr.accepted_interaction_attempts.remove(&key);
             tr.uncertain_accepted_interactions.remove(&key);
             tr.shared_interaction_attempt_tokens.remove(&key);
@@ -5112,7 +5321,9 @@ impl UiStore {
                 );
                 if let Some(rt) = remote_target {
                     *failed_remote_counts.entry(rt.clone()).or_insert(0) += 1;
-                    if was_lag_remote {
+                    // I03 + I04: ONLY a `PreLagUnobservedRpc` write may still emit a late
+                    // ID-less error; an `AbsorbedAmbiguousError` write already absorbed that error!
+                    if protected_origin == Some(ProtectedRemoteWriteOrigin::PreLagUnobservedRpc) {
                         const MAX_ABANDONED_LAG_REMOTE_ERRORS: usize = 16;
                         let budget = tr.abandoned_lag_remote_write_errors.entry(rt).or_insert(0);
                         *budget = budget
@@ -5241,7 +5452,7 @@ impl UiStore {
                 removed_accepted_remote += 1;
             }
             tr.uncertain_accepted_interactions.remove(&key);
-            tr.lag_uncertain_remote_keys.remove(&key);
+            tr.protected_remote_writes.remove(&key);
             tr.shared_interaction_kinds.remove(&key);
             tr.queued_approval_attempts.retain(|(k, _)| k != &key);
             if tr.shared_interaction_submissions.remove(&key).is_some() {
@@ -5266,6 +5477,19 @@ impl UiStore {
                 thread_id,
                 "同会话其余远端交互已结算，权威快照确认该交互仍待处理，请重试",
             );
+        } else if let Some(hid) = host_id
+            && removed_accepted_remote == 0
+        {
+            // I04: a late `RemoteInteractionResolved` that did not match any currently accepted
+            // remote write proves a previously snapshot-removed pre-`Lagged` RPC succeeded, so
+            // decrement its reserved late-error budget!
+            let rt_key = (hid.to_owned(), thread_id.to_owned());
+            if let Some(budget) = tr.abandoned_lag_remote_write_errors.get_mut(&rt_key) {
+                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    tr.abandoned_lag_remote_write_errors.remove(&rt_key);
+                }
+            }
         }
         removed
     }
@@ -5348,9 +5572,11 @@ impl UiStore {
         } else {
             None
         };
-        // G04: if a previously `Lagged` slow remote write was manually unlocked via card refresh,
-        // absorb at most 1 late `ResolveRemoteInteraction(H/T)` error per unlocked slow write so
-        // it NEVER blindly kills a newly promoted successor `Q`!
+        // G04 + I03 + I04: if a previously `Lagged` slow remote write was removed via snapshot
+        // reconciliation (`to_clear` or `to_fail`), absorb at most 1 late `ResolveRemoteInteraction`
+        // error per removed slow write so it NEVER blindly kills a newly promoted successor `Q`,
+        // while ALSO decrementing `remote_unsettled_write_counts` so that if this error actually
+        // belonged to `Q`, explicit manual card refresh on `Q` cleanly unlocks `Q` (zero deadlock)!
         if let Some(ref rt_key) = remote_err_key
             && let Some(budget) = tr.abandoned_lag_remote_write_errors.get_mut(rt_key)
             && *budget > 0
@@ -5359,13 +5585,22 @@ impl UiStore {
             if *budget == 0 {
                 tr.abandoned_lag_remote_write_errors.remove(rt_key);
             }
+            if let Some(cnt) = tr.remote_unsettled_write_counts.get_mut(rt_key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    tr.remote_unsettled_write_counts.remove(rt_key);
+                }
+            }
             if !candidates.is_empty() {
                 tr.reconcile_ticket_seq = tr.reconcile_ticket_seq.saturating_add(1);
                 let ticket = tr.reconcile_ticket_seq;
                 for key in candidates {
-                    tr.lag_uncertain_remote_keys.insert(key.clone());
+                    tr.protected_remote_writes
+                        .entry(key.clone())
+                        .or_insert(ProtectedRemoteWriteOrigin::AbsorbedAmbiguousError);
                     tr.uncertain_accepted_interactions.insert(key, ticket);
                 }
+                tr.reconcile_remote_write_counters_for(&rt_key.0, &rt_key.1);
             }
             return InteractionErrorAttribution::default();
         }
@@ -5382,7 +5617,7 @@ impl UiStore {
             tr.shared_interaction_attempt_tokens.remove(key);
             tr.accepted_interaction_attempts.remove(key);
             tr.uncertain_accepted_interactions.remove(key);
-            tr.lag_uncertain_remote_keys.remove(key);
+            tr.protected_remote_writes.remove(key);
             tr.shared_interaction_kinds.remove(key);
             tr.shared_interaction_submissions.insert(
                 key.clone(),
@@ -5551,6 +5786,16 @@ impl UiStore {
                 .position(|b| b.marked_uncertain)
             {
                 tr.accepted_import_batches.remove(pos);
+                // J14: keep `ambiguous_import_terminal_credits` strictly conserved when evicting
+                // an uncertain candidate at capacity so credits never exceed remaining uncertain batches.
+                let remaining_uncertain = tr
+                    .accepted_import_batches
+                    .iter()
+                    .filter(|b| b.marked_uncertain)
+                    .count();
+                tr.ambiguous_import_terminal_credits = tr
+                    .ambiguous_import_terminal_credits
+                    .min(remaining_uncertain);
             } else {
                 let _ = tr.accepted_import_batches.pop_front();
             }
@@ -6522,13 +6767,20 @@ impl UiStore {
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
             tr.deferred_wire_reconcile_snapshots
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
-            tr.lag_uncertain_remote_keys.retain(|k| {
+            tr.protected_remote_writes.retain(|k, _| {
                 k.host_id
                     .as_deref()
                     .is_none_or(|h| !hosts.iter().any(|target| target == h))
             });
             tr.abandoned_lag_remote_write_errors
                 .retain(|(h, _), _| !hosts.iter().any(|target| target == h));
+            if tr
+                .reopening_active_remote_without_selection
+                .as_ref()
+                .is_some_and(|(h, _)| hosts.iter().any(|target| target == h))
+            {
+                tr.reopening_active_remote_without_selection = None;
+            }
         }
         let _ = self.drain_serialized_remote_interactions_for_hosts(
             hosts,
