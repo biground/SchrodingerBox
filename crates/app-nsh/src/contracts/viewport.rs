@@ -99,6 +99,12 @@ pub struct GhostPresentTracker {
     window_active: bool,
     window_occluded: bool,
     last_confirmed_frame_id: u64,
+    /// Monotonic frame lower bound advanced on blur, occlusion, window switch, skipped/failed
+    /// frames, and receipts rejected while inactive/occluded so pre-blur receipts can NEVER pass
+    /// after refocus (`Prep-E`).
+    frame_floor: u64,
+    /// Monotonic invalidation generation incremented on blur, occlusion, or window switch (`Prep-E`).
+    invalidation_generation: u64,
     pending_by_owner: HashMap<String, GhostPresentKey>,
     presented_by_owner: HashMap<String, GhostPresentReceipt>,
 }
@@ -117,37 +123,71 @@ impl GhostPresentTracker {
             window_active: true,
             window_occluded: false,
             last_confirmed_frame_id: 0,
+            frame_floor: 0,
+            invalidation_generation: 0,
             pending_by_owner: HashMap::new(),
             presented_by_owner: HashMap::new(),
         }
     }
 
-    /// Updates the expected workbench window ID, invalidating prior presented receipts if changed.
+    /// Returns the monotonic invalidation generation incremented on blur/occlusion/window switch.
+    pub const fn invalidation_generation(&self) -> u64 {
+        self.invalidation_generation
+    }
+
+    /// Returns the minimum strictly valid `frame_id` required for the next confirmation (`Prep-E`).
+    pub const fn min_valid_frame_id(&self) -> u64 {
+        self.frame_floor.saturating_add(1)
+    }
+
+    fn invalidate_pending_and_presented(&mut self) {
+        self.pending_by_owner.clear();
+        self.presented_by_owner.clear();
+        self.invalidation_generation = self.invalidation_generation.saturating_add(1);
+        self.frame_floor = self.frame_floor.max(self.last_confirmed_frame_id);
+    }
+
+    /// Updates the expected workbench window ID, invalidating both pending and presented state
+    /// and syncing the frame lower bound only when the window ID actually changes (`Prep-E`, `P2-04`).
     pub fn set_expected_window_id(&mut self, window_id: impl Into<String>) {
         let next = window_id.into();
         if self.expected_window_id != next {
             self.expected_window_id = next;
-            self.presented_by_owner.clear();
+            self.invalidate_pending_and_presented();
         }
     }
 
-    /// Updates window focus/active state; losing focus immediately invalidates presented receipts.
+    /// Updates window focus/active state; losing focus immediately invalidates BOTH pending and
+    /// presented keys idempotently without drifting `frame_floor` on repeated blur calls (`Prep-E`, `P2-04`).
     pub fn set_window_active(&mut self, active: bool) {
+        let was_active = self.window_active;
         self.window_active = active;
         if !active {
-            self.presented_by_owner.clear();
+            if was_active {
+                self.invalidate_pending_and_presented();
+            } else {
+                self.pending_by_owner.clear();
+                self.presented_by_owner.clear();
+            }
         }
     }
 
-    /// Updates occlusion/minimized state; occluded windows invalidate presented receipts.
+    /// Updates occlusion/minimized state; occluded windows invalidate BOTH pending and presented
+    /// keys idempotently without drifting `frame_floor` on repeated calls (`Prep-E`, `P2-04`).
     pub fn set_window_occluded(&mut self, occluded: bool) {
+        let was_occluded = self.window_occluded;
         self.window_occluded = occluded;
         if occluded {
-            self.presented_by_owner.clear();
+            if !was_occluded {
+                self.invalidate_pending_and_presented();
+            } else {
+                self.pending_by_owner.clear();
+                self.presented_by_owner.clear();
+            }
         }
     }
 
-    /// Invalidates all presented receipts when the workbench window blurs (`Prep-E`).
+    /// Invalidates all pending and presented receipts when the workbench window blurs (`Prep-E`).
     pub fn invalidate_on_window_blur(&mut self) {
         self.set_window_active(false);
     }
@@ -157,6 +197,9 @@ impl GhostPresentTracker {
     pub fn record_frame_skipped_or_failed(&mut self, frame_id: u64) {
         if frame_id > self.last_confirmed_frame_id {
             self.last_confirmed_frame_id = frame_id;
+        }
+        if frame_id > self.frame_floor {
+            self.frame_floor = frame_id;
         }
         self.presented_by_owner.clear();
     }
@@ -172,14 +215,20 @@ impl GhostPresentTracker {
     /// Confirms presentation strictly when:
     /// - the expected window is active and unoccluded,
     /// - `receipt.window_id` matches `expected_window_id`,
-    /// - `receipt.frame_id` is non-zero and strictly greater than `last_confirmed_frame_id`, and
+    /// - `receipt.frame_id` is non-zero and strictly greater than BOTH `last_confirmed_frame_id`
+    ///   and `frame_floor`, and
     /// - `receipt.key` matches the currently pending key for that owner (`Prep-E`).
     pub fn confirm_presented(&mut self, receipt: GhostPresentReceipt) -> bool {
-        if !self.window_active
-            || self.window_occluded
-            || receipt.window_id != self.expected_window_id
+        if !self.window_active || self.window_occluded {
+            if receipt.window_id == self.expected_window_id && receipt.frame_id > self.frame_floor {
+                self.frame_floor = receipt.frame_id;
+            }
+            return false;
+        }
+        if receipt.window_id != self.expected_window_id
             || receipt.frame_id == 0
             || receipt.frame_id <= self.last_confirmed_frame_id
+            || receipt.frame_id <= self.frame_floor
         {
             return false;
         }
@@ -189,6 +238,7 @@ impl GhostPresentTracker {
             .is_some_and(|pending| pending == &receipt.key);
         if matches_pending {
             self.last_confirmed_frame_id = receipt.frame_id;
+            self.frame_floor = self.frame_floor.max(receipt.frame_id);
             self.presented_by_owner
                 .insert(receipt.key.owner.clone(), receipt);
             true
@@ -208,6 +258,7 @@ impl GhostPresentTracker {
                 && r.window_id == self.expected_window_id
                 && r.frame_id > 0
                 && r.frame_id >= self.last_confirmed_frame_id
+                && r.frame_id >= self.frame_floor
         })
     }
 
@@ -224,7 +275,10 @@ impl GhostPresentTracker {
         self.presented_by_owner.get(&key.owner).is_some_and(|r| {
             &r.key == key
                 && r.window_id == window_id
-                && r.frame_id >= min_frame_id.max(self.last_confirmed_frame_id)
+                && r.frame_id
+                    >= min_frame_id
+                        .max(self.last_confirmed_frame_id)
+                        .max(self.frame_floor)
                 && r.frame_id > 0
         })
     }
@@ -359,12 +413,15 @@ impl VisibleContentScope {
     }
 
     /// Returns `true` strictly when `content` belongs to this painted visible scope.
+    ///
+    /// Zero-visible-row guard: an empty `visible_item_ids` NEVER matches or signs an entire
+    /// thread — callers MUST supply the non-empty row IDs actually painted in this frame.
     pub fn matches(&self, content: &LatencyContentKey) -> bool {
         if content.host_id != self.host_id || content.thread_id != self.thread_id {
             return false;
         }
         if self.visible_item_ids.is_empty() {
-            return true;
+            return false;
         }
         content
             .item_id
@@ -462,6 +519,23 @@ struct LatencyTelemetryState {
 
 static LATENCY_STATE: OnceLock<Mutex<LatencyTelemetryState>> = OnceLock::new();
 
+#[cfg(test)]
+static GLOBAL_LATENCY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes unit tests that touch process-global latency telemetry (`LATENCY_STATE`,
+/// `REPLAY_ENQUEUE_LOOKUP`) or viewport/ghost hooks (`TABLE_VIEWPORT_*_HOOK`,
+/// `GHOST_PRESENT_*_HOOK`), including `PumpDriver` tests that flush streaming deltas into
+/// [`record_render_latency`].
+///
+/// Lock-order invariant: any test that also holds `test_preferences_lock()` / `PrefsTestGuard`
+/// MUST acquire it BEFORE calling `test_latency_telemetry_lock()`.
+#[cfg(test)]
+pub(crate) fn test_latency_telemetry_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_LATENCY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn latency_state_cell() -> &'static Mutex<LatencyTelemetryState> {
     LATENCY_STATE.get_or_init(|| Mutex::new(LatencyTelemetryState::default()))
 }
@@ -519,17 +593,16 @@ pub fn record_render_latency(sample: RenderLatencySample) {
     }
 }
 
-/// Records an explicit frame outcome (`Presented`, `Skipped`, or `Failed`) strictly for unshown
-/// samples matching `window_id`, `visible_scope`, and `sample.seq <= through_seq` (`R2-07`).
-///
-/// Guarantees one window frame NEVER signs hidden sessions or unmounted/non-visible rows.
-pub fn mark_render_latency_frame_outcome_for_scope(
+fn mark_render_latency_frame_outcome_matching<F>(
     window_id: &str,
-    visible_scope: &VisibleContentScope,
     through_seq: u64,
     outcome: LatencyPresentState,
     at: Option<Instant>,
-) -> usize {
+    mut content_matches: F,
+) -> usize
+where
+    F: FnMut(&LatencyContentKey) -> bool,
+{
     if outcome == LatencyPresentState::Unshown {
         return 0;
     }
@@ -547,7 +620,7 @@ pub fn mark_render_latency_frame_outcome_for_scope(
             if sample.present_state == LatencyPresentState::Unshown
                 && sample.window_id == window_id
                 && sample.seq <= through_seq
-                && visible_scope.matches(&sample.content)
+                && content_matches(&sample.content)
             {
                 sample.present_state = outcome;
                 match outcome {
@@ -589,6 +662,22 @@ pub fn mark_render_latency_frame_outcome_for_scope(
     updated
 }
 
+/// Records an explicit frame outcome (`Presented`, `Skipped`, or `Failed`) strictly for unshown
+/// samples matching `window_id`, `visible_scope`, and `sample.seq <= through_seq` (`R2-07`).
+///
+/// Guarantees one window frame NEVER signs hidden sessions or unmounted/non-visible rows.
+pub fn mark_render_latency_frame_outcome_for_scope(
+    window_id: &str,
+    visible_scope: &VisibleContentScope,
+    through_seq: u64,
+    outcome: LatencyPresentState,
+    at: Option<Instant>,
+) -> usize {
+    mark_render_latency_frame_outcome_matching(window_id, through_seq, outcome, at, |content| {
+        visible_scope.matches(content)
+    })
+}
+
 /// Backfills `presented_at` & `LatencyPresentState::Presented` strictly for unshown samples
 /// matching `window_id`, `visible_scope`, and `sample.seq <= through_seq` (`R2-07`).
 pub fn mark_render_latency_presented_for_scope(
@@ -606,18 +695,27 @@ pub fn mark_render_latency_presented_for_scope(
     )
 }
 
-/// Backfills `presented_at` strictly for unscoped samples (`content.thread_id.is_empty()`)
-/// targeting `window_id` with `sample.seq <= through_seq`.
+/// Backfills `presented_at` strictly for explicitly unscoped window-level samples
+/// (`host_id.is_none() && thread_id.is_empty() && item_id.is_none()`) targeting `window_id` with
+/// `sample.seq <= through_seq`.
 ///
-/// Thread-bound samples MUST be signed via [`mark_render_latency_presented_for_scope`] so one
-/// window frame never blindly endorses hidden sessions or unmounted rows (`R2-07`).
+/// Thread-bound samples MUST be signed via [`mark_render_latency_presented_for_scope`] with a
+/// non-empty `visible_item_ids` set so one window frame never blindly endorses hidden sessions or
+/// unmounted rows (`R2-07`).
 pub fn mark_render_latency_presented_for_window(
     window_id: &str,
     through_seq: u64,
     presented_at: Instant,
 ) -> usize {
-    let unscoped = VisibleContentScope::default();
-    mark_render_latency_presented_for_scope(window_id, &unscoped, through_seq, presented_at)
+    mark_render_latency_frame_outcome_matching(
+        window_id,
+        through_seq,
+        LatencyPresentState::Presented,
+        Some(presented_at),
+        |content| {
+            content.host_id.is_none() && content.thread_id.is_empty() && content.item_id.is_none()
+        },
+    )
 }
 
 /// Backfills `presented_at` for `"workbench"` window samples with `sample.seq <= through_seq`.
@@ -723,39 +821,68 @@ mod tests {
             presented_at: Instant::now(),
         }));
 
+        // Prep-E: refocusing without re-registering MUST still reject pre-blur receipts!
         tracker.set_window_active(true);
-        tracker.set_window_occluded(true);
         assert!(!tracker.confirm_presented(GhostPresentReceipt {
             key: key.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 5,
             presented_at: Instant::now(),
         }));
-        tracker.set_window_occluded(false);
+        assert!(!tracker.is_presented_for(&key, "workbench", 1));
 
-        assert!(tracker.confirm_presented(GhostPresentReceipt {
-            key: key.clone(),
+        let key_after_blur = GhostPresentKey {
+            layout_rev: key.layout_rev + 1,
+            ..key.clone()
+        };
+        tracker.mark_candidate_pending(key_after_blur.clone());
+        tracker.set_window_occluded(true);
+        assert!(!tracker.confirm_presented(GhostPresentReceipt {
+            key: key_after_blur.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 6,
             presented_at: Instant::now(),
         }));
-        assert!(tracker.is_presented(&key));
-
-        tracker.record_frame_skipped_or_failed(7);
-        assert!(!tracker.is_presented(&key));
+        tracker.set_window_occluded(false);
+        // Pre-occlusion pending key was invalidated -> receipt must be rejected until re-registered.
         assert!(!tracker.confirm_presented(GhostPresentReceipt {
-            key: key.clone(),
+            key: key_after_blur.clone(),
             window_id: "workbench".to_owned(),
             frame_id: 7,
             presented_at: Instant::now(),
         }));
 
+        let key_after_occlude = GhostPresentKey {
+            layout_rev: key_after_blur.layout_rev + 1,
+            ..key_after_blur.clone()
+        };
+        tracker.mark_candidate_pending(key_after_occlude.clone());
+        let next_valid_frame = tracker.min_valid_frame_id();
+        assert!(tracker.confirm_presented(GhostPresentReceipt {
+            key: key_after_occlude.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: next_valid_frame,
+            presented_at: Instant::now(),
+        }));
+        assert!(tracker.is_presented(&key_after_occlude));
+
+        let skipped_frame = next_valid_frame + 1;
+        tracker.record_frame_skipped_or_failed(skipped_frame);
+        assert!(!tracker.is_presented(&key_after_occlude));
+        assert!(!tracker.confirm_presented(GhostPresentReceipt {
+            key: key_after_occlude.clone(),
+            window_id: "workbench".to_owned(),
+            frame_id: skipped_frame,
+            presented_at: Instant::now(),
+        }));
+
         tracker.invalidate_owner("thr-1");
-        assert!(!tracker.is_presented(&key));
+        assert!(!tracker.is_presented(&key_after_occlude));
     }
 
     #[test]
     fn latency_presented_backfill_scopes_strictly_by_window_id_and_visible_content() {
+        let _latency_guard = test_latency_telemetry_lock();
         reset_render_latency_telemetry();
         let t0 = Instant::now();
         record_render_latency(RenderLatencySample {

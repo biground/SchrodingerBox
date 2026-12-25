@@ -24,6 +24,14 @@ use super::ingress::collect_local_hydration_ids;
 
 /// Bounded per-stage timeout for runtime recovery phases before emitting `RecoveryTimeout` (`R2-05`).
 pub const RECOVERY_STAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Bounded cap on per-stage superseded-reply ambiguity counter and matching confirmation re-fetch
+/// budget (`R2-05`, `P2-03`): aligning both bounds guarantees any burst of `>= 4` consecutive
+/// `Lagged` overflows (whether prior snapshots are all lost or all delayed) deterministically
+/// proves freshness and succeeds within bounded steps without a false 6 s timeout.
+pub const MAX_STALE_DRAIN_PER_STAGE: usize = 16;
+/// Maximum bounded confirmation re-fetches allowed per recovery stage after dropping an ambiguous
+/// post-`Lagged` reply (`R2-05`, `P2-03`).
+pub const MAX_CONFIRM_REFETCHES_PER_STAGE: usize = MAX_STALE_DRAIN_PER_STAGE;
 
 /// Per-subscription bridge metrics required by `WO-200 §6.3`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,14 +180,32 @@ impl RecoveryCommand {
     }
 }
 
+/// Tracks whether the active recovery stage's command is still unaccepted in backpressure or has
+/// been confirmed accepted by Core (`R2-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageCommandState {
+    /// Emitted in `PumpStepOutcome` and not yet reported backpressured or accepted.
+    #[default]
+    PendingDispatch,
+    /// Attempted dispatch and hit `CommandSendError::Backpressure` (100% unaccepted by Core).
+    BackpressuredUnaccepted,
+    /// Confirmed accepted by Core (`count` accepted commands in the current stage).
+    Accepted { count: usize },
+}
+
 /// Classification performed strictly BEFORE `reduce()` or stream binding (`R2-05`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum RecoveryEventDisposition {
     /// Proceed with normal `reduce()` and subsequent coordinator stage progression.
     Accept,
-    /// Stale snapshot / mismatched target from an earlier generation: drop BEFORE `reduce()`
-    /// and NEVER advance the active recovery generation or rebind streams.
+    /// Stale snapshot / mismatched target from an earlier generation or unsolicited Idle reply:
+    /// drop BEFORE `reduce()` and NEVER advance the active recovery generation or rebind streams.
     DropStale,
+    /// Ambiguous reply arrived while prior-generation in-flight replies could still exist AND the
+    /// current stage's command was already accepted: drop BEFORE `reduce()` without mutating model
+    /// and dispatch one bounded confirmation re-fetch so recovery still succeeds when the old
+    /// reply was genuinely dropped by a second `Lagged` overflow (`R2-05`).
+    DropAmbiguousAndRefetch(RecoveryCommand),
 }
 
 /// Active single-flight recovery stage following a `SubscriberFrame::Lagged` or forward gap.
@@ -216,12 +242,22 @@ pub struct RecoveryCoordinator {
     isolated_remote_thread: Option<(String, String)>,
     pending_local_thread: Option<String>,
     pending_remote_thread: Option<(String, String, Option<String>)>,
-    /// Whether the active stage's command has been confirmed accepted by Core (`R2-05`).
-    current_stage_command_accepted: bool,
-    /// Number of superseded `InitialStateLoaded` responses still in flight from earlier generations.
+    /// Dispatch / acceptance state of the active stage's recovery command (`R2-05`).
+    stage_command_state: StageCommandState,
+    /// Number of superseded `InitialStateLoaded` responses potentially still in flight from
+    /// earlier generations (may also have been dropped in a second `Lagged` overflow).
     stale_initial_to_drain: usize,
-    /// Number of superseded `PinnedThreadsHydrated` responses still in flight from earlier generations.
+    /// Number of superseded `PinnedThreadsHydrated` responses potentially still in flight from
+    /// earlier generations (may also have been dropped in a second `Lagged` overflow).
     stale_hydrate_to_drain: usize,
+    /// Number of bounded confirmation re-fetches emitted in the current recovery stage (`R2-05`).
+    confirm_refetch_count: usize,
+    /// Blocks unsolicited/late `InitialStateLoaded` arriving in `Idle` after cold-start or a
+    /// finished/failed/timed-out recovery cycle (`R2-05`).
+    block_unsolicited_idle_initial: bool,
+    /// Blocks unsolicited/late `PinnedThreadsHydrated` arriving in `Idle` after cold-start or a
+    /// finished/failed/timed-out recovery cycle (`R2-05`).
+    block_unsolicited_idle_hydrate: bool,
     /// Superseded local `SelectThread` responses still in flight from earlier generations/targets.
     stale_local_to_drain: Vec<String>,
     /// Superseded remote `OpenRemoteThread` responses still in flight from earlier generations/targets.
@@ -248,9 +284,12 @@ impl Default for RecoveryCoordinator {
             isolated_remote_thread: None,
             pending_local_thread: None,
             pending_remote_thread: None,
-            current_stage_command_accepted: false,
+            stage_command_state: StageCommandState::PendingDispatch,
             stale_initial_to_drain: 0,
             stale_hydrate_to_drain: 0,
+            confirm_refetch_count: 0,
+            block_unsolicited_idle_initial: false,
+            block_unsolicited_idle_hydrate: false,
             stale_local_to_drain: Vec::new(),
             stale_remote_to_drain: Vec::new(),
             stage_deadline: None,
@@ -353,36 +392,75 @@ impl RecoveryCoordinator {
     }
 
     /// Records that `CoreRuntime` accepted a recovery command matching the current stage (`R2-05`).
-    /// Enables exact single-flight stale-response draining if a newer `Lagged` supersedes it.
+    /// Enables exact single-flight stale-response tracking if a newer `Lagged` supersedes it.
     pub fn record_command_accepted(&mut self, meta: &RecoveryCommandMeta) {
         if self.is_meta_valid(meta) {
-            self.current_stage_command_accepted = true;
+            let next_count = match self.stage_command_state {
+                StageCommandState::Accepted { count } => count.saturating_add(1),
+                StageCommandState::PendingDispatch | StageCommandState::BackpressuredUnaccepted => {
+                    1
+                }
+            };
+            self.stage_command_state = StageCommandState::Accepted { count: next_count };
         }
     }
 
+    /// Records that a recovery command matching the current stage hit `Backpressure` and is still
+    /// queued unaccepted (`R2-05`): while unaccepted, any arriving same-type snapshot is 100% stale.
+    pub fn record_command_backpressured(&mut self, meta: &RecoveryCommandMeta) {
+        if self.is_meta_valid(meta)
+            && matches!(self.stage_command_state, StageCommandState::PendingDispatch)
+        {
+            self.stage_command_state = StageCommandState::BackpressuredUnaccepted;
+        }
+    }
+
+    /// Re-arms acceptance of one `InitialStateLoaded` reply in `Idle` (e.g. startup watchdog retry).
+    pub fn allow_idle_initial_snapshot(&mut self) {
+        self.block_unsolicited_idle_initial = false;
+    }
+
+    /// Re-arms acceptance of one `PinnedThreadsHydrated` reply in `Idle` after explicit hydration.
+    pub fn allow_idle_pinned_hydration(&mut self) {
+        self.block_unsolicited_idle_hydrate = false;
+    }
+
     fn note_superseded_in_flight(&mut self) {
-        if !self.current_stage_command_accepted {
+        let accepted_count = match self.stage_command_state {
+            StageCommandState::Accepted { count } => count,
+            StageCommandState::PendingDispatch | StageCommandState::BackpressuredUnaccepted => 0,
+        };
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
+        if accepted_count == 0 {
             return;
         }
-        self.current_stage_command_accepted = false;
         match &self.stage {
             RecoveryStage::Idle => {}
             RecoveryStage::AwaitingInitialState { .. } => {
-                self.stale_initial_to_drain = self.stale_initial_to_drain.saturating_add(1);
+                self.stale_initial_to_drain = self
+                    .stale_initial_to_drain
+                    .saturating_add(accepted_count)
+                    .min(MAX_STALE_DRAIN_PER_STAGE);
             }
             RecoveryStage::AwaitingPinnedHydration { .. } => {
-                self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_add(1);
+                self.stale_hydrate_to_drain = self
+                    .stale_hydrate_to_drain
+                    .saturating_add(accepted_count)
+                    .min(MAX_STALE_DRAIN_PER_STAGE);
             }
             RecoveryStage::AwaitingActiveThreadReload {
                 target_local_thread,
                 target_remote,
                 ..
             } => {
-                if let Some(tid) = target_local_thread {
-                    self.stale_local_to_drain.push(tid.clone());
-                }
-                if let Some((h, t, _)) = target_remote {
-                    self.stale_remote_to_drain.push((h.clone(), t.clone()));
+                for _ in 0..accepted_count {
+                    if let Some(tid) = target_local_thread {
+                        self.stale_local_to_drain.push(tid.clone());
+                    }
+                    if let Some((h, t, _)) = target_remote {
+                        self.stale_remote_to_drain.push((h.clone(), t.clone()));
+                    }
                 }
             }
         }
@@ -427,25 +505,119 @@ impl RecoveryCoordinator {
         }
     }
 
-    /// Validates an incoming snapshot / open event **strictly BEFORE `reduce()` or stream binding**
-    /// (`R2-05`). Stale responses from earlier recovery generations or superseded targets are
-    /// drained here without mutating `WorkbenchStore` or advancing the active recovery stage.
+    /// Convenience wrapper over [`Self::classify_incoming_event_with_context`] for callers without
+    /// active preferences or backpressure queue inspection.
     pub fn classify_incoming_event(&mut self, event: &CoreEvent) -> RecoveryEventDisposition {
-        // P2-02: never swallow normal responses outside an active recovery cycle.
+        self.classify_incoming_event_with_context(event, &UiPreferences::default(), false)
+    }
+
+    /// Validates an incoming snapshot / open event **strictly BEFORE `reduce()` or stream binding**
+    /// (`R2-05`).
+    ///
+    /// Guarantees all four R2-05 invariants deterministically:
+    /// 1. In `Idle`, late/unsolicited `InitialStateLoaded` and `PinnedThreadsHydrated` arriving
+    ///    after cold-start or recovery failure/timeout are dropped BEFORE `reduce()`.
+    /// 2. While the current stage's command is still unaccepted in backpressure, any same-type
+    ///    reply is 100% stale and dropped BEFORE `reduce()` without emitting extra commands.
+    /// 3. When a prior-generation command was accepted and could either still be in flight OR have
+    ///    been dropped during a second `Lagged` overflow (`stale_*_to_drain > 0`), an arriving
+    ///    ambiguous reply is dropped BEFORE `reduce()` AND triggers one bounded confirmation
+    ///    re-fetch so recovery succeeds in BOTH the "old + new" AND "old dropped, only new" cases.
+    /// 4. Snapshots arriving in a mismatched recovery stage are always dropped BEFORE `reduce()`.
+    pub fn classify_incoming_event_with_context(
+        &mut self,
+        event: &CoreEvent,
+        prefs: &UiPreferences,
+        current_stage_queued_in_backpressure: bool,
+    ) -> RecoveryEventDisposition {
         if !self.is_recovering() {
-            return RecoveryEventDisposition::Accept;
+            return match event {
+                CoreEvent::InitialStateLoaded(_) => {
+                    if self.block_unsolicited_idle_initial {
+                        RecoveryEventDisposition::DropStale
+                    } else {
+                        self.block_unsolicited_idle_initial = true;
+                        RecoveryEventDisposition::Accept
+                    }
+                }
+                CoreEvent::PinnedThreadsHydrated { .. } => {
+                    if self.block_unsolicited_idle_hydrate {
+                        RecoveryEventDisposition::DropStale
+                    } else {
+                        self.block_unsolicited_idle_hydrate = true;
+                        RecoveryEventDisposition::Accept
+                    }
+                }
+                _ => RecoveryEventDisposition::Accept,
+            };
         }
+
+        let unaccepted_in_backpressure =
+            matches!(
+                self.stage_command_state,
+                StageCommandState::BackpressuredUnaccepted
+            ) || (matches!(self.stage_command_state, StageCommandState::PendingDispatch)
+                && current_stage_queued_in_backpressure);
+
         match event {
             CoreEvent::InitialStateLoaded(_) => {
+                let RecoveryStage::AwaitingInitialState { generation, .. } = self.stage else {
+                    return RecoveryEventDisposition::DropStale;
+                };
+                if unaccepted_in_backpressure {
+                    self.stale_initial_to_drain = self.stale_initial_to_drain.saturating_sub(1);
+                    return RecoveryEventDisposition::DropStale;
+                }
                 if self.stale_initial_to_drain > 0 {
                     self.stale_initial_to_drain -= 1;
+                    if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                        && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                    {
+                        self.confirm_refetch_count = self.confirm_refetch_count.saturating_add(1);
+                        self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                        return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                            RecoveryCommand {
+                                generation,
+                                target: RecoveryTarget::InitialSnapshot,
+                                command: UiCommand::LoadInitialState {
+                                    thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+                                },
+                            },
+                        );
+                    }
                     return RecoveryEventDisposition::DropStale;
                 }
                 RecoveryEventDisposition::Accept
             }
             CoreEvent::PinnedThreadsHydrated { .. } => {
+                let RecoveryStage::AwaitingPinnedHydration { generation, .. } = self.stage else {
+                    return RecoveryEventDisposition::DropStale;
+                };
+                if unaccepted_in_backpressure {
+                    self.stale_hydrate_to_drain = self.stale_hydrate_to_drain.saturating_sub(1);
+                    return RecoveryEventDisposition::DropStale;
+                }
                 if self.stale_hydrate_to_drain > 0 {
                     self.stale_hydrate_to_drain -= 1;
+                    if matches!(self.stage_command_state, StageCommandState::Accepted { .. })
+                        && self.confirm_refetch_count < MAX_CONFIRM_REFETCHES_PER_STAGE
+                    {
+                        let hydrate_ids = collect_local_hydration_ids(prefs);
+                        if !hydrate_ids.is_empty() {
+                            self.confirm_refetch_count =
+                                self.confirm_refetch_count.saturating_add(1);
+                            self.stage_deadline = Some(Instant::now() + self.stage_timeout);
+                            return RecoveryEventDisposition::DropAmbiguousAndRefetch(
+                                RecoveryCommand {
+                                    generation,
+                                    target: RecoveryTarget::PinnedHydration,
+                                    command: UiCommand::HydratePinnedThreads {
+                                        thread_ids: hydrate_ids,
+                                    },
+                                },
+                            );
+                        }
+                    }
                     return RecoveryEventDisposition::DropStale;
                 }
                 RecoveryEventDisposition::Accept
@@ -465,6 +637,9 @@ impl RecoveryCoordinator {
                     ..
                 } = &self.stage
                 {
+                    if unaccepted_in_backpressure {
+                        return RecoveryEventDisposition::DropStale;
+                    }
                     let matches_expected = target_remote.is_none()
                         && target_local_thread.as_deref() == Some(thread.id.as_str());
                     if !matches_expected {
@@ -486,6 +661,9 @@ impl RecoveryCoordinator {
                 }
                 if let RecoveryStage::AwaitingActiveThreadReload { target_remote, .. } = &self.stage
                 {
+                    if unaccepted_in_backpressure {
+                        return RecoveryEventDisposition::DropStale;
+                    }
                     let matches_expected = target_remote
                         .as_ref()
                         .is_some_and(|(h, t, _)| h == host_id && t == &thread.thread_id);
@@ -601,7 +779,10 @@ impl RecoveryCoordinator {
             .map(|(h, t, _)| (h.clone(), t.clone()));
         self.pending_local_thread = active_local_thread;
         self.pending_remote_thread = active_remote_thread;
-        self.current_stage_command_accepted = false;
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
+        self.block_unsolicited_idle_initial = true;
+        self.block_unsolicited_idle_hydrate = true;
         self.recovery_started_at = Some(now);
         self.stage_deadline = Some(now + self.stage_timeout);
         self.stage = RecoveryStage::AwaitingInitialState {
@@ -635,7 +816,8 @@ impl RecoveryCoordinator {
             return None;
         }
         self.initial_domain_isolated = false;
-        self.current_stage_command_accepted = false;
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
         let hydrate_ids = collect_local_hydration_ids(prefs);
         if !hydrate_ids.is_empty() {
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
@@ -666,12 +848,14 @@ impl RecoveryCoordinator {
         if generation != expected_generation || generation != self.generation {
             return None;
         }
-        self.current_stage_command_accepted = false;
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
         self.advance_to_active_thread_reload(generation)
     }
 
     fn advance_to_active_thread_reload(&mut self, generation: u64) -> Option<RecoveryCommand> {
-        self.current_stage_command_accepted = false;
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
         if let Some((host_id, thread_id, shared_ws)) = self.pending_remote_thread.clone() {
             self.stage_deadline = Some(Instant::now() + self.stage_timeout);
             self.stage = RecoveryStage::AwaitingActiveThreadReload {
@@ -833,7 +1017,10 @@ impl RecoveryCoordinator {
         self.isolated_remote_thread = None;
         self.pending_local_thread = None;
         self.pending_remote_thread = None;
-        self.current_stage_command_accepted = false;
+        self.stage_command_state = StageCommandState::PendingDispatch;
+        self.confirm_refetch_count = 0;
+        self.block_unsolicited_idle_initial = true;
+        self.block_unsolicited_idle_hydrate = true;
         self.last_finished_recovery_started_at = self.recovery_started_at.take();
         self.stage_deadline = None;
         // P2-02: always clear stale drain counters on recovery completion/failure so an

@@ -26,13 +26,16 @@ use crate::contracts::{
     LatencyContentKey, LatencyFlushKind, LatencyPresentState, RenderLatencySample, UiIntent,
     lookup_replay_enqueued_at, record_render_latency,
 };
-use crate::store::{DirtyFlags, LatestSelectionTarget, Origin, UiStore};
+use crate::store::{
+    DirtyFlags, LatestSelectionTarget, Origin, PageDirection, ReadTrackMeta, UiStore,
+};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 use crate::window::TrayCommand;
 
 use super::dispatch::{
-    check_pending_thread_create_timeout, dispatch_core_command, dispatch_recovery_command,
-    handle_intent, release_ambiguous_pending_create_after_recovery, retry_backpressured_commands,
+    build_page_command, check_pending_thread_create_timeout, dispatch_core_command,
+    dispatch_recovery_command, dispatch_tracked_read_command, handle_intent,
+    release_ambiguous_pending_create_after_recovery, retry_backpressured_commands,
 };
 use super::ingress::{CoreIngress, INITIAL_SNAPSHOT_TIMEOUT, build_startup_commands_with_options};
 use super::recovery::{
@@ -221,7 +224,11 @@ impl PumpDriver {
                     let prefs_snapshot = ui.preferences.get_untracked();
                     let _ = ui.arm_hydration_guard(&prefs_snapshot);
 
-                    // 4. Start a new generation using latest user intent (`R2-05`) and discard
+                    // 4. R2-04: release any accepted in-flight Search / Page requests whose reply
+                    //    may have been dropped in the Lagged gap and promote valid queued work.
+                    reset_in_flight_reads_on_lagged(ui, &mut outcome);
+
+                    // 5. Start a new generation using latest user intent (`R2-05`) and discard
                     //    any stale-generation recovery commands from earlier in this batch (`F4`).
                     let (active_local, active_remote) = active_reload_targets(ui);
                     let rcmd = {
@@ -383,7 +390,13 @@ impl PumpDriver {
                     self.stopped = true;
                 }
                 EffectRequest::DispatchCommand(cmd) => {
-                    outcome.commands.push(*cmd);
+                    outcome.push_command(*cmd);
+                }
+                EffectRequest::DispatchTrackedRead {
+                    command,
+                    read_track,
+                } => {
+                    outcome.push_tracked_read(*command, read_track);
                 }
                 other => {
                     apply_ui_effect_immediate(ui, other);
@@ -651,14 +664,36 @@ impl PumpDriver {
                 );
 
                 // R2-05: classify snapshot / open ownership in RecoveryCoordinator STRICTLY BEFORE
-                // calling `reduce()` or binding remote stream so stale-generation snapshots can
-                // NEVER mutate `WorkbenchStore` or advance the active generation!
-                if self.recovery.classify_incoming_event(&other)
-                    == RecoveryEventDisposition::DropStale
-                {
-                    let mut metrics = ui.metrics.borrow_mut();
-                    self.tracker.mark_applied(seq, &mut metrics);
-                    return;
+                // calling `reduce()` or binding remote stream so stale-generation, backpressure-
+                // unaccepted, or unsolicited Idle snapshots NEVER mutate `WorkbenchStore`!
+                // When an ambiguous reply arrives after a prior accepted generation, drop it
+                // before `reduce()` AND emit one bounded confirmation re-fetch so recovery still
+                // succeeds if the old reply was genuinely lost in a second `Lagged` overflow!
+                let prefs_for_classify = ui.preferences.get_untracked();
+                let current_stage_queued_in_backpressure =
+                    ui.pending_backpressure.borrow().iter().any(|entry| {
+                        entry
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|meta| self.recovery.is_meta_valid(meta))
+                    });
+                match self.recovery.classify_incoming_event_with_context(
+                    &other,
+                    &prefs_for_classify,
+                    current_stage_queued_in_backpressure,
+                ) {
+                    RecoveryEventDisposition::DropStale => {
+                        let mut metrics = ui.metrics.borrow_mut();
+                        self.tracker.mark_applied(seq, &mut metrics);
+                        return;
+                    }
+                    RecoveryEventDisposition::DropAmbiguousAndRefetch(confirm_cmd) => {
+                        outcome.recovery_commands.push(confirm_cmd);
+                        let mut metrics = ui.metrics.borrow_mut();
+                        self.tracker.mark_applied(seq, &mut metrics);
+                        return;
+                    }
+                    RecoveryEventDisposition::Accept => {}
                 }
 
                 let recovery_advance = match &other {
@@ -994,6 +1029,124 @@ fn active_reload_targets(
     (model.active_thread_id.clone(), remote)
 }
 
+/// Releases any accepted in-flight Search or Page requests whose replies may have been dropped in
+/// a `SubscriberFrame::Lagged` gap, bumps their consumer generations to reject late replies, and
+/// promotes valid queued successors (`R2-04`).
+fn reset_in_flight_reads_on_lagged(ui: &UiStore, outcome: &mut PumpStepOutcome) {
+    let next_search = {
+        let mut coord = ui.search_coordinator.borrow_mut();
+        if let Some(lost) = coord.in_flight.take() {
+            let prev_gen = coord.current_generation(lost.consumer);
+            let next_gen = coord.bump_generation(lost.consumer);
+            // P1-01: keep a valid queued successor for the SAME consumer alive across the
+            // Lagged generation bump while still rejecting late replies from `lost`.
+            let same_consumer_queued = match lost.consumer {
+                crate::contracts::SearchConsumer::Sidebar => &mut coord.queued_sidebar,
+                crate::contracts::SearchConsumer::Palette => &mut coord.queued_palette,
+            };
+            if let Some(ref mut queued) = *same_consumer_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
+            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明搜索槽".to_owned());
+        }
+        if !coord.is_busy() {
+            if let Some(next) = coord.take_next_queued() {
+                coord.pending_dispatch = Some(next.clone());
+                *ui.active_search.borrow_mut() = Some(next.clone());
+                Some(next)
+            } else {
+                *ui.active_search.borrow_mut() = None;
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(next) = next_search {
+        let meta = ReadTrackMeta::Search {
+            consumer: next.consumer,
+            generation: next.generation,
+        };
+        outcome.push_tracked_read(
+            UiCommand::SearchThreads {
+                query: next.query,
+                inbox_only: next.inbox_only,
+                page: next.page,
+                page_size: next.page_size,
+            },
+            meta,
+        );
+    }
+
+    let next_pages = {
+        let mut coord = ui.page_coordinator.borrow_mut();
+        if let Some(lost) = coord.older_in_flight.take() {
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Older);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Older);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_older_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_older_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
+            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
+        }
+        if let Some(lost) = coord.newer_in_flight.take() {
+            let prev_gen = coord.current_generation(lost.consumer, PageDirection::Newer);
+            let next_gen = coord.bump_generation(lost.consumer, PageDirection::Newer);
+            let same_queued = match lost.consumer {
+                crate::contracts::PageConsumer::Transcript => &mut coord.queued_newer_transcript,
+                crate::contracts::PageConsumer::LibraryInspector => {
+                    &mut coord.queued_newer_inspector
+                }
+            };
+            if let Some(ref mut queued) = *same_queued
+                && queued.generation == prev_gen
+            {
+                queued.generation = next_gen;
+            }
+            coord.last_error = Some("事件通道 Lagged 溢出，已释放不明历史页槽".to_owned());
+        }
+        let mut promoted = Vec::new();
+        if coord.older_in_flight.is_none()
+            && coord.older_pending_dispatch.is_none()
+            && let Some(next) = coord.take_next_queued(PageDirection::Older)
+        {
+            coord.older_pending_dispatch = Some(next.clone());
+            promoted.push(next);
+        }
+        if coord.newer_in_flight.is_none()
+            && coord.newer_pending_dispatch.is_none()
+            && let Some(next) = coord.take_next_queued(PageDirection::Newer)
+        {
+            coord.newer_pending_dispatch = Some(next.clone());
+            promoted.push(next);
+        }
+        *ui.active_page_request.borrow_mut() = coord
+            .older_in_flight
+            .clone()
+            .or_else(|| coord.older_pending_dispatch.clone())
+            .or_else(|| coord.newer_in_flight.clone())
+            .or_else(|| coord.newer_pending_dispatch.clone());
+        promoted
+    };
+    for next in next_pages {
+        let meta = ReadTrackMeta::Page {
+            consumer: next.consumer,
+            direction: next.direction,
+            generation: next.generation,
+        };
+        outcome.push_tracked_read(build_page_command(&next), meta);
+    }
+}
+
 /// Commands, generation-tagged recovery commands, resync flags, explicit budget-hit signal, and
 /// budget-overflow frames emitted by one [`PumpDriver::process_stamped_frames_with_budget`] step (`F4`, `F8`, `R2-07`).
 #[derive(Debug, Default)]
@@ -1002,11 +1155,25 @@ pub struct PumpStepOutcome {
     pub post_ack_commands: Vec<RecoveryCommand>,
     pub recovery_commands: Vec<RecoveryCommand>,
     pub commands: Vec<UiCommand>,
+    /// Parallel tracking metadata for single-flight read commands in [`Self::commands`] (`R2-04`).
+    pub command_read_metas: Vec<Option<ReadTrackMeta>>,
     pub unprocessed_frames: Vec<SubscriberFrame<SequencedEvent>>,
     pub unprocessed_stamped_frames: Vec<(SubscriberFrame<SequencedEvent>, Instant)>,
     pub processed_frames: usize,
     /// `true` whenever the turn hit either `max_frames` (128) OR `budget` (2 ms) (`R2-07`).
     pub hit_budget: bool,
+}
+
+impl PumpStepOutcome {
+    pub fn push_command(&mut self, cmd: UiCommand) {
+        self.commands.push(cmd);
+        self.command_read_metas.push(None);
+    }
+
+    pub fn push_tracked_read(&mut self, cmd: UiCommand, meta: ReadTrackMeta) {
+        self.commands.push(cmd);
+        self.command_read_metas.push(Some(meta));
+    }
 }
 
 /// Returns `true` when the production pump loop must explicitly yield to the NSH engine (`R2-07`).
@@ -1173,6 +1340,14 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
         }));
     }
     {
+        let drv_bp = Rc::clone(&driver);
+        *ui.recovery_backpressured_hook.borrow_mut() = Some(Rc::new(move |meta| {
+            if let Ok(mut drv) = drv_bp.try_borrow_mut() {
+                drv.recovery.record_command_backpressured(meta);
+            }
+        }));
+    }
+    {
         let drv_fail = Rc::clone(&driver);
         let ui_weak = Rc::downgrade(&ui);
         *ui.recovery_failure_hook.borrow_mut() = Some(Rc::new(move |operation, message| {
@@ -1335,8 +1510,13 @@ pub fn spawn_event_pump(rx: EventSubscription<SequencedEvent>, ui: Rc<UiStore>) 
                         let _ = dispatch_recovery_command(&ui_loop, rcmd);
                     }
                 }
-                for cmd in outcome.commands {
-                    let _ = dispatch_core_command(&ui_loop, cmd);
+                let read_metas = outcome.command_read_metas;
+                for (idx, cmd) in outcome.commands.into_iter().enumerate() {
+                    if let Some(meta) = read_metas.get(idx).and_then(|m| m.clone()) {
+                        let _ = dispatch_tracked_read_command(&ui_loop, cmd, meta);
+                    } else {
+                        let _ = dispatch_core_command(&ui_loop, cmd);
+                    }
                 }
 
                 // 5. Arm/cancel bounded per-stage runtime recovery timeout (`R2-05`).
