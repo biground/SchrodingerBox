@@ -29,6 +29,11 @@ use super::session_context::{build_session_context, render_context_subtab};
 
 /// Mounts the complete reactive right workspace panel tree under a single stable owner.
 pub fn mount_workspace_shell(cx: FeatureCtx, ctl: Rc<WorkspaceController>) -> AnyElement {
+    // P1-08: bind the stable long-lived app Owner on the controller so background tasks (Git
+    // refresh, HTML snapshot/parse, Diff preflight) NEVER attach to inner `dynamic` Owners that
+    // get disposed whenever `local_rev` or `diff_section_mode` re-renders.
+    ctl.bind_task_owner(cx.store.app_owner);
+
     // Bind a real F6 focus target ElementRef when inside a live NSH engine, and always track
     // mount/unmount lifetime via `cleanup` so F6 returns `false` once unmounted.
     let focus_el_ref = nsh_core::element::try_os().map(|_| element_ref());

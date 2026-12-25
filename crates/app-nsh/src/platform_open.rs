@@ -568,6 +568,9 @@ pub fn html_thumb_cache_dir() -> PathBuf {
 }
 
 /// Reads `(mtime_secs, mtime_nanos, len)` file metadata fingerprint for cache invalidation.
+///
+/// NOTE (`P2-07`): performs synchronous filesystem `metadata` I/O — call exclusively from
+/// background `blocking` tasks, NEVER from UI event handlers or render closures.
 pub fn file_cache_fingerprint(path: &Path) -> Option<(u64, u32, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -579,6 +582,24 @@ pub fn file_cache_fingerprint(path: &Path) -> Option<(u64, u32, u64)> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
     Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+/// Canonicalizes `path`, verifies it is a regular file, and captures its cache fingerprint in a
+/// single background-only helper (`P2-07`). Call exclusively from `blocking` tasks.
+pub fn canonicalize_regular_file_with_fingerprint_blocking(
+    path: &Path,
+) -> Result<(PathBuf, Option<(u64, u32, u64)>), String> {
+    let canon = std::fs::canonicalize(path).map_err(|err| format!("无法访问目标文件：{err}"))?;
+    let meta = std::fs::metadata(&canon).map_err(|err| format!("无法读取目标文件元数据：{err}"))?;
+    if !meta.is_file() {
+        return Err("目标路径不是普通文件".to_owned());
+    }
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    Ok((canon, Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))))
 }
 
 /// Detects an installed local Edge / Chromium / Chrome executable once per process.
