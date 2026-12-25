@@ -1553,6 +1553,7 @@ fn render_tool_group_row(
 
         let mut container = view()
             .test_id(&format!("tool-group-{group_key}"))
+            .select_none()
             .w_full()
             .border_l(px(2.))
             .border_color(theme.line_strong)
@@ -1682,6 +1683,7 @@ fn render_turn_process_row(
 
         let mut container = view()
             .test_id(&format!("turn-process-{turn_key}"))
+            .select_none()
             .w_full()
             .border_l(px(2.))
             .border_color(if summary.failed_count > 0 {
@@ -2645,7 +2647,6 @@ fn render_system_notice_card(
         .gap(px(10.))
         .child(
             text(SharedString::from(display_text))
-                .select_none()
                 .text_size(ui_font)
                 .text_color(if is_pi_not_signed_in {
                     theme.text

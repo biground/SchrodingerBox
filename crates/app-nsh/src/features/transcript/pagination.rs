@@ -541,65 +541,67 @@ pub fn is_accepted_local_transcript_page(
         return false;
     }
 
-    if inspector_gen > 0 {
-        if transcript_gen == 0 {
-            return false;
-        }
-        let model = ui.model.borrow();
-        let Some(thread) = model
-            .threads
-            .iter()
-            .find(|t| t.id == page.thread_id)
-            .or_else(|| {
-                model
-                    .viewing_archived_thread
-                    .as_ref()
-                    .filter(|t| t.id == page.thread_id)
-            })
-        else {
-            return false;
-        };
-        if !page
-            .items
-            .iter()
-            .all(|s| thread.find_transcript_item_index(s.item.id()).is_some())
-        {
-            return false;
-        }
-        match direction {
-            PageDirection::Older => {
-                if let Some(pe) = page.earliest_seq
-                    && !thread.earliest_loaded_seq.is_some_and(|te| te <= pe)
-                {
-                    return false;
-                }
-                if thread.has_older_history != page.has_more {
-                    return false;
-                }
-                if page.items.is_empty()
-                    && page.has_more
-                    && let Some(next_cursor) = pending_dispatch_transcript_cursor
-                    && page.earliest_seq.is_none_or(|pe| pe >= next_cursor)
-                {
-                    return false;
-                }
+    if inspector_gen > 0 && transcript_gen == 0 {
+        return false;
+    }
+
+    // P2-2: ALWAYS verify that `page` was actually applied to the local thread in `ui.model`
+    // (regardless of whether `LibraryInspector` has ever been used), so stale/invalid-generation
+    // Transcript pages dropped by the reducer NEVER clear main pagination or latch `CursorStalled`.
+    let model = ui.model.borrow();
+    let Some(thread) = model
+        .threads
+        .iter()
+        .find(|t| t.id == page.thread_id)
+        .or_else(|| {
+            model
+                .viewing_archived_thread
+                .as_ref()
+                .filter(|t| t.id == page.thread_id)
+        })
+    else {
+        return false;
+    };
+    if !page
+        .items
+        .iter()
+        .all(|s| thread.find_transcript_item_index(s.item.id()).is_some())
+    {
+        return false;
+    }
+    match direction {
+        PageDirection::Older => {
+            if let Some(pe) = page.earliest_seq
+                && !thread.earliest_loaded_seq.is_some_and(|te| te <= pe)
+            {
+                return false;
             }
-            PageDirection::Newer => {
-                if let Some(pl) = page.latest_seq
-                    && !thread.latest_loaded_seq.is_some_and(|tl| tl >= pl)
-                {
-                    return false;
-                }
-                if thread.has_newer_history != page.has_newer {
-                    return false;
-                }
-                if page.items.is_empty()
-                    && page.has_newer
-                    && let Some(next_cursor) = pending_dispatch_transcript_cursor
-                    && page.latest_seq.is_none_or(|pl| pl <= next_cursor)
-                {
-                    return false;
-                }
+            if thread.has_older_history != page.has_more {
+                return false;
+            }
+            if page.items.is_empty()
+                && page.has_more
+                && let Some(next_cursor) = pending_dispatch_transcript_cursor
+                && page.earliest_seq.is_none_or(|pe| pe >= next_cursor)
+            {
+                return false;
+            }
+        }
+        PageDirection::Newer => {
+            if let Some(pl) = page.latest_seq
+                && !thread.latest_loaded_seq.is_some_and(|tl| tl >= pl)
+            {
+                return false;
+            }
+            if thread.has_newer_history != page.has_newer {
+                return false;
+            }
+            if page.items.is_empty()
+                && page.has_newer
+                && let Some(next_cursor) = pending_dispatch_transcript_cursor
+                && page.latest_seq.is_none_or(|pl| pl <= next_cursor)
+            {
+                return false;
             }
         }
     }

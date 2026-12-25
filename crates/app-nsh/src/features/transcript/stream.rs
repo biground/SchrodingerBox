@@ -12,7 +12,10 @@ use nsh_base::{SourceMap, TextViewAnnotations, TextViewRange};
 use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{DraftAnnotation, ThreadSummary, TranscriptItem, WorkbenchStore};
+use workbench_core::model::{
+    DraftAnnotation, ThreadSummary, TranscriptItem, WorkbenchStore,
+    is_child_stall_check_user_message, is_watch_wake_user_message,
+};
 use workbench_core::peer::RemoteThreadViewUpdate;
 use workbench_core::peer::remote_view::RemoteResyncReason;
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
@@ -23,8 +26,8 @@ use crate::contracts::{
     UnfocusedSelectionAction,
 };
 use crate::features::message_extras::annotations::{
-    build_btw_selection_payload_for_row, resolve_precise_reveal_range_for_row,
-    resolve_selection_payload_to_raw_spans,
+    build_btw_selection_payload_for_row, parse_focus_locate_raw_range,
+    resolve_precise_reveal_range_for_row, resolve_selection_payload_to_raw_spans,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, Origin, PageDirection, RowKey, UiStore};
@@ -43,16 +46,17 @@ use super::pagination::{
     sign_visible_transcript_latency,
 };
 use super::row::{
-    DisplayListPatch, InlineEditSession, RowCallbacks, RowHostMeta, TranscriptDisplayProjection,
-    build_transcript_display_projection, can_show_user_message_edit_button,
-    compute_display_list_patch, copy_text_safe, estimate_intra_row_offset_for_display_row,
-    format_running_footer_text, make_row_key, migrate_expanded_tool_groups_for_prepend,
-    migrate_expanded_turn_processes_for_prepend, render_display_row_host,
-    resolve_running_footer_state, snapshot_volatile_thread_meta, submit_inline_edit_intent,
-    tool_group_state_key, turn_process_state_key,
+    DisplayListPatch, InlineEditSession, ProcessDisplayItem, RowCallbacks, RowHostMeta,
+    TranscriptDisplayProjection, TranscriptDisplayRow, build_transcript_display_projection,
+    can_show_user_message_edit_button, compute_display_list_patch, copy_text_safe,
+    estimate_intra_row_offset_for_display_row, format_running_footer_text, make_row_key,
+    migrate_expanded_tool_groups_for_prepend, migrate_expanded_turn_processes_for_prepend,
+    render_display_row_host, resolve_running_footer_state, snapshot_volatile_thread_meta,
+    submit_inline_edit_intent, tool_group_state_key, turn_process_state_key,
 };
 use super::watch_notice::{
-    append_live_branches, current_wake_item_id, effective_entries_collapsed, render_live_watch_deck,
+    append_live_branches, current_wake_item_id, effective_entries_collapsed,
+    parse_watch_wake_notice, render_live_watch_deck,
 };
 use super::watchdog::{
     FloatingTailBubble, WATCHDOG_RECOVERED_NOTICE_TTL, WatchdogRecoveredNotice,
@@ -97,6 +101,11 @@ fn unregister_controller(key: usize) {
 }
 
 const MAX_FOCUS_LOCATE_PAGE_STEPS: u16 = 32;
+
+/// UTF-16 separator length (`"\n\n"`) inserted by NSH `copied_utf16_len_up_to`
+/// (`nsh-core/src/selection.rs:1032-1055`, `BLOCK_BREAK = 8.0pt`) between two consecutive
+/// selectable message `TextView` cards rendered vertically inside one expanded `TurnProcess` cell.
+pub const TURN_PROCESS_BLOCK_SEPARATOR_UTF16: u32 = 2;
 
 /// Pending cross-page keyword search triggered by `composer|transcript / focus_locate` when the
 /// needle is absent from resident pages & draft while earlier transcript history exists (`P2-3`).
@@ -394,8 +403,12 @@ impl TranscriptController {
 
     /// Parses a live NSH [`TextSelectionEvent`] (whose `anchor.key` / `focus.key` may be a
     /// 0-based virtual-list numeric row index such as `"0"`, `"1"` from
-    /// `Core::name_selection_ends`, a structural key `"S:..."`, or a raw item key) into a
-    /// normalized [`OuterTranscriptSelection`] (`P1-1`).
+    /// `Core::name_selection_ends`, a structural key `"S:..."` / `"T:..."`, or a raw item key)
+    /// into a normalized [`OuterTranscriptSelection`] (`P1-1`).
+    ///
+    /// When the anchor hits an expanded `TurnProcess` aggregate row, resolves the exact child
+    /// message `RowKey` at `anchor.offset` instead of collapsing onto `first_transcript_index()`
+    /// (which is typically a preceding `ToolCall`).
     pub fn parse_selection_event(
         &self,
         ui: &UiStore,
@@ -410,9 +423,33 @@ impl TranscriptController {
         } else {
             cached
         };
-        OuterTranscriptSelection::from_selection_event(ev, |ep_key| {
+        let mut parsed = OuterTranscriptSelection::from_selection_event(ev, |ep_key| {
             resolve_selection_endpoint_row(&proj, &items, origin, thread_id, ep_key)
-        })
+        });
+        if let Some(disp_idx) = parsed.display_row_index
+            && let Some(TranscriptDisplayRow::TurnProcess {
+                turn_key,
+                items: sub_items,
+                ..
+            }) = proj.rows.get(disp_idx)
+            && let Some(ep) = ev.anchor.as_ref().or(ev.focus.as_ref())
+            && let Some(segments) = self.collect_expanded_turn_process_segments(
+                ui, origin, thread_id, turn_key, sub_items, &items,
+            )
+        {
+            if let Some((rk, _, _, _)) = segments
+                .iter()
+                .find(|(_, _, seg_start, seg_end)| ep.offset >= *seg_start && ep.offset <= *seg_end)
+                .or_else(|| {
+                    segments
+                        .iter()
+                        .find(|(_, _, _, seg_end)| ep.offset < *seg_end)
+                })
+            {
+                parsed.row_key = Some(rk.clone());
+            }
+        }
+        parsed
     }
 
     /// Parses and commits a live NSH [`TextSelectionEvent`] onto `self.outer_selection` (`P1-1`).
@@ -472,6 +509,145 @@ impl TranscriptController {
         ui.commit_dirty(&dirty);
     }
 
+    /// Enumerates all selectable message `TextView` sub-items rendered inside an expanded
+    /// `TurnProcess` cell in exact document order (`(row_key, is_annotatable, cell_start, cell_end)`),
+    /// skipping `.select_none()` `ToolCall` / `ToolGroup` / `Interaction` / `SystemNotice` cards
+    /// and advancing by [`TURN_PROCESS_BLOCK_SEPARATOR_UTF16`] (`\n\n`) between consecutive message
+    /// `TextView`s to mirror NSH `copied_utf16_len_up_to` (`P1-1`).
+    fn collect_expanded_turn_process_segments(
+        &self,
+        ui: &UiStore,
+        origin: &Origin,
+        thread_id: &str,
+        turn_key: &str,
+        sub_items: &[ProcessDisplayItem],
+        items: &[TranscriptItem],
+    ) -> Option<Vec<(RowKey, bool, u32, u32)>> {
+        let state_key = turn_process_state_key(thread_id, turn_key);
+        if !self.expanded_turn_processes.borrow().contains(&state_key) {
+            return None;
+        }
+        let mut segments = Vec::new();
+        let mut cursor = 0u32;
+        for sub in sub_items {
+            let ProcessDisplayItem::Single { transcript_index } = sub else {
+                continue;
+            };
+            let Some(item) = items.get(*transcript_index) else {
+                continue;
+            };
+            if !renders_selectable_message_text_view(item) {
+                continue;
+            }
+            let rk = make_row_key(origin, thread_id, item.id());
+            let sm = self.lookup_source_map(ui, &rk)?;
+            let plain_len = sm.plain_len();
+            if plain_len == 0 {
+                continue;
+            }
+            if !segments.is_empty() {
+                cursor = cursor.checked_add(TURN_PROCESS_BLOCK_SEPARATOR_UTF16)?;
+            }
+            let end = cursor.checked_add(plain_len)?;
+            segments.push((rk, is_annotatable_transcript_item(item), cursor, end));
+            cursor = end;
+        }
+        Some(segments)
+    }
+
+    /// Projects a cell-local UTF-16 range `[cell_start, cell_end_opt)` on `display_row` into
+    /// exact 0-based `TextView` [`SelectionPlainSpan`]s (`P1-1`, `P2-4`).
+    ///
+    /// - `Single`: requires [`is_annotatable_transcript_item`] (safely refuses `SystemNotice`,
+    ///   watch cards, `ToolCall`, `Interaction`, and streaming assistant messages).
+    /// - `TurnProcess`: requires expanded state and slices `[cell_start, cell_end)` across every
+    ///   rendered message `TextView` sub-item, yielding exact sub-item `RowKey`s and 0-based
+    ///   offsets without ever misbinding to a preceding `ToolCall`.
+    /// - `ToolGroup`: non-annotatable.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_display_row_selection_spans(
+        &self,
+        ui: &UiStore,
+        origin: &Origin,
+        thread_id: &str,
+        display_row: &TranscriptDisplayRow,
+        items: &[TranscriptItem],
+        cell_start: u32,
+        cell_end_opt: Option<u32>,
+        clamp_single_to_sourcemap: bool,
+    ) -> Option<Vec<SelectionPlainSpan>> {
+        let content_version_for = |rk: &RowKey| {
+            ui.rows
+                .borrow()
+                .get_slot(rk)
+                .map(|s| s.content_rev.get_untracked())
+                .unwrap_or(0)
+        };
+
+        match display_row {
+            TranscriptDisplayRow::Single { transcript_index } => {
+                let item = items.get(*transcript_index)?;
+                if !is_annotatable_transcript_item(item) {
+                    return None;
+                }
+                let rk = make_row_key(origin, thread_id, item.id());
+                let (start_utf16, end_utf16) = if clamp_single_to_sourcemap {
+                    let sm = self.lookup_source_map(ui, &rk)?;
+                    let end = cell_end_opt.map_or(sm.plain_len(), |e| e.min(sm.plain_len()));
+                    (cell_start.min(sm.plain_len()), end)
+                } else {
+                    let end = match cell_end_opt {
+                        Some(e) => e,
+                        None => self.lookup_source_map(ui, &rk)?.plain_len(),
+                    };
+                    (cell_start, end)
+                };
+                if start_utf16 < end_utf16 {
+                    Some(vec![SelectionPlainSpan {
+                        content_version: content_version_for(&rk),
+                        row_key: rk,
+                        start_utf16,
+                        end_utf16,
+                    }])
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            TranscriptDisplayRow::TurnProcess {
+                turn_key,
+                items: sub_items,
+                ..
+            } => {
+                let segments = self.collect_expanded_turn_process_segments(
+                    ui, origin, thread_id, turn_key, sub_items, items,
+                )?;
+                let total_len = segments.last().map_or(0, |s| s.3);
+                let effective_end = cell_end_opt.map_or(total_len, |e| e.min(total_len));
+                if cell_start >= effective_end {
+                    return Some(Vec::new());
+                }
+                let mut out = Vec::new();
+                for (rk, annotatable, seg_start, seg_end) in segments {
+                    let ov_start = cell_start.max(seg_start);
+                    let ov_end = effective_end.min(seg_end);
+                    if ov_start < ov_end {
+                        if !annotatable {
+                            return None;
+                        }
+                        out.push(SelectionPlainSpan {
+                            content_version: content_version_for(&rk),
+                            row_key: rk,
+                            start_utf16: ov_start - seg_start,
+                            end_utf16: ov_end - seg_start,
+                        });
+                    }
+                }
+                Some(out)
+            }
+            TranscriptDisplayRow::ToolGroup { .. } => None,
+        }
+    }
+
     fn build_structured_selection_payload(
         &self,
         ui: &UiStore,
@@ -481,92 +657,96 @@ impl TranscriptController {
         if selected_text.is_empty() {
             return None;
         }
-        let content_version_for = |rk: &RowKey| {
-            ui.rows
-                .borrow()
-                .get_slot(rk)
-                .map(|s| s.content_rev.get_untracked())
-                .unwrap_or(0)
+        let (origin, thread_id) = active_origin_and_thread_from_model(ui).or_else(|| {
+            sel.row_key
+                .as_ref()
+                .map(|rk| (rk.origin.clone(), rk.thread.clone()))
+        })?;
+        let items = snapshot_thread_items(ui, &origin, &thread_id);
+        let cached = self.last_projection.borrow().clone();
+        let proj = if cached.rows.is_empty() && !items.is_empty() {
+            build_transcript_display_projection(&items)
+        } else {
+            cached
         };
 
-        // 1. Intra-row selection with real UTF-16 anchor/focus endpoints.
+        // 1. Intra-row selection with real UTF-16 anchor/focus endpoints (supports BOTH Single
+        //    rows and expanded `TurnProcess` aggregate rows with multiple message sub-items).
         if let Some(range) = sel.intra_row_utf16_range() {
-            let rk = sel.row_key.clone()?;
-            let content_version = content_version_for(&rk);
-            let span = SelectionPlainSpan {
-                row_key: rk.clone(),
-                content_version,
-                start_utf16: range.start,
-                end_utf16: range.end,
-            };
+            let anchor = sel.anchor.as_ref()?;
+            let display_idx =
+                resolve_selection_endpoint_row(&proj, &items, &origin, &thread_id, &anchor.key)
+                    .map(|(_, idx)| idx)
+                    .or(sel.display_row_index)?;
+            let display_row = proj.rows.get(display_idx)?;
+            let spans = self.collect_display_row_selection_spans(
+                ui,
+                &origin,
+                &thread_id,
+                display_row,
+                &items,
+                range.start,
+                Some(range.end),
+                false,
+            )?;
+            let primary = spans.first()?.clone();
             return Some(StructuredAnnotationSelectionPayload {
-                row_key: rk,
-                content_version,
-                start_utf16: range.start,
-                end_utf16: range.end,
+                row_key: primary.row_key,
+                content_version: primary.content_version,
+                start_utf16: primary.start_utf16,
+                end_utf16: primary.end_utf16,
                 selected_text,
-                spans: vec![span],
+                spans,
             });
         }
 
-        // 2. Cross-row selection spanning multiple display rows (requires both endpoints to resolve).
+        // 2. Cross-row selection spanning multiple display rows (supports Single <-> Single and
+        //    expanded `TurnProcess` sub-items <-> Single rows).
         if let (Some(anchor), Some(focus)) = (sel.anchor.as_ref(), sel.focus.as_ref()) {
             if anchor.key == focus.key {
                 // Collapsed intra-row selection (`anchor.offset == focus.offset`): refuse.
                 return None;
             }
-            let (origin, thread_id) = active_origin_and_thread_from_model(ui)?;
-            let items = snapshot_thread_items(ui, &origin, &thread_id);
-            let cached = self.last_projection.borrow().clone();
-            let proj = if cached.rows.is_empty() && !items.is_empty() {
-                build_transcript_display_projection(&items)
-            } else {
-                cached
-            };
-            let (rk_a, disp_a) =
+            let (_, disp_a) =
                 resolve_selection_endpoint_row(&proj, &items, &origin, &thread_id, &anchor.key)?;
-            let (rk_b, disp_b) =
+            let (_, disp_b) =
                 resolve_selection_endpoint_row(&proj, &items, &origin, &thread_id, &focus.key)?;
             let ((first_disp, first_off), (last_disp, last_off)) = if disp_a <= disp_b {
                 ((disp_a, anchor.offset), (disp_b, focus.offset))
             } else {
                 ((disp_b, focus.offset), (disp_a, anchor.offset))
             };
-            let _ = (rk_a, rk_b);
             let mut spans = Vec::new();
             for d in first_disp..=last_disp {
                 let Some(row) = proj.rows.get(d) else {
                     continue;
                 };
-                let raw_idx = row.first_transcript_index();
-                let Some(item) = items.get(raw_idx) else {
-                    continue;
-                };
-                if !matches!(
-                    item,
-                    TranscriptItem::UserMessage { .. }
-                        | TranscriptItem::AssistantMessage {
-                            is_streaming: false,
-                            ..
+                let row_start = if d == first_disp { first_off } else { 0 };
+                let row_end = if d == last_disp { Some(last_off) } else { None };
+                match row {
+                    TranscriptDisplayRow::Single { transcript_index } => {
+                        let Some(item) = items.get(*transcript_index) else {
+                            continue;
+                        };
+                        if !is_annotatable_transcript_item(item) {
+                            continue;
                         }
-                ) {
-                    continue;
-                }
-                let rk = make_row_key(&origin, &thread_id, item.id());
-                let sm = self.lookup_source_map(ui, &rk)?;
-                let start_utf16 = if d == first_disp { first_off } else { 0 };
-                let end_utf16 = if d == last_disp {
-                    last_off.min(sm.plain_len())
-                } else {
-                    sm.plain_len()
-                };
-                if start_utf16 < end_utf16 {
-                    spans.push(SelectionPlainSpan {
-                        content_version: content_version_for(&rk),
-                        row_key: rk,
-                        start_utf16,
-                        end_utf16,
-                    });
+                        let row_spans = self.collect_display_row_selection_spans(
+                            ui, &origin, &thread_id, row, &items, row_start, row_end, true,
+                        )?;
+                        spans.extend(row_spans);
+                    }
+                    TranscriptDisplayRow::TurnProcess { turn_key, .. } => {
+                        let state_key = turn_process_state_key(&thread_id, turn_key);
+                        if !self.expanded_turn_processes.borrow().contains(&state_key) {
+                            continue;
+                        }
+                        let row_spans = self.collect_display_row_selection_spans(
+                            ui, &origin, &thread_id, row, &items, row_start, row_end, true,
+                        )?;
+                        spans.extend(row_spans);
+                    }
+                    TranscriptDisplayRow::ToolGroup { .. } => continue,
                 }
             }
             let primary = spans.first()?.clone();
@@ -822,8 +1002,10 @@ impl TranscriptController {
             if let Some((origin, tid)) = active_pair
                 && let Some(thread) = lookup_thread_ref(&model, &origin, &tid)
             {
-                if let Some(item_id) = find_focus_locate_item_id(&thread.transcript, needle) {
-                    transcript_hit = Some((origin, tid, item_id));
+                if let Some((item_id, raw_range)) =
+                    find_focus_locate_hit(&thread.transcript, needle)
+                {
+                    transcript_hit = Some((origin, tid, item_id, raw_range));
                 } else if thread.has_more_history() {
                     older_target = Some((origin, tid, thread.earliest_loaded_seq));
                 }
@@ -835,7 +1017,7 @@ impl TranscriptController {
             (transcript_hit, draft_hit, older_target)
         };
 
-        if let Some((origin, tid, item_id)) = found_in_transcript {
+        if let Some((origin, tid, item_id, raw_range)) = found_in_transcript {
             *self.pending_focus_locate.borrow_mut() = None;
             let host_id = match origin {
                 Origin::Local => None,
@@ -846,7 +1028,7 @@ impl TranscriptController {
                 host_id,
                 thread_id: tid,
                 item_id: item_id.clone(),
-                annotation_id: format!("focus-locate:{item_id}"),
+                annotation_id: format_focus_locate_annotation_id(&item_id, raw_range),
             };
             ui.signals.pending_reveal_annotation.set(Some(req.clone()));
             let _ = self.start_reveal_request_once(cx, &req);
@@ -921,7 +1103,7 @@ impl TranscriptController {
             let model = cx.store.model.borrow();
             match lookup_thread_ref(&model, &pending.origin, &pending.thread_id) {
                 Some(t) => (
-                    find_focus_locate_item_id(&t.transcript, &pending.needle),
+                    find_focus_locate_hit(&t.transcript, &pending.needle),
                     t.has_more_history(),
                     t.earliest_loaded_seq,
                 ),
@@ -929,7 +1111,7 @@ impl TranscriptController {
             }
         };
 
-        if let Some(item_id) = matched_item {
+        if let Some((item_id, raw_range)) = matched_item {
             *self.pending_focus_locate.borrow_mut() = None;
             let host_id = match pending.origin {
                 Origin::Local => None,
@@ -940,7 +1122,7 @@ impl TranscriptController {
                 host_id,
                 thread_id: pending.thread_id,
                 item_id: item_id.clone(),
-                annotation_id: format!("focus-locate:{item_id}"),
+                annotation_id: format_focus_locate_annotation_id(&item_id, raw_range),
             };
             cx.store
                 .signals
@@ -1157,10 +1339,12 @@ impl TranscriptController {
             .filter(|r| !r.is_cancelled() && r.row_key == *target_key)
             .cloned();
         if let (Some(ann), Some(handle)) = (mounted_ann, active_handle) {
-            let is_synthetic_jump = handle.annotation_id.starts_with("prompt-anchor:")
+            let is_row_level_jump = handle.annotation_id.starts_with("prompt-anchor:")
                 || handle.annotation_id.starts_with("tool-jump:")
-                || handle.annotation_id.starts_with("focus-locate:");
-            let precise_range = if is_synthetic_jump {
+                || (handle.annotation_id.starts_with("focus-locate:")
+                    && parse_focus_locate_raw_range(&handle.annotation_id, &target_key.item)
+                        .is_none());
+            let precise_range = if is_row_level_jump {
                 Some(TextViewRange::new(0, 0))
             } else {
                 resolve_precise_reveal_range_for_row(
@@ -1828,6 +2012,7 @@ impl TranscriptController {
             }
             CoreEvent::Error { operation, message } => {
                 let (base_op, target_arg) = parse_error_operation_and_target(operation);
+                let explicit_target = target_arg.map(str::trim).filter(|s| !s.is_empty());
                 let is_local_older = matches!(
                     base_op,
                     "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq"
@@ -1835,39 +2020,122 @@ impl TranscriptController {
                 let is_local_newer = base_op == "LoadNewerTranscriptPage";
                 let is_remote_page = base_op == "LoadRemoteTranscriptPage";
                 if is_local_older || is_local_newer || is_remote_page {
+                    let (active_local_tid, active_remote_pair) = {
+                        let model = ui.model.borrow();
+                        if let Some(r) = model.active_remote_thread.as_ref() {
+                            (None, Some((r.host_id.clone(), r.summary.thread_id.clone())))
+                        } else {
+                            let local = model.active_thread_id.clone().or_else(|| {
+                                model.viewing_archived_thread.as_ref().map(|t| t.id.clone())
+                            });
+                            (local, None)
+                        }
+                    };
+                    let matches_local_tid = |tid: &str| -> bool {
+                        match explicit_target {
+                            Some(arg) => tid == arg,
+                            None => active_local_tid.as_deref() == Some(tid),
+                        }
+                    };
+                    let matches_remote_pair = |host: &str, tid: &str| -> bool {
+                        match explicit_target {
+                            Some(arg) => {
+                                if let Some((h, t)) = arg.split_once('/') {
+                                    host == h && tid == t
+                                } else {
+                                    tid == arg
+                                }
+                            }
+                            None => active_remote_pair
+                                .as_ref()
+                                .is_some_and(|(ah, at)| ah == host && at == tid),
+                        }
+                    };
+                    let matches_pag_key = |key: &str| -> bool {
+                        if is_local_older || is_local_newer {
+                            matches_local_tid(key)
+                        } else if let Some((ref ah, ref at)) = active_remote_pair {
+                            if !matches_remote_pair(ah, at) {
+                                return false;
+                            }
+                            let draft_key = WorkbenchStore::remote_draft_key(ah, at);
+                            key == draft_key || key == at
+                        } else if let Some(arg) = explicit_target
+                            && let Some((h, t)) = arg.split_once('/')
+                        {
+                            let draft_key = WorkbenchStore::remote_draft_key(h, t);
+                            key == draft_key || key == t
+                        } else {
+                            false
+                        }
+                    };
+
                     let mut cleared_pag = false;
                     {
                         let mut pag = self.pagination.borrow_mut();
                         if is_local_older || is_remote_page {
-                            if pag.pending_older.is_some() {
+                            if pag
+                                .pending_older
+                                .as_ref()
+                                .is_some_and(|p| matches_pag_key(&p.thread_key))
+                            {
                                 pag.pending_older = None;
                                 cleared_pag = true;
                             }
-                            if pag.pending_until_seq.is_some() {
+                            if pag
+                                .pending_until_seq
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches_pag_key(t))
+                            {
                                 pag.pending_until_seq = None;
                                 cleared_pag = true;
                             }
                         }
                         if (is_local_newer || is_remote_page)
-                            && pag.pending_newer_thread_key.is_some()
+                            && pag
+                                .pending_newer_thread_key
+                                .as_deref()
+                                .is_some_and(matches_pag_key)
                         {
                             pag.pending_newer_thread_key = None;
                             cleared_pag = true;
                         }
                     }
+
+                    // P2-1 / P2-3: clear failed `tool-jump:` reveal ONLY when the failed page
+                    // belongs to that exact `(origin, thread)` and notify with an explicit toast.
+                    let tool_jump_matches = self.active_reveal.borrow().as_ref().is_some_and(|r| {
+                        !r.is_cancelled()
+                            && r.annotation_id.starts_with("tool-jump:")
+                            && match &r.row_key.origin {
+                                Origin::Local => {
+                                    is_local_older && matches_local_tid(&r.row_key.thread)
+                                }
+                                Origin::Remote { host } => {
+                                    is_remote_page && matches_remote_pair(host, &r.row_key.thread)
+                                }
+                            }
+                    });
+                    if tool_jump_matches {
+                        self.cancel_active_reveal(ui);
+                        let detail = message.trim();
+                        let toast_msg = if detail.is_empty() {
+                            "历史补页失败，无法定位工具调用".to_owned()
+                        } else {
+                            format!("历史补页失败（{detail}），无法定位工具调用")
+                        };
+                        Self::show_transcript_toast(ui, ToastTone::Warning, toast_msg);
+                    }
+
+                    // P2-1: strictly isolate `pending_focus_locate` by exact `(origin, thread)`.
                     let focus_matches =
                         self.pending_focus_locate
                             .borrow()
                             .as_ref()
-                            .is_some_and(|p| {
-                                if is_local_older {
-                                    p.origin == Origin::Local
-                                        && target_arg
-                                            .is_none_or(|a| a.is_empty() || a == p.thread_id)
-                                } else if is_remote_page {
-                                    matches!(p.origin, Origin::Remote { .. })
-                                } else {
-                                    false
+                            .is_some_and(|p| match &p.origin {
+                                Origin::Local => is_local_older && matches_local_tid(&p.thread_id),
+                                Origin::Remote { host } => {
+                                    is_remote_page && matches_remote_pair(host, &p.thread_id)
                                 }
                             });
                     if focus_matches
@@ -1890,6 +2158,33 @@ impl TranscriptController {
             }
             _ => {}
         }
+    }
+}
+
+fn is_annotatable_transcript_item(item: &TranscriptItem) -> bool {
+    match item {
+        TranscriptItem::UserMessage { content, .. } => {
+            !is_child_stall_check_user_message(content)
+                && !(is_watch_wake_user_message(content)
+                    && parse_watch_wake_notice(content).is_some())
+        }
+        TranscriptItem::AssistantMessage {
+            is_streaming: false,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn renders_selectable_message_text_view(item: &TranscriptItem) -> bool {
+    match item {
+        TranscriptItem::UserMessage { content, .. } => {
+            !is_child_stall_check_user_message(content)
+                && !(is_watch_wake_user_message(content)
+                    && parse_watch_wake_notice(content).is_some())
+        }
+        TranscriptItem::AssistantMessage { .. } => true,
+        _ => false,
     }
 }
 
@@ -1924,7 +2219,50 @@ fn resolve_selection_endpoint_row(
     Some((make_row_key(origin, thread_id, item_id), display_idx))
 }
 
-fn find_focus_locate_item_id(transcript: &[TranscriptItem], needle: &str) -> Option<String> {
+fn find_needle_utf8_range(haystack: &str, needle: &str) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(start) = haystack.find(needle) {
+        let end = start + needle.len();
+        if haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+            return Some(start..end);
+        }
+    }
+    let hay_bytes = haystack.as_bytes();
+    let needle_lower = needle.to_ascii_lowercase();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hay_bytes.len() {
+        return None;
+    }
+    for (byte_idx, _) in haystack.char_indices() {
+        let end = byte_idx + nb.len();
+        if end > hay_bytes.len() {
+            break;
+        }
+        if haystack.is_char_boundary(end) && hay_bytes[byte_idx..end].eq_ignore_ascii_case(nb) {
+            return Some(byte_idx..end);
+        }
+    }
+    None
+}
+
+fn format_focus_locate_annotation_id(
+    item_id: &str,
+    raw_range: Option<std::ops::Range<usize>>,
+) -> String {
+    match raw_range {
+        Some(range) if range.start < range.end => {
+            format!("focus-locate:{item_id}:{}:{}", range.start, range.end)
+        }
+        _ => format!("focus-locate:{item_id}"),
+    }
+}
+
+fn find_focus_locate_hit(
+    transcript: &[TranscriptItem],
+    needle: &str,
+) -> Option<(String, Option<std::ops::Range<usize>>)> {
     let needle_lower = needle.to_ascii_lowercase();
     transcript.iter().rev().find_map(|item| match item {
         TranscriptItem::UserMessage {
@@ -1933,23 +2271,25 @@ fn find_focus_locate_item_id(transcript: &[TranscriptItem], needle: &str) -> Opt
             references,
             ..
         } => {
-            let matched = content.contains(needle)
-                || content.to_ascii_lowercase().contains(&needle_lower)
-                || references
-                    .iter()
-                    .any(|r| r.uri.contains(needle) || r.title.contains(needle));
-            matched.then(|| id.clone())
+            if let Some(range) = find_needle_utf8_range(content, needle) {
+                return Some((id.clone(), Some(range)));
+            }
+            let ref_matched = references.iter().any(|r| {
+                r.uri.contains(needle)
+                    || r.title.contains(needle)
+                    || r.uri.to_ascii_lowercase().contains(&needle_lower)
+                    || r.title.to_ascii_lowercase().contains(&needle_lower)
+            });
+            ref_matched.then(|| (id.clone(), None))
         }
         TranscriptItem::AssistantMessage { id, content, .. } => {
-            let matched =
-                content.contains(needle) || content.to_ascii_lowercase().contains(&needle_lower);
-            matched.then(|| id.clone())
+            find_needle_utf8_range(content, needle).map(|range| (id.clone(), Some(range)))
         }
         TranscriptItem::ToolCall(rec) => {
             let matched = rec.id == needle
                 || rec.tool_name.contains(needle)
                 || rec.collapsed_summary().contains(needle);
-            matched.then(|| rec.id.clone())
+            matched.then(|| (rec.id.clone(), None))
         }
         _ => None,
     })
@@ -3299,10 +3639,11 @@ fn build_row_callbacks(
                 .filter(|r| !r.is_cancelled() && r.row_key == rk)
                 .cloned();
             if let Some(handle) = pending {
-                let is_synthetic_jump = handle.annotation_id.starts_with("prompt-anchor:")
+                let is_row_level_jump = handle.annotation_id.starts_with("prompt-anchor:")
                     || handle.annotation_id.starts_with("tool-jump:")
-                    || handle.annotation_id.starts_with("focus-locate:");
-                let range_opt = if is_synthetic_jump {
+                    || (handle.annotation_id.starts_with("focus-locate:")
+                        && parse_focus_locate_raw_range(&handle.annotation_id, &rk.item).is_none());
+                let range_opt = if is_row_level_jump {
                     Some(TextViewRange::new(0, 0))
                 } else {
                     resolve_precise_reveal_range_for_row(

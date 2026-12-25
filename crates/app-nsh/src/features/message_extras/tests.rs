@@ -3227,6 +3227,10 @@ fn wo213d_r2_p2_1_and_p2_2_non_older_events_and_stale_inspector_never_false_lock
         has_newer: false,
         payload_blobs: Vec::new(),
     };
+    cx.store
+        .model
+        .borrow_mut()
+        .apply_newer_transcript_page(newer_page.clone());
     cx.store.event_observers.notify(
         &cx.store,
         &CoreEvent::NewerTranscriptPageLoaded(newer_page.clone()),
@@ -3399,4 +3403,159 @@ fn wo213d_r2_p2_4_popover_send_to_btw_refuses_without_plain_range_or_sourcemap()
         .cloned()
         .expect("warning toast expected");
     assert_eq!(toast.tone, ToastTone::Warning);
+}
+
+#[test]
+fn wo213d_r3_p2_1_p2_2_p2_3_concurrent_error_isolation_inspector_zero_and_focus_highlight() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "thr-a",
+        vec![TranscriptItem::assistant(
+            "a-100",
+            "线程 A 最新页",
+            "10:00",
+            false,
+        )],
+        Some(100),
+        true,
+    ));
+    model.threads.push(make_thread(
+        "thr-b",
+        vec![TranscriptItem::assistant(
+            "b-100",
+            "prefix TARGET suffix",
+            "10:00",
+            false,
+        )],
+        Some(100),
+        true,
+    ));
+    model.active_thread_id = Some("thr-a".to_owned());
+
+    let (cx, _) = make_ctx(model);
+    let ctrl = ensure_controller(&cx.store);
+    let notices: Rc<RefCell<Vec<PreflightRevalidateNotice>>> = Rc::new(RefCell::new(Vec::new()));
+    let notices_cb = Rc::clone(&notices);
+    cx.register_preflight_revalidate_listener("test_208_r3", move |_, n| {
+        notices_cb.borrow_mut().push(n.clone());
+    });
+    let reviewer = cx.store.preflight_review.borrow().clone();
+
+    // 1. P2-1: Arm concurrent local preflight waits on `thr-b` and `thr-a` (with `thr-a` last
+    //    dispatched & active). Core emits UNTARGETED `"LoadOlderTranscriptPage"` error -> MUST
+    //    drain/block ONLY `thr-a` and NEVER kill unrelated `thr-b`!
+    let req_b = PreflightReviewRequest {
+        request_id: 601,
+        draft_key: "thr-b".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-b".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-b", "b-10", 0..6, "旧文", "查")],
+    };
+    let req_a = PreflightReviewRequest {
+        request_id: 602,
+        draft_key: "thr-a".to_owned(),
+        draft_version: 1,
+        host_id: None,
+        thread_id: Some("thr-a".to_owned()),
+        annotations: vec![DraftAnnotation::new("ann-a", "a-10", 0..6, "旧文", "查")],
+    };
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req_b),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert!(matches!(
+        reviewer.review_before_submit(&cx.store, &req_a),
+        PreflightReviewOutcome::NeedPage { .. }
+    ));
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 2);
+
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::Error {
+            operation: "LoadOlderTranscriptPage".to_owned(),
+            message: "disk io failed".to_owned(),
+        },
+    );
+    assert_eq!(notices.borrow().len(), 1);
+    assert_eq!(notices.borrow()[0].request_id, 602);
+    assert!(
+        matches!(
+            reviewer.review_before_submit(&cx.store, &req_a),
+            PreflightReviewOutcome::Blocked { .. }
+        ),
+        "failed thr-a request must converge to Blocked"
+    );
+    assert_eq!(
+        ctrl.pending_preflights.borrow().len(),
+        1,
+        "unrelated thr-b pending preflight must stay untouched"
+    );
+    assert_eq!(ctrl.pending_preflights.borrow()[0].request_id, 601);
+
+    // 2. P2-2 (`inspector_gen == 0`): stale/unapplied Transcript page for `thr-b` must be
+    //    rejected by `is_accepted_local_transcript_page` and NEVER latch `CursorStalled`!
+    notices.borrow_mut().clear();
+    assert_eq!(
+        cx.store
+            .page_coordinator
+            .borrow()
+            .inspector_older_generation,
+        0
+    );
+    cx.store.event_observers.notify(
+        &cx.store,
+        &CoreEvent::OlderTranscriptPageLoaded(TranscriptPage {
+            thread_id: "thr-b".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 80,
+                item: TranscriptItem::assistant("b-stale", "未落地旧页", "09:50", false),
+            }],
+            earliest_seq: Some(80),
+            latest_seq: Some(80),
+            total_items: 2,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        }),
+    );
+    assert!(notices.borrow().is_empty());
+    assert_eq!(ctrl.pending_preflights.borrow().len(), 1);
+
+    // 3. P2-3: `focus-locate:<item>:<start>:<end>` produces inline `PRIORITY_SEARCH` highlight
+    //    and triggers `reveal_precise` at exact UTF-16 range `(7..13)`!
+    let rk_b = RowKey::local("thr-b", "b-100");
+    let item_b = cx.store.model.borrow().threads[1].transcript[0].clone();
+    let sm_b = build_test_sourcemap_with_links("prefix TARGET suffix");
+    ctrl.register_test_source_map(rk_b.clone(), Rc::clone(&sm_b));
+    let cancel_sig = signal(false);
+    let host = MessageHostContext {
+        row_key: rk_b.clone(),
+        content_rev: 1,
+        annotations: TextViewAnnotations::new(),
+        table_viewport_wrap: wrap_table_scroll_with_viewport_hook,
+        open_lightbox: Rc::new(|_| {}),
+        restore_focus: Rc::new(|| {}),
+        reveal_request_id: None,
+        reveal_cancelled: cancel_sig,
+    };
+    cx.store
+        .signals
+        .pending_reveal_annotation
+        .set(Some(RevealAnnotationRequest {
+            request_id: 707,
+            host_id: None,
+            thread_id: "thr-b".to_owned(),
+            item_id: "b-100".to_owned(),
+            annotation_id: "focus-locate:b-100:7:13".to_owned(),
+        }));
+    let deferred = sync_message_annotations_host(&cx, &ctrl, &host, &item_b, 1, 1);
+    assert!(!deferred);
+    assert_eq!(
+        ctrl.last_precise_reveal.borrow().get(&rk_b).copied(),
+        Some((707, TextViewRange::new(7, 13)))
+    );
 }

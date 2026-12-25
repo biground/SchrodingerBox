@@ -124,6 +124,8 @@ pub struct MessageExtrasController {
     pub table_key_caches: RefCell<HashMap<RowKey, Rc<RefCell<TableBlockKeyCache>>>>,
     pub pending_preflights: RefCell<Vec<PendingMessagePreflight>>,
     pub preflight_budgets: RefCell<HashMap<PreflightBudgetKey, PreflightPaginationBudget>>,
+    pub last_dispatched_local_older_thread: RefCell<Option<String>>,
+    pub last_dispatched_remote_older_target: RefCell<Option<(String, String)>>,
     pub prompt_rail: RefCell<PromptRailState>,
     pub lightbox_rev: Signal<u64>,
     pub annotations_rev: Signal<u64>,
@@ -151,6 +153,8 @@ impl MessageExtrasController {
             table_key_caches: RefCell::new(HashMap::new()),
             pending_preflights: RefCell::new(Vec::new()),
             preflight_budgets: RefCell::new(HashMap::new()),
+            last_dispatched_local_older_thread: RefCell::new(None),
+            last_dispatched_remote_older_target: RefCell::new(None),
             prompt_rail: RefCell::new(PromptRailState::default()),
             lightbox_rev: signal(0),
             annotations_rev: signal(0),
@@ -527,7 +531,10 @@ pub fn install(cx: &FeatureCtx) {
                 close_annotation_popover(ui, &ctrl_intent)
             }
             UiIntent::RevealAnnotation { annotation_id, .. } => {
-                if !annotation_id.starts_with("prompt-anchor:") {
+                if !annotation_id.starts_with("prompt-anchor:")
+                    && !annotation_id.starts_with("tool-jump:")
+                    && !annotation_id.starts_with("focus-locate:")
+                {
                     *ctrl_intent.focused_annotation_id.borrow_mut() = Some(annotation_id.clone());
                     ctrl_intent.bump_annotations();
                 }

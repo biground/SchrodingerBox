@@ -567,7 +567,7 @@ pub fn sync_message_annotations_host(
         .source_map()
         .or_else(|| ctrl.lookup_row_source_map(&host.row_key));
 
-    let built = {
+    let mut built = {
         let model = cx.store.model.borrow();
         build_item_range_highlights_detailed(
             &model,
@@ -608,8 +608,37 @@ pub fn sync_message_annotations_host(
             .then_some(host.reveal_request_id)
             .flatten()
     });
+    // P2-3: when `focus_locate` matched an inline raw byte range on this row, project it through
+    // `DisplayProjection` + authoritative `SourceMap` into an inline `PRIORITY_SEARCH` highlight
+    // so the matched text highlights and reveals precisely (instead of falling back to `0..0`).
+    let mut focus_locate_deferred = false;
+    if let Some(req) = live_reveal_for_row
+        && let Some(raw_range) =
+            parse_focus_locate_raw_range(&req.annotation_id, &host.row_key.item)
+        && let Some((projection, _)) = build_display_projection_for_item(item)
+    {
+        if source_map.is_none() {
+            focus_locate_deferred = true;
+        } else {
+            let search_color = theme.signal_pending.opacity(0.32);
+            for plain_range in
+                raw_range_to_plain_ranges(raw_range, &projection, source_map.as_deref(), "")
+            {
+                built.highlights.push(RangeHighlight {
+                    id: SharedString::from(req.annotation_id.clone()),
+                    range: plain_range,
+                    priority: PRIORITY_SEARCH,
+                    color: search_color,
+                    hover: None,
+                    active: None,
+                });
+            }
+        }
+    }
     let has_pending_reveal = effective_reveal_request_id.is_some();
-    let deferred = built.deferred_for_sourcemap || (source_map.is_none() && has_pending_reveal);
+    let deferred = built.deferred_for_sourcemap
+        || focus_locate_deferred
+        || (source_map.is_none() && has_pending_reveal);
 
     // P1-A: whenever `SourceMap` is still `None` and this row has any highlight or pending reveal,
     // NEVER fabricate raw-byte offsets; unconditionally schedule a bounded one-shot RAF resync
@@ -656,7 +685,7 @@ pub fn sync_message_annotations_host(
     let restore_press = Rc::clone(&host.restore_focus);
     host.annotations.on_press(move |hit: HighlightHit| {
         let ann_id = hit.id.to_string();
-        if ann_id.starts_with("search:") {
+        if ann_id.starts_with("search:") || ann_id.starts_with("focus-locate:") {
             return;
         }
         *ctrl_press.focused_annotation_id.borrow_mut() = Some(ann_id.clone());
@@ -738,9 +767,20 @@ pub fn resolve_reveal_plain_range(
         .map(|h| h.range)
 }
 
+/// Parses an inline raw UTF-8 byte range encoded in a `focus_locate` reveal ID
+/// (`"focus-locate:<item_id>:<start>:<end>"`, `P2-3`).
+pub fn parse_focus_locate_raw_range(annotation_id: &str, item_id: &str) -> Option<Range<usize>> {
+    let rest = annotation_id.strip_prefix("focus-locate:")?;
+    let rest = rest.strip_prefix(item_id)?.strip_prefix(':')?;
+    let (start_str, end_str) = rest.split_once(':')?;
+    let start = start_str.parse::<usize>().ok()?;
+    let end = end_str.parse::<usize>().ok()?;
+    (start < end).then_some(start..end)
+}
+
 /// Resolves the exact plain-text UTF-16 [`TextViewRange`] for `target_annotation_id` on `row_key`
 /// using the live `SourceMap`, allowing `207` to trigger precise reveal directly on already-mounted
-/// rows without ever overwriting with `0..0` (`P2-02`).
+/// rows without ever overwriting with `0..0` (`P2-02`, `P2-3`).
 pub fn resolve_precise_reveal_range_for_row(
     ui: &UiStore,
     row_key: &RowKey,
@@ -752,6 +792,17 @@ pub fn resolve_precise_reveal_range_for_row(
     let model = ui.model.borrow();
     let transcript = lookup_thread_transcript(&model, &row_key.origin, &row_key.thread)?;
     let item = transcript.iter().find(|it| it.id() == row_key.item)?;
+    if let Some(raw_range) = parse_focus_locate_raw_range(target_annotation_id, &row_key.item)
+        && let Some((projection, _)) = build_display_projection_for_item(item)
+    {
+        let mapped = raw_range_to_plain_ranges(raw_range, &projection, Some(sm), "");
+        if let Some(first) = mapped.first() {
+            let end = mapped.last().map_or(first.end, |r| r.end);
+            if end > first.start {
+                return Some(TextViewRange::new(first.start, end));
+            }
+        }
+    }
     let highlights = build_item_range_highlights(
         &model,
         row_key,

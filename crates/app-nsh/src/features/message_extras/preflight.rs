@@ -669,7 +669,12 @@ fn parse_error_operation_and_target(operation: &str) -> (&str, Option<&str>) {
 /// Cleans up affected `pending_preflights` entries when a transcript pagination command fails
 /// with `CoreEvent::Error { operation, message }`, latching [`PreflightPaginationTerminal::PageLoadFailed`]
 /// for the failed submission and emitting [`PreflightRevalidateNotice`] so `208` exits
-/// `AwaitingPage` cleanly while subsequent retry requests are completely unblocked (`P1-2`).
+/// `AwaitingPage` cleanly while subsequent retry requests are completely unblocked (`P1-2`, `P2-1`).
+///
+/// Strictly isolates error attribution: an untargeted local `"LoadOlderTranscriptPage"` error
+/// (which core emits without a thread suffix) NEVER broadcast-kills all concurrent local threads;
+/// it resolves strictly against `last_dispatched_local_older_thread`, then the active local
+/// thread, then a sole unique pending local thread.
 pub fn notify_preflight_page_error(
     ui: &UiStore,
     ctrl: &MessageExtrasController,
@@ -686,29 +691,134 @@ pub fn notify_preflight_page_error(
         return 0;
     }
 
-    let drained: Vec<PendingMessagePreflight> = {
+    let explicit_target = target_arg.map(str::trim).filter(|s| !s.is_empty());
+
+    // Pre-compute active thread context before borrowing `pending_preflights`.
+    let (active_local_tid, active_remote_pair) = {
+        let model = ui.model.borrow();
+        if let Some(r) = model.active_remote_thread.as_ref() {
+            (None, Some((r.host_id.clone(), r.summary.thread_id.clone())))
+        } else {
+            let local = model
+                .active_thread_id
+                .clone()
+                .or_else(|| model.viewing_archived_thread.as_ref().map(|t| t.id.clone()));
+            (local, None)
+        }
+    };
+
+    let (drained, clear_last_local, clear_last_remote) = {
         let mut pending = ctrl.pending_preflights.borrow_mut();
+
+        let resolved_local_target: Option<String> = if is_local_older {
+            if let Some(arg) = explicit_target {
+                Some(arg.to_owned())
+            } else {
+                let last_disp = ctrl.last_dispatched_local_older_thread.borrow().clone();
+                if let Some(tid) = last_disp
+                    && pending
+                        .iter()
+                        .any(|p| p.host_id.is_none() && p.thread_id == tid)
+                {
+                    Some(tid)
+                } else if let Some(tid) = active_local_tid
+                    && pending
+                        .iter()
+                        .any(|p| p.host_id.is_none() && p.thread_id == tid)
+                {
+                    Some(tid)
+                } else {
+                    let mut unique_tid: Option<&str> = None;
+                    let mut multiple = false;
+                    for p in pending.iter().filter(|p| p.host_id.is_none()) {
+                        match unique_tid {
+                            None => unique_tid = Some(p.thread_id.as_str()),
+                            Some(prev) if prev != p.thread_id => {
+                                multiple = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !multiple {
+                        unique_tid.map(str::to_owned)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let resolved_remote_target: Option<(Option<String>, Option<String>)> = if is_remote_page {
+            if let Some(arg) = explicit_target {
+                if let Some((h, t)) = arg.split_once('/') {
+                    Some((Some(h.to_owned()), Some(t.to_owned())))
+                } else {
+                    Some((None, Some(arg.to_owned())))
+                }
+            } else {
+                let last_disp = ctrl.last_dispatched_remote_older_target.borrow().clone();
+                if let Some((h, t)) = last_disp
+                    && pending
+                        .iter()
+                        .any(|p| p.host_id.as_deref() == Some(h.as_str()) && p.thread_id == t)
+                {
+                    Some((Some(h), Some(t)))
+                } else if let Some((h, t)) = active_remote_pair
+                    && pending
+                        .iter()
+                        .any(|p| p.host_id.as_deref() == Some(h.as_str()) && p.thread_id == t)
+                {
+                    Some((Some(h), Some(t)))
+                } else {
+                    let mut unique_pair: Option<(&str, &str)> = None;
+                    let mut multiple = false;
+                    for p in pending.iter() {
+                        let Some(h) = p.host_id.as_deref() else {
+                            continue;
+                        };
+                        let pair = (h, p.thread_id.as_str());
+                        match unique_pair {
+                            None => unique_pair = Some(pair),
+                            Some(prev) if prev != pair => {
+                                multiple = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !multiple {
+                        unique_pair.map(|(h, t)| (Some(h.to_owned()), Some(t.to_owned())))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
         let mut failed = Vec::new();
         let mut remaining = Vec::with_capacity(pending.len());
 
         for item in pending.drain(..) {
             let matches = if is_local_older {
                 item.host_id.is_none()
-                    && match target_arg {
-                        None | Some("") => true,
-                        Some(arg) => item.thread_id == arg,
-                    }
+                    && resolved_local_target
+                        .as_deref()
+                        .is_some_and(|tid| item.thread_id == tid)
             } else {
                 item.host_id.is_some()
-                    && match target_arg {
-                        None | Some("") => true,
-                        Some(arg) => {
-                            if let Some((h, t)) = arg.split_once('/') {
-                                item.host_id.as_deref() == Some(h) && item.thread_id == t
-                            } else {
-                                item.thread_id == arg || item.host_id.as_deref() == Some(arg)
-                            }
+                    && match resolved_remote_target.as_ref() {
+                        Some((Some(h), Some(t))) => {
+                            item.host_id.as_deref() == Some(h.as_str()) && item.thread_id == *t
                         }
+                        Some((None, Some(arg))) => {
+                            item.thread_id == *arg || item.host_id.as_deref() == Some(arg.as_str())
+                        }
+                        _ => false,
                     }
             };
             if matches {
@@ -729,8 +839,26 @@ pub fn notify_preflight_page_error(
             }
         }
         *pending = remaining;
-        failed
+        (failed, resolved_local_target, resolved_remote_target)
     };
+
+    let should_clear_local = clear_last_local.as_deref().is_some_and(|tid| {
+        ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(tid)
+    });
+    if should_clear_local {
+        *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
+    }
+    let should_clear_remote = match clear_last_remote.as_ref() {
+        Some((Some(h), Some(t))) => ctrl
+            .last_dispatched_remote_older_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|(lh, lt)| lh == h && lt == t),
+        _ => false,
+    };
+    if should_clear_remote {
+        *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
+    }
 
     let count = drained.len();
     for entry in drained {
@@ -755,6 +883,12 @@ fn dispatch_preflight_older_page(
     thread_id: &str,
     before_seq: i64,
 ) {
+    if let Some(hid) = host_id {
+        *ctrl.last_dispatched_remote_older_target.borrow_mut() =
+            Some((hid.to_owned(), thread_id.to_owned()));
+    } else {
+        *ctrl.last_dispatched_local_older_thread.borrow_mut() = Some(thread_id.to_owned());
+    }
     let cmd = if let Some(hid) = host_id {
         UiCommand::LoadRemoteTranscriptPage {
             host_id: hid.to_owned(),
@@ -975,6 +1109,25 @@ pub fn notify_preflight_page_loaded(
         *pending = remaining;
         (drained, to_continue)
     };
+
+    if event_kind == PreflightPageEventKind::OlderPageReply {
+        if let Some(hid) = host_id {
+            let matches_last = ctrl
+                .last_dispatched_remote_older_target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(h, t)| h == hid && t == thread_id);
+            if matches_last {
+                *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
+            }
+        } else {
+            let matches_last =
+                ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(thread_id);
+            if matches_last {
+                *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
+            }
+        }
+    }
 
     for cont in continuations {
         // Avoid duplicate dispatch if `PageCoordinatorState` already has this exact cursor active.
