@@ -54,7 +54,7 @@ use crate::contracts::{
 use crate::features::build_feature_ports;
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, Origin, RowKey, UiStore};
-use crate::theme::{UiPreferences, current_theme};
+use crate::theme::{UiPreferences, current_theme_untracked};
 
 use super::coords::{
     OuterTranscriptSelection, TranscriptViewportSnapshot, format_user_message_markdown,
@@ -1242,7 +1242,7 @@ fn ports_contract_with_default_placeholders_and_local_doubles_preserves_target_a
     let rt = Runtime::default();
     let _entered = rt.enter();
     let (owner, ()) = create_root(|| {
-        let theme = current_theme();
+        let theme = current_theme_untracked();
 
         // 1. Default placeholder ports (`209` / `210` stubs) mount and render without panicking.
         let default_items = vec![
@@ -1556,6 +1556,12 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
         // Update outer selection -> `has_clearable_selection = true` + `overlay_rev` increments.
         let rev0 = ui.signals.overlay_rev.get_untracked();
         let rk = make_row_key(&Origin::Local, "t-sel", "a-1");
+        let mut anchor_ep = TextSelectionEndpoint::default();
+        anchor_ep.key = "0".to_owned();
+        anchor_ep.offset = 0;
+        let mut focus_ep = TextSelectionEndpoint::default();
+        focus_ep.key = "0".to_owned();
+        focus_ep.offset = 10;
         ctrl.update_outer_selection(
             &ui,
             OuterTranscriptSelection {
@@ -1563,14 +1569,8 @@ fn unfocused_selection_actions_overlay_rev_and_f6_focus_consumer_lifecycle() {
                 row_key: Some(rk),
                 display_row_index: Some(0),
                 start_utf16: Some(0),
-                anchor: Some(TextSelectionEndpoint {
-                    key: "0".to_owned(),
-                    offset: 0,
-                }),
-                focus: Some(TextSelectionEndpoint {
-                    key: "0".to_owned(),
-                    offset: 10,
-                }),
+                anchor: Some(anchor_ep),
+                focus: Some(focus_ep),
                 bounds: None,
                 page_bounds: None,
                 dragging: false,
@@ -1643,7 +1643,7 @@ fn transcript_domain_source_has_no_sub_15px_ui_font_and_no_sidebar_or_workspace_
         "watchdog.rs",
     ];
 
-    let theme = current_theme();
+    let theme = current_theme_untracked();
     assert!(theme.typo.prose_size >= 15.0);
     assert!(theme.typo.ui_sm_size >= 15.0);
     assert!(theme.typo.code_size >= 13.0);
