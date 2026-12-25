@@ -2498,9 +2498,22 @@ pub fn reduce(
             for tid in &archived_thread_ids {
                 dirty.mark_dispose_thread(Origin::Local, tid.clone());
             }
-            ui.model
-                .borrow_mut()
-                .apply_threads_archived(&archived_thread_ids, archived_threads);
+            {
+                let mut model = ui.model.borrow_mut();
+                // R2-06: when `affected_active` is true, clear `active_thread_id` before calling
+                // Core's `apply_threads_archived` so its legacy `updated_at_ms` fallback never
+                // selects a different thread and prematurely evicts the real session-tab
+                // successor's resident transcript before `converge_active_target_after_removal`!
+                if affected_active
+                    && model
+                        .active_thread_id
+                        .as_deref()
+                        .is_some_and(|id| archived_set.contains(id))
+                {
+                    model.active_thread_id = None;
+                }
+                model.apply_threads_archived(&archived_thread_ids, archived_threads);
+            }
             // R2-06: synchronously remove archived thread tabs and converge active tab, model,
             // `latest_selection`, recovery target, and preferences onto ONE single successor!
             let _ = ui.remove_session_tabs_authoritative(&tab_keys);

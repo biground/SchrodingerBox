@@ -6533,6 +6533,7 @@ mod tests {
         let rt = Runtime::default();
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
 
         // 1. Capacity-1 channel: Search A exhausts initial + 5 retries while Search B is queued;
         //    capacity recovers WITHOUT forging A's reply -> B is sent ONCE and writes to Sidebar!
@@ -10184,6 +10185,7 @@ mod tests {
         //    MUST NOT clear stale_remote_to_drain -> Gen 2's first RemoteThreadOpened triggers
         //    bounded DropAmbiguousAndRefetch -> confirmation RemoteThreadOpened converges to Idle!
         {
+            update_ui_preferences(|p| *p = UiPreferences::default());
             let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
             let sub = bus.subscribe(1);
             let ui = make_test_ui_store(WorkbenchStore::empty_state());
@@ -10211,6 +10213,14 @@ mod tests {
             );
             let s1_out = driver.process_frames(&ui, sub.drain_ready(), 5);
             assert_eq!(s1_out.recovery_commands.len(), 1);
+            assert!(matches!(
+                &s1_out.recovery_commands[0].command,
+                UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    ..
+                } if host_id == "peer-r5" && thread_id == "rem-act"
+            ));
             driver
                 .recovery
                 .record_command_accepted(&s1_out.recovery_commands[0].meta());
@@ -10255,6 +10265,14 @@ mod tests {
             );
             let s2_out = driver.process_frames(&ui, sub.drain_ready(), 15);
             assert_eq!(s2_out.recovery_commands.len(), 1);
+            assert!(matches!(
+                &s2_out.recovery_commands[0].command,
+                UiCommand::OpenRemoteThread {
+                    host_id,
+                    thread_id,
+                    ..
+                } if host_id == "peer-r5" && thread_id == "rem-act"
+            ));
             driver
                 .recovery
                 .record_command_accepted(&s2_out.recovery_commands[0].meta());
@@ -10328,6 +10346,7 @@ mod tests {
         // 2b. Remote old + new BOTH arrive on Gen 2 (real cap-2 subscription): old is dropped &
         //     triggers bounded confirmation, fresh Gen 2 reply completes to Idle without poisoning!
         {
+            update_ui_preferences(|p| *p = UiPreferences::default());
             let bus: EventSubscriptionRegistry<SequencedEvent> = EventSubscriptionRegistry::new();
             let sub = bus.subscribe(2);
             let ui = make_test_ui_store(WorkbenchStore::empty_state());
@@ -10432,6 +10451,7 @@ mod tests {
 
         // 3. Target switch mid-recovery excludes old target + Idle failure drop protection!
         {
+            update_ui_preferences(|p| *p = UiPreferences::default());
             let ui = make_test_ui_store(WorkbenchStore::empty_state());
             *ui.latest_selection.borrow_mut() = Some(LatestSelectionTarget::Thread {
                 host_id: Some("peer-r5".to_owned()),
