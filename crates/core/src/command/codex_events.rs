@@ -503,6 +503,13 @@ impl CoreWorker {
                     && let Ok((seq_item, blob_meta)) =
                         self.db.upsert_transcript_item(&local_tid, &t_item, now)
                 {
+                    if !turn_id.trim().is_empty() {
+                        let _ = self.db.set_transcript_item_native_message_id(
+                            &local_tid,
+                            seq_item.item.id(),
+                            &turn_id,
+                        );
+                    }
                     if let Some(meta) = blob_meta {
                         self.emit(CoreEvent::PayloadBlobStored { meta });
                     }
@@ -549,6 +556,13 @@ impl CoreWorker {
                     if let Ok((mut item, blob)) =
                         self.db.upsert_transcript_item(&local_tid, &row, now)
                     {
+                        if !turn_id.trim().is_empty() {
+                            let _ = self.db.set_transcript_item_native_message_id(
+                                &local_tid,
+                                item.item.id(),
+                                &turn_id,
+                            );
+                        }
                         if let Some(meta) = blob {
                             self.emit(CoreEvent::PayloadBlobStored { meta });
                         }
@@ -846,6 +860,13 @@ impl CoreWorker {
                     && let Ok((seq_item, blob_meta)) =
                         self.db.upsert_transcript_item(&local_tid, &t_item, now)
                 {
+                    if !turn_id.trim().is_empty() {
+                        let _ = self.db.set_transcript_item_native_message_id(
+                            &local_tid,
+                            seq_item.item.id(),
+                            &turn_id,
+                        );
+                    }
                     let _ = self.db.append_journal_event(
                         Some(&local_tid),
                         "codex.item.completed",

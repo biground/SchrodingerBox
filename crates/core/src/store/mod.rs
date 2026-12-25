@@ -64,6 +64,8 @@ pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
 /// Preference key in `app_preferences` storing the local host's default cloud Relay WSS URL (`M7-03`).
 pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
+/// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+pub const PREF_PEER_RELAY_TOKEN: &str = "peer_relay_token";
 /// Preference key prefix in `app_preferences` storing workspace-cached `agy` slash commands (`V3-10`).
 pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
 /// Preference key in `app_preferences` storing user-authored local `/` 3-field prompt templates (`V3-10`).
@@ -196,6 +198,16 @@ pub struct AgyRollbackTargetInfo {
     pub keep_user_turns_before: usize,
     /// Whether the target `UserMessage` itself is a `[workbench thread watch]` wake prompt.
     pub target_is_watch_wake: bool,
+}
+
+/// Chronological transcript item snapshot used to align a fork cutoff (`resolved_seq`) with
+/// harness-native turns/entries (`WO-153`).
+#[derive(Debug, Clone)]
+pub struct StoredTranscriptForkRow {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub item: TranscriptItem,
+    pub native_message_id: Option<String>,
 }
 
 /// Creation provenance metadata written once when a new thread row is inserted (`Schema v19`).
@@ -3267,6 +3279,42 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
+    /// Loads all persisted transcript items of `thread_id` in ascending `item_seq` order along
+    /// with any stored `native_message_id` for fork cutoff alignment (`WO-153`).
+    pub fn list_transcript_items_for_fork(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<StoredTranscriptForkRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, item_id, payload_json, native_message_id
+             FROM transcript_items
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (item_seq, item_id, payload_json, native_message_id) = row?;
+            let item: TranscriptItem = serde_json::from_str(&payload_json)?;
+            out.push(StoredTranscriptForkRow {
+                item_seq,
+                item_id,
+                item,
+                native_message_id: native_message_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+        Ok(out)
+    }
+
     /// Resolves a target `UserMessage` in `thread_id` by `item_id` for `agy` rollback/rerun (`WO-029`).
     ///
     /// Returns `Ok(None)` when `item_id` does not exist in `thread_id` or is not a `UserMessage`.
@@ -5510,6 +5558,101 @@ impl WorkbenchDb {
         }
     }
 
+    /// Reads the persisted self-hosted Relay pre-shared access token from `app_preferences` (`WO-156`).
+    pub fn get_peer_relay_token(&self) -> Result<Option<String>, StoreError> {
+        let raw = self.get_preference(PREF_PEER_RELAY_TOKEN)?;
+        Ok(raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Persists or clears the self-hosted Relay pre-shared access token in `app_preferences` (`WO-156`).
+    pub fn set_peer_relay_token(
+        &mut self,
+        relay_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<String>, StoreError> {
+        match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                let valid = crate::peer::validate_relay_token(tok)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+                self.set_preference(PREF_PEER_RELAY_TOKEN, &valid, now_ms)?;
+                Ok(Some(valid))
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_TOKEN],
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Atomically persists or clears both `peer_relay_url` and `peer_relay_token` inside a single
+    /// SQLite transaction so a failure on either key never leaves half-persisted state (`WO-156`).
+    pub fn set_peer_relay_config(
+        &mut self,
+        relay_url: Option<&str>,
+        relay_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(Option<String>, Option<String>), StoreError> {
+        let normalized_url = match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => Some(
+                crate::peer::validate_relay_url(url)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+        let normalized_token = match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => Some(
+                crate::peer::validate_relay_token(tok)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let tx = self.conn.transaction()?;
+        match normalized_url.as_deref() {
+            Some(url) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_URL, url, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_URL],
+                )?;
+            }
+        }
+        match normalized_token.as_deref() {
+            Some(tok) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_TOKEN, tok, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_TOKEN],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((normalized_url, normalized_token))
+    }
+
     fn agy_workspace_commands_pref_key(workspace_id: &str) -> Result<String, StoreError> {
         let ws = workspace_id.trim();
         if ws.is_empty() {
@@ -6508,6 +6651,7 @@ impl WorkbenchDb {
         let thread_forks = self.list_thread_forks()?;
         let background_host_mode = self.get_background_host_mode()?;
         let peer_relay_url = self.get_peer_relay_url()?;
+        let peer_relay_token = self.get_peer_relay_token()?;
         let paired_peers = self.list_paired_peers(true)?;
         let shared_workspaces = self.list_shared_workspaces(false)?;
         let agy_workspace_commands = self.load_all_agy_workspace_commands()?;
@@ -6524,6 +6668,8 @@ impl WorkbenchDb {
         let agy_quota = self.load_last_agy_quota()?;
         let codex_rate_limits = self.load_last_codex_rate_limits()?;
         let quota_backcalc_samples = self.load_quota_backcalc_samples()?;
+        let active_watch_counts =
+            crate::watch::list_active_watch_counts_by_notify_thread(self).unwrap_or_default();
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -6537,11 +6683,13 @@ impl WorkbenchDb {
             paired_peers,
             shared_workspaces,
             peer_relay_url,
+            peer_relay_token,
             agy_workspace_commands,
             slash_templates,
             harness_defaults,
             long_session_policy,
             long_session_enabled_threads,
+            active_watch_counts,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
             thread_usage,
             agy_quota,
@@ -9271,6 +9419,51 @@ mod tests {
         // Clearing sets preference to None.
         assert_eq!(db.set_peer_relay_url(None, t0 + 3).unwrap(), None);
         assert_eq!(db.get_peer_relay_url().unwrap(), None);
+
+        // Relay auth token persistence, validation, snapshot hydration, and clearing (`WO-156`).
+        assert_eq!(db.get_peer_relay_token().unwrap(), None);
+        assert_eq!(
+            db.set_peer_relay_token(Some("  tok_store_123  "), t0 + 4)
+                .unwrap()
+                .as_deref(),
+            Some("tok_store_123")
+        );
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_store_123")
+        );
+        let snap2 = db.load_initial_snapshot(10, t0 + 5).unwrap();
+        assert_eq!(snap2.peer_relay_token.as_deref(), Some("tok_store_123"));
+        assert!(db.set_peer_relay_token(Some("bad token with space"), t0 + 6).is_err());
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_store_123")
+        );
+        assert_eq!(db.set_peer_relay_token(None, t0 + 7).unwrap(), None);
+        assert_eq!(db.get_peer_relay_token().unwrap(), None);
+
+        // Atomic set_peer_relay_config commits both or leaves previous values intact on invalid input.
+        let (u, t) = db
+            .set_peer_relay_config(Some("wss://relay.atomic.test/"), Some("tok_atomic_1"), t0 + 8)
+            .unwrap();
+        assert_eq!(u.as_deref(), Some("wss://relay.atomic.test"));
+        assert_eq!(t.as_deref(), Some("tok_atomic_1"));
+        assert!(
+            db.set_peer_relay_config(
+                Some("wss://relay.changed.test"),
+                Some("bad token with space"),
+                t0 + 9
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.get_peer_relay_url().unwrap().as_deref(),
+            Some("wss://relay.atomic.test")
+        );
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_atomic_1")
+        );
     }
 
     #[test]

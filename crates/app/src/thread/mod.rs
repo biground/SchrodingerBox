@@ -2324,6 +2324,12 @@ pub fn render_thread_sheet(
                 || t.has_pending_interactions()
         })
     };
+    let active_watch_count = if active_remote.is_none() {
+        active_thread.map_or(0, |t| store.active_watch_count_for(&t.id))
+    } else {
+        0
+    };
+    let is_watch_listening = !is_running && active_watch_count > 0;
     let turn_metrics = store.active_turn_metrics();
     let state_label = if let Some(remote) = active_remote {
         Some(match &remote.summary.state {
@@ -2336,6 +2342,8 @@ pub fn render_thread_sheet(
         || active_agy_bg.is_some_and(AgyBackgroundStatus::is_listening)
     {
         Some("后台监听中")
+    } else if is_watch_listening {
+        Some("监听中")
     } else {
         active_thread.map(|t| t.state.label())
     };
@@ -2387,6 +2395,7 @@ pub fn render_thread_sheet(
                     active_remote,
                     active_thread,
                     active_harness,
+                    active_watch_count,
                     props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::Header),
                     props.header_more_menu_open,
                     props.focus_rings,
@@ -2914,6 +2923,7 @@ fn render_thread_header(
     active_remote: Option<&ActiveRemoteThreadState>,
     active_thread: Option<&ThreadSummary>,
     active_harness: HarnessKind,
+    active_watch_count: usize,
     workspace_menu_open: bool,
     more_menu_open: bool,
     focus_rings: &crate::theme::FocusRingRegistry,
@@ -3088,6 +3098,49 @@ fn render_thread_header(
                             ),
                     )
                 })
+                .when(
+                    active_remote.is_none()
+                        && !has_pending
+                        && !is_running
+                        && active_watch_count > 0,
+                    |row| {
+                        let watch_label = if active_watch_count > 1 {
+                            format!("监听中 · {active_watch_count}")
+                        } else {
+                            "监听中".to_string()
+                        };
+                        row.child(
+                            div()
+                                .id("thread-header-watching-badge")
+                                .px(px(8.))
+                                .h(px(26.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.brand.opacity(0.32))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.brand)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent_ink)
+                                        .child(watch_label),
+                                ),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .id("thread-header-harness-badge")

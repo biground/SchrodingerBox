@@ -7045,6 +7045,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: None,
+        peer_relay_token: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
         long_session_policy: Default::default(),
@@ -7359,6 +7360,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: None,
+        peer_relay_token: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
         long_session_policy: Default::default(),
@@ -10406,7 +10408,6 @@ fn wo147_idle_reclaim_settles_local_and_remote_target_watches_between_polls() {
                     target_thread_id: id.clone(),
                     notify_thread_id: parent.id,
                     delegation_request_id: None,
-                    expires_at_ms: i64::MAX,
                 }],
             );
             None
@@ -11220,6 +11221,7 @@ fn wo152_codex_tps_excludes_tool_and_approval_wait_and_persists_across_reclaim_a
             remote_stream_gen: 0,
             remote_watch_subscribers: HashMap::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
             long_session_policy: Default::default(),
@@ -11657,6 +11659,7 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
             remote_stream_gen: 0,
             remote_watch_subscribers: HashMap::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
             long_session_policy: Default::default(),
@@ -12048,6 +12051,7 @@ fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollove
             remote_stream_gen: 0,
             remote_watch_subscribers: HashMap::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
             long_session_policy: Default::default(),
@@ -12366,4 +12370,205 @@ fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollove
 
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo151_b_disconnect_archive_and_purge_settle_watches_and_block_archived_parent() {
+    // 1. Agy disconnect while only detached background tasks / watch remain -> Interrupted.
+    let (mut worker, child, now) = agy_worker_with_active_turn();
+    let ws_id = child.workspace_id.clone();
+    let parent = worker
+        .db
+        .create_thread(&ws_id, "parent", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let w_agy = worker
+        .register_watch_and_maybe_drain(
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            now,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+    // Simulate foreground turn already gone while watch/background work remained active.
+    worker.active_agy_turns.remove(&child.id);
+    worker.agy_wake_observers.remove(&child.id);
+    worker.handle_agy_disconnect(
+        child.id.clone(),
+        "detached bg process exited".into(),
+        Vec::new(),
+        now + 10,
+    );
+    let settled_agy = get_watch(&worker.db, &w_agy).unwrap().unwrap();
+    assert_eq!(settled_agy.state, WatchState::PendingDelivery);
+    assert_eq!(
+        settled_agy.terminal_outcome,
+        Some(WatchTerminalOutcome::Interrupted)
+    );
+
+    // 2. Pi disconnect without active turn -> settles Interrupted when not already Completed,
+    //    and settles Succeeded if thread was already Completed before disconnect!
+    let pi_interrupted = worker
+        .db
+        .create_thread(&ws_id, "pi-int", HarnessKind::Pi, None, None, None, now)
+        .unwrap();
+    let w_pi_int = worker
+        .register_watch_and_maybe_drain(
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: pi_interrupted.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            now + 20,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+    worker.handle_pi_disconnect(
+        pi_interrupted.id.clone(),
+        "unexpected EOF".into(),
+        Vec::new(),
+        now + 25,
+    );
+    let rec_pi_int = get_watch(&worker.db, &w_pi_int).unwrap().unwrap();
+    assert_eq!(rec_pi_int.state, WatchState::PendingDelivery);
+    assert_eq!(
+        rec_pi_int.terminal_outcome,
+        Some(WatchTerminalOutcome::Interrupted)
+    );
+
+    let pi_done = worker
+        .db
+        .create_thread(&ws_id, "pi-done", HarnessKind::Pi, None, None, None, now)
+        .unwrap();
+    let w_pi_done = worker
+        .register_watch_and_maybe_drain(
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: pi_done.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            now + 30,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+    worker
+        .db
+        .update_thread_state_and_metrics(
+            &pi_done.id,
+            &ThreadRunState::Completed,
+            &TurnMetrics::empty(),
+            now + 31,
+        )
+        .unwrap();
+    worker.handle_pi_disconnect(
+        pi_done.id.clone(),
+        "eof after completion".into(),
+        Vec::new(),
+        now + 35,
+    );
+    let rec_pi_done = get_watch(&worker.db, &w_pi_done).unwrap().unwrap();
+    assert_eq!(rec_pi_done.state, WatchState::PendingDelivery);
+    assert_eq!(
+        rec_pi_done.terminal_outcome,
+        Some(WatchTerminalOutcome::Succeeded)
+    );
+
+    // 3. ArchiveThread settles active parent's watch as Cancelled and marks archived parent's watches Undeliverable.
+    let child_arch = worker
+        .db
+        .create_thread(&ws_id, "arch-child", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let other_child = worker
+        .db
+        .create_thread(&ws_id, "other-child", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let w_arch_target = worker
+        .register_watch_and_maybe_drain(
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_arch.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            now + 40,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+    let w_arch_parent = worker
+        .register_watch_and_maybe_drain(
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: other_child.id.clone(),
+                target_host_id: None,
+                notify_thread_id: child_arch.id.clone(),
+                timeout_ms: None,
+            },
+            now + 41,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone();
+    worker.handle_command(UiCommand::ArchiveThread {
+        thread_id: child_arch.id.clone(),
+    });
+    let rec_arch_target = get_watch(&worker.db, &w_arch_target).unwrap().unwrap();
+    assert_eq!(rec_arch_target.state, WatchState::PendingDelivery);
+    assert_eq!(
+        rec_arch_target.terminal_outcome,
+        Some(WatchTerminalOutcome::Cancelled)
+    );
+    let rec_arch_parent = get_watch(&worker.db, &w_arch_parent).unwrap().unwrap();
+    assert_eq!(rec_arch_parent.state, WatchState::Undeliverable);
+
+    // 4. PurgeAllArchivedThreads settles any remaining armed watches targeting purged threads as Interrupted.
+    let w_purge = register_watch(
+        &mut worker.db,
+        &RegisterWatchRequest {
+            delegation_request_id: None,
+            target_thread_id: child_arch.id.clone(),
+            target_host_id: None,
+            notify_thread_id: parent.id.clone(),
+            timeout_ms: None,
+        },
+        None,
+        now + 50,
+    )
+    .unwrap()
+    .record()
+    .id
+    .clone();
+    worker.handle_command(UiCommand::PurgeAllArchivedThreads);
+    let rec_purge = get_watch(&worker.db, &w_purge).unwrap().unwrap();
+    assert_eq!(rec_purge.state, WatchState::PendingDelivery);
+    assert_eq!(
+        rec_purge.terminal_outcome,
+        Some(WatchTerminalOutcome::Interrupted)
+    );
+
+    // 5. Archiving `parent` directly makes all its `PendingDelivery` watches `Undeliverable` when drained.
+    worker.db.archive_thread_cascade(&parent.id, now + 60).unwrap();
+    worker.drain_pending_watches_for_parent(&parent.id, now + 61);
+    assert_eq!(
+        get_watch(&worker.db, &w_purge).unwrap().unwrap().state,
+        WatchState::Undeliverable
+    );
+    assert_eq!(count_active_watches_for_notify_thread(&worker.db, &parent.id), 0);
 }

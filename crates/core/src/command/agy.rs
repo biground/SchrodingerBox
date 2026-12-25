@@ -2001,6 +2001,14 @@ impl CoreWorker {
             .agy_wake_observers
             .get(&local_tid)
             .is_some_and(|obs| obs.pending_completion);
+        let had_active_bg_or_observer = self
+            .agy_background_trackers
+            .get(&local_tid)
+            .is_some_and(AgyBackgroundTracker::has_active_work)
+            || self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_some_and(AgyWakeObserver::is_observing);
         let settled_deferred_completion = self.finish_deferred_agy_completion(&local_tid, now);
         let had_unsettled_deferred_completion =
             had_pending_completion && !settled_deferred_completion;
@@ -2087,19 +2095,37 @@ impl CoreWorker {
             now,
         );
         self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
-        if had_active_agy_turn || had_unsettled_deferred_completion {
-            self.record_delegation_terminal_for_child(
-                &local_tid,
-                DelegationPhase::Failed,
-                Some(&reason),
-                now,
-            );
-            self.on_target_thread_terminal(
-                &local_tid,
-                WatchTerminalOutcome::Failed,
-                Some(&reason),
-                now,
-            );
+        if !settled_deferred_completion {
+            let has_unresolved_delegation = self.resolve_active_delegation_id(&local_tid).is_some();
+            let has_target_watch = self.has_any_target_watch(&local_tid);
+            if had_active_agy_turn || had_unsettled_deferred_completion {
+                self.record_delegation_terminal_for_child(
+                    &local_tid,
+                    DelegationPhase::Failed,
+                    Some(&reason),
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &local_tid,
+                    WatchTerminalOutcome::Failed,
+                    Some(&reason),
+                    now,
+                );
+            } else if had_active_bg_or_observer || has_unresolved_delegation || has_target_watch {
+                let exit_reason = format!("agy 后台监听或进程异常退出：{reason}");
+                self.record_delegation_terminal_for_child(
+                    &local_tid,
+                    DelegationPhase::Failed,
+                    Some(&exit_reason),
+                    now,
+                );
+                self.settle_target_watches_unconditionally(
+                    &local_tid,
+                    WatchTerminalOutcome::Interrupted,
+                    Some(&exit_reason),
+                    now,
+                );
+            }
         }
         self.sample_and_emit_memory();
         self.emit_agy_reclaim_report(

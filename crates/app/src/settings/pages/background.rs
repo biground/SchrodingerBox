@@ -31,6 +31,7 @@ pub fn render_page(
         .flex()
         .flex_col()
         .gap(px(14.))
+        .child(desktop_notifications_card(theme, cx))
         .when(!cfg!(windows), |page| {
             page.child(render_section_card(theme, "主窗口关闭策略").child(
                 div()
@@ -181,6 +182,144 @@ pub fn render_page(
         )
 }
 
+const DESKTOP_NOTIFICATIONS_MIN_FONT_PX: f32 = 15.0;
+
+fn desktop_notifications_font_px(ui_size: f32) -> f32 {
+    ui_size.max(DESKTOP_NOTIFICATIONS_MIN_FONT_PX)
+}
+
+fn desktop_notifications_card(
+    theme: &GpuiTheme,
+    cx: &Context<SettingsWindow>,
+) -> impl IntoElement {
+    let enabled = crate::theme::desktop_notifications_enabled(cx);
+    let font_px = desktop_notifications_font_px(theme.typo.ui_size);
+    let platform_note = if cfg!(windows) {
+        "Windows：失焦弹窗通知（点击直达目标会话与审批卡）+ 任务栏角标与闪烁提醒"
+    } else if cfg!(target_os = "macos") {
+        "macOS：失焦系统通知横幅 + 窗口标题待办数量前缀提醒"
+    } else {
+        "Linux：失焦桌面通知（notify-send / DBus，支持点击直达）+ 窗口标题待办数量前缀提醒"
+    };
+
+    let toggle_pill = |id: &'static str, label: &'static str, target: bool| {
+        let selected = enabled == target;
+        div()
+            .id(id)
+            .h(px(34.))
+            .px(px(14.))
+            .rounded(theme.r_chip)
+            .cursor_pointer()
+            .bg(if selected { theme.active } else { theme.inset })
+            .border_1()
+            .border_color(if selected {
+                theme.line_strong
+            } else {
+                theme.line
+            })
+            .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.active))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .when(selected, |pill| {
+                pill.child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(theme.brand)
+                        .flex_shrink_0(),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(font_px))
+                    .font_weight(if selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(label),
+            )
+            .on_click(cx.listener(move |_, _, window, cx| {
+                crate::theme::set_desktop_notifications_enabled(target, cx);
+                window.refresh();
+                cx.notify();
+            }))
+    };
+
+    div()
+        .id("settings-desktop-notifications-section")
+        .w_full()
+        .pt(px(2.))
+        .pb(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .w_full()
+                .pb(px(8.))
+                .border_b_1()
+                .border_color(theme.line)
+                .text_size(px(font_px))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child("桌面原生通知"),
+        )
+        .child(
+            div()
+                .w_full()
+                .py(px(6.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(font_px))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("桌面原生通知"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_px))
+                                .text_color(theme.text_muted)
+                                .child("窗口失焦或最小化时，出现新的待处理审批、提问或任务异常失败将弹出原生系统通知（自动去重与防风暴节流）。"),
+                        ),
+                )
+                .child(
+                    render_segmented_tray(theme)
+                        .flex_shrink_0()
+                        .child(toggle_pill("settings-desktop-notifications-on", "开启", true))
+                        .child(toggle_pill("settings-desktop-notifications-off", "关闭", false)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_px))
+                .text_color(theme.text_faint)
+                .child(platform_note),
+        )
+}
+
 fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
     let current = crate::theme::current_ui_preferences(cx).watchdog_config();
     let choice = |id: &'static str, label: &'static str, config: WatchdogConfig| {
@@ -252,7 +391,7 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
     render_inspector_section(
         theme,
         "会话卡死巡检（看门狗 2.0）",
-        Some("触发后先观察 30 秒，有新活动自动取消，确认卡死后自动终止子会话"),
+        Some("触发后先观察 30 秒，有新活动自动取消；默认仅向主会话发送一次停滞提醒，不自动终止子会话、不注销 Watch"),
     )
     .child(render_inspector_row(
         theme,
@@ -436,4 +575,24 @@ fn close_policy_card(
                 .text_color(theme.text_muted)
                 .child(desc),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{CodeFontSize, ProseFontSize, UiDensity};
+
+    #[test]
+    fn wo_158_desktop_notifications_settings_font_floor_is_at_least_15px() {
+        for density in UiDensity::ALL {
+            let scale = density.typography_scale(ProseFontSize::Small, CodeFontSize::Small);
+            let px_val = desktop_notifications_font_px(scale.ui_size);
+            assert!(
+                px_val >= 15.0,
+                "density={density:?} desktop notifications font size must be >= 15px (got {px_val})"
+            );
+        }
+        assert_eq!(desktop_notifications_font_px(12.0), 15.0);
+        assert_eq!(desktop_notifications_font_px(16.5), 16.5);
+    }
 }

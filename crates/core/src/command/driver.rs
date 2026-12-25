@@ -146,8 +146,8 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.tick_agy_background_and_wake_observers(now);
-        let _ = expire_timed_out_watches(&mut self.db, now);
         self.drain_all_pending_watches(now);
+        self.drain_all_pending_stall_notices(now);
         self.check_stalled_child_threads(now);
         self.check_pi_auto_idle_reclaim(now);
         self.check_agy_auto_idle_reclaim(now);
@@ -806,7 +806,8 @@ impl CoreWorker {
                 target_host_id,
                 caller_thread_id,
                 caller_principal,
-                watch_opt,
+                watch_enabled,
+                watch_warning,
                 result,
                 reply_target,
             } => {
@@ -815,7 +816,8 @@ impl CoreWorker {
                     &target_host_id,
                     &caller_thread_id,
                     &caller_principal,
-                    watch_opt,
+                    watch_enabled,
+                    watch_warning,
                     result,
                     reply_target,
                     now,
@@ -1167,9 +1169,25 @@ pub(super) fn run_worker_loop(
         "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
         boot_now,
     );
-    // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
-    // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
-    let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
+    // M5-03 / WO-151 crash/restart watch reconciliation: Delivering -> Undeliverable,
+    // legacy finite-deadline Armed -> upgraded to lifecycle-bound (i64::MAX),
+    // already-terminal Armed -> PendingDelivery, interrupted running local Armed ->
+    // PendingDelivery(Interrupted), remote Armed preserved, archived/deleted parent -> Undeliverable.
+    let startup_watch_reconcile = match reconcile_watches_on_startup(&mut db, boot_now) {
+        Ok(report) => Some(report),
+        Err(err) => {
+            emit_event(
+                &seq_gen,
+                &subscriptions,
+                &shared,
+                CoreEvent::Error {
+                    operation: "ReconcileWatchesOnStartup".into(),
+                    message: err.to_string(),
+                },
+            );
+            None
+        }
+    };
     // Watches need the pre-crash Running state to identify interrupted targets.
     if startup_watch_reconcile.is_some()
         && let Err(err) = db.reconcile_stale_running_threads_on_startup(boot_now)
@@ -1199,6 +1217,7 @@ pub(super) fn run_worker_loop(
     } else {
         db.get_peer_relay_url().ok().flatten()
     };
+    let initial_peer_relay_token = db.get_peer_relay_token().ok().flatten();
 
     let initial_long_session_policy = db.get_long_session_policy().unwrap_or_default();
     let initial_long_session_enabled_threads: HashSet<String> = db
@@ -1337,6 +1356,7 @@ pub(super) fn run_worker_loop(
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: initial_peer_relay_url,
+        peer_relay_token: initial_peer_relay_token,
         peer_relay_tls,
         peer_disable_direct_for_test,
         next_local_import_batch_id: 0,
@@ -1393,8 +1413,9 @@ pub(super) fn run_worker_loop(
 
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
-        let has_stall_monitoring = worker.watchdog.timeout.is_some()
-            && !worker.child_turn_last_activity_at.is_empty();
+        let has_stall_monitoring = (worker.watchdog.timeout.is_some()
+            && !worker.child_turn_last_activity_at.is_empty())
+            || worker.watchdog.has_pending_stall_notices();
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()

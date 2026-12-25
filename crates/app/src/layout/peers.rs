@@ -617,10 +617,15 @@ impl WorkbenchShell {
     pub fn save_peer_relay_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.relay_url_input.read(cx).value().trim().to_string();
         let relay_url = (!raw.is_empty()).then_some(raw);
+        let relay_token = self.store.peer_relay_token.clone();
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::SetPeerRelayUrl { relay_url });
+            self.dispatch_core_command(UiCommand::SetPeerRelayConfig {
+                relay_url,
+                relay_token,
+            });
         } else {
-            self.store.set_peer_relay_url(relay_url.clone());
+            self.store
+                .set_peer_relay_config(relay_url.clone(), relay_token);
             self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
                 Some(url) => format!("回放模式已更新 Relay 地址：{url}"),
                 None => "回放模式已清空 Relay 地址".to_string(),

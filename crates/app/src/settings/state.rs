@@ -146,7 +146,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "主题模式、字体栈与低干扰动效偏好",
             Self::Engines => "Codex / Pi / agy 引擎状态与 `/` 提示词模板",
-            Self::Background => "关闭主窗策略、后台驻留与系统托盘行为",
+            Self::Background => "关闭主窗策略、桌面原生通知与系统托盘行为",
             Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
             Self::Archived => "查看与恢复已归档的本地会话及其嵌套子会话",
             Self::Peers => "将本机安全共享给手机或其他设备，并管理互联的远程主机",
@@ -601,6 +601,7 @@ pub struct SettingsSnapshot {
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub peer_statuses: BTreeMap<String, PeerHostStatusSnapshot>,
     pub peer_relay_url: Option<String>,
+    pub peer_relay_token: Option<String>,
     pub peer_relay_connected: bool,
     pub peer_relay_status_message: Option<String>,
     pub peer_server_listen_addr: Option<String>,
@@ -635,6 +636,7 @@ impl SettingsSnapshot {
             generated_permissioned_invite: None,
             peer_statuses: BTreeMap::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             peer_server_listen_addr: None,
@@ -691,6 +693,7 @@ impl SettingsSnapshot {
             generated_permissioned_invite: None,
             peer_statuses,
             peer_relay_url: store.peer_relay_url.clone(),
+            peer_relay_token: store.peer_relay_token.clone(),
             peer_relay_connected: store.peer_relay_connected,
             peer_relay_status_message: store.peer_relay_status_message.clone(),
             peer_server_listen_addr: store.peer_server_listen_addr.clone(),
@@ -743,6 +746,7 @@ impl SettingsSnapshot {
         match event {
             SettingsEvent::SnapshotReplaced(mut snapshot) => {
                 let relay = snapshot.peer_relay_url.clone();
+                let relay_token = snapshot.peer_relay_token.clone();
                 let mcp_port = snapshot.mcp_bridge.port.to_string();
                 if snapshot.generated_permissioned_invite.is_none() {
                     snapshot.generated_permissioned_invite =
@@ -754,6 +758,7 @@ impl SettingsSnapshot {
                 snapshot.models_by_harness = group_models_by_harness(&snapshot.available_models);
                 *self = *snapshot;
                 out.relay_url_update = Some(relay.unwrap_or_default());
+                out.relay_token_update = Some(relay_token.unwrap_or_default());
                 out.mcp_bridge_port_update = Some(mcp_port);
                 out.changed = true;
             }
@@ -932,6 +937,29 @@ impl SettingsSnapshot {
                 ));
                 out.changed = true;
             }
+            SettingsEvent::PeerRelayAuthUpdated {
+                relay_url,
+                relay_token,
+            } => {
+                self.peer_relay_url = relay_url.clone();
+                self.peer_relay_token = relay_token.clone();
+                let next_url = relay_url.clone().unwrap_or_default();
+                let next_token = relay_token.clone().unwrap_or_default();
+                let has_token = !next_token.trim().is_empty();
+                out.relay_url_update = Some(next_url);
+                out.relay_token_update = Some(next_token);
+                out.feedback = Some((
+                    false,
+                    match relay_url {
+                        Some(url) if has_token => {
+                            format!("已保存中继地址与鉴权 Token（正在验证连通性）：{url}")
+                        }
+                        Some(url) => format!("已保存 Relay 地址：{url}"),
+                        None => "已关闭云端 Relay 穿透配置".to_string(),
+                    },
+                ));
+                out.changed = true;
+            }
             SettingsEvent::PeerRelayStatusUpdated {
                 relay_url,
                 connected,
@@ -1030,7 +1058,8 @@ impl SettingsSnapshot {
                 }
             }
             SettingsEvent::OperationError { operation, message } => {
-                out.failed_relay_submit = operation == "SetPeerRelayUrl";
+                out.failed_relay_submit =
+                    operation == "SetPeerRelayUrl" || operation == "SetPeerRelayConfig";
                 out.failed_mcp_bridge_submit = operation == "ConfigureMcpBridge";
                 if operation == "UpdatePeerGrant" {
                     let is_conflict = message.contains("version_conflict");
@@ -1056,6 +1085,7 @@ impl SettingsSnapshot {
 pub struct SettingsEventApplyResult {
     pub changed: bool,
     pub relay_url_update: Option<String>,
+    pub relay_token_update: Option<String>,
     pub mcp_bridge_port_update: Option<String>,
     pub issued_pairing_code: Option<IssuedPairingCode>,
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
@@ -1120,6 +1150,10 @@ pub enum SettingsEvent {
     PeerRelayConfigUpdated {
         relay_url: Option<String>,
     },
+    PeerRelayAuthUpdated {
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+    },
     PeerRelayStatusUpdated {
         relay_url: Option<String>,
         connected: bool,
@@ -1182,6 +1216,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::SharedWorkspacesLoaded(_)
         | CoreEvent::PeerServerStarted { .. }
         | CoreEvent::PeerRelayConfigUpdated { .. }
+        | CoreEvent::PeerRelayAuthUpdated { .. }
         | CoreEvent::PeerRelayStatusUpdated { .. }
         | CoreEvent::McpBridgeStatusUpdated(_)
         | CoreEvent::ThreadArchived { .. }
@@ -1211,6 +1246,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "RemovePairedPeer"
                     | "SetSharedWorkspaceEnabled"
                     | "SetPeerRelayUrl"
+                    | "SetPeerRelayConfig"
                     | "ConfigureMcpBridge"
                     | "RotateMcpBridgeToken"
                     | "RemoveMcpBridgeSubscription"
@@ -1348,6 +1384,13 @@ pub fn filter_core_event_for_settings(
                 relay_url: relay_url.clone(),
             })
         }
+        CoreEvent::PeerRelayAuthUpdated {
+            relay_url,
+            relay_token,
+        } => Some(SettingsEvent::PeerRelayAuthUpdated {
+            relay_url: relay_url.clone(),
+            relay_token: relay_token.clone(),
+        }),
         CoreEvent::PeerRelayStatusUpdated {
             relay_url,
             connected,
@@ -2616,5 +2659,56 @@ mod tests {
             .expect("QuotaBackcalcUpdated forwards rolled-over empty map");
         assert!(snap.apply_event(mapped_clear).changed);
         assert!(snap.quota_backcalc_samples.is_empty());
+    }
+
+    #[test]
+    fn wo_156_peer_relay_auth_updated_forwards_syncs_and_never_leaks_token_in_feedback() {
+        let store = WorkbenchStore::with_demo_data();
+        let secret_token = "tok_settings_state_secret_8899";
+        let core_ev = CoreEvent::PeerRelayAuthUpdated {
+            relay_url: Some("wss://relay.selfhost.test".into()),
+            relay_token: Some(secret_token.into()),
+        };
+        assert!(should_forward_core_event(&core_ev));
+        let forwarded = filter_core_event_for_settings(&core_ev, &store, ThemeMode::Dark)
+            .expect("PeerRelayAuthUpdated must forward to SettingsEvent");
+        assert_eq!(
+            forwarded,
+            SettingsEvent::PeerRelayAuthUpdated {
+                relay_url: Some("wss://relay.selfhost.test".into()),
+                relay_token: Some(secret_token.into()),
+            }
+        );
+
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        let outcome = snap.apply_event(forwarded);
+        assert!(outcome.changed);
+        assert_eq!(
+            snap.peer_relay_url.as_deref(),
+            Some("wss://relay.selfhost.test")
+        );
+        assert_eq!(snap.peer_relay_token.as_deref(), Some(secret_token));
+        assert_eq!(
+            outcome.relay_url_update.as_deref(),
+            Some("wss://relay.selfhost.test")
+        );
+        assert_eq!(outcome.relay_token_update.as_deref(), Some(secret_token));
+        let (is_err, msg) = outcome.feedback.expect("feedback expected");
+        assert!(!is_err);
+        assert!(
+            !msg.contains(secret_token),
+            "Settings feedback banner must never leak plaintext relay token"
+        );
+
+        // SetPeerRelayConfig errors must mark failed_relay_submit so DraftFieldGuard resets cleanly.
+        let err_ev = CoreEvent::Error {
+            operation: "SetPeerRelayConfig".into(),
+            message: "invalid token".into(),
+        };
+        assert!(should_forward_core_event(&err_ev));
+        let settings_err = filter_core_event_for_settings(&err_ev, &store, ThemeMode::Dark)
+            .expect("SetPeerRelayConfig error must forward");
+        let err_outcome = snap.apply_event(settings_err);
+        assert!(err_outcome.failed_relay_submit);
     }
 }

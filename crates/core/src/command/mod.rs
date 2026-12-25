@@ -37,7 +37,8 @@ use crate::delegation::{
     mark_terminal, mark_unknown_dispatch, parse_delegate_model_and_thinking,
     parse_delegate_watch_option, parse_delegate_worktree_spec, parse_thread_read_pin_args,
     parse_thread_reference_target, provision_managed_worktree, reconcile_in_flight_delegations,
-    register_delegation, resolve_thread_target_with_optional_host, set_delegation_worktree_path,
+    reconcile_unknown_dispatch_from_native_evidence, register_delegation,
+    resolve_thread_target_with_optional_host, set_delegation_worktree_path,
     validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
@@ -72,12 +73,15 @@ use crate::harness::codex::{
     ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
     build_codex_turn_input_items, classify_codex_resume_error, default_workbench_dynamic_tools,
     format_codex_resume_error_message, is_codex_already_unarchived_error,
-    is_codex_fork_unsupported_error, is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
+    is_codex_fork_param_rejected_error, is_codex_fork_unsupported_error,
+    is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
 };
 use crate::harness::pi::{
-    PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
-    PiNativeModel, PiTokenUsage, build_pi_tool_call_record, inspect_pi_session_file,
-    is_pi_fork_unsupported_error, split_pi_model_ref, validate_pi_thinking_level,
+    PiBranchPlan, PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent,
+    PiLaunchConfig, PiNativeModel, PiTokenUsage, build_pi_tool_call_record,
+    clone_and_truncate_pi_session_file, inspect_pi_session_file, is_pi_fork_unsupported_error,
+    read_pi_active_branch, split_pi_model_ref, validate_pi_thinking_level,
+    verify_pi_session_file_truncated,
 };
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
@@ -85,7 +89,7 @@ use crate::harness::{
     validate_pi_model_supports_images, workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
-    BackgroundTasksState, DisconnectReconcileOutcome, PendingDisconnectCheck,
+    BackgroundTasksState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
     ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction, ReclaimBlockerKind,
     ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
     evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
@@ -151,24 +155,26 @@ use crate::peer::rpc::{
 };
 use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
 use crate::store::{
-    InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
+    InteractionResolveAction, StoreError, StoredTranscriptForkRow, WorkbenchDb, truncate_utf8_bytes,
+    unix_epoch_ms,
 };
 use crate::watch::{
     InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
-    TargetSettlementContext, WatchListFilter, WatchState, WatchTerminalOutcome,
-    can_settle_watch_for_target, cancel_undelivered_watches_for_target,
-    claim_pending_watches_for_parent, count_undelivered_watches_for_notify_thread,
-    expire_timed_out_watches, format_watch_wake_message,
-    get_watch, get_watch_delivery_retry_state, has_active_or_pending_watches,
-    has_armed_watch_for_target,
-    list_ready_pending_notify_thread_ids, list_watches, mark_watches_delivered,
-    mark_watches_undeliverable, normalize_watch_timeout_ms, reconcile_watches_on_startup,
+    TargetSettlementContext, WATCH_TIMEOUT_DEPRECATION_WARNING, WatchListFilter, WatchState,
+    WatchTerminalOutcome, can_settle_watch_for_target, cancel_undelivered_watches_for_target,
+    claim_pending_watches_for_parent, count_active_watches_for_notify_thread,
+    count_undelivered_watches_for_notify_thread, format_child_stall_check_batch_message,
+    format_watch_wake_message, get_watch, get_watch_delivery_retry_state,
+    has_active_or_pending_watches, has_armed_watch_for_target,
+    list_armed_watch_notify_thread_ids_for_target, list_ready_pending_notify_thread_ids,
+    list_watches, mark_watches_delivered, mark_watches_undeliverable,
+    mark_watches_undeliverable_for_notify_thread, reconcile_watches_on_startup,
     record_watch_delivery_failure, register_watch, settle_armed_watches_for_remote_target,
     settle_armed_watches_for_target,
 };
 use self::watch::Watchdog;
 #[cfg(test)]
-use self::watch::WatchdogObservationState;
+use self::watch::{WatchdogJudgeVerdict, WatchdogObservationState};
 
 /// Default bounded capacity for UI -> Core commands.
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -1483,7 +1489,8 @@ enum WorkerAsyncResult {
         target_host_id: String,
         caller_thread_id: String,
         caller_principal: String,
-        watch_opt: Option<Option<i64>>,
+        watch_enabled: bool,
+        watch_warning: Option<&'static str>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
     },
@@ -1581,7 +1588,7 @@ struct RemoteWatchLocalRegistration {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    timeout_ms: Option<i64>,
+    warning: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1590,7 +1597,6 @@ struct RemoteWatchSubscriber {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    expires_at_ms: i64,
 }
 
 enum WorkerInput {
@@ -1749,6 +1755,8 @@ struct CoreWorker {
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     peer_relay_url: Option<String>,
+    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    peer_relay_token: Option<String>,
     /// Outer TLS trust config for outbound WSS Relay connections (`M7-03`).
     peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).

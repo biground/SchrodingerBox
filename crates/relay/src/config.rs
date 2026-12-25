@@ -7,6 +7,7 @@ use rustls::ServerConfig;
 
 use crate::auth::normalize_relay_host;
 use crate::error::RelayError;
+use crate::link::validate_relay_token;
 
 /// TLS termination mode for [`RelayConfig`].
 #[derive(Clone)]
@@ -27,11 +28,18 @@ impl std::fmt::Debug for RelayTlsMode {
 }
 
 /// Complete runtime configuration for [`crate::server::RelayServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     pub listen_addr: SocketAddr,
     pub relay_host: String,
     pub tls: RelayTlsMode,
+    /// Optional pre-shared access token required on `/register` (and on `/dial` when
+    /// `require_dial_auth` is enabled or whenever a client supplies a token header).
+    pub auth_token: Option<String>,
+    /// When `true` alongside `auth_token`, `/dial` also strictly requires the access token.
+    /// Defaults to `false` so mobile `sbpair2:` QR pairing can dial an already-registered host slot
+    /// while inner pinned mTLS still authenticates the peer end-to-end.
+    pub require_dial_auth: bool,
     pub max_global_conns: usize,
     pub max_tunnels_per_slot: usize,
     pub max_frame_bytes: usize,
@@ -43,6 +51,29 @@ pub struct RelayConfig {
     pub tunnel_attach_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub ready_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("relay_host", &self.relay_host)
+            .field("tls", &self.tls)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("require_dial_auth", &self.require_dial_auth)
+            .field("max_global_conns", &self.max_global_conns)
+            .field("max_tunnels_per_slot", &self.max_tunnels_per_slot)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("backpressure_queue_depth", &self.backpressure_queue_depth)
+            .field("rate_limit_bytes_per_sec", &self.rate_limit_bytes_per_sec)
+            .field("rate_limit_burst_bytes", &self.rate_limit_burst_bytes)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("register_timeout", &self.register_timeout)
+            .field("tunnel_attach_timeout", &self.tunnel_attach_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("ready_file", &self.ready_file)
+            .finish()
+    }
 }
 
 impl RelayConfig {
@@ -62,6 +93,8 @@ impl RelayConfig {
             listen_addr,
             relay_host: relay_host.into(),
             tls,
+            auth_token: None,
+            require_dial_auth: false,
             max_global_conns: Self::DEFAULT_MAX_GLOBAL_CONNS,
             max_tunnels_per_slot: Self::DEFAULT_MAX_TUNNELS_PER_SLOT,
             max_frame_bytes: Self::DEFAULT_MAX_FRAME_BYTES,
@@ -78,6 +111,11 @@ impl RelayConfig {
 
     pub fn validate(&mut self) -> Result<(), RelayError> {
         self.relay_host = normalize_relay_host(&self.relay_host)?;
+        if let Some(ref raw_token) = self.auth_token {
+            let valid = validate_relay_token(raw_token)
+                .map_err(|err| RelayError::Config(format!("invalid auth_token: {err}")))?;
+            self.auth_token = Some(valid);
+        }
         if self.max_global_conns == 0 {
             return Err(RelayError::Config("max_global_conns must be >= 1".into()));
         }

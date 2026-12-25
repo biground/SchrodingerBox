@@ -874,6 +874,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted default cloud Relay WSS URL (`M7-03`).
     #[serde(default)]
     pub peer_relay_url: Option<String>,
+    /// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    #[serde(default)]
+    pub peer_relay_token: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands hydrated from `app_preferences` (`V3-10`).
     #[serde(default)]
     pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
@@ -889,6 +892,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted local thread IDs with long-session auto-maintenance enabled (`WO-127`).
     #[serde(default)]
     pub long_session_enabled_threads: Vec<String>,
+    /// Active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
+    #[serde(default)]
+    pub active_watch_counts: BTreeMap<String, usize>,
     /// Live status snapshot of the SchrodingerBox external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
@@ -2448,6 +2454,8 @@ pub struct WorkbenchStore {
     pub harness_reclaim_reports: BTreeMap<HarnessKind, ProcessReclaimReport>,
     /// Per-thread agy detached background task / subagent / wake-observer keepalive telemetry (`M3-03` / `M3-04`).
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
+    /// Per-thread active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
+    pub active_watch_counts: BTreeMap<String, usize>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
     /// Last real prompt, retained even while its plan panel is empty.
@@ -2549,6 +2557,8 @@ pub struct WorkbenchStore {
     pub peer_server_listen_addr: Option<String>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     pub peer_relay_url: Option<String>,
+    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    pub peer_relay_token: Option<String>,
     /// Whether the local host is currently registered online on `peer_relay_url` (`M7-03`).
     pub peer_relay_connected: bool,
     /// Human-readable status text for the local host's Relay registration daemon (`M7-03`).
@@ -2615,6 +2625,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -2662,6 +2673,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -2704,6 +2716,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -2751,6 +2764,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -3414,6 +3428,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            active_watch_counts: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -3461,6 +3476,7 @@ impl WorkbenchStore {
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
             peer_relay_url: None,
+            peer_relay_token: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
@@ -3693,9 +3709,10 @@ impl WorkbenchStore {
         let Some(source) = self.threads.iter().find(|t| t.id == source_thread_id).cloned() else {
             return Err(format!("未找到原会话：{source_thread_id}"));
         };
-        let fork_seq = fork_from_item_id
-            .and_then(|id| {
-                self.active_thread_item_seqs
+        let fork_seq = match fork_from_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let found = self
+                    .active_thread_item_seqs
                     .get(id)
                     .copied()
                     .or_else(|| {
@@ -3704,12 +3721,17 @@ impl WorkbenchStore {
                             .iter()
                             .position(|it| it.id() == id)
                             .map(|idx| (idx + 1) as i64)
-                    })
-            })
-            .or_else(|| {
+                    });
+                let Some(seq) = found else {
+                    return Err(format!("分叉失败：未在源会话中找到指定消息 {id}"));
+                };
+                Some(seq)
+            }
+            None => {
                 let len = source.transcript.len();
                 (len > 0).then_some(len as i64)
-            });
+            }
+        };
 
         let mut excerpt_msgs = Vec::new();
         for (idx, item) in source.transcript.iter().enumerate() {
@@ -4710,10 +4732,16 @@ impl WorkbenchStore {
             .filter(|id| !id.is_empty())
             .collect();
         self.long_session_phases.clear();
+        self.active_watch_counts = snapshot
+            .active_watch_counts
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .collect();
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
         self.peer_relay_url = snapshot.peer_relay_url;
+        self.peer_relay_token = snapshot.peer_relay_token;
         self.mcp_bridge = snapshot.mcp_bridge;
         self.agy_workspace_commands = snapshot
             .agy_workspace_commands
@@ -4732,6 +4760,30 @@ impl WorkbenchStore {
         self.quota_backcalc_samples = snapshot.quota_backcalc_samples;
         self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Updates the live active Watch count (`Armed` / `PendingDelivery`) for `thread_id` (`WO-151`).
+    pub fn apply_thread_watch_count_updated(
+        &mut self,
+        thread_id: String,
+        active_watch_count: usize,
+    ) {
+        if active_watch_count == 0 {
+            self.active_watch_counts.remove(&thread_id);
+        } else {
+            self.active_watch_counts
+                .insert(thread_id, active_watch_count);
+        }
+    }
+
+    /// Returns the number of active Watches (`Armed` / `PendingDelivery`) held by `thread_id` (`WO-151`).
+    pub fn active_watch_count_for(&self, thread_id: &str) -> usize {
+        self.active_watch_counts.get(thread_id).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` when `thread_id` holds at least one active Watch (`WO-151`).
+    pub fn has_active_watches_for(&self, thread_id: &str) -> bool {
+        self.active_watch_count_for(thread_id) > 0
     }
 
     /// Replaces the cached per-harness default model & thinking map after Core persistence (`WO-012`).
@@ -5328,6 +5380,15 @@ impl WorkbenchStore {
             self.peer_relay_connected = false;
             self.peer_relay_status_message = None;
         }
+    }
+
+    pub fn set_peer_relay_config(
+        &mut self,
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+    ) {
+        self.set_peer_relay_url(relay_url);
+        self.peer_relay_token = relay_token;
     }
 
     pub fn set_peer_relay_status(
@@ -7562,6 +7623,7 @@ impl WorkbenchStore {
         self.search_results_by_thread.remove(id);
         self.disconnect_banners.remove(id);
         self.agy_background_statuses.remove(id);
+        self.active_watch_counts.remove(id);
         self.agy_plans.remove(id);
         self.agy_plan_prompt_seqs.remove(id);
         self.stopped_thread_ids.remove(id);
@@ -11413,11 +11475,13 @@ mod tests {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_relay_url: None,
+            peer_relay_token: None,
             agy_workspace_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),
             long_session_policy: LongSessionPolicyConfig::default(),
             long_session_enabled_threads: Vec::new(),
+            active_watch_counts: BTreeMap::new(),
             mcp_bridge: Default::default(),
             thread_usage: BTreeMap::new(),
             agy_quota: None,

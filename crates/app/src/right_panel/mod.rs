@@ -559,11 +559,19 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
                 })
             }
         } else if let Some(parent) = store.threads.iter().find(|cand| cand.id == pid) {
+            let status_label = if !parent.state.is_running()
+                && !parent.has_pending_interactions()
+                && store.has_active_watches_for(&parent.id)
+            {
+                "监听中"
+            } else {
+                parent.state.label()
+            };
             Some(SessionLinkItem {
                 thread_id: parent.id.clone(),
                 title: parent.title.clone(),
                 harness: parent.harness,
-                status_label: parent.state.label().to_string(),
+                status_label: status_label.to_string(),
                 clickable: true,
             })
         } else {
@@ -603,10 +611,17 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
             .iter()
             .filter(|cand| cand.parent_thread_id.as_deref() == Some(current.id.as_str()))
             .map(|child| {
-                let badge = child
-                    .delegation_badge()
-                    .map(DelegationBadge::label)
-                    .unwrap_or_else(|| child.state.label());
+                let badge = if !child.state.is_running()
+                    && !child.has_pending_interactions()
+                    && store.has_active_watches_for(&child.id)
+                {
+                    "监听中"
+                } else {
+                    child
+                        .delegation_badge()
+                        .map(DelegationBadge::label)
+                        .unwrap_or_else(|| child.state.label())
+                };
                 SessionLinkItem {
                     thread_id: child.id.clone(),
                     title: child.title.clone(),

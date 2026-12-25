@@ -1,8 +1,11 @@
-//! Persistent Watch engine & SQLite v5 state machine (`M5-01`, `M5-02`, `M5-03`).
+//! Persistent Watch engine & SQLite v5 state machine (`M5-01`, `M5-02`, `M5-03`, `WO-151`).
 //!
 //! Enforces:
-//! - Watch terminal settlement only on delegation/turn terminal completion (`Succeeded`/`Failed`/`Cancelled`);
-//!   pending interactive approvals/questions (`needsInput`) NEVER consume a watch.
+//! - Lifecycle-bound durable watches (`expires_at_ms = i64::MAX`): wall-clock timeouts are
+//!   removed so long-running child sessions never silently drop completion wakes.
+//! - Watch terminal settlement only on delegation/turn terminal completion (`Succeeded`/`Failed`/
+//!   `Cancelled`/`Interrupted`); pending interactive approvals/questions (`needsInput`) NEVER
+//!   consume a watch.
 //! - For agy child threads, terminal settlement reuses Gate-4 ([`evaluate_agy_background_gate`]):
 //!   foreground turn ended AND detached background tasks == 0 AND running subagents == 0
 //!   AND wake observation window finished AND native status confirmed [`AgyNativeStatus::Idle`].
@@ -13,10 +16,12 @@
 //!   Explicit pre-dispatch failures revert `Delivering -> PendingDelivery` for retry; unknown
 //!   acceptance mid-dispatch/disconnect marks `Undeliverable` and NEVER blindly re-sends.
 //! - Crash/restart reconciliation (`reconcile_watches_on_startup`): `Delivering` -> `Undeliverable`,
-//!   expired `Armed` -> `TimedOut`, already-terminal `Armed` -> `PendingDelivery`, interrupted
-//!   running `Armed` -> `Cancelled` (`Interrupted`), existing `PendingDelivery` queued for drain.
+//!   legacy finite-deadline `Armed` -> upgraded in-place to lifecycle-bound (`i64::MAX`),
+//!   already-terminal `Armed` -> `PendingDelivery`, interrupted running local `Armed` ->
+//!   `PendingDelivery` (`Interrupted`), remote `Armed` preserved, archived/deleted parents ->
+//!   `Undeliverable`, existing `PendingDelivery` queued for drain.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -49,6 +54,10 @@ pub struct WatchdogConfig {
     pub observation_secs: u64,
     pub judge: Option<WatchdogJudgeConfig>,
     pub auto_wake_parent: bool,
+    /// Opt-in legacy policy for auto-terminating stalled child sessions after an explicit
+    /// AI judge `STALLED` verdict. Defaults to `false` (`WO-151` / WO-C): watchdog sends a
+    /// non-terminal Stall Notice to the parent and NEVER kills the child or cancels its Watch.
+    pub auto_terminate_stalled_child: bool,
 }
 
 impl Default for WatchdogConfig {
@@ -58,6 +67,7 @@ impl Default for WatchdogConfig {
             observation_secs: DEFAULT_STALL_OBSERVATION_WINDOW.as_secs(),
             judge: None,
             auto_wake_parent: true,
+            auto_terminate_stalled_child: false,
         }
     }
 }
@@ -66,6 +76,7 @@ impl Default for WatchdogConfig {
 pub enum WatchdogEntryPhase {
     Observing { remaining_secs: u64 },
     Judging,
+    StallNotified,
     Terminated,
     ParentWakeAttempted,
 }
@@ -81,19 +92,11 @@ pub struct WatchdogAlertEntry {
     pub detail: String,
 }
 
-/// Default Watch observation TTL (`29` minutes in milliseconds), retained for remote watch
-/// subscriber heartbeats and legacy callers. Local `delegation_watches` registered without an
-/// explicit timeout are lifecycle-bound ([`LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS`]).
-pub const DEFAULT_WATCH_TIMEOUT_MS: i64 = 29 * 60 * 1_000;
-/// Sentinel `expires_at_ms` for lifecycle-bound watches registered without an explicit
-/// `--watch-timeout-ms`: the watch stays armed as long as the target child thread is active,
-/// and settles only when the child reaches a terminal state, is cancelled, or fails crash
-/// reconciliation (`WO-032`).
+/// Deprecation warning emitted once when legacy callers pass wall-clock watch timeout flags/fields.
+pub const WATCH_TIMEOUT_DEPRECATION_WARNING: &str = "watch timeout parameter (--watch-timeout-ms / --ttl-ms / watch_timeout_ms / timeout_ms) is deprecated and ignored; watches are now lifecycle-bound until the target reaches a terminal state.";
+/// Sentinel `expires_at_ms` persisted for all lifecycle-bound watches (`i64::MAX`): the watch
+/// stays armed until the target child reaches a terminal state or is explicitly unwatched (`WO-151`).
 pub const LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS: i64 = i64::MAX;
-/// Minimum configurable Watch TTL (`100` ms, enabling deterministic short-timeout tests).
-pub const MIN_WATCH_TIMEOUT_MS: i64 = 100;
-/// Maximum configurable Watch TTL (`24` hours).
-pub const MAX_WATCH_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Maximum UTF-8 characters retained for brief failure/cancel reasons embedded in wake notices.
 const MAX_WAKE_REASON_CHARS: usize = 160;
 /// Maximum consecutive pre-dispatch delivery failures before a watch trips the circuit breaker
@@ -188,7 +191,7 @@ impl WatchState {
             (self, next),
             (
                 Self::Armed,
-                Self::PendingDelivery | Self::TimedOut | Self::Cancelled
+                Self::PendingDelivery | Self::Cancelled | Self::Undeliverable
             ) | (
                 Self::PendingDelivery,
                 Self::Delivering | Self::Cancelled | Self::Undeliverable
@@ -246,6 +249,14 @@ impl WatchTerminalOutcome {
     }
 }
 
+fn default_lifecycle_bound_expires_at_ms() -> i64 {
+    LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+}
+
+fn is_lifecycle_bound_expires_at_ms(expires_at_ms: &i64) -> bool {
+    *expires_at_ms == LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+}
+
 /// Persisted row from SQLite `delegation_watches` (Schema v5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchRecord {
@@ -260,6 +271,12 @@ pub struct WatchRecord {
     pub failure_reason: Option<String>,
     pub delivery_acceptance: Option<NativeAcceptanceEvidence>,
     pub created_at_ms: i64,
+    /// Legacy physical SQLite column; new lifecycle-bound watches always store `i64::MAX` and
+    /// omit this sentinel from external JSON responses (`WO-151`).
+    #[serde(
+        default = "default_lifecycle_bound_expires_at_ms",
+        skip_serializing_if = "is_lifecycle_bound_expires_at_ms"
+    )]
     pub expires_at_ms: i64,
     pub updated_at_ms: i64,
     pub delivered_at_ms: Option<i64>,
@@ -287,6 +304,8 @@ pub struct RegisterWatchRequest {
     pub target_thread_id: String,
     pub target_host_id: Option<String>,
     pub notify_thread_id: String,
+    /// Deprecated and ignored (`WO-151`); retained only for backward API/serde compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
 }
 
@@ -332,18 +351,20 @@ pub struct InitialTerminalSnapshot {
     pub failure_reason: Option<String>,
 }
 
-/// Summary returned by [`reconcile_watches_on_startup`] on `CoreRuntime` boot (`M5-03`).
+/// Summary returned by [`reconcile_watches_on_startup`] on `CoreRuntime` boot (`M5-03`, `WO-151`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchStartupReconciliation {
     /// Previously `Delivering` watches whose acceptance was unknown across crash -> `Undeliverable`.
     pub delivering_marked_undeliverable: Vec<WatchRecord>,
+    /// Legacy `Armed` watches with finite `expires_at_ms` upgraded in-place to lifecycle-bound (`i64::MAX`).
+    pub armed_upgraded_lifecycle: Vec<WatchRecord>,
     /// `Armed` watches whose target already had a committed terminal outcome -> `PendingDelivery`.
     pub armed_promoted_pending: Vec<WatchRecord>,
-    /// `Armed` watches whose target was running when the runtime crashed -> `Cancelled` (`Interrupted`).
-    pub armed_interrupted_cancelled: Vec<WatchRecord>,
-    /// `Armed` watches that passed `expires_at_ms` -> `TimedOut`.
-    pub armed_timed_out: Vec<WatchRecord>,
-    /// Distinct parent `notify_thread_id`s currently holding `PendingDelivery` watches ready to drain.
+    /// `Armed` watches whose local target was running when crashed or missing -> `PendingDelivery` (`Interrupted`).
+    pub armed_interrupted_pending: Vec<WatchRecord>,
+    /// `Armed` / `PendingDelivery` watches whose parent (`notify_thread_id`) was archived or deleted -> `Undeliverable`.
+    pub notify_missing_or_archived_undeliverable: Vec<WatchRecord>,
+    /// Distinct active parent `notify_thread_id`s currently holding `PendingDelivery` watches ready to drain.
     pub pending_notify_thread_ids: Vec<String>,
 }
 
@@ -550,27 +571,13 @@ fn sanitize_brief_reason(raw: &str) -> String {
     }
 }
 
-/// Validates and clamps an optional explicit watch timeout in milliseconds.
+/// Atomically registers a durable lifecycle-bound watch in `delegation_watches` (`WO-151`).
 ///
-/// Returns `Ok(None)` when `raw` is `None` (indicating a lifecycle-bound watch with no
-/// wall-clock expiry, `WO-032`), or `Ok(Some(clamped_ms))` when an explicit timeout is given.
-pub fn normalize_watch_timeout_ms(raw: Option<i64>) -> Result<Option<i64>, WatchError> {
-    let Some(ms) = raw else {
-        return Ok(None);
-    };
-    if ms < MIN_WATCH_TIMEOUT_MS {
-        return Err(WatchError::InvalidInput(format!(
-            "watch timeout_ms must be >= {MIN_WATCH_TIMEOUT_MS} (got {ms})"
-        )));
-    }
-    Ok(Some(ms.min(MAX_WATCH_TIMEOUT_MS)))
-}
-
-/// Atomically registers a durable watch in `delegation_watches`.
-///
+/// - Wall-clock timeouts (`req.timeout_ms`) are ignored; `expires_at_ms` is always persisted as
+///   [`LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS`] (`i64::MAX`).
 /// - When `initial_terminal` is `None`, deduplicates against an existing `Armed` watch for the
-///   same `(target_thread_id, notify_thread_id)` pair; prior `PendingDelivery` watches are left
-///   untouched so a new turn can be watched without dropping the previous notification.
+///   same `(target_host_id, target_thread_id, notify_thread_id)` tuple; prior `PendingDelivery`
+///   watches are left untouched so a new turn can be watched without dropping the previous wake.
 /// - When `initial_terminal` is `Some(...)`, atomically inserts the watch directly in
 ///   `PendingDelivery` with `terminal_outcome` and `result_cursor_seq`.
 pub fn register_watch(
@@ -597,19 +604,22 @@ pub fn register_watch(
         ));
     }
 
-    let expires_at_ms = match normalize_watch_timeout_ms(req.timeout_ms)? {
-        Some(timeout_ms) => now_ms.saturating_add(timeout_ms),
-        None => LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS,
-    };
+    let expires_at_ms = LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS;
     let delegation_request_id = normalize_optional(req.delegation_request_id.as_deref());
-    let target_host_id = normalize_optional(req.target_host_id.as_deref());
+    let target_host_id = normalize_optional(req.target_host_id.as_deref())
+        .filter(|h| !h.eq_ignore_ascii_case("local"));
 
     let tx = db
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if initial_terminal.is_none()
-        && let Some(existing) = query_armed_pair_in_tx(&tx, target_thread_id, notify_thread_id)?
+        && let Some(existing) = query_armed_pair_in_tx(
+            &tx,
+            target_host_id.as_deref(),
+            target_thread_id,
+            notify_thread_id,
+        )?
     {
         tx.commit()?;
         return Ok(RegisterWatchOutcome::Existing(existing));
@@ -738,6 +748,30 @@ pub fn has_armed_watch_for_target(db: &WorkbenchDb, target_thread_id: &str) -> b
         )
         .unwrap_or(0)
         != 0
+}
+
+/// Returns `notify_thread_id -> active_count` for all threads currently holding at least one
+/// `Armed` or `PendingDelivery` watch (`WO-151` Watching state projection).
+pub fn list_active_watch_counts_by_notify_thread(
+    db: &WorkbenchDb,
+) -> Result<BTreeMap<String, usize>, WatchError> {
+    let mut stmt = db.conn().prepare(
+        "SELECT notify_thread_id, COUNT(*)
+         FROM delegation_watches
+         WHERE state IN ('armed', 'pending_delivery')
+         GROUP BY notify_thread_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (tid, count) = row?;
+        if count > 0 {
+            out.insert(tid, count);
+        }
+    }
+    Ok(out)
 }
 
 /// Counts `Armed` or `PendingDelivery` watches waiting to notify `notify_thread_id`.
@@ -1323,28 +1357,31 @@ pub fn cancel_undelivered_watches_for_target(
     Ok(cancelled)
 }
 
-/// Settles all `Armed` watches with an explicit deadline
-/// (`expires_at_ms < LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS`) whose `expires_at_ms <= now_ms` as
-/// `TimedOut` (`M5-03`, `WO-032`).
-pub fn expire_timed_out_watches(
+/// Marks all undelivered (`Armed` / `PendingDelivery` / `Delivering`) watches whose
+/// `notify_thread_id` is archived or permanently deleted as `Undeliverable` so an archived or
+/// deleted parent session never starts a new turn (`WO-151`).
+pub fn mark_watches_undeliverable_for_notify_thread(
     db: &mut WorkbenchDb,
+    notify_thread_id: &str,
+    reason: &str,
     now_ms: i64,
 ) -> Result<Vec<WatchRecord>, WatchError> {
+    let trimmed = if reason.trim().is_empty() {
+        "被通知父会话已归档或删除，无法投递 Watch 唤醒"
+    } else {
+        reason.trim()
+    };
     let tx = db
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ids = {
         let mut stmt = tx.prepare(
             "SELECT id FROM delegation_watches
-             WHERE state = 'armed'
-               AND expires_at_ms < ?2
-               AND expires_at_ms <= ?1
-             ORDER BY expires_at_ms ASC, id ASC",
+             WHERE notify_thread_id = ?1
+               AND state IN ('armed', 'pending_delivery', 'delivering')
+             ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map(
-            params![now_ms, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS],
-            |row| row.get::<_, String>(0),
-        )?;
+        let rows = stmt.query_map(params![notify_thread_id], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1356,52 +1393,58 @@ pub fn expire_timed_out_watches(
         return Ok(Vec::new());
     }
 
-    let mut expired = Vec::with_capacity(ids.len());
-    let reason = "Watch 等待目标会话终态超时（已超过截止时间）";
+    let mut updated = Vec::with_capacity(ids.len());
     for id in ids {
-        tx.execute(
+        let rows = tx.execute(
             "UPDATE delegation_watches
-             SET state = 'timed_out',
-                 terminal_outcome = 'timed_out',
+             SET state = 'undeliverable',
                  failure_reason = ?1,
                  updated_at_ms = ?2
-             WHERE id = ?3 AND state = 'armed'",
-            params![reason, now_ms, id],
+             WHERE id = ?3 AND state IN ('armed', 'pending_delivery', 'delivering')",
+            params![trimmed, now_ms, id],
         )?;
         delete_retry_state_in_tx(&tx, &id)?;
-        if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
+        if rows > 0
+            && let Some(rec) = query_by_id_in_tx(&tx, &id)?
+        {
             append_watch_journal_in_tx(
                 &tx,
                 Some(&rec.notify_thread_id),
-                "watch.timed_out",
+                "watch.notify_parent_unavailable",
                 serde_json::json!({
                     "watch_id": rec.id,
                     "target_thread_id": rec.target_thread_id,
-                    "expires_at_ms": rec.expires_at_ms,
+                    "reason": trimmed,
                 }),
                 now_ms,
             )?;
-            expired.push(rec);
+            updated.push(rec);
         }
     }
     tx.commit()?;
-    Ok(expired)
+    Ok(updated)
 }
 
-/// Crash/restart reconciliation invoked when `CoreRuntime` boots (`M5-03`).
+/// Crash/restart reconciliation invoked when `CoreRuntime` boots (`M5-03`, `WO-151`).
 ///
-/// Idempotently reconciles:
-/// 1. `Delivering` -> `Undeliverable` (acceptance unknown across crash; NEVER re-sent).
-/// 2. `Armed` ->
-///    - if linked delegation or target thread already has a committed terminal state -> `PendingDelivery`
-///      with `terminal_outcome` and `result_cursor_seq`;
-///    - else if `now_ms >= expires_at_ms` -> `TimedOut`;
-///    - else if target thread was running before restart (or delegation fell into `UnknownDispatch`)
-///      -> `Cancelled` with `terminal_outcome = Interrupted` and restart explanation;
-///    - else if target thread is missing -> `Cancelled` with missing-thread explanation;
+/// Idempotently reconciles without wall-clock expiry:
+/// 1. `Delivering` -> `Undeliverable` (acceptance unknown across crash; NEVER blindly re-sent).
+/// 2. Legacy `Armed` rows with finite `expires_at_ms < i64::MAX` -> upgraded in-place to
+///    lifecycle-bound (`i64::MAX`), NEVER expired as `TimedOut`.
+/// 3. `Armed` watches:
+///    - if `notify_thread_id` is missing or archived -> `Undeliverable`;
+///    - else if linked delegation already has a committed terminal phase -> `PendingDelivery`;
+///    - else if target is remote (`target_host_id` is non-empty and not `local`) -> keep `Armed`;
+///    - else if local target thread is missing -> `PendingDelivery` (`Interrupted`);
+///    - else if local target thread is archived -> `PendingDelivery` (`Cancelled`);
+///    - else if local target thread is `completed` with `pending_count == 0` -> `PendingDelivery` (`Succeeded`);
+///    - else if local target thread was `running` before restart (or delegation fell into
+///      `UnknownDispatch` / `Accepted`) -> `PendingDelivery` (`Interrupted`);
 ///    - otherwise keeps `Armed`.
-/// 3. Collects all distinct `notify_thread_id`s with `PendingDelivery` watches so `CoreWorker`
-///    can immediately drain them if their parent thread is idle.
+/// 4. Existing `PendingDelivery` watches whose `notify_thread_id` is missing or archived ->
+///    `Undeliverable`.
+/// 5. Collects all distinct active parent `notify_thread_id`s with `PendingDelivery` watches so
+///    `CoreWorker` can immediately drain them if their parent thread is idle.
 pub fn reconcile_watches_on_startup(
     db: &mut WorkbenchDb,
     now_ms: i64,
@@ -1441,7 +1484,46 @@ pub fn reconcile_watches_on_startup(
         }
     }
 
-    // 2. Inspect all `Armed` watches.
+    // 2. Upgrade legacy finite-deadline `Armed` watches in-place to lifecycle-bound (`WO-A`).
+    let legacy_armed_ids = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM delegation_watches
+             WHERE state = 'armed' AND expires_at_ms < ?1
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    for id in legacy_armed_ids {
+        tx.execute(
+            "UPDATE delegation_watches
+             SET expires_at_ms = ?1,
+                 updated_at_ms = ?2
+             WHERE id = ?3 AND state = 'armed' AND expires_at_ms < ?1",
+            params![LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS, now_ms, id],
+        )?;
+        if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
+            append_watch_journal_in_tx(
+                &tx,
+                Some(&rec.notify_thread_id),
+                "watch.upgraded_lifecycle_bound",
+                serde_json::json!({
+                    "watch_id": rec.id,
+                    "target_thread_id": rec.target_thread_id,
+                }),
+                now_ms,
+            )?;
+            report.armed_upgraded_lifecycle.push(rec);
+        }
+    }
+
+    // 3. Inspect all `Armed` watches.
     let armed_watches = {
         let mut stmt = tx.prepare(
             "SELECT
@@ -1461,20 +1543,60 @@ pub fn reconcile_watches_on_startup(
     };
 
     for watch in armed_watches {
-        // 2a. Check linked delegation_requests row (by explicit id or latest matching child_thread_id).
+        // 3a. Guard notify parent: missing or archived parent must NEVER be woken.
+        if !is_notify_parent_available_in_tx(&tx, &watch.notify_thread_id)? {
+            let reason = "核心运行时重启恢复时被通知父会话已不存在或已归档，已标为 Undeliverable";
+            tx.execute(
+                "UPDATE delegation_watches
+                 SET state = 'undeliverable',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'armed'",
+                params![reason, now_ms, watch.id],
+            )?;
+            delete_retry_state_in_tx(&tx, &watch.id)?;
+            if let Some(rec) = query_by_id_in_tx(&tx, &watch.id)? {
+                append_watch_journal_in_tx(
+                    &tx,
+                    None,
+                    "watch.reconciled_parent_unavailable",
+                    serde_json::json!({
+                        "watch_id": rec.id,
+                        "notify_thread_id": rec.notify_thread_id,
+                        "target_thread_id": rec.target_thread_id,
+                    }),
+                    now_ms,
+                )?;
+                report.notify_missing_or_archived_undeliverable.push(rec);
+            }
+            continue;
+        }
+
+        let is_remote = watch
+            .target_host_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"));
+
+        // 3b. Check linked delegation_requests row (by explicit id or latest matching child_thread_id).
         let linked_del = query_linked_delegation_in_tx(
             &tx,
             watch.delegation_request_id.as_deref(),
             &watch.target_thread_id,
         )?;
-        let thread_row = query_thread_status_in_tx(&tx, &watch.target_thread_id)?;
 
         // Committed terminal outcome on linked delegation wins (idempotent promotion to PendingDelivery).
         if let Some(del) = linked_del.as_ref()
             && let Some(outcome) = WatchTerminalOutcome::from_delegation_phase(del.phase)
         {
             let cursor = del.result_cursor_seq.or_else(|| {
-                query_latest_result_cursor_in_tx(&tx, &watch.target_thread_id).ok().flatten()
+                if is_remote {
+                    None
+                } else {
+                    query_latest_result_cursor_in_tx(&tx, &watch.target_thread_id)
+                        .ok()
+                        .flatten()
+                }
             });
             tx.execute(
                 "UPDATE delegation_watches
@@ -1504,8 +1626,47 @@ pub fn reconcile_watches_on_startup(
             continue;
         }
 
-        // Committed terminal status on target thread row (completed with no pending interactions).
-        if let Some((ref status_kind, pending_count)) = thread_row
+        // 3c. Remote watches have no row in local `threads`; keep Armed across restarts (`WO-B`).
+        if is_remote {
+            continue;
+        }
+
+        let thread_row = query_thread_status_in_tx(&tx, &watch.target_thread_id)?;
+
+        // 3d. Archived local target thread -> notify parent with Cancelled.
+        if let Some((_, _, archived_at_ms)) = thread_row.as_ref()
+            && archived_at_ms.is_some()
+        {
+            let reason = "核心运行时重启恢复时目标子会话已归档";
+            tx.execute(
+                "UPDATE delegation_watches
+                 SET state = 'pending_delivery',
+                     terminal_outcome = 'cancelled',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'armed'",
+                params![reason, now_ms, watch.id],
+            )?;
+            if let Some(rec) = query_by_id_in_tx(&tx, &watch.id)? {
+                append_watch_journal_in_tx(
+                    &tx,
+                    Some(&rec.notify_thread_id),
+                    "watch.reconciled_pending_delivery",
+                    serde_json::json!({
+                        "watch_id": rec.id,
+                        "target_thread_id": rec.target_thread_id,
+                        "terminal_outcome": "cancelled",
+                        "reason": reason,
+                    }),
+                    now_ms,
+                )?;
+                report.armed_promoted_pending.push(rec);
+            }
+            continue;
+        }
+
+        // 3e. Committed terminal status on local target thread row (completed with no pending interactions).
+        if let Some((ref status_kind, pending_count, _)) = thread_row
             && status_kind == "completed"
             && pending_count == 0
         {
@@ -1539,43 +1700,16 @@ pub fn reconcile_watches_on_startup(
             continue;
         }
 
-        // 2b. Expired explicit deadline -> TimedOut (lifecycle-bound watches never expire by wall clock).
-        if watch.expires_at_ms < LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
-            && now_ms >= watch.expires_at_ms
-        {
-            let reason = "核心运行时恢复时 Watch 已超过绝对截止时间，已结清为 TimedOut";
-            tx.execute(
-                "UPDATE delegation_watches
-                 SET state = 'timed_out',
-                     terminal_outcome = 'timed_out',
-                     failure_reason = ?1,
-                     updated_at_ms = ?2
-                 WHERE id = ?3 AND state = 'armed'",
-                params![reason, now_ms, watch.id],
-            )?;
-            if let Some(rec) = query_by_id_in_tx(&tx, &watch.id)? {
-                append_watch_journal_in_tx(
-                    &tx,
-                    Some(&rec.notify_thread_id),
-                    "watch.reconciled_timed_out",
-                    serde_json::json!({
-                        "watch_id": rec.id,
-                        "target_thread_id": rec.target_thread_id,
-                    }),
-                    now_ms,
-                )?;
-                report.armed_timed_out.push(rec);
-            }
-            continue;
-        }
-
-        // 2c. Missing target thread or interrupted in-flight run during crash/restart -> Cancelled/Interrupted.
+        // 3f. Missing local target thread or interrupted in-flight run during crash/restart ->
+        // PendingDelivery(Interrupted) so the parent is woken with the real terminal outcome (`WO-B`).
         let interrupted_reason = match (
             thread_row.as_ref(),
             linked_del.as_ref().map(|d| d.phase),
         ) {
             (None, _) => Some("核心运行时重启恢复时目标子会话已不存在"),
-            (Some((status_kind, pending_count)), _) if status_kind == "running" && *pending_count == 0 => {
+            (Some((status_kind, pending_count, _)), _)
+                if status_kind == "running" && *pending_count == 0 =>
+            {
                 Some("核心运行时重启导致运行中子会话中断（未提交终态）")
             }
             (_, Some(DelegationPhase::UnknownDispatch)) => {
@@ -1588,14 +1722,20 @@ pub fn reconcile_watches_on_startup(
         };
 
         if let Some(reason) = interrupted_reason {
+            let cursor = thread_row.as_ref().and_then(|_| {
+                query_latest_result_cursor_in_tx(&tx, &watch.target_thread_id)
+                    .ok()
+                    .flatten()
+            });
             tx.execute(
                 "UPDATE delegation_watches
-                 SET state = 'cancelled',
+                 SET state = 'pending_delivery',
                      terminal_outcome = 'interrupted',
-                     failure_reason = ?1,
-                     updated_at_ms = ?2
-                 WHERE id = ?3 AND state = 'armed'",
-                params![reason, now_ms, watch.id],
+                     result_cursor_seq = COALESCE(?1, result_cursor_seq),
+                     failure_reason = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4 AND state = 'armed'",
+                params![cursor, reason, now_ms, watch.id],
             )?;
             if let Some(rec) = query_by_id_in_tx(&tx, &watch.id)? {
                 append_watch_journal_in_tx(
@@ -1605,26 +1745,62 @@ pub fn reconcile_watches_on_startup(
                     serde_json::json!({
                         "watch_id": rec.id,
                         "target_thread_id": rec.target_thread_id,
+                        "terminal_outcome": "interrupted",
                         "reason": reason,
                     }),
                     now_ms,
                 )?;
-                report.armed_interrupted_cancelled.push(rec);
+                report.armed_interrupted_pending.push(rec);
             }
         }
     }
 
-    // 3. Collect all parent notify_thread_ids that now have `PendingDelivery` watches.
-    let mut notify_ids = BTreeSet::new();
-    {
+    // 4. Mark any `PendingDelivery` watches whose notify parent is missing or archived as `Undeliverable`.
+    let pending_rows = {
         let mut stmt = tx.prepare(
-            "SELECT DISTINCT notify_thread_id
+            "SELECT id, notify_thread_id
              FROM delegation_watches
-             WHERE state = 'pending_delivery'",
+             WHERE state = 'pending_delivery'
+             ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
         for row in rows {
-            notify_ids.insert(row?);
+            out.push(row?);
+        }
+        out
+    };
+    let mut notify_ids = BTreeSet::new();
+    for (watch_id, notify_thread_id) in pending_rows {
+        if !is_notify_parent_available_in_tx(&tx, &notify_thread_id)? {
+            let reason = "核心运行时重启恢复时被通知父会话已不存在或已归档，未触发唤醒";
+            tx.execute(
+                "UPDATE delegation_watches
+                 SET state = 'undeliverable',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'pending_delivery'",
+                params![reason, now_ms, watch_id],
+            )?;
+            delete_retry_state_in_tx(&tx, &watch_id)?;
+            if let Some(rec) = query_by_id_in_tx(&tx, &watch_id)? {
+                append_watch_journal_in_tx(
+                    &tx,
+                    None,
+                    "watch.reconciled_parent_unavailable",
+                    serde_json::json!({
+                        "watch_id": rec.id,
+                        "notify_thread_id": rec.notify_thread_id,
+                        "target_thread_id": rec.target_thread_id,
+                    }),
+                    now_ms,
+                )?;
+                report.notify_missing_or_archived_undeliverable.push(rec);
+            }
+        } else {
+            notify_ids.insert(notify_thread_id);
         }
     }
     report.pending_notify_thread_ids = notify_ids.into_iter().collect();
@@ -1715,23 +1891,42 @@ fn query_by_id_in_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<WatchRecor
 
 fn query_armed_pair_in_tx(
     tx: &Transaction<'_>,
+    target_host_id: Option<&str>,
     target_thread_id: &str,
     notify_thread_id: &str,
 ) -> Result<Option<WatchRecord>, WatchError> {
-    tx.query_row(
-        "SELECT
-            id, delegation_request_id, target_thread_id, target_host_id, notify_thread_id,
-            state, terminal_outcome, result_cursor_seq, failure_reason, delivery_acceptance_json,
-            created_at_ms, expires_at_ms, updated_at_ms, delivered_at_ms
-         FROM delegation_watches
-         WHERE target_thread_id = ?1 AND notify_thread_id = ?2 AND state = 'armed'
-         ORDER BY created_at_ms ASC, id ASC
-         LIMIT 1",
-        params![target_thread_id, notify_thread_id],
-        parse_watch_row,
-    )
-    .optional()
-    .map_err(WatchError::from)
+    if let Some(host) = target_host_id {
+        tx.query_row(
+            "SELECT
+                id, delegation_request_id, target_thread_id, target_host_id, notify_thread_id,
+                state, terminal_outcome, result_cursor_seq, failure_reason, delivery_acceptance_json,
+                created_at_ms, expires_at_ms, updated_at_ms, delivered_at_ms
+             FROM delegation_watches
+             WHERE target_host_id = ?1 AND target_thread_id = ?2 AND notify_thread_id = ?3 AND state = 'armed'
+             ORDER BY created_at_ms ASC, id ASC
+             LIMIT 1",
+            params![host, target_thread_id, notify_thread_id],
+            parse_watch_row,
+        )
+        .optional()
+        .map_err(WatchError::from)
+    } else {
+        tx.query_row(
+            "SELECT
+                id, delegation_request_id, target_thread_id, target_host_id, notify_thread_id,
+                state, terminal_outcome, result_cursor_seq, failure_reason, delivery_acceptance_json,
+                created_at_ms, expires_at_ms, updated_at_ms, delivered_at_ms
+             FROM delegation_watches
+             WHERE (target_host_id IS NULL OR TRIM(target_host_id) = '' OR LOWER(TRIM(target_host_id)) = 'local')
+               AND target_thread_id = ?1 AND notify_thread_id = ?2 AND state = 'armed'
+             ORDER BY created_at_ms ASC, id ASC
+             LIMIT 1",
+            params![target_thread_id, notify_thread_id],
+            parse_watch_row,
+        )
+        .optional()
+        .map_err(WatchError::from)
+    }
 }
 
 fn select_ids_by_state_in_tx(tx: &Transaction<'_>, state: &str) -> Result<Vec<String>, WatchError> {
@@ -1756,6 +1951,7 @@ fn select_ids_by_target_and_states_in_tx(
     let mut stmt = tx.prepare(
         "SELECT id, state FROM delegation_watches
          WHERE target_thread_id = ?1
+           AND (target_host_id IS NULL OR TRIM(target_host_id) = '' OR LOWER(TRIM(target_host_id)) = 'local')
          ORDER BY created_at_ms ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![target_thread_id], |row| {
@@ -1815,14 +2011,28 @@ fn query_linked_delegation_in_tx(
 fn query_thread_status_in_tx(
     tx: &Transaction<'_>,
     thread_id: &str,
-) -> Result<Option<(String, i64)>, WatchError> {
+) -> Result<Option<(String, i64, Option<i64>)>, WatchError> {
     tx.query_row(
-        "SELECT status_kind, pending_count FROM threads WHERE id = ?1",
+        "SELECT status_kind, pending_count, archived_at_ms FROM threads WHERE id = ?1",
         params![thread_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()
     .map_err(WatchError::from)
+}
+
+fn is_notify_parent_available_in_tx(
+    tx: &Transaction<'_>,
+    notify_thread_id: &str,
+) -> Result<bool, WatchError> {
+    let archived: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT archived_at_ms FROM threads WHERE id = ?1",
+            params![notify_thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(archived, Some(None)))
 }
 
 fn query_latest_result_cursor_in_tx(
@@ -2234,8 +2444,10 @@ mod tests {
         .record()
         .clone();
 
-        // 3. child_expired idle & expired before reboot.
-        let w_expired = register_watch(
+        // 3. child_legacy has a pre-WO-151 finite expires_at_ms in SQLite (already in the past);
+        // startup reconciliation MUST upgrade it in-place to lifecycle-bound (`i64::MAX`) instead
+        // of expiring it as `TimedOut`.
+        let w_legacy = register_watch(
             &mut db,
             &RegisterWatchRequest {
                 delegation_request_id: None,
@@ -2250,6 +2462,13 @@ mod tests {
         .unwrap()
         .record()
         .clone();
+        assert_eq!(w_legacy.expires_at_ms, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS);
+        db.conn_mut()
+            .execute(
+                "UPDATE delegation_watches SET expires_at_ms = ?1 WHERE id = ?2",
+                params![t0 + 1_000, w_legacy.id],
+            )
+            .unwrap();
 
         // 4. child_delivering was mid-wake (`Delivering`) when process crashed.
         let w_deliv = register_watch(
@@ -2275,7 +2494,62 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, w_deliv.id);
 
-        // Simulate restart at t0 + 5_000 (past w_expired's 1s deadline).
+        // 5. Historical `TimedOut` row remains readable and is never resurrected on startup.
+        db.conn_mut()
+            .execute(
+                "INSERT INTO delegation_watches (
+                    id, delegation_request_id, target_thread_id, target_host_id, notify_thread_id,
+                    state, terminal_outcome, result_cursor_seq, failure_reason, delivery_acceptance_json,
+                    created_at_ms, expires_at_ms, updated_at_ms, delivered_at_ms
+                 ) VALUES (
+                    'watch-hist-timeout', NULL, ?1, NULL, ?2,
+                    'timed_out', 'timed_out', NULL, 'legacy timeout', NULL,
+                    ?3, ?4, ?4, NULL
+                 )",
+                params![child_expired.id, parent.id, t0, t0 + 500],
+            )
+            .unwrap();
+
+        // 6. Remote `Armed` watch survives local restart intact (no local `threads` row exists).
+        let w_remote = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: "thr-remote-only-1".into(),
+                target_host_id: Some("wb-peer-b".into()),
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0 + 5,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        // 7. Watch whose parent is archived becomes `Undeliverable` and never wakes archived parent.
+        let archived_parent = db
+            .create_thread(&ws.id, "已归档父会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let w_archived_parent = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_done.id.clone(),
+                target_host_id: None,
+                notify_thread_id: archived_parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0 + 6,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        db.archive_thread_cascade(&archived_parent.id, t0 + 7)
+            .unwrap();
+
+        // Simulate restart at t0 + 5_000 (past legacy deadline).
         let report = reconcile_watches_on_startup(&mut db, t0 + 5_000).unwrap();
         assert_eq!(report.delivering_marked_undeliverable.len(), 1);
         assert_eq!(report.delivering_marked_undeliverable[0].id, w_deliv.id);
@@ -2284,33 +2558,60 @@ mod tests {
             WatchState::Undeliverable
         );
 
+        assert_eq!(report.armed_upgraded_lifecycle.len(), 1);
+        assert_eq!(report.armed_upgraded_lifecycle[0].id, w_legacy.id);
+        assert_eq!(
+            report.armed_upgraded_lifecycle[0].expires_at_ms,
+            LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+        );
+        assert_eq!(
+            get_watch(&db, &w_legacy.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+
         assert_eq!(report.armed_promoted_pending.len(), 1);
         assert_eq!(report.armed_promoted_pending[0].id, w_done.id);
         assert_eq!(report.armed_promoted_pending[0].result_cursor_seq, Some(seq));
 
-        assert_eq!(report.armed_interrupted_cancelled.len(), 1);
-        assert_eq!(report.armed_interrupted_cancelled[0].id, w_running.id);
+        assert_eq!(report.armed_interrupted_pending.len(), 1);
+        assert_eq!(report.armed_interrupted_pending[0].id, w_running.id);
         assert_eq!(
-            report.armed_interrupted_cancelled[0].state,
-            WatchState::Cancelled
+            report.armed_interrupted_pending[0].state,
+            WatchState::PendingDelivery
         );
         assert_eq!(
-            report.armed_interrupted_cancelled[0].terminal_outcome,
+            report.armed_interrupted_pending[0].terminal_outcome,
             Some(WatchTerminalOutcome::Interrupted)
         );
 
-        assert_eq!(report.armed_timed_out.len(), 1);
-        assert_eq!(report.armed_timed_out[0].id, w_expired.id);
-        assert_eq!(report.armed_timed_out[0].state, WatchState::TimedOut);
+        assert_eq!(report.notify_missing_or_archived_undeliverable.len(), 1);
+        assert_eq!(
+            report.notify_missing_or_archived_undeliverable[0].id,
+            w_archived_parent.id
+        );
+        assert_eq!(
+            report.notify_missing_or_archived_undeliverable[0].state,
+            WatchState::Undeliverable
+        );
+
+        assert_eq!(
+            get_watch(&db, &w_remote.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+        assert_eq!(
+            get_watch(&db, "watch-hist-timeout").unwrap().unwrap().state,
+            WatchState::TimedOut
+        );
 
         assert_eq!(report.pending_notify_thread_ids, vec![parent.id.clone()]);
 
         // Re-running startup reconciliation is strictly idempotent.
         let report2 = reconcile_watches_on_startup(&mut db, t0 + 5_010).unwrap();
         assert!(report2.delivering_marked_undeliverable.is_empty());
+        assert!(report2.armed_upgraded_lifecycle.is_empty());
         assert!(report2.armed_promoted_pending.is_empty());
-        assert!(report2.armed_interrupted_cancelled.is_empty());
-        assert!(report2.armed_timed_out.is_empty());
+        assert!(report2.armed_interrupted_pending.is_empty());
+        assert!(report2.notify_missing_or_archived_undeliverable.is_empty());
         assert_eq!(report2.pending_notify_thread_ids, vec![parent.id]);
     }
 
@@ -2484,33 +2785,51 @@ mod tests {
             )
             .unwrap();
 
-        // `parse_delegate_watch_option` distinguishes lifecycle-bound (`watch: true` -> Some(None))
-        // from explicit timeout (`watch_timeout_ms: 5000` -> Some(Some(5000))) and disabled (None).
+        // `parse_delegate_watch_option` removes wall-clock deadlines while retaining
+        // backward-compat parsing with deprecation flag (`WO-151` / WO-A).
         assert_eq!(
             crate::delegation::parse_delegate_watch_option(&serde_json::json!({ "watch": true })),
-            Ok(Some(None))
+            Ok(crate::delegation::ParsedDelegateWatchOption {
+                enabled: true,
+                deprecated_timeout_ignored: false,
+            })
         );
         assert_eq!(
             crate::delegation::parse_delegate_watch_option(&serde_json::json!({
                 "watch": true,
                 "watch_timeout_ms": 5_000
             })),
-            Ok(Some(Some(5_000)))
+            Ok(crate::delegation::ParsedDelegateWatchOption {
+                enabled: true,
+                deprecated_timeout_ignored: true,
+            })
+        );
+        assert_eq!(
+            crate::delegation::parse_delegate_watch_option(&serde_json::json!({
+                "watch_timeout_ms": 5_000
+            })),
+            Ok(crate::delegation::ParsedDelegateWatchOption {
+                enabled: true,
+                deprecated_timeout_ignored: true,
+            })
         );
         assert_eq!(
             crate::delegation::parse_delegate_watch_option(&serde_json::json!({ "watch": false })),
-            Ok(None)
+            Ok(crate::delegation::ParsedDelegateWatchOption {
+                enabled: false,
+                deprecated_timeout_ignored: false,
+            })
         );
-        assert!(
+        assert_eq!(
             crate::delegation::parse_delegate_watch_option(&serde_json::json!({
                 "watch": false,
                 "watch_timeout_ms": 5_000
-            }))
-            .is_err()
+            })),
+            Ok(crate::delegation::ParsedDelegateWatchOption {
+                enabled: false,
+                deprecated_timeout_ignored: true,
+            })
         );
-        assert_eq!(normalize_watch_timeout_ms(None), Ok(None));
-        assert_eq!(normalize_watch_timeout_ms(Some(5_000)), Ok(Some(5_000)));
-        assert!(normalize_watch_timeout_ms(Some(MIN_WATCH_TIMEOUT_MS - 1)).is_err());
 
         // Keep `child_long` running while armed.
         db.update_thread_state_and_metrics(
@@ -2523,7 +2842,8 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Default watch (`timeout_ms: None`) is lifecycle-bound (`expires_at_ms == i64::MAX`).
+        // 1. Default watch (`timeout_ms: None`) is lifecycle-bound (`expires_at_ms == i64::MAX`)
+        // and omits `expires_at_ms` from external JSON serialization.
         let w_lifecycle = register_watch(
             &mut db,
             &RegisterWatchRequest {
@@ -2544,9 +2864,12 @@ mod tests {
             w_lifecycle.expires_at_ms,
             LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
         );
+        let serialized = serde_json::to_value(&w_lifecycle).unwrap();
+        assert!(serialized.get("expires_at_ms").is_none());
 
-        // 2. Explicit timeout watch (`timeout_ms: Some(5_000)`) retains wall-clock deadline.
-        let w_explicit = register_watch(
+        // 2. Legacy caller passing finite `timeout_ms: Some(5_000)` is ALSO upgraded to
+        // lifecycle-bound (`i64::MAX`) and NEVER expires on wall-clock time.
+        let w_legacy_param = register_watch(
             &mut db,
             &RegisterWatchRequest {
                 delegation_request_id: None,
@@ -2561,37 +2884,23 @@ mod tests {
         .unwrap()
         .record()
         .clone();
-        assert_eq!(w_explicit.state, WatchState::Armed);
-        assert_eq!(w_explicit.expires_at_ms, t0 + 5_000);
-
-        // At `t0 + 5_001`: ONLY the explicit-timeout watch expires to `TimedOut`;
-        // the lifecycle-bound watch MUST remain `Armed`.
-        let expired_5s = expire_timed_out_watches(&mut db, t0 + 5_001).unwrap();
-        assert_eq!(expired_5s.len(), 1);
-        assert_eq!(expired_5s[0].id, w_explicit.id);
-        assert_eq!(expired_5s[0].state, WatchState::TimedOut);
+        assert_eq!(w_legacy_param.state, WatchState::Armed);
         assert_eq!(
-            expired_5s[0].terminal_outcome,
-            Some(WatchTerminalOutcome::TimedOut)
-        );
-        assert_eq!(
-            get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
-            WatchState::Armed
+            w_legacy_param.expires_at_ms,
+            LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
         );
 
-        // Advance time by 24 hours (well past the legacy 29-minute timeout):
-        // lifecycle-bound watch MUST still remain `Armed` while child runs.
+        // Active watch count map tracks both Armed watches for `parent`.
+        let counts = list_active_watch_counts_by_notify_thread(&db).unwrap();
+        assert_eq!(counts.get(&parent.id).copied(), Some(2));
+
         let t_24h = t0 + 24 * 60 * 60 * 1_000;
-        let expired_24h = expire_timed_out_watches(&mut db, t_24h).unwrap();
-        assert!(expired_24h.is_empty());
         assert_eq!(
             get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
             WatchState::Armed
         );
-        // Even at the `i64::MAX` sentinel boundary, lifecycle-bound watches never expire.
-        assert!(expire_timed_out_watches(&mut db, i64::MAX).unwrap().is_empty());
         assert_eq!(
-            get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
+            get_watch(&db, &w_legacy_param.id).unwrap().unwrap().state,
             WatchState::Armed
         );
 
@@ -2744,17 +3053,22 @@ mod tests {
         .clone();
 
         // Reboot 24 hours later: neither lifecycle-bound watch is falsely marked TimedOut;
-        // completed child promotes to PendingDelivery and crashed running child settles as Interrupted.
+        // completed child promotes to PendingDelivery(Succeeded) and crashed running child promotes
+        // to PendingDelivery(Interrupted) so the parent is woken with the real outcome.
         let report =
             reconcile_watches_on_startup(&mut db, t0 + 24 * 60 * 60 * 1_000).unwrap();
-        assert!(report.armed_timed_out.is_empty());
+        assert!(report.armed_upgraded_lifecycle.is_empty());
         assert_eq!(report.armed_promoted_pending.len(), 1);
         assert_eq!(report.armed_promoted_pending[0].id, w_done.id);
         assert_eq!(report.armed_promoted_pending[0].result_cursor_seq, Some(seq));
-        assert_eq!(report.armed_interrupted_cancelled.len(), 1);
-        assert_eq!(report.armed_interrupted_cancelled[0].id, w_crashed.id);
+        assert_eq!(report.armed_interrupted_pending.len(), 1);
+        assert_eq!(report.armed_interrupted_pending[0].id, w_crashed.id);
         assert_eq!(
-            report.armed_interrupted_cancelled[0].terminal_outcome,
+            report.armed_interrupted_pending[0].state,
+            WatchState::PendingDelivery
+        );
+        assert_eq!(
+            report.armed_interrupted_pending[0].terminal_outcome,
             Some(WatchTerminalOutcome::Interrupted)
         );
         assert_eq!(report.pending_notify_thread_ids, vec![parent.id]);

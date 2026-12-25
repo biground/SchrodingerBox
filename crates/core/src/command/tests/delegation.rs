@@ -978,7 +978,7 @@ fn wo_065_cold_start_interrupts_watches_before_resetting_running_threads() {
     let handle = CoreRuntime::spawn_file(path.clone(), CoreRuntimeConfig::default());
     for id in watch_ids {
         let watch = handle.control().get_watch(id).unwrap().unwrap();
-        assert_eq!(watch.state, WatchState::Cancelled);
+        assert_eq!(watch.state, WatchState::PendingDelivery);
         assert_eq!(
             watch.terminal_outcome,
             Some(WatchTerminalOutcome::Interrupted)
@@ -1969,6 +1969,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: None,
+        peer_relay_token: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
         next_local_import_batch_id: 0,
