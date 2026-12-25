@@ -194,7 +194,7 @@ pub fn commit_popover_annotation_upsert(
         note.trim().to_owned()
     };
     let target_owner = draft_owner_key_for_row(&pop.primary_row_key);
-    let (current_version, ann) = {
+    let resolved: Option<(u64, DraftAnnotation)> = {
         let model = cx.store.model.borrow();
         let ver = model.draft_version_for(target_owner.as_deref());
         let built = if let Some(ref existing_id) = pop.annotation_id {
@@ -206,39 +206,50 @@ pub fn commit_popover_annotation_upsert(
                 // B06: preserve byte-for-byte `target_item_id`, `primary_range()`,
                 // `extra_ranges`, and `quote` from the authoritative live draft annotation;
                 // mutate ONLY `note`!
-                DraftAnnotation::new(
-                    live_ann.id.clone(),
-                    live_ann.target_item_id.clone(),
-                    live_ann.primary_range(),
-                    live_ann.quote.clone(),
-                    next_note,
+                Some(
+                    DraftAnnotation::new(
+                        live_ann.id.clone(),
+                        live_ann.target_item_id.clone(),
+                        live_ann.primary_range(),
+                        live_ann.quote.clone(),
+                        next_note,
+                    )
+                    .with_extra_ranges(live_ann.extra_ranges.clone()),
                 )
-                .with_extra_ranges(live_ann.extra_ranges.clone())
             } else {
-                // Fallback if the draft annotation vanished concurrently: strictly use
-                // `pop.primary_row_key.item` (NEVER the mounted row `pop.row_key.item`).
+                // D10: editing an existing annotation that was concurrently deleted (e.g. from the
+                // composer attachment chip while the popover remained open) MUST NEVER resurrect
+                // it from the stale popover snapshot!
+                None
+            }
+        } else {
+            let prefix = if quote_only { "quote" } else { "ann" };
+            let id = format!("{prefix}-{}", cx.store.next_reveal_request_id());
+            Some(
                 DraftAnnotation::new(
-                    existing_id.clone(),
+                    id,
                     pop.primary_row_key.item.clone(),
                     pop.source_range.clone(),
                     pop.quote.clone(),
                     next_note,
                 )
-                .with_extra_ranges(pop.extra_ranges.clone())
-            }
-        } else {
-            let prefix = if quote_only { "quote" } else { "ann" };
-            let id = format!("{prefix}-{}", cx.store.next_reveal_request_id());
-            DraftAnnotation::new(
-                id,
-                pop.primary_row_key.item.clone(),
-                pop.source_range.clone(),
-                pop.quote.clone(),
-                next_note,
+                .with_extra_ranges(pop.extra_ranges.clone()),
             )
-            .with_extra_ranges(pop.extra_ranges.clone())
         };
-        (ver, built)
+        built.map(|ann| (ver, ann))
+    };
+    let Some((current_version, ann)) = resolved else {
+        let _ = close_annotation_popover(&cx.store, ctrl);
+        let id = cx.store.toast.borrow_mut().show(
+            ToastTone::Warning,
+            "该批注已被移除，未保存修改；如需添加请重新划选文本".to_owned(),
+        );
+        cx.store.signals.toast_action.set(None);
+        cx.store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+        let mut dirty = DirtyFlags::default();
+        dirty.toast = true;
+        cx.store.commit_dirty(&dirty);
+        return false;
     };
     cx.dispatch(UiIntent::MutateDraft {
         target_owner,

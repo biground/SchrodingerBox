@@ -30,7 +30,7 @@ pub mod shell;
 mod tests;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -39,8 +39,9 @@ use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::layout::RightPanelTab;
 use workbench_core::model::files::list_workspace_dir_for_tree;
 use workbench_core::model::{
-    DEFAULT_MAX_FILE_PREVIEW_BYTES, FilePreviewDocument, TranscriptPage, WorkspaceDirListing,
-    is_ignored_workspace_dir, read_artifact_markdown_preview, read_workspace_file_preview,
+    DEFAULT_MAX_FILE_PREVIEW_BYTES, FilePreviewDocument, PendingInteractionKind, TranscriptPage,
+    WorkspaceDirListing, is_ignored_workspace_dir, read_artifact_markdown_preview,
+    read_workspace_file_preview,
 };
 
 use crate::contracts::ports::{
@@ -52,7 +53,10 @@ use crate::contracts::{
     UiIntent,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{SharedInteractionKey, SharedSubmissionState, UiStore};
+use crate::store::{
+    ActivePageRequest, PageCoordinatorState, PageDirection, SharedInteractionKey,
+    SharedSubmissionState, UiStore,
+};
 use crate::theme::{TOAST_DEFAULT_DURATION, ToastTone};
 
 use self::diff_preflight::{
@@ -73,9 +77,88 @@ use self::files_tree::{
 };
 use self::review_diff::DiffSectionMode;
 use self::review_pending::{
-    PendingCompareState, PendingRequest, PendingTarget, decode_inspect_approval_payload,
-    find_pending_request_by_quad,
+    PendingCompareState, PendingRequest, PendingTarget, collect_pending_requests,
+    decode_inspect_approval_payload, find_pending_request_by_quad,
 };
+
+/// Upper bound on retained submitted rejection-reason backups to guarantee bounded memory even if
+/// approvals settle purely via snapshots without individual resolution events (`D08`).
+const MAX_SUBMITTED_PENDING_REASON_BACKUPS: usize = 256;
+
+/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or
+/// queued `PageConsumer::LibraryInspector` request (`C02`).
+pub(crate) fn coord_has_any_inspector_work(coord: &PageCoordinatorState) -> bool {
+    coord
+        .older_in_flight
+        .as_ref()
+        .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+        || coord
+            .older_pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+        || coord.queued_older_inspector.is_some()
+        || !coord.extra_queued_older_inspector.is_empty()
+        || coord
+            .newer_in_flight
+            .as_ref()
+            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+        || coord
+            .newer_pending_dispatch
+            .as_ref()
+            .is_some_and(|r| r.consumer == PageConsumer::LibraryInspector)
+        || coord.queued_newer_inspector.is_some()
+        || !coord.extra_queued_newer_inspector.is_empty()
+}
+
+/// Returns `true` when `PageCoordinatorState` still tracks an active, pending-dispatch, or queued
+/// `PageConsumer::LibraryInspector` older-page request for `(thread_id, generation)` (`C02`).
+pub(crate) fn coord_has_inspector_older_generation(
+    coord: &PageCoordinatorState,
+    thread_id: &str,
+    generation: u64,
+) -> bool {
+    let matches = |r: &ActivePageRequest| {
+        r.consumer == PageConsumer::LibraryInspector
+            && r.host_id.is_none()
+            && r.thread_id == thread_id
+            && r.direction == PageDirection::Older
+            && r.generation == generation
+    };
+    coord.older_in_flight.as_ref().is_some_and(matches)
+        || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+        || coord.queued_older_inspector.as_ref().is_some_and(matches)
+        || coord.extra_queued_older_inspector.iter().any(matches)
+}
+
+/// Returns the actual coordinator `generation` of the active/pending/queued
+/// `PageConsumer::LibraryInspector` older-page request matching `(thread_id, cursor_seq)` (`C02`).
+pub(crate) fn coord_find_inspector_older_generation(
+    coord: &PageCoordinatorState,
+    thread_id: &str,
+    cursor_seq: i64,
+) -> Option<u64> {
+    let matches = |r: &ActivePageRequest| {
+        r.consumer == PageConsumer::LibraryInspector
+            && r.host_id.is_none()
+            && r.thread_id == thread_id
+            && r.direction == PageDirection::Older
+            && r.cursor_seq == cursor_seq
+    };
+    if let Some(r) = coord.older_in_flight.as_ref().filter(|r| matches(r)) {
+        return Some(r.generation);
+    }
+    if let Some(r) = coord.older_pending_dispatch.as_ref().filter(|r| matches(r)) {
+        return Some(r.generation);
+    }
+    if let Some(r) = coord.queued_older_inspector.as_ref().filter(|r| matches(r)) {
+        return Some(r.generation);
+    }
+    coord
+        .extra_queued_older_inspector
+        .iter()
+        .find(|r| matches(r))
+        .map(|r| r.generation)
+}
 
 /// Unified workspace Toast publisher (`P1-1`): records the toast item, clears any stale action
 /// binding, schedules auto-expiry via `UiStore::schedule_toast_expiry`, and bumps `toast_rev`
@@ -319,9 +402,12 @@ pub struct WorkspaceController {
     pub pending_reason_drafts: RefCell<BTreeMap<PendingTarget, String>>,
     /// Backups of submitted rejection reason notes keyed by [`SharedInteractionKey`] so async
     /// backpressure exhaustion, disconnect, withdrawal, or `CoreEvent::Error` restores the note
-    /// whenever the user has not typed a newer edit, cleared on `InteractionResolved` (`N05`).
+    /// whenever the user has not typed a newer edit, cleared on `InteractionResolved` or snapshot
+    /// disappearance (`N05`, `D08`).
     pub submitted_pending_reason_backups:
         RefCell<HashMap<SharedInteractionKey, (PendingTarget, Option<u64>, String)>>,
+    /// Insertion order for bounded eviction of [`Self::submitted_pending_reason_backups`] (`D08`).
+    submitted_pending_reason_backup_order: RefCell<VecDeque<SharedInteractionKey>>,
 
     /// Confirmed diff collapse/full-expand keys, focus path, read-mark tracking & Worktree Git
     /// state strictly isolated per `(thread_id, dir)` with monotonic request generation (`P1-5`).
@@ -396,6 +482,7 @@ impl WorkspaceController {
             pending_expanded_reason: RefCell::new(None),
             pending_reason_drafts: RefCell::new(BTreeMap::new()),
             submitted_pending_reason_backups: RefCell::new(HashMap::new()),
+            submitted_pending_reason_backup_order: RefCell::new(VecDeque::new()),
             collapsed_diff_keys: RefCell::new(BTreeSet::new()),
             focus_change_path: RefCell::new(None),
             marked_changes_read_threads: RefCell::new(BTreeSet::new()),
@@ -591,6 +678,22 @@ impl WorkspaceController {
         self.bump_local();
     }
 
+    fn remove_pending_reason_backup(
+        &self,
+        shared_key: &SharedInteractionKey,
+    ) -> Option<(PendingTarget, Option<u64>, String)> {
+        let removed = self
+            .submitted_pending_reason_backups
+            .borrow_mut()
+            .remove(shared_key);
+        if removed.is_some() {
+            self.submitted_pending_reason_backup_order
+                .borrow_mut()
+                .retain(|k| k != shared_key);
+        }
+        removed
+    }
+
     fn reconcile_failed_pending_reason_for_key(&self, key: &PendingTarget) {
         let shared_key = key.to_shared_interaction_key();
         if !self
@@ -604,19 +707,24 @@ impl WorkspaceController {
             return;
         };
         let state = ui.interaction_submission_state(&shared_key);
-        let should_restore = match state {
-            Some(SharedSubmissionState::Failed(_)) => true,
-            None => key.is_live_approval(&ui.model.borrow()),
-            Some(SharedSubmissionState::InFlight) => false,
+        let (should_restore, should_drop_resolved) = match state {
+            Some(SharedSubmissionState::Failed(_)) => (true, false),
+            None => {
+                let is_live = key.is_live_approval(&ui.model.borrow());
+                (is_live, !is_live)
+            }
+            Some(SharedSubmissionState::InFlight) => (false, false),
         };
+        if should_drop_resolved {
+            // D08: approval settled via authoritative snapshot disappearance without a separate
+            // resolution event -> permanently reclaim the backup so it never leaks.
+            let _ = self.remove_pending_reason_backup(&shared_key);
+            return;
+        }
         if !should_restore {
             return;
         }
-        let Some((target, _token, note)) = self
-            .submitted_pending_reason_backups
-            .borrow_mut()
-            .remove(&shared_key)
-        else {
+        let Some((target, _token, note)) = self.remove_pending_reason_backup(&shared_key) else {
             return;
         };
         let mut drafts = self.pending_reason_drafts.borrow_mut();
@@ -651,16 +759,12 @@ impl WorkspaceController {
                 .and_then(Weak::upgrade)
                 .is_some_and(|ui| ui.is_interaction_submitting(&shared_key));
             if !is_in_flight {
-                self.submitted_pending_reason_backups
-                    .borrow_mut()
-                    .remove(&shared_key);
+                let _ = self.remove_pending_reason_backup(&shared_key);
             }
         } else {
             // N05: once the user actively types a newer rejection note, discard any older
             // submitted backup for this interaction so auto-restore never overwrites new edits.
-            self.submitted_pending_reason_backups
-                .borrow_mut()
-                .remove(&shared_key);
+            let _ = self.remove_pending_reason_backup(&shared_key);
             self.pending_reason_drafts.borrow_mut().insert(key, text);
         }
     }
@@ -675,7 +779,8 @@ impl WorkspaceController {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    /// Saves a submitted rejection reason backup until confirmed resolution or failure recovery (`N05`).
+    /// Saves a submitted rejection reason backup until confirmed resolution, snapshot settlement,
+    /// or failure recovery (`N05`, `D08`), bounded to [`MAX_SUBMITTED_PENDING_REASON_BACKUPS`].
     pub fn backup_submitted_pending_reason(
         &self,
         key: &PendingTarget,
@@ -685,15 +790,76 @@ impl WorkspaceController {
         if trimmed_note.trim().is_empty() {
             return;
         }
+        let shared_key = key.to_shared_interaction_key();
+        let is_new_key = !self
+            .submitted_pending_reason_backups
+            .borrow()
+            .contains_key(&shared_key);
+        if is_new_key
+            && self.submitted_pending_reason_backups.borrow().len()
+                >= MAX_SUBMITTED_PENDING_REASON_BACKUPS
+        {
+            // D08: first reclaim any inactive/settled entries before falling back to oldest-first.
+            if let Some(ui) = self.store_weak.borrow().as_ref().and_then(Weak::upgrade) {
+                let inactive_keys: Vec<SharedInteractionKey> = {
+                    let live_requests = collect_pending_requests(&ui.model.borrow());
+                    let backups = self.submitted_pending_reason_backups.borrow();
+                    backups
+                        .iter()
+                        .filter_map(|(k, (target, _, _))| {
+                            let state = ui.interaction_submission_state(k);
+                            let live = live_requests.iter().any(|r| {
+                                r.key == *target && r.kind == PendingInteractionKind::Approval
+                            });
+                            (state.is_none() && !live).then(|| k.clone())
+                        })
+                        .collect()
+                };
+                for stale_key in inactive_keys {
+                    let _ = self.remove_pending_reason_backup(&stale_key);
+                }
+            }
+            while self.submitted_pending_reason_backups.borrow().len()
+                >= MAX_SUBMITTED_PENDING_REASON_BACKUPS
+            {
+                let oldest = self
+                    .submitted_pending_reason_backup_order
+                    .borrow_mut()
+                    .pop_front();
+                if let Some(evict_key) = oldest {
+                    self.submitted_pending_reason_backups
+                        .borrow_mut()
+                        .remove(&evict_key);
+                } else {
+                    let fallback = self
+                        .submitted_pending_reason_backups
+                        .borrow()
+                        .keys()
+                        .next()
+                        .cloned();
+                    if let Some(evict_key) = fallback {
+                        self.submitted_pending_reason_backups
+                            .borrow_mut()
+                            .remove(&evict_key);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         self.submitted_pending_reason_backups.borrow_mut().insert(
-            key.to_shared_interaction_key(),
+            shared_key.clone(),
             (key.clone(), attempt_token, trimmed_note),
         );
+        let mut order = self.submitted_pending_reason_backup_order.borrow_mut();
+        order.retain(|k| k != &shared_key);
+        order.push_back(shared_key);
     }
 
     /// Restores backed-up rejection notes for any interaction whose shared submission state has
-    /// transitioned to `SharedSubmissionState::Failed(_)` while the current draft is empty (`N05`).
-    /// Never overwrites newer non-empty user edits.
+    /// transitioned to `SharedSubmissionState::Failed(_)` while the current draft is empty, and
+    /// permanently reclaims backups whose lock is `None` and whose approval has disappeared from
+    /// the authoritative model (`N05`, `D08`). Never overwrites newer non-empty user edits.
     pub fn restore_failed_pending_reason_backups(&self, ui: &UiStore) -> usize {
         self.restore_failed_pending_reason_backups_inner(ui, true)
     }
@@ -705,31 +871,50 @@ impl WorkspaceController {
     }
 
     fn restore_failed_pending_reason_backups_inner(&self, ui: &UiStore, bump: bool) -> usize {
-        let failed_keys: Vec<SharedInteractionKey> = {
+        let (failed_keys, resolved_drop_keys): (
+            Vec<SharedInteractionKey>,
+            Vec<SharedInteractionKey>,
+        ) = {
             let backups = self.submitted_pending_reason_backups.borrow();
             if backups.is_empty() {
                 return 0;
             }
-            backups
-                .keys()
-                .filter(|k| {
-                    matches!(
-                        ui.interaction_submission_state(k),
-                        Some(SharedSubmissionState::Failed(_))
-                    )
-                })
-                .cloned()
-                .collect()
+            let mut failed = Vec::new();
+            let mut maybe_resolved = Vec::new();
+            for (k, (target, _, _)) in backups.iter() {
+                match ui.interaction_submission_state(k) {
+                    Some(SharedSubmissionState::Failed(_)) => failed.push(k.clone()),
+                    None => maybe_resolved.push((k.clone(), target.clone())),
+                    Some(SharedSubmissionState::InFlight) => {}
+                }
+            }
+            let mut drop_resolved = Vec::new();
+            if !maybe_resolved.is_empty() {
+                let live_requests = collect_pending_requests(&ui.model.borrow());
+                for (k, target) in maybe_resolved {
+                    let is_live = !target.host.is_empty()
+                        && !target.workspace.is_empty()
+                        && !target.thread.is_empty()
+                        && !target.interaction.is_empty()
+                        && live_requests
+                            .iter()
+                            .any(|r| r.key == target && r.kind == PendingInteractionKind::Approval);
+                    if !is_live {
+                        drop_resolved.push(k);
+                    }
+                }
+            }
+            (failed, drop_resolved)
         };
+        for resolved_key in resolved_drop_keys {
+            let _ = self.remove_pending_reason_backup(&resolved_key);
+        }
         if failed_keys.is_empty() {
             return 0;
         }
         let mut restored = 0usize;
         for shared_key in failed_keys {
-            let Some((target, _token, note)) = self
-                .submitted_pending_reason_backups
-                .borrow_mut()
-                .remove(&shared_key)
+            let Some((target, _token, note)) = self.remove_pending_reason_backup(&shared_key)
             else {
                 continue;
             };
@@ -749,28 +934,106 @@ impl WorkspaceController {
     }
 
     /// Permanently clears both rejection reason drafts and submitted backups once Core confirms
-    /// `InteractionResolved` or `RemoteInteractionResolved` (`N05`).
+    /// `InteractionResolved` or `RemoteInteractionResolved` (`N05`, `D09`).
+    ///
+    /// For remote interactions, enforces exact `shared_workspace_id` isolation whenever provided
+    /// (`Some(sw)`). When the event omits `shared_workspace_id` (`None`), consults the
+    /// authoritative model so colliding `(host_id, thread_id, interaction_id)` entries in ANOTHER
+    /// shared workspace that are still live in `pending_interactions` are NEVER mistakenly cleared.
     pub fn clear_pending_reason_and_backup_for(
         &self,
         remote: bool,
         host: &str,
+        shared_workspace_id: Option<&str>,
         thread: &str,
         interaction: &str,
     ) {
+        let explicit_sw = shared_workspace_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let (resolved_unique_sw, live_remote_workspaces): (Option<String>, BTreeSet<String>) =
+            if remote && explicit_sw.is_none() {
+                if let Some(ui) = self.store_weak.borrow().as_ref().and_then(Weak::upgrade) {
+                    let model = ui.model.borrow();
+                    let live_ws: BTreeSet<String> = collect_pending_requests(&model)
+                        .into_iter()
+                        .filter(|r| {
+                            r.key.remote
+                                && r.key.host == host
+                                && r.key.thread == thread
+                                && r.key.interaction == interaction
+                        })
+                        .map(|r| r.key.workspace)
+                        .collect();
+                    let mut known_thread_ws: BTreeSet<String> = BTreeSet::new();
+                    if let Some(active) = model.active_remote_thread.as_ref()
+                        && active.host_id == host
+                        && active.summary.thread_id == thread
+                        && !active.shared_workspace_id.is_empty()
+                    {
+                        known_thread_ws.insert(active.shared_workspace_id.clone());
+                    }
+                    if let Some(host_state) = model.remote_host_states.get(host) {
+                        for p in &host_state.pending_interactions {
+                            if p.thread_id == thread && !p.shared_workspace_id.is_empty() {
+                                known_thread_ws.insert(p.shared_workspace_id.clone());
+                            }
+                        }
+                    }
+                    let unique = (known_thread_ws.len() == 1)
+                        .then(|| known_thread_ws.into_iter().next())
+                        .flatten()
+                        .filter(|sw| !live_ws.contains(sw));
+                    (unique, live_ws)
+                } else {
+                    (None, BTreeSet::new())
+                }
+            } else {
+                (None, BTreeSet::new())
+            };
+
+        let target_sw = explicit_sw.or(resolved_unique_sw.as_deref());
+        let workspace_should_clear = |entry_ws: Option<&str>| -> bool {
+            if !remote {
+                return true;
+            }
+            if let Some(sw) = target_sw {
+                return entry_ws == Some(sw);
+            }
+            // No unique workspace could be resolved: strictly preserve every workspace whose
+            // matching `(host, ws, thread, interaction)` is still live in `pending_interactions`.
+            match entry_ws {
+                Some(ws) => !live_remote_workspaces.contains(ws),
+                None => live_remote_workspaces.is_empty(),
+            }
+        };
+
         self.pending_reason_drafts.borrow_mut().retain(|k, _| {
             !(k.remote == remote
                 && k.thread == thread
                 && k.interaction == interaction
-                && (!remote || k.host == host))
+                && (!remote
+                    || (k.host == host && workspace_should_clear(Some(k.workspace.as_str())))))
         });
+        let mut removed_backup_keys: Vec<SharedInteractionKey> = Vec::new();
         self.submitted_pending_reason_backups
             .borrow_mut()
             .retain(|k, _| {
-                !(k.host_id.is_some() == remote
+                let drop_this = k.host_id.is_some() == remote
                     && k.thread_id == thread
                     && k.interaction_id == interaction
-                    && (!remote || k.host_id.as_deref() == Some(host)))
+                    && (!remote
+                        || (k.host_id.as_deref() == Some(host)
+                            && workspace_should_clear(k.shared_workspace_id.as_deref())));
+                if drop_this {
+                    removed_backup_keys.push(k.clone());
+                }
+                !drop_this
             });
+        if !removed_backup_keys.is_empty() {
+            self.submitted_pending_reason_backup_order
+                .borrow_mut()
+                .retain(|k| !removed_backup_keys.contains(k));
+        }
     }
 
     /// Consumes a Watch / cross-domain 4-tuple approval target (`P1-06`, `N04`):
@@ -1462,6 +1725,17 @@ impl WorkspaceController {
             && st.generation > 0
             && st.generation != gen_id
         {
+            // C02: if the dropped page belonged to this thread with a mismatched generation and
+            // `PageCoordinatorState` no longer holds any active/pending/queued `LibraryInspector`
+            // request for `st.generation`, immediately release the single-flight loading lock so
+            // the user can retry without getting stuck.
+            let still_active_for_st = {
+                let coord = ui.page_coordinator.borrow();
+                coord_has_inspector_older_generation(&coord, &st.target.thread_id, st.generation)
+            };
+            if !still_active_for_st {
+                self.clear_library_history_loading();
+            }
             return false;
         }
         let authoritative_target =
@@ -2251,28 +2525,21 @@ pub fn install(cx: &FeatureCtx) {
                     let should_clear = {
                         let loading = ctl_page.library_history_loading.borrow();
                         if let Some(st) = loading.as_ref() {
+                            // C02 / R-213h P2-2: once both sides carry a non-zero generation,
+                            // strictly match `st.generation == notice.generation` so a late `Failed`
+                            // from an older generation can NEVER clear a freshly issued same-thread
+                            // request's loading lock; fall back to `before_seq == cursor_seq` ONLY
+                            // when generation binding has not completed (`0`).
+                            let gen_matches = if st.generation > 0 && notice.generation > 0 {
+                                st.generation == notice.generation
+                            } else {
+                                st.before_seq == notice.cursor_seq
+                            };
                             let matches_this = !st.target.is_remote
                                 && st.target.thread_id == notice.thread_id
-                                && (st.generation == notice.generation
-                                    || st.before_seq == notice.cursor_seq);
+                                && gen_matches;
                             let coord_has_inspector =
-                                {
-                                    let coord = ui.page_coordinator.borrow();
-                                    coord.older_in_flight.as_ref().is_some_and(|r| {
-                                        r.consumer == PageConsumer::LibraryInspector
-                                    }) || coord.older_pending_dispatch.as_ref().is_some_and(|r| {
-                                        r.consumer == PageConsumer::LibraryInspector
-                                    }) || coord.queued_older_inspector.is_some()
-                                        || !coord.extra_queued_older_inspector.is_empty()
-                                        || coord.newer_in_flight.as_ref().is_some_and(|r| {
-                                            r.consumer == PageConsumer::LibraryInspector
-                                        })
-                                        || coord.newer_pending_dispatch.as_ref().is_some_and(|r| {
-                                            r.consumer == PageConsumer::LibraryInspector
-                                        })
-                                        || coord.queued_newer_inspector.is_some()
-                                        || !coord.extra_queued_newer_inspector.is_empty()
-                                };
+                                coord_has_any_inspector_work(&ui.page_coordinator.borrow());
                             matches_this || !coord_has_inspector
                         } else {
                             false
@@ -2492,6 +2759,7 @@ pub fn install(cx: &FeatureCtx) {
                 ctl_obs.clear_pending_reason_and_backup_for(
                     false,
                     "",
+                    None,
                     &updated_thread.id,
                     interaction_id,
                 );
@@ -2515,9 +2783,37 @@ pub fn install(cx: &FeatureCtx) {
                 interaction_id,
                 ..
             } => {
+                // D09: resolve `shared_workspace_id` when uniquely identifiable from authoritative
+                // model state; otherwise pass `None` so `clear_pending_reason_and_backup_for`
+                // strictly preserves any colliding workspace still live in `pending_interactions`.
+                let (resolved_sw, live_ws): (Option<String>, BTreeSet<String>) = {
+                    let model = ui.model.borrow();
+                    let live: BTreeSet<String> = collect_pending_requests(&model)
+                        .into_iter()
+                        .filter(|r| {
+                            r.key.remote
+                                && r.key.host == *host_id
+                                && r.key.thread == *thread_id
+                                && r.key.interaction == *interaction_id
+                        })
+                        .map(|r| r.key.workspace)
+                        .collect();
+                    let active_sw = model
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| {
+                            r.host_id == *host_id
+                                && r.summary.thread_id == *thread_id
+                                && !r.shared_workspace_id.is_empty()
+                                && !live.contains(&r.shared_workspace_id)
+                        })
+                        .map(|r| r.shared_workspace_id.clone());
+                    (active_sw, live)
+                };
                 ctl_obs.clear_pending_reason_and_backup_for(
                     true,
                     host_id,
+                    resolved_sw.as_deref(),
                     thread_id,
                     interaction_id,
                 );
@@ -2527,6 +2823,10 @@ pub fn install(cx: &FeatureCtx) {
                         && r.key.host == *host_id
                         && r.key.thread == *thread_id
                         && r.key.interaction == *interaction_id
+                        && match resolved_sw.as_deref() {
+                            Some(sw) => r.key.workspace == sw,
+                            None => !live_ws.contains(&r.key.workspace),
+                        }
                 });
                 if cleared_primary {
                     cmp.primary = None;

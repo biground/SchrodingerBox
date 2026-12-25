@@ -32,7 +32,9 @@ use crate::features::message_extras::annotations::{
     resolve_precise_reveal_range_for_row, resolve_selection_payload_to_raw_spans,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
-use crate::store::{DirtyFlags, Origin, PageDirection, RowKey, UiStore};
+use crate::store::{
+    ActivePageRequest, DirtyFlags, Origin, PageCoordinatorState, PageDirection, RowKey, UiStore,
+};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone, current_theme};
 
 use super::coords::{
@@ -104,6 +106,82 @@ fn unregister_controller(key: usize) {
 
 const MAX_FOCUS_LOCATE_PAGE_STEPS: u16 = 32;
 
+/// Same-frame deduplication window for `recent_failed_page_outcomes` so stale failure entries
+/// expire promptly and never swallow a later independent `CoreEvent::Error` with the same text (`D07`).
+pub(crate) const RECENT_FAILED_PAGE_OUTCOME_TTL: Duration = Duration::from_millis(50);
+
+/// Target-scoped, time-bounded record of a `PageOutcomeKind::Failed` already attributed via
+/// `ui.page_outcomes` (`D07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFailedPageOutcome {
+    pub host_id: Option<String>,
+    pub thread_id: String,
+    pub direction: PageDirection,
+    pub reason: String,
+    pub recorded_at: Instant,
+}
+
+/// Returns `true` when `PageCoordinatorState` still tracks ANY active, pending-dispatch, or queued
+/// `PageConsumer::Transcript` request matching `(host_id, thread_id, direction)` (`D06`).
+fn coord_has_active_transcript_page(
+    coord: &PageCoordinatorState,
+    host_id: Option<&str>,
+    thread_id: &str,
+    direction: PageDirection,
+) -> bool {
+    let matches = |req: &ActivePageRequest| {
+        req.consumer == PageConsumer::Transcript
+            && req.host_id.as_deref() == host_id
+            && req.thread_id == thread_id
+            && req.direction == direction
+    };
+    if host_id.is_some() {
+        return coord
+            .remote_in_flight_pages
+            .iter()
+            .any(|(req, _)| matches(req))
+            || coord
+                .remote_pending_dispatch_pages
+                .iter()
+                .any(|(req, _)| matches(req));
+    }
+    match direction {
+        PageDirection::Older => {
+            coord.older_in_flight.as_ref().is_some_and(matches)
+                || coord.older_pending_dispatch.as_ref().is_some_and(matches)
+                || coord.queued_older_transcript.as_ref().is_some_and(matches)
+                || coord.extra_queued_older_transcript.iter().any(matches)
+        }
+        PageDirection::Newer => {
+            coord.newer_in_flight.as_ref().is_some_and(matches)
+                || coord.newer_pending_dispatch.as_ref().is_some_and(matches)
+                || coord.queued_newer_transcript.as_ref().is_some_and(matches)
+                || coord.extra_queued_newer_transcript.iter().any(matches)
+        }
+    }
+}
+
+fn format_unpersisted_popover_close_payload(
+    origin: Option<&Origin>,
+    thread_id: Option<&str>,
+    item_ids: &[String],
+) -> Option<String> {
+    let origin_tag = match origin {
+        Some(Origin::Local) => "local".to_owned(),
+        Some(Origin::Remote { host }) => format!("remote:{host}"),
+        None => String::new(),
+    };
+    let tid = thread_id.unwrap_or("").trim();
+    if origin_tag.is_empty() && tid.is_empty() && item_ids.is_empty() {
+        return None;
+    }
+    if item_ids.is_empty() {
+        Some(format!("{origin_tag}|{tid}"))
+    } else {
+        Some(format!("{origin_tag}|{tid}|{}", item_ids.join(",")))
+    }
+}
+
 /// UTF-16 separator length (`"\n\n"`) inserted by NSH `copied_utf16_len_up_to`
 /// (`nsh-core/src/selection.rs:1032-1055`, `BLOCK_BREAK = 8.0pt`) between two consecutive
 /// selectable message `TextView` cards rendered vertically inside one expanded `TurnProcess` cell.
@@ -167,10 +245,11 @@ pub struct TranscriptController {
             usize,
         )>,
     >,
-    /// Authoritative `PageOutcomeKind::Failed` records observed via `ui.page_outcomes` (for ALL
-    /// consumers, including `LibraryInspector`) so trailing untargeted `CoreEvent::Error` frames
-    /// never misattribute background or inspector failures to the active transcript (`B01`).
-    pub recent_failed_page_outcomes: RefCell<VecDeque<(bool, PageDirection, String)>>,
+    /// Authoritative `PageOutcomeKind::Failed` records observed via `ui.page_outcomes` (scoped by
+    /// `(host_id, thread_id)` with same-frame TTL aging) so trailing untargeted `CoreEvent::Error`
+    /// frames never misattribute background or inspector failures while cross-frame errors are
+    /// never mistakenly swallowed (`B01`, `D07`).
+    pub recent_failed_page_outcomes: RefCell<VecDeque<RecentFailedPageOutcome>>,
     pub copied_key: Signal<Option<String>>,
     pub projection_rev: Signal<u64>,
     pub thread_meta_rev: Signal<u64>,
@@ -622,39 +701,178 @@ impl TranscriptController {
         Vec::new()
     }
 
-    /// Toggles the expansion state of a `TurnProcess` row and clears any active outer selection
-    /// anchored inside that `TurnProcess` (`B07`).
-    pub fn toggle_turn_process_expanded(&self, ui: &UiStore, state_key: &str) {
-        {
-            let mut set = self.expanded_turn_processes.borrow_mut();
-            if !set.remove(state_key) {
-                set.insert(state_key.to_owned());
+    fn dispatch_close_unpersisted_selection_popover(
+        &self,
+        ui: &UiStore,
+        payload: Option<String>,
+    ) -> bool {
+        let intent = UiIntent::Custom {
+            domain: "message_extras",
+            action: "close_unpersisted_selection_popover".to_owned(),
+            payload,
+        };
+        ui.intent_handlers.dispatch(ui, &intent)
+    }
+
+    fn collect_turn_process_scope_for_state_key(
+        &self,
+        ui: &UiStore,
+        state_key: &str,
+    ) -> (Option<Origin>, Option<String>, Vec<String>) {
+        // `turn_process_state_key(thread_id, turn_key)` formats as `"{thread_id}\0turn\0{turn_key}"`.
+        let (thread_id, turn_key) = match state_key.split_once("\0turn\0") {
+            Some((tid, tk)) if !tid.is_empty() => (Some(tid.to_owned()), Some(tk.to_owned())),
+            _ => (None, None),
+        };
+        let (origin, items) = {
+            let model = ui.model.borrow();
+            if let Some(ref tid) = thread_id {
+                if let Some(r) = model
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|r| r.summary.thread_id == *tid)
+                {
+                    (
+                        Some(Origin::Remote {
+                            host: r.host_id.clone(),
+                        }),
+                        Some(r.thread.transcript.clone()),
+                    )
+                } else if let Some(t) = model
+                    .viewing_archived_thread
+                    .as_ref()
+                    .filter(|t| t.id == *tid)
+                    .or_else(|| model.threads.iter().find(|t| t.id == *tid))
+                {
+                    (Some(Origin::Local), Some(t.transcript.clone()))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
+        let mut item_ids: Vec<String> = Vec::new();
+        if let (Some(tk), Some(transcript)) = (turn_key.as_deref(), items.as_deref()) {
+            let proj = {
+                let cached = self.last_projection.borrow();
+                if cached.rows.is_empty() {
+                    drop(cached);
+                    build_transcript_display_projection(transcript)
+                } else {
+                    cached.clone()
+                }
+            };
+            for row in &proj.rows {
+                if let TranscriptDisplayRow::TurnProcess {
+                    turn_key: row_tk,
+                    items: proc_items,
+                    ..
+                } = row
+                    && row_tk == tk
+                {
+                    for p in proc_items {
+                        if let ProcessDisplayItem::Single { transcript_index } = p
+                            && let Some(item) = transcript.get(*transcript_index)
+                        {
+                            let id = item.id().to_owned();
+                            if !item_ids.contains(&id) {
+                                item_ids.push(id);
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
-        let sel_uses_turn = self
-            .outer_selection
-            .borrow()
-            .frozen_spans
-            .iter()
-            .any(|s| s.turn_process_state_key.as_deref() == Some(state_key));
+        (origin, thread_id, item_ids)
+    }
+
+    /// Toggles the expansion state of a `TurnProcess` row and clears any active outer selection
+    /// and unpersisted new-selection annotation popover anchored inside that `TurnProcess`
+    /// (`B07`, `D11`).
+    pub fn toggle_turn_process_expanded(&self, ui: &UiStore, state_key: &str) {
+        let collapsed = {
+            let mut set = self.expanded_turn_processes.borrow_mut();
+            if set.remove(state_key) {
+                true
+            } else {
+                set.insert(state_key.to_owned());
+                false
+            }
+        };
+        let (sel_uses_turn, sel_origin, sel_thread, mut sel_items) = {
+            let sel = self.outer_selection.borrow();
+            let mut uses = false;
+            let mut origin = None;
+            let mut thread = None;
+            let mut items = Vec::new();
+            for span in &sel.frozen_spans {
+                if span.turn_process_state_key.as_deref() == Some(state_key) {
+                    uses = true;
+                    if origin.is_none() {
+                        origin = Some(span.row_key.origin.clone());
+                        thread = Some(span.row_key.thread.clone());
+                    }
+                    if !items.contains(&span.row_key.item) {
+                        items.push(span.row_key.item.clone());
+                    }
+                }
+            }
+            (uses, origin, thread, items)
+        };
         if sel_uses_turn {
             self.clear_outer_selection(ui);
+        }
+        if sel_uses_turn || collapsed {
+            let (tp_origin, tp_thread, tp_items) =
+                self.collect_turn_process_scope_for_state_key(ui, state_key);
+            let origin = sel_origin.or(tp_origin);
+            let thread = sel_thread.or(tp_thread);
+            for id in tp_items {
+                if !sel_items.contains(&id) {
+                    sel_items.push(id);
+                }
+            }
+            let payload = format_unpersisted_popover_close_payload(
+                origin.as_ref(),
+                thread.as_deref(),
+                &sel_items,
+            );
+            let _ = self.dispatch_close_unpersisted_selection_popover(ui, payload);
         }
         Self::bump(self.expand_rev);
     }
 
     fn invalidate_stale_outer_selection(&self, ui: &UiStore) {
-        self.clear_outer_selection(ui);
-        let cleared_popover = {
-            let mut overlays = ui.overlays.borrow_mut();
-            let prev = overlays.annotation_popover_open;
-            overlays.annotation_popover_open = false;
-            prev
+        let close_payload = {
+            let sel = self.outer_selection.borrow();
+            sel.frozen_spans.first().and_then(|first| {
+                format_unpersisted_popover_close_payload(
+                    Some(&first.row_key.origin),
+                    Some(&first.row_key.thread),
+                    &[],
+                )
+            })
         };
-        if cleared_popover {
-            let mut dirty = DirtyFlags::default();
-            dirty.overlay = true;
-            ui.commit_dirty(&dirty);
+        self.clear_outer_selection(ui);
+        // D11: delegate unpersisted selection popover cleanup to `210` so both the controller's
+        // `annotation_popover` object and `overlays.annotation_popover_open` stay unified while
+        // preserving editing popovers for already-saved annotations.
+        let handled_by_extras =
+            self.dispatch_close_unpersisted_selection_popover(ui, close_payload);
+        if !handled_by_extras {
+            let cleared_popover = {
+                let mut overlays = ui.overlays.borrow_mut();
+                let prev = overlays.annotation_popover_open;
+                overlays.annotation_popover_open = false;
+                prev
+            };
+            if cleared_popover {
+                let mut dirty = DirtyFlags::default();
+                dirty.overlay = true;
+                ui.commit_dirty(&dirty);
+            }
         }
     }
 
@@ -1854,19 +2072,38 @@ impl TranscriptController {
 
     fn record_failed_page_outcome(
         &self,
-        is_remote: bool,
+        host_id: Option<String>,
+        thread_id: String,
         direction: PageDirection,
         reason: String,
     ) {
+        let now = Instant::now();
         let mut q = self.recent_failed_page_outcomes.borrow_mut();
+        q.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
         if q.len() >= 32 {
             let _ = q.pop_front();
         }
-        q.push_back((is_remote, direction, reason));
+        q.push_back(RecentFailedPageOutcome {
+            host_id,
+            thread_id,
+            direction,
+            reason,
+            recorded_at: now,
+        });
+    }
+
+    fn prune_expired_failed_page_outcomes(&self) {
+        let now = Instant::now();
+        self.recent_failed_page_outcomes.borrow_mut().retain(|e| {
+            now.saturating_duration_since(e.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
     }
 
     fn consume_failed_page_outcome_for_core_error(&self, operation: &str, message: &str) -> bool {
-        let (base_op, _) = parse_error_operation_and_target(operation);
+        let (base_op, target_arg) = parse_error_operation_and_target(operation);
+        let explicit_target = target_arg.map(str::trim).filter(|s| !s.is_empty());
         let (is_remote, expected_dir) = match base_op {
             "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" => {
                 (false, Some(PageDirection::Older))
@@ -1875,9 +2112,31 @@ impl TranscriptController {
             "LoadRemoteTranscriptPage" => (true, None),
             _ => return false,
         };
+        let now = Instant::now();
         let mut q = self.recent_failed_page_outcomes.borrow_mut();
-        if let Some(pos) = q.iter().position(|(rem, dir, reason)| {
-            *rem == is_remote && expected_dir.is_none_or(|d| *dir == d) && reason == message
+        q.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= RECENT_FAILED_PAGE_OUTCOME_TTL
+        });
+        let target_matches = |entry: &RecentFailedPageOutcome| -> bool {
+            if entry.host_id.is_some() != is_remote {
+                return false;
+            }
+            match (is_remote, explicit_target) {
+                (true, Some(arg)) => {
+                    if let Some((h, t)) = arg.split_once('/') {
+                        entry.host_id.as_deref() == Some(h) && entry.thread_id == t
+                    } else {
+                        entry.thread_id == arg
+                    }
+                }
+                (false, Some(tid)) => entry.thread_id == tid,
+                (_, None) => true,
+            }
+        };
+        if let Some(pos) = q.iter().position(|entry| {
+            target_matches(entry)
+                && expected_dir.is_none_or(|d| entry.direction == d)
+                && entry.reason == message
         }) {
             let _ = q.remove(pos);
             true
@@ -1914,7 +2173,8 @@ impl TranscriptController {
             }
             PageOutcomeKind::Failed { reason } => {
                 self.record_failed_page_outcome(
-                    notice.host_id.is_some(),
+                    notice.host_id.clone(),
+                    notice.thread_id.clone(),
                     notice.direction,
                     reason.clone(),
                 );
@@ -1940,6 +2200,19 @@ impl TranscriptController {
         direction: PageDirection,
         reason: &str,
     ) {
+        // D06: when a newer same-thread request supersedes an older pending-dispatch/queued
+        // request, the parent layer registers the new request first and synchronously emits
+        // `PageOutcomeKind::Failed` for the replaced old request. If `PageCoordinatorState` still
+        // holds an active `(Transcript, host_id, thread_id, direction)` request, preserve the
+        // live loading/locate/reveal state and suppress any misleading failure Toast!
+        if coord_has_active_transcript_page(
+            &ui.page_coordinator.borrow(),
+            host_id,
+            thread_id,
+            direction,
+        ) {
+            return;
+        }
         let target_origin = match host_id {
             Some(h) => Origin::Remote { host: h.to_owned() },
             None => Origin::Local,
@@ -2058,6 +2331,7 @@ impl TranscriptController {
     }
 
     pub fn handle_core_event(&self, cx: &FeatureCtx, ui: &UiStore, event: &CoreEvent) {
+        self.prune_expired_failed_page_outcomes();
         match event {
             CoreEvent::OlderTranscriptPageLoaded(page) => {
                 // B01: trust authoritative `PageOutcomeKind::Landed` from `ui.page_outcomes` first

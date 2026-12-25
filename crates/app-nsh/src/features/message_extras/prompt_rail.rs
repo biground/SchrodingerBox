@@ -735,12 +735,117 @@ pub fn dispatch_prompt_anchor_jump(
 
     // Step 2: Reveal request so `207` expands folded containers, mounts row, and respects `reveal_cancelled`.
     cx.dispatch(UiIntent::RevealAnnotation {
-        host_id: target.host_id,
-        thread_id: target.thread_id,
+        host_id: target.host_id.clone(),
+        thread_id: target.thread_id.clone(),
         item_id: anchor.item_id.clone(),
         annotation_id: format!("prompt-anchor:{}", anchor.item_id),
     });
+
+    // D13: if synchronous transport disconnect / shutdown rejection occurred and no older-history
+    // page request remained active in `PageCoordinatorState`, immediately exit `LoadingTarget`.
+    if !is_loaded {
+        let sync_unavailable =
+            *cx.store.transport_disconnected.borrow() || *cx.store.shutdown_closing.borrow();
+        if sync_unavailable
+            && !super::coord_has_active_transcript_older(
+                &cx.store.page_coordinator.borrow(),
+                target.host_id.as_deref(),
+                &target.thread_id,
+            )
+        {
+            let _ = clear_pending_rail_jump_for_target(
+                ctrl,
+                target.host_id.as_deref(),
+                &target.thread_id,
+            );
+        }
+    }
     true
+}
+
+/// Clears any pending Prompt Rail `LoadingTarget` wait matching `(host_id, thread_id)` when
+/// older-history pagination fails synchronously or asynchronously (`D13`).
+pub fn clear_pending_rail_jump_for_target(
+    ctrl: &MessageExtrasController,
+    host_id: Option<&str>,
+    thread_id: &str,
+) -> bool {
+    let cleared = {
+        let mut rail = ctrl.prompt_rail.borrow_mut();
+        let matches = rail.pending_jump_target.as_ref().is_some_and(|target| {
+            target.host_id.as_deref() == host_id && target.thread_id == thread_id
+        });
+        if matches && rail.pending_jump_item_id.is_some() {
+            rail.pending_jump_item_id = None;
+            rail.pending_jump_target = None;
+            true
+        } else {
+            false
+        }
+    };
+    if cleared {
+        ctrl.bump_rail();
+    }
+    cleared
+}
+
+/// Fallback cleaner for direct `CoreEvent::Error` delivery (outside `PageOutcomeBus`) so failed
+/// `LoadOlderTranscriptPage` / `LoadTranscriptUntilSeq` / `LoadRemoteTranscriptPage` /
+/// `SelectThreadAtSeq` / `OpenRemoteThread` errors immediately exit Prompt Rail `LoadingTarget`
+/// for the matching target (`D13`).
+pub fn clear_pending_rail_jump_for_core_error(
+    ui: &UiStore,
+    ctrl: &MessageExtrasController,
+    operation: &str,
+) -> bool {
+    let trimmed = operation.trim();
+    let (base_op, target_arg) = if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        (prefix.trim(), Some(inner.trim()).filter(|s| !s.is_empty()))
+    } else {
+        (trimmed, None)
+    };
+    let is_local_op = matches!(
+        base_op,
+        "LoadOlderTranscriptPage" | "LoadTranscriptUntilSeq" | "SelectThreadAtSeq"
+    );
+    let is_remote_op = matches!(base_op, "LoadRemoteTranscriptPage" | "OpenRemoteThread");
+    if !is_local_op && !is_remote_op {
+        return false;
+    }
+    let pending_target = ctrl.prompt_rail.borrow().pending_jump_target.clone();
+    let Some(target) = pending_target else {
+        return false;
+    };
+    let matches_target = if is_local_op {
+        target.host_id.is_none() && target_arg.is_none_or(|tid| target.thread_id == tid)
+    } else {
+        target
+            .host_id
+            .as_deref()
+            .is_some_and(|hid| match target_arg {
+                Some(arg) => {
+                    if let Some((h, t)) = arg.split_once('/') {
+                        hid == h && target.thread_id == t
+                    } else {
+                        target.thread_id == arg
+                    }
+                }
+                None => true,
+            })
+    };
+    if !matches_target {
+        return false;
+    }
+    if super::coord_has_active_transcript_older(
+        &ui.page_coordinator.borrow(),
+        target.host_id.as_deref(),
+        &target.thread_id,
+    ) {
+        return false;
+    }
+    clear_pending_rail_jump_for_target(ctrl, target.host_id.as_deref(), &target.thread_id)
 }
 
 /// Clears any pending prompt-rail loading indicator once the target item is resident in `ui.model`.

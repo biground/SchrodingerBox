@@ -760,12 +760,31 @@ pub fn notify_preflight_page_error_for_target(
     thread_id: &str,
     message: &str,
 ) -> usize {
-    let drained = {
+    let (drained, has_remaining_for_target) = {
         let mut pending = ctrl.pending_preflights.borrow_mut();
         let mut failed = Vec::new();
         let mut remaining = Vec::with_capacity(pending.len());
+        let mut kept_for_target = false;
         for item in pending.drain(..) {
             if item.host_id.as_deref() == host_id && item.thread_id == thread_id {
+                // D06: when a newer same-thread request superseded an older pending-dispatch
+                // cursor/generation, the parent layer registers the new request FIRST and then
+                // emits `PageOutcomeKind::Failed` for the replaced old request. Preserve any
+                // waiter whose own requested cursor is STILL active in `PageCoordinatorState`!
+                let cursor_still_active = item.last_requested_cursor.is_some_and(|cursor| {
+                    ui.page_coordinator.borrow().is_page_active_for(
+                        PageConsumer::Transcript,
+                        host_id,
+                        thread_id,
+                        PageDirection::Older,
+                        cursor,
+                    )
+                });
+                if cursor_still_active {
+                    kept_for_target = true;
+                    remaining.push(item);
+                    continue;
+                }
                 let budget_key = PreflightBudgetKey::from_pending(&item);
                 ctrl.record_preflight_budget(
                     budget_key,
@@ -783,22 +802,25 @@ pub fn notify_preflight_page_error_for_target(
             }
         }
         *pending = remaining;
-        failed
+        (failed, kept_for_target)
     };
 
-    if let Some(hid) = host_id {
-        let clear = ctrl
-            .last_dispatched_remote_older_target
-            .borrow()
-            .as_ref()
-            .is_some_and(|(lh, lt)| lh == hid && lt == thread_id);
-        if clear {
-            *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
-        }
-    } else {
-        let clear = ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(thread_id);
-        if clear {
-            *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
+    if !has_remaining_for_target {
+        if let Some(hid) = host_id {
+            let clear = ctrl
+                .last_dispatched_remote_older_target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(lh, lt)| lh == hid && lt == thread_id);
+            if clear {
+                *ctrl.last_dispatched_remote_older_target.borrow_mut() = None;
+            }
+        } else {
+            let clear =
+                ctrl.last_dispatched_local_older_thread.borrow().as_deref() == Some(thread_id);
+            if clear {
+                *ctrl.last_dispatched_local_older_thread.borrow_mut() = None;
+            }
         }
     }
 

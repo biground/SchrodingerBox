@@ -4403,3 +4403,394 @@ fn r213h_n10_mark_changes_read_clears_dedup_on_disconnect_rollback_and_succeeds_
     });
     owner.dispose();
 }
+
+#[test]
+fn wo213j_c02_library_generation_mismatch_late_failed_isolation_and_orphan_self_heal() {
+    use crate::contracts::ports::{PageOutcomeKind, PageOutcomeNotice};
+
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        model
+            .workspaces
+            .push(make_test_workspace("ws-c02", "RepoC02", "D:/repo-c02"));
+        let mut t = make_basic_thread("thr-c02", "ws-c02", "C02 检视器分页收敛会话");
+        t.earliest_loaded_seq = Some(40);
+        model.threads.push(t);
+        model.active_thread_id = Some("thr-c02".to_owned());
+
+        let cx = make_real_dispatch_ctx(model);
+        *cx.store.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        let target_key = local_library_target_key_for_thread(&cx.store.model.borrow(), "thr-c02");
+
+        // 1. Old-generation late `Failed` with the SAME `(thread_id, cursor_seq)` MUST NOT clear
+        //    a newer active generation's `library_history_loading` while coordinator still tracks
+        //    the new generation (`C02` / `R-213h P2-2`).
+        assert!(request_library_older_history(&cx, &ctl));
+        let active_gen = ctl
+            .library_history_loading
+            .borrow()
+            .as_ref()
+            .expect("loading bound")
+            .generation;
+        assert!(active_gen >= 1);
+        // Simulate a newer generation (bump to `active_gen + 1`) occupying coordinator & loading.
+        let newer_gen = active_gen + 1;
+        {
+            let mut coord = cx.store.page_coordinator.borrow_mut();
+            coord.inspector_older_generation = newer_gen;
+            if let Some(ref mut req) = coord.older_in_flight {
+                req.generation = newer_gen;
+            }
+            if let Some(ref mut req) = coord.older_pending_dispatch {
+                req.generation = newer_gen;
+            }
+        }
+        ctl.bind_library_history_loading_generation(&target_key, 40, newer_gen);
+
+        cx.store.page_outcomes.notify(
+            &cx.store,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::LibraryInspector,
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-c02".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 40,
+                generation: active_gen,
+                outcome: PageOutcomeKind::Failed {
+                    reason: "stale older gen failed".to_owned(),
+                },
+            },
+        );
+        assert!(
+            ctl.is_library_history_loading_for(&target_key),
+            "late Failed from an older generation must NOT clear newer active loading"
+        );
+
+        // 2. Generation mismatch on a landed page (e.g. Lagged rewrote queued B's generation from
+        //    `newer_gen` to `newer_gen + 1`, so coordinator no longer holds `newer_gen`) MUST drop
+        //    the mismatched page AND release `library_history_loading` so immediate retry works!
+        {
+            let mut coord = cx.store.page_coordinator.borrow_mut();
+            coord.older_in_flight = None;
+            coord.older_pending_dispatch = None;
+            coord.queued_older_inspector = None;
+            coord.extra_queued_older_inspector.clear();
+        }
+        let mismatched_page = TranscriptPage {
+            thread_id: "thr-c02".to_owned(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 20,
+                item: TranscriptItem::assistant("m-20", "old page", "09:00", false),
+            }],
+            total_items: 40,
+            earliest_seq: Some(20),
+            latest_seq: Some(20),
+            has_more: true,
+            has_newer: true,
+            payload_blobs: Vec::new(),
+        };
+        cx.store.transient.borrow_mut().library_inspector_page = Some(mismatched_page);
+        cx.store.page_outcomes.notify(
+            &cx.store,
+            &PageOutcomeNotice {
+                consumer: PageConsumer::LibraryInspector,
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id: "thr-c02".to_owned(),
+                direction: PageDirection::Older,
+                cursor_seq: 40,
+                generation: newer_gen + 1,
+                outcome: PageOutcomeKind::Landed {
+                    items_count: 1,
+                    earliest_seq: Some(20),
+                    latest_seq: Some(20),
+                    has_more: true,
+                    has_newer: true,
+                },
+            },
+        );
+        assert!(
+            !ctl.is_library_history_loading(),
+            "dropping a generation-mismatched page with no active coordinator slot for st.generation must release loading"
+        );
+        assert!(
+            ctl.inspector_pages_for(&target_key).is_empty(),
+            "mismatched page itself must remain dropped"
+        );
+        assert!(
+            request_library_older_history(&cx, &ctl),
+            "user must be able to immediately retry loading after a dropped mismatched terminal page"
+        );
+
+        // 3. Orphaned loading self-healing guard in `request_library_older_history`: if loading is
+        //    still armed while `PageCoordinatorState` has zero `LibraryInspector` slots, a fresh
+        //    call clears the orphan and succeeds immediately.
+        {
+            let mut coord = cx.store.page_coordinator.borrow_mut();
+            coord.older_in_flight = None;
+            coord.older_pending_dispatch = None;
+            coord.queued_older_inspector = None;
+            coord.extra_queued_older_inspector.clear();
+        }
+        assert!(ctl.is_library_history_loading());
+        assert!(
+            request_library_older_history(&cx, &ctl),
+            "orphaned library_history_loading with empty coordinator must self-heal on retry"
+        );
+        assert!(ctl.is_library_history_loading_for(&target_key));
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213j_d08_pending_reason_backup_reclaimed_on_snapshot_settlement_and_bounded() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut t = make_basic_thread("thr-d08", "ws-d08", "D08 快照结算备份回收");
+        t.pending_interactions.push(PendingInteractionRef {
+            id: "int-d08-a".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "待审批 A".to_owned(),
+        });
+        t.pending_interactions.push(PendingInteractionRef {
+            id: "int-d08-b".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "待审批 B".to_owned(),
+        });
+        model.threads.push(t);
+        model.active_thread_id = Some("thr-d08".to_owned());
+
+        let cx = make_real_dispatch_ctx(model);
+        *cx.store.command_sink.borrow_mut() = Some(Rc::new(|_| Ok(SendDisposition::Queued)));
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        let key_a = PendingTarget {
+            remote: false,
+            host: "local".to_owned(),
+            workspace: "ws-d08".to_owned(),
+            thread: "thr-d08".to_owned(),
+            interaction: "int-d08-a".to_owned(),
+        };
+        let key_b = PendingTarget {
+            remote: false,
+            host: "local".to_owned(),
+            workspace: "ws-d08".to_owned(),
+            thread: "thr-d08".to_owned(),
+            interaction: "int-d08-b".to_owned(),
+        };
+        let shared_a = key_a.to_shared_interaction_key();
+        let shared_b = key_b.to_shared_interaction_key();
+
+        ctl.set_pending_reason_draft_for(key_a.clone(), "拒绝理由 A".to_owned());
+        ctl.set_pending_reason_draft_for(key_b.clone(), "拒绝理由 B".to_owned());
+        assert!(try_submit_pending_approval(&cx, &ctl, &key_a, false));
+        assert!(try_submit_pending_approval(&cx, &ctl, &key_b, false));
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_a)
+        );
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_b)
+        );
+
+        // Simulate pure authoritative snapshot settlement WITHOUT `InteractionResolved`:
+        // clear shared locks to `None` and remove both interactions from `pending_interactions`.
+        cx.store.clear_interaction_submission(&shared_a);
+        cx.store.clear_interaction_submission(&shared_b);
+        cx.store.model.borrow_mut().threads[0]
+            .pending_interactions
+            .clear();
+
+        // 1. Key-level reconcile (`pending_reason_draft_for`) reclaims `shared_a` immediately
+        //    without resurrecting the draft.
+        assert_eq!(ctl.pending_reason_draft_for(&key_a), "");
+        assert!(
+            !ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_a),
+            "reconcile_failed_pending_reason_for_key must reclaim settled backup"
+        );
+
+        // 2. Batch reconcile (`restore_failed_pending_reason_backups`) reclaims `shared_b` too.
+        assert_eq!(ctl.restore_failed_pending_reason_backups(&cx.store), 0);
+        assert!(
+            ctl.submitted_pending_reason_backups.borrow().is_empty(),
+            "batch restore must reclaim backups settled via snapshot disappearance"
+        );
+
+        // 3. Bounded capacity cap (`<= 256`) prevents unbounded memory growth.
+        for idx in 0..280u32 {
+            let k = PendingTarget {
+                remote: false,
+                host: "local".to_owned(),
+                workspace: "ws-d08".to_owned(),
+                thread: "thr-d08".to_owned(),
+                interaction: format!("int-cap-{idx}"),
+            };
+            ctl.backup_submitted_pending_reason(&k, Some(idx as u64), format!("note {idx}"));
+        }
+        assert!(
+            ctl.submitted_pending_reason_backups.borrow().len() <= 256,
+            "submitted_pending_reason_backups must remain bounded at <= 256 entries"
+        );
+    });
+    owner.dispose();
+}
+
+#[test]
+fn wo213j_d09_remote_pending_reason_clear_isolates_shared_workspace_id() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+    let (owner, ()) = create_root(|| {
+        let mut model = WorkbenchStore::empty_state();
+        let mut host_state = RemoteHostSidebarState::default();
+        host_state
+            .pending_interactions
+            .push(RemotePendingInteraction {
+                host_id: "host-h".to_owned(),
+                shared_workspace_id: "ws-1".to_owned(),
+                thread_id: "thr-dup".to_owned(),
+                thread_title: "工作区 1 会话".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "int-dup".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "WS1 审批".to_owned(),
+                updated_at_ms: 100,
+            });
+        host_state
+            .pending_interactions
+            .push(RemotePendingInteraction {
+                host_id: "host-h".to_owned(),
+                shared_workspace_id: "ws-2".to_owned(),
+                thread_id: "thr-dup".to_owned(),
+                thread_title: "工作区 2 会话".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "int-dup".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "WS2 审批".to_owned(),
+                updated_at_ms: 101,
+            });
+        model
+            .remote_host_states
+            .insert("host-h".to_owned(), host_state);
+
+        let cx = make_real_dispatch_ctx(model);
+        install(&cx);
+        let ctl = controller_for_store(&cx.store);
+
+        let key_ws1 = PendingTarget {
+            remote: true,
+            host: "host-h".to_owned(),
+            workspace: "ws-1".to_owned(),
+            thread: "thr-dup".to_owned(),
+            interaction: "int-dup".to_owned(),
+        };
+        let key_ws2 = PendingTarget {
+            remote: true,
+            host: "host-h".to_owned(),
+            workspace: "ws-2".to_owned(),
+            thread: "thr-dup".to_owned(),
+            interaction: "int-dup".to_owned(),
+        };
+        let shared_ws1 = key_ws1.to_shared_interaction_key();
+        let shared_ws2 = key_ws2.to_shared_interaction_key();
+
+        // Seed drafts and submitted backups for BOTH workspaces on the same remote host.
+        ctl.set_pending_reason_draft_for(key_ws1.clone(), "WS1 草稿".to_owned());
+        ctl.set_pending_reason_draft_for(key_ws2.clone(), "WS2 重要草稿".to_owned());
+        ctl.backup_submitted_pending_reason(&key_ws1, Some(1), "WS1 备份".to_owned());
+        ctl.backup_submitted_pending_reason(&key_ws2, Some(2), "WS2 重要备份".to_owned());
+
+        // 1. Explicit `shared_workspace_id = Some("ws-1")` clears ONLY ws-1, leaving ws-2 intact.
+        ctl.clear_pending_reason_and_backup_for(true, "host-h", Some("ws-1"), "thr-dup", "int-dup");
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws1), "");
+        assert!(
+            !ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws1)
+        );
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws2), "WS2 重要草稿");
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws2)
+        );
+
+        // 2. Event without `shared_workspace_id` (`RemoteInteractionResolved`) when ws-1 settled
+        //    (removed from `pending_interactions`) while ws-2 is still live MUST clear ws-1 ONLY
+        //    and preserve ws-2's draft, backup, and selected primary!
+        ctl.set_pending_reason_draft_for(key_ws1.clone(), "WS1 二次草稿".to_owned());
+        ctl.backup_submitted_pending_reason(&key_ws1, Some(3), "WS1 二次备份".to_owned());
+        let ws2_req = collect_pending_requests(&cx.store.model.borrow())
+            .into_iter()
+            .find(|r| r.key == key_ws2)
+            .expect("ws-2 pending request");
+        ctl.select_pending_request(ws2_req);
+
+        // Remove ws-1's pending interaction from authoritative model while keeping ws-2 live.
+        if let Some(st) = cx
+            .store
+            .model
+            .borrow_mut()
+            .remote_host_states
+            .get_mut("host-h")
+        {
+            st.pending_interactions
+                .retain(|p| p.shared_workspace_id != "ws-1");
+        }
+        cx.store.event_observers.notify(
+            &cx.store,
+            &CoreEvent::RemoteInteractionResolved {
+                host_id: "host-h".to_owned(),
+                thread_id: "thr-dup".to_owned(),
+                interaction_id: "int-dup".to_owned(),
+                resolved: true,
+                already_resolved: false,
+                resolution: None,
+                state: ThreadRunState::Idle,
+                pending_interactions: Vec::new(),
+            },
+        );
+
+        assert_eq!(ctl.pending_reason_draft_for(&key_ws1), "");
+        assert!(
+            !ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws1),
+            "resolved ws-1 backup must be cleared"
+        );
+        assert_eq!(
+            ctl.pending_reason_draft_for(&key_ws2),
+            "WS2 重要草稿",
+            "live ws-2 draft MUST NOT be cleared by ws-1's RemoteInteractionResolved"
+        );
+        assert!(
+            ctl.submitted_pending_reason_backups
+                .borrow()
+                .contains_key(&shared_ws2),
+            "live ws-2 backup MUST NOT be cleared by ws-1's RemoteInteractionResolved"
+        );
+        assert_eq!(
+            ctl.pending_compare
+                .borrow()
+                .primary
+                .as_ref()
+                .map(|r| r.key.workspace.as_str()),
+            Some("ws-2"),
+            "live ws-2 selected primary MUST NOT be cleared by ws-1's RemoteInteractionResolved"
+        );
+    });
+    owner.dispose();
+}
