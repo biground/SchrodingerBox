@@ -881,7 +881,10 @@ fn can_auto_dequeue_owner(ui: &UiStore, runtime: &ComposerRuntime, owner_key: &s
 
     // Local thread: must exist, not archived, strictly `Completed`, zero pending interactions,
     // not stopped, and zero active disconnect/pending-verification banners.
-    if model.archived_threads.iter().any(|a| a.id == owner_key)
+    if model
+        .archived_threads
+        .iter()
+        .any(|a| a.thread.id == owner_key)
         || model
             .viewing_archived_thread
             .as_ref()
