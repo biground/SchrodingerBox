@@ -645,18 +645,52 @@ pub fn resolve_watch_target_action(
     inspect_approval: bool,
 ) -> WatchTargetAction {
     if inspect_approval {
-        return match target
+        let Some(interaction) = target
             .interaction
             .as_deref()
             .filter(|id| !id.trim().is_empty())
-        {
-            Some(interaction) => WatchTargetAction::InspectApproval {
+        else {
+            return WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表");
+        };
+        let approval_still_pending = match target.host.as_deref().filter(|h| !h.trim().is_empty()) {
+            Some(host_id) => {
+                !store
+                    .paired_peers
+                    .iter()
+                    .any(|p| p.host_id == host_id && p.revoked)
+                    && store.remote_host_states.get(host_id).is_some_and(|st| {
+                        st.pending_interactions.iter().any(|p| {
+                            p.host_id == host_id
+                                && target
+                                    .workspace
+                                    .as_deref()
+                                    .is_none_or(|w| w == p.shared_workspace_id)
+                                && p.thread_id == target.thread
+                                && p.interaction_id == interaction
+                                && p.kind == PendingInteractionKind::Approval
+                        })
+                    })
+            }
+            None => store.threads.iter().any(|t| {
+                t.id == target.thread
+                    && target
+                        .workspace
+                        .as_deref()
+                        .is_none_or(|w| w == t.workspace_id)
+                    && t.pending_interactions
+                        .iter()
+                        .any(|p| p.id == interaction && p.kind == PendingInteractionKind::Approval)
+            }),
+        };
+        return if approval_still_pending {
+            WatchTargetAction::InspectApproval {
                 host: target.host.clone(),
                 workspace: target.workspace.clone(),
                 thread: target.thread.clone(),
                 interaction: interaction.to_string(),
-            },
-            None => WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表"),
+            }
+        } else {
+            WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表")
         };
     }
 
@@ -738,10 +772,8 @@ pub fn dispatch_watch_branch_click(cx: &FeatureCtx, branch: &WatchBranch) -> Wat
             thread,
             interaction,
         } => {
-            {
-                let mut model = cx.store.model.borrow_mut();
-                model.focused_interaction_id = Some(interaction.clone());
-            }
+            // §2.3: never mutate `store.model` directly from a view callback (preserve single-writer
+            // reducer boundary); route exclusively through `UiIntent`.
             cx.dispatch(UiIntent::OpenRightRoute(RightPanelRoute::Review(
                 ReviewSubTab::Pending,
             )));

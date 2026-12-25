@@ -894,7 +894,8 @@ impl TranscriptController {
 
                 let _ = self.resume_pending_reveal_if_matching(cx);
             }
-            CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+            CoreEvent::TranscriptItemAppended { thread_id, item }
+            | CoreEvent::TranscriptItemUpserted { thread_id, item } => {
                 let is_active = ui
                     .signals
                     .active_thread
@@ -905,10 +906,53 @@ impl TranscriptController {
                 if is_active {
                     let mut pag = self.pagination.borrow_mut();
                     if pag.is_detached_from_bottom() {
-                        pag.detached_updates.record_message_appended(item.item.id());
+                        record_detached_item_update(&mut pag, &item.item);
                         Self::bump(self.pagination_rev);
                     }
                 }
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::InteractionRequested { updated_thread, .. }
+            | CoreEvent::InteractionResolved { updated_thread, .. } => {
+                let is_active = ui
+                    .signals
+                    .active_thread
+                    .get_untracked()
+                    .local_thread_id
+                    .as_deref()
+                    == Some(updated_thread.id.as_str());
+                if is_active {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        pag.detached_updates.record_tail_changed(false);
+                    }
+                }
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::RemoteInteractionResolved {
+                host_id, thread_id, ..
+            } => {
+                let active = ui.signals.active_thread.get_untracked();
+                let is_active_remote = active.remote_host_id.as_deref() == Some(host_id.as_str())
+                    && active.remote_thread_id.as_deref() == Some(thread_id.as_str());
+                if is_active_remote {
+                    let mut pag = self.pagination.borrow_mut();
+                    if pag.is_detached_from_bottom() {
+                        pag.detached_updates.record_tail_changed(false);
+                    }
+                }
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
+                Self::bump(self.projection_rev);
+            }
+            CoreEvent::RemoteHostPendingInteractionsSynced { .. } => {
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+                Self::bump(self.thread_meta_rev);
                 Self::bump(self.projection_rev);
             }
             CoreEvent::StreamTextDelta { thread_id, .. }
@@ -945,7 +989,7 @@ impl TranscriptController {
                         match update {
                             RemoteThreadViewUpdate::TranscriptItemAppended { item }
                             | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
-                                pag.detached_updates.record_message_appended(item.item.id());
+                                record_detached_item_update(&mut pag, &item.item);
                             }
                             RemoteThreadViewUpdate::StreamTextDelta { .. }
                             | RemoteThreadViewUpdate::ReasoningDelta { .. }
@@ -959,16 +1003,19 @@ impl TranscriptController {
                         Self::bump(self.pagination_rev);
                     }
                 }
-                // P1-5: remote run state / metrics / interaction updates MUST refresh the running
-                // footer, floating tail bubble, and volatile thread metadata.
+                // P1-5 / §2.4: remote run state & interaction updates refresh footer + volatile
+                // metadata; timer ticks (`TurnMetricsUpdated`) refresh ONLY footer & pagination.
                 match update {
                     RemoteThreadViewUpdate::ThreadStateUpdated { .. }
-                    | RemoteThreadViewUpdate::TurnMetricsUpdated { .. }
                     | RemoteThreadViewUpdate::InteractionRequested { .. }
                     | RemoteThreadViewUpdate::InteractionResolved { .. } => {
                         Self::bump(self.running_footer_rev);
                         Self::bump(self.pagination_rev);
                         Self::bump(self.thread_meta_rev);
+                    }
+                    RemoteThreadViewUpdate::TurnMetricsUpdated { .. } => {
+                        Self::bump(self.running_footer_rev);
+                        Self::bump(self.pagination_rev);
                     }
                     RemoteThreadViewUpdate::ThreadTitleUpdated { .. } => {
                         Self::bump(self.thread_meta_rev);
@@ -1073,12 +1120,32 @@ impl TranscriptController {
             | CoreEvent::DisconnectRecoveryResolved { .. } => {
                 Self::bump(self.banner_rev);
             }
-            CoreEvent::ThreadStateUpdated { .. } | CoreEvent::TurnMetricsUpdated { .. } => {
+            CoreEvent::ThreadStateUpdated { .. } => {
                 Self::bump(self.running_footer_rev);
                 Self::bump(self.pagination_rev);
                 Self::bump(self.thread_meta_rev);
             }
+            CoreEvent::TurnMetricsUpdated { .. } => {
+                // §2.4: periodic elapsed-second ticks refresh ONLY the running footer & floating
+                // tail bubble, never triggering unrelated visible-row metadata recomputation.
+                Self::bump(self.running_footer_rev);
+                Self::bump(self.pagination_rev);
+            }
             _ => {}
+        }
+    }
+}
+
+/// Aligns detached-scroll accounting with GPUI (`crates/app/src/layout/events.rs:1117-1132`):
+/// only newly appended/upserted `UserMessage`/`AssistantMessage` entries increment the unread
+/// message counter; tool calls, reasoning, and interaction items mark `tail_changed` only.
+fn record_detached_item_update(pag: &mut PaginationState, item: &TranscriptItem) {
+    match item {
+        TranscriptItem::UserMessage { id, .. } | TranscriptItem::AssistantMessage { id, .. } => {
+            pag.detached_updates.record_message_appended(id);
+        }
+        _ => {
+            pag.detached_updates.record_tail_changed(false);
         }
     }
 }

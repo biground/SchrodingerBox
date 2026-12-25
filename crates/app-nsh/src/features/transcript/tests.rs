@@ -34,13 +34,13 @@ use workbench_core::harness::pi::PI_NOT_SIGNED_IN_PREFIX;
 use workbench_core::layout::WindowChromeMode;
 use workbench_core::model::{
     ActiveRemoteThreadState, ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard,
-    InteractionPayload, PendingInteractionKind, PendingInteractionRef, ScrollAnchorState,
-    SequencedTranscriptItem, ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload,
-    ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, WORKBENCH_CHILD_STALL_CHECK_PREFIX,
-    WORKBENCH_WATCH_WAKE_PREFIX, WorkbenchStore,
+    InteractionPayload, InteractionResolution, PendingInteractionKind, PendingInteractionRef,
+    ScrollAnchorState, SequencedTranscriptItem, ThreadRunState, ThreadSummary, ToolCallRecord,
+    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX, WorkbenchStore,
 };
 use workbench_core::peer::remote_view::RemoteResyncReason;
-use workbench_core::peer::rpc::RemoteThreadSummary;
+use workbench_core::peer::rpc::{RemotePendingInteraction, RemoteThreadSummary};
 use workbench_core::peer::{PairedPeerRecord, RemoteThreadViewUpdate};
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use workbench_core::watch::{WatchdogAlertEntry, WatchdogEntryPhase};
@@ -2744,4 +2744,337 @@ fn p2_2_collect_visible_item_ids_guards_oob_first_and_respects_collapse_state() 
         &expanded_turns,
     );
     assert_eq!(expanded, vec!["t-1".to_owned(), "t-2".to_owned()]);
+}
+
+#[test]
+fn r2_1_interaction_events_refresh_footer_edit_meta_live_watch_and_remote_waiting() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    let parent_thread = make_thread(
+        "t-parent",
+        HarnessKind::Agy,
+        ThreadRunState::Running {
+            action_summary: "working".to_owned(),
+        },
+        vec![TranscriptItem::user("u-p", "start", "10:00")],
+    );
+    let mut child_thread = make_thread(
+        "t-child",
+        HarnessKind::Codex,
+        ThreadRunState::Running {
+            action_summary: "child running".to_owned(),
+        },
+        vec![TranscriptItem::assistant("c-1", "hi", "10:00", false)],
+    );
+    child_thread.parent_thread_id = Some("t-parent".to_owned());
+    child_thread
+        .pending_interactions
+        .push(PendingInteractionRef {
+            id: "q-1".to_owned(),
+            kind: PendingInteractionKind::Question,
+            summary: "waiting input".to_owned(),
+        });
+    model.threads.push(parent_thread);
+    model.threads.push(child_thread);
+    model.active_thread_id = Some("t-parent".to_owned());
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), dispatched, None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    // 1. Local `InteractionRequested` on active thread bumps all 4 revs and flips waiting_user=true.
+    let rf0 = ctrl.running_footer_rev.get_untracked();
+    let pg0 = ctrl.pagination_rev.get_untracked();
+    let tm0 = ctrl.thread_meta_rev.get_untracked();
+    let pj0 = ctrl.projection_rev.get_untracked();
+
+    let mut updated_parent = ui.model.borrow().threads[0].clone();
+    updated_parent.state = ThreadRunState::NeedsAttention;
+    updated_parent
+        .pending_interactions
+        .push(PendingInteractionRef {
+            id: "appr-local-1".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "run build".to_owned(),
+        });
+    ui.model.borrow_mut().threads[0] = updated_parent.clone();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::InteractionRequested {
+            updated_thread: updated_parent,
+            item: SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::Interaction {
+                    item_id: "appr-local-1".to_owned(),
+                    card: make_pending_approval_card("appr-local-1"),
+                },
+            },
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > rf0);
+    assert!(ctrl.pagination_rev.get_untracked() > pg0);
+    assert!(ctrl.thread_meta_rev.get_untracked() > tm0);
+    assert!(ctrl.projection_rev.get_untracked() > pj0);
+    assert!(
+        resolve_running_footer_state(&ui.model.borrow().threads[0])
+            .expect("footer active")
+            .waiting_user
+    );
+
+    // 2. Local `InteractionResolved` bumps all 4 revs and clears waiting_user back to false.
+    let rf1 = ctrl.running_footer_rev.get_untracked();
+    let pg1 = ctrl.pagination_rev.get_untracked();
+    let tm1 = ctrl.thread_meta_rev.get_untracked();
+    let pj1 = ctrl.projection_rev.get_untracked();
+
+    let mut resolved_parent = ui.model.borrow().threads[0].clone();
+    resolved_parent.state = ThreadRunState::Running {
+        action_summary: "resumed".to_owned(),
+    };
+    resolved_parent.pending_interactions.clear();
+    ui.model.borrow_mut().threads[0] = resolved_parent.clone();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::InteractionResolved {
+            updated_thread: resolved_parent,
+            interaction_id: "appr-local-1".to_owned(),
+            resolution: InteractionResolution::Approved { note: None },
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > rf1);
+    assert!(ctrl.pagination_rev.get_untracked() > pg1);
+    assert!(ctrl.thread_meta_rev.get_untracked() > tm1);
+    assert!(ctrl.projection_rev.get_untracked() > pj1);
+    assert!(
+        !resolve_running_footer_state(&ui.model.borrow().threads[0])
+            .expect("running footer active")
+            .waiting_user
+    );
+
+    // 3. Child thread interaction request transitions live watch branch Waiting -> Pending and
+    //    `InteractionResolved` recovers it while bumping live watch revs.
+    let mut live_before = Vec::new();
+    append_live_branches(&ui.model.borrow(), "t-parent", &mut live_before);
+    assert_eq!(live_before.len(), 1);
+    assert_eq!(live_before[0].fact, BranchFact::Waiting);
+
+    let child_rf0 = ctrl.running_footer_rev.get_untracked();
+    let mut child_pending = ui.model.borrow().threads[1].clone();
+    child_pending.pending_interactions.clear();
+    child_pending
+        .pending_interactions
+        .push(PendingInteractionRef {
+            id: "appr-child-9".to_owned(),
+            kind: PendingInteractionKind::Approval,
+            summary: "write file".to_owned(),
+        });
+    ui.model.borrow_mut().threads[1] = child_pending.clone();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::InteractionRequested {
+            updated_thread: child_pending,
+            item: SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::assistant("c-appr", "approval", "10:02", false),
+            },
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > child_rf0);
+    let mut live_pending = Vec::new();
+    append_live_branches(&ui.model.borrow(), "t-parent", &mut live_pending);
+    assert_eq!(live_pending[0].fact, BranchFact::Pending);
+
+    let child_rf1 = ctrl.running_footer_rev.get_untracked();
+    let mut child_done = ui.model.borrow().threads[1].clone();
+    child_done.pending_interactions.clear();
+    let mut resolved_card = make_pending_approval_card("appr-child-9");
+    resolved_card.resolution = Some(InteractionResolution::Approved { note: None });
+    child_done.transcript.push(TranscriptItem::Interaction {
+        item_id: "appr-child-9".to_owned(),
+        card: resolved_card,
+    });
+    ui.model.borrow_mut().threads[1] = child_done.clone();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::InteractionResolved {
+            updated_thread: child_done,
+            interaction_id: "appr-child-9".to_owned(),
+            resolution: InteractionResolution::Approved { note: None },
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > child_rf1);
+    let mut live_after = Vec::new();
+    append_live_branches(&ui.model.borrow(), "t-parent", &mut live_after);
+    assert_eq!(live_after[0].fact, BranchFact::Approved);
+
+    // 4. `RemoteInteractionResolved` and `RemoteHostPendingInteractionsSynced` refresh remote waiting
+    //    state and bump all 4 revs.
+    let rem_rf0 = ctrl.running_footer_rev.get_untracked();
+    let rem_tm0 = ctrl.thread_meta_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteInteractionResolved {
+            host_id: "peer-r2".to_owned(),
+            thread_id: "rt-r2".to_owned(),
+            interaction_id: "r-appr-1".to_owned(),
+            resolved: true,
+            already_resolved: false,
+            resolution: Some(InteractionResolution::Approved { note: None }),
+            state: ThreadRunState::Running {
+                action_summary: "resumed".to_owned(),
+            },
+            pending_interactions: Vec::new(),
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > rem_rf0);
+    assert!(ctrl.thread_meta_rev.get_untracked() > rem_tm0);
+
+    let sync_rf0 = ctrl.running_footer_rev.get_untracked();
+    let sync_pj0 = ctrl.projection_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::RemoteHostPendingInteractionsSynced {
+            host_id: "peer-r2".to_owned(),
+            is_append: true,
+            pending_interactions: vec![RemotePendingInteraction {
+                host_id: "peer-r2".to_owned(),
+                shared_workspace_id: "sws-r2".to_owned(),
+                thread_id: "rt-r2".to_owned(),
+                thread_title: "Remote Child".to_owned(),
+                harness: HarnessKind::Codex,
+                interaction_id: "r-appr-2".to_owned(),
+                kind: PendingInteractionKind::Approval,
+                summary: "approve cmd".to_owned(),
+                updated_at_ms: 1_700_000_000_000,
+            }],
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > sync_rf0);
+    assert!(ctrl.projection_rev.get_untracked() > sync_pj0);
+}
+
+#[test]
+fn r2_2_3_4_appended_detached_count_stale_approval_guard_and_turn_metrics_isolation() {
+    let rt = Runtime::default();
+    let _entered = rt.enter();
+
+    let mut model = WorkbenchStore::empty_state();
+    model.threads.push(make_thread(
+        "t-det",
+        HarnessKind::Codex,
+        ThreadRunState::Running {
+            action_summary: "running".to_owned(),
+        },
+        vec![TranscriptItem::user("u-1", "hi", "10:00")],
+    ));
+    let mut child = make_thread(
+        "t-child-appr",
+        HarnessKind::Codex,
+        ThreadRunState::NeedsAttention,
+        Vec::new(),
+    );
+    child.parent_thread_id = Some("t-det".to_owned());
+    child.pending_interactions.push(PendingInteractionRef {
+        id: "appr-live".to_owned(),
+        kind: PendingInteractionKind::Approval,
+        summary: "ok".to_owned(),
+    });
+    model.threads.push(child);
+    model.active_thread_id = Some("t-det".to_owned());
+
+    let ui = make_ui_store(model);
+    let dispatched = Rc::new(RefCell::new(Vec::new()));
+    let cx = make_ctx(Rc::clone(&ui), Rc::clone(&dispatched), None);
+    install_transcript_hooks(&cx);
+    let ctrl = ensure_controller(&cx);
+
+    // 1. §2.2: Detached scroll counts only `UserMessage`/`AssistantMessage` on `TranscriptItemAppended`
+    //    and `TranscriptItemUpserted`; tool calls set `tail_changed` without inflating `new_message_count`.
+    ctrl.pagination.borrow_mut().scroll_anchor = ScrollAnchorState::Detached {
+        anchor_item_id: "u-1".to_owned(),
+        offset_px: 120.0,
+    };
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::TranscriptItemAppended {
+            thread_id: "t-det".to_owned(),
+            item: SequencedTranscriptItem {
+                item_seq: 2,
+                item: make_tool_call("tc-9", "read", ToolCategory::Read, ToolStatus::Running),
+            },
+        },
+    );
+    assert_eq!(
+        ctrl.pagination.borrow().detached_updates.new_message_count,
+        0
+    );
+    assert!(ctrl.pagination.borrow().detached_updates.tail_changed);
+
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::TranscriptItemAppended {
+            thread_id: "t-det".to_owned(),
+            item: SequencedTranscriptItem {
+                item_seq: 3,
+                item: TranscriptItem::assistant("a-new", "reply", "10:01", false),
+            },
+        },
+    );
+    assert_eq!(
+        ctrl.pagination.borrow().detached_updates.new_message_count,
+        1
+    );
+
+    // 2. §2.3: Live approval dispatches intent WITHOUT mutating `model.focused_interaction_id`;
+    //    once removed from `pending_interactions`, clicking returns stale Warning toast.
+    let approval_branch = WatchBranch {
+        number: 1,
+        title: "Child".to_owned(),
+        engine: "Codex".to_owned(),
+        fact: BranchFact::Pending,
+        reason: None,
+        target: Some(WatchTarget {
+            host: None,
+            workspace: Some("ws-1".to_owned()),
+            thread: "t-child-appr".to_owned(),
+            interaction: Some("appr-live".to_owned()),
+        }),
+        is_live: true,
+    };
+    assert!(matches!(
+        dispatch_watch_branch_click(&cx, &approval_branch),
+        WatchTargetAction::InspectApproval { .. }
+    ));
+    assert!(
+        ui.model.borrow().focused_interaction_id.is_none(),
+        "dispatch_watch_branch_click must NOT mutate store.model directly"
+    );
+
+    ui.model.borrow_mut().threads[1]
+        .pending_interactions
+        .clear();
+    assert_eq!(
+        dispatch_watch_branch_click(&cx, &approval_branch),
+        WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表")
+    );
+
+    // 3. §2.4: `TurnMetricsUpdated` bumps `running_footer_rev` & `pagination_rev` WITHOUT bumping
+    //    `thread_meta_rev`.
+    let rf_before = ctrl.running_footer_rev.get_untracked();
+    let pg_before = ctrl.pagination_rev.get_untracked();
+    let tm_before = ctrl.thread_meta_rev.get_untracked();
+    ui.event_observers.notify(
+        &ui,
+        &CoreEvent::TurnMetricsUpdated {
+            thread_id: "t-det".to_owned(),
+            turn_metrics: TurnMetrics::empty(),
+        },
+    );
+    assert!(ctrl.running_footer_rev.get_untracked() > rf_before);
+    assert!(ctrl.pagination_rev.get_untracked() > pg_before);
+    assert_eq!(ctrl.thread_meta_rev.get_untracked(), tm_before);
 }
