@@ -16018,27 +16018,35 @@ mod tests {
         );
 
         // 3. Root row status is strictly `Watching { count: 2 }` identically whether collapsed OR expanded.
-        let collapsed_set: BTreeSet<String> = [local_thread_pref_key("parent-151")].into_iter().collect();
+        let collapsed_set: BTreeSet<String> = ["parent-151".to_string()].into_iter().collect();
         let expanded_set = BTreeSet::new();
         let empty_set = BTreeSet::new();
-        let proj_collapsed = build_sidebar_projection(
+        let proj_collapsed = build_sidebar_projection_with_unread(
             &store,
             &collapsed_set,
             &SidebarHostFilter::Local,
             &empty_set,
             &empty_set,
+            &empty_set,
             &empty_unread,
         );
-        let proj_expanded = build_sidebar_projection(
+        let proj_expanded = build_sidebar_projection_with_unread(
             &store,
             &expanded_set,
             &SidebarHostFilter::Local,
             &empty_set,
             &empty_set,
+            &empty_set,
             &empty_unread,
         );
-        let root_collapsed = &proj_collapsed.workspaces[0].families[0].family.root;
-        let root_expanded = &proj_expanded.workspaces[0].families[0].family.root;
+        let SidebarWorkspaceSection::Local(ws_collapsed) = &proj_collapsed.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let SidebarWorkspaceSection::Local(ws_expanded) = &proj_expanded.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let root_collapsed = &ws_collapsed.families[0].family.root;
+        let root_expanded = &ws_expanded.families[0].family.root;
         assert!(root_collapsed.collapsed);
         assert!(!root_expanded.collapsed);
         assert_eq!(

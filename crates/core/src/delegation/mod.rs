@@ -1950,6 +1950,14 @@ mod tests {
     #[test]
     fn wo151_a_codex_schema_omits_watch_timeouts_and_b_unknown_dispatch_reconciles_from_native_evidence()
     {
+        use serde_json::{Value, json};
+
+        let parse_body = |resp: crate::harness::codex::CodexDynamicToolCallResponse| -> Value {
+            let crate::harness::codex::CodexDynamicToolOutputItem::InputText { text } =
+                &resp.content_items[0];
+            serde_json::from_str(text).unwrap()
+        };
+
         // 1. WO-A: Codex dynamic tools schema must omit wall-clock watch timeout properties.
         let tools = crate::harness::codex::default_workbench_dynamic_tools();
         let del_tool = tools
@@ -1979,12 +1987,7 @@ mod tests {
         let parent = db
             .create_thread(&ws.id, "parent", HarnessKind::Codex, None, None, None, t0)
             .unwrap();
-        let caller = VerifiedToolCaller {
-            principal: format!("codex:{}", parent.id),
-            harness: HarnessKind::Codex,
-            thread_id: parent.id.clone(),
-            workspace_id: ws.id.clone(),
-        };
+        let caller = VerifiedToolCaller::for_codex(&parent.id, "native-parent-151", &ws.id);
         let resp = execute_dynamic_tool_call(
             &mut db,
             &caller,
@@ -2020,6 +2023,7 @@ mod tests {
             reconcile_unknown_dispatch_from_native_evidence(
                 &mut db,
                 &del_id,
+                None,
                 &bad_ev,
                 DelegationPhase::Succeeded,
                 Some(9),
@@ -2038,6 +2042,7 @@ mod tests {
         let reconciled = reconcile_unknown_dispatch_from_native_evidence(
             &mut db,
             &del_id,
+            None,
             &good_ev,
             DelegationPhase::Succeeded,
             Some(9),
