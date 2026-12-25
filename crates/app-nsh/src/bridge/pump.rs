@@ -6213,7 +6213,7 @@ mod wave2b_r2_tests {
                             has_newer: false,
                             payload_blobs: Vec::new(),
                         },
-                        draft: String::new(),
+                        draft: None,
                         usage: None,
                     }
                 } else {
