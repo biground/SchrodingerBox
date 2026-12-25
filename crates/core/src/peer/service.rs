@@ -31,7 +31,7 @@ use super::mtls::{
     PeerMtlsConnector, build_pair_enrollment_client_config, peer_server_name,
 };
 use super::policy::audit_remote_json_value;
-use super::relay_client::{RelayTlsConfig, open_relay_dial_stream};
+use super::relay_client::{RelayTlsConfig, open_relay_dial_stream_with_token};
 use super::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
@@ -490,6 +490,19 @@ pub async fn redeem_peer_invite_over_tls(
     device_name: &str,
     relay_tls: &RelayTlsConfig,
 ) -> Result<PeerInviteRedeemResponse, PeerError> {
+    redeem_peer_invite_over_tls_with_relay_token(identity, invite, device_name, relay_tls, None)
+        .await
+}
+
+/// Redeems a decoded `sbpair2:` invite over TLS (`sb-pair/1`), optionally attaching a self-hosted
+/// relay pre-shared access token when dialing `invite.relay_url` (`WO-156`).
+pub async fn redeem_peer_invite_over_tls_with_relay_token(
+    identity: &HostIdentity,
+    invite: &PairingV2Payload,
+    device_name: &str,
+    relay_tls: &RelayTlsConfig,
+    relay_auth_token: Option<&str>,
+) -> Result<PeerInviteRedeemResponse, PeerError> {
     let mut last_direct_err: Option<PeerError> = None;
 
     for ep in &invite.endpoints {
@@ -531,8 +544,13 @@ pub async fn redeem_peer_invite_over_tls(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let stream =
-            open_relay_dial_stream(relay_url, &invite.issuer_host_id, relay_tls).await?;
+        let stream = open_relay_dial_stream_with_token(
+            relay_url,
+            &invite.issuer_host_id,
+            relay_tls,
+            relay_auth_token,
+        )
+        .await?;
         return redeem_peer_invite_over_stream(identity, invite, device_name, stream).await;
     }
 

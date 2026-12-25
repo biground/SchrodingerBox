@@ -36,14 +36,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::model::{
-    AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
-    DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
-    InitialStoreSnapshot, InteractionPayload, InteractionResolution, LongSessionPolicyConfig,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem,
-    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin,
-    ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary,
-    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    AgyQuotaSnapshot, AgySlashCommand, ArchivedThreadRecord, CodexRateLimitsSnapshot,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, ForkMode, HarnessDefaultConfig,
+    HarnessKind, ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
+    LongSessionPolicyConfig, MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind, PayloadBlobMeta,
+    PayloadSlice, PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate,
+    QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaWindowUsageSample, SequencedTranscriptItem,
+    SessionUsageSnapshot, SlashPromptTemplate,
+    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo,
+    ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo,
+    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
     UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME, UnifiedDiffFile, WorkspaceProject,
     WorktreePolicy, append_prompt_anchor_item, attachments_dir_for_db_path,
     compact_pinned_message_preview, decode_draft_attachments_with_files_json,
@@ -66,6 +68,8 @@ pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
 /// Preference key in `app_preferences` storing the local host's default cloud Relay WSS URL (`M7-03`).
 pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
+/// Persisted optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+pub const PREF_PEER_RELAY_TOKEN: &str = "peer_relay_token";
 /// Preference key prefix in `app_preferences` storing workspace-cached `agy` slash commands (`V3-10`).
 pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
 /// Preference key in `app_preferences` storing user-authored local `/` 3-field prompt templates (`V3-10`).
@@ -79,6 +83,54 @@ pub const PREF_LONG_SESSION_POLICY_JSON: &str = "long_session_policy_json";
 pub const PREF_LONG_SESSION_ENABLED_THREADS_JSON: &str = "long_session_enabled_threads_json";
 /// Preference key in `app_preferences` storing the external MCP gateway configuration (`WO-137A`).
 pub const PREF_MCP_BRIDGE_CONFIG_JSON: &str = "mcp_bridge_config_json";
+/// Preference key in `app_preferences` storing the last sampled `agy` quota snapshot (`WO-152`).
+pub const PREF_TELEMETRY_AGY_QUOTA_JSON: &str = "telemetry_last_agy_quota_json";
+/// Preference key in `app_preferences` storing the last sampled `Codex` rate-limit snapshot (`WO-152`).
+pub const PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON: &str = "telemetry_last_codex_rate_limits_json";
+/// Preference key in `app_preferences` storing the last sampled quota window back-calculation cache (`WO-152`).
+pub const PREF_TELEMETRY_QUOTA_BACKCALC_JSON: &str = "telemetry_last_quota_backcalc_json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct PersistedQuotaBackcalcEntry {
+    cost_micros: u64,
+    tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_at_ms: Option<i64>,
+    #[serde(default)]
+    updated_at_ms: i64,
+}
+
+impl PersistedQuotaBackcalcEntry {
+    fn to_sample(&self) -> QuotaWindowUsageSample {
+        QuotaWindowUsageSample {
+            cost_micros: self.cost_micros,
+            tokens: self.tokens,
+            reset_at_ms: self.reset_at_ms,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cost_micros == 0 && self.tokens == 0
+    }
+
+    /// Returns `true` when incoming window metadata proves `self` belongs to an expired previous
+    /// quota window (including when `self.reset_at_ms` was originally `None` and `updated_at_ms`
+    /// predates the new window's start time, `WO-152`).
+    fn is_rolled_over(&self, incoming_reset_ms: Option<i64>, incoming_start_ms: Option<i64>) -> bool {
+        match (self.reset_at_ms, incoming_reset_ms) {
+            (Some(old_r), Some(new_r)) => {
+                new_r > old_r.saturating_add(QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS)
+            }
+            (None, Some(_)) => {
+                self.updated_at_ms == 0
+                    || incoming_start_ms.is_none_or(|start| {
+                        self.updated_at_ms < start.saturating_sub(QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS)
+                    })
+            }
+            _ => false,
+        }
+    }
+}
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -150,6 +202,16 @@ pub struct AgyRollbackTargetInfo {
     pub keep_user_turns_before: usize,
     /// Whether the target `UserMessage` itself is a `[workbench thread watch]` wake prompt.
     pub target_is_watch_wake: bool,
+}
+
+/// Chronological transcript item snapshot used to align a fork cutoff (`resolved_seq`) with
+/// harness-native turns/entries (`WO-153`).
+#[derive(Debug, Clone)]
+pub struct StoredTranscriptForkRow {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub item: TranscriptItem,
+    pub native_message_id: Option<String>,
 }
 
 /// Creation provenance metadata written once when a new thread row is inserted (`Schema v19`).
@@ -3272,6 +3334,42 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
+    /// Loads all persisted transcript items of `thread_id` in ascending `item_seq` order along
+    /// with any stored `native_message_id` for fork cutoff alignment (`WO-153`).
+    pub fn list_transcript_items_for_fork(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<StoredTranscriptForkRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, item_id, payload_json, native_message_id
+             FROM transcript_items
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (item_seq, item_id, payload_json, native_message_id) = row?;
+            let item: TranscriptItem = serde_json::from_str(&payload_json)?;
+            out.push(StoredTranscriptForkRow {
+                item_seq,
+                item_id,
+                item,
+                native_message_id: native_message_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+        Ok(out)
+    }
+
     /// Resolves a target `UserMessage` in `thread_id` by `item_id` for `agy` rollback/rerun (`WO-029`).
     ///
     /// Returns `Ok(None)` when `item_id` does not exist in `thread_id` or is not a `UserMessage`.
@@ -3637,6 +3735,35 @@ impl WorkbenchDb {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| serde_json::from_str::<crate::model::SessionUsageSnapshot>(s).ok()))
+    }
+
+    /// Batch-loads persisted rich usage snapshots for the given `thread_ids` (`WO-152`).
+    pub fn load_thread_usage_metrics_for_ids(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<BTreeMap<String, SessionUsageSnapshot>, StoreError> {
+        let mut out = BTreeMap::new();
+        if thread_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT usage_metrics_json FROM threads WHERE id = ?1")?;
+        for tid in thread_ids {
+            let raw: Option<String> = stmt
+                .query_row(params![tid], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten();
+            if let Some(snap) = raw
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<SessionUsageSnapshot>(s).ok())
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(tid.clone(), snap);
+            }
+        }
+        Ok(out)
     }
 
     /// Appends one transcript item to `thread_id`, assigning the next monotonic per-thread
@@ -5486,6 +5613,101 @@ impl WorkbenchDb {
         }
     }
 
+    /// Reads the persisted self-hosted Relay pre-shared access token from `app_preferences` (`WO-156`).
+    pub fn get_peer_relay_token(&self) -> Result<Option<String>, StoreError> {
+        let raw = self.get_preference(PREF_PEER_RELAY_TOKEN)?;
+        Ok(raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Persists or clears the self-hosted Relay pre-shared access token in `app_preferences` (`WO-156`).
+    pub fn set_peer_relay_token(
+        &mut self,
+        relay_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<String>, StoreError> {
+        match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                let valid = crate::peer::validate_relay_token(tok)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+                self.set_preference(PREF_PEER_RELAY_TOKEN, &valid, now_ms)?;
+                Ok(Some(valid))
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_TOKEN],
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Atomically persists or clears both `peer_relay_url` and `peer_relay_token` inside a single
+    /// SQLite transaction so a failure on either key never leaves half-persisted state (`WO-156`).
+    pub fn set_peer_relay_config(
+        &mut self,
+        relay_url: Option<&str>,
+        relay_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(Option<String>, Option<String>), StoreError> {
+        let normalized_url = match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => Some(
+                crate::peer::validate_relay_url(url)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+        let normalized_token = match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => Some(
+                crate::peer::validate_relay_token(tok)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let tx = self.conn.transaction()?;
+        match normalized_url.as_deref() {
+            Some(url) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_URL, url, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_URL],
+                )?;
+            }
+        }
+        match normalized_token.as_deref() {
+            Some(tok) => {
+                tx.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![PREF_PEER_RELAY_TOKEN, tok, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_TOKEN],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((normalized_url, normalized_token))
+    }
+
     fn agy_workspace_commands_pref_key(workspace_id: &str) -> Result<String, StoreError> {
         let ws = workspace_id.trim();
         if ws.is_empty() {
@@ -5693,6 +5915,232 @@ impl WorkbenchDb {
         let encoded = serde_json::to_string(&encoded_map)?;
         self.set_preference(PREF_HARNESS_DEFAULTS, &encoded, now_ms)?;
         Ok(normalized_map)
+    }
+
+    /// Loads the last persisted `agy` account quota snapshot from `app_preferences` (`WO-152`).
+    pub fn load_last_agy_quota(&self) -> Result<Option<AgyQuotaSnapshot>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_TELEMETRY_AGY_QUOTA_JSON)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<AgyQuotaSnapshot>(&raw)
+            .ok()
+            .filter(|s| !s.buckets.is_empty()))
+    }
+
+    /// Persists the latest `agy` account quota snapshot into `app_preferences` (`WO-152`).
+    pub fn save_last_agy_quota(
+        &mut self,
+        quota: &AgyQuotaSnapshot,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        if quota.buckets.is_empty() {
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(quota)?;
+        self.set_preference(PREF_TELEMETRY_AGY_QUOTA_JSON, &encoded, now_ms)
+    }
+
+    /// Loads the last persisted `Codex` account rate-limit snapshot from `app_preferences` (`WO-152`).
+    pub fn load_last_codex_rate_limits(
+        &self,
+    ) -> Result<Option<CodexRateLimitsSnapshot>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<CodexRateLimitsSnapshot>(&raw)
+            .ok()
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Persists or clears the latest `Codex` account rate-limit snapshot in `app_preferences` (`WO-152`).
+    pub fn save_last_codex_rate_limits(
+        &mut self,
+        snapshot: Option<&CodexRateLimitsSnapshot>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        match snapshot.filter(|s| !s.is_empty()) {
+            Some(snap) => {
+                let encoded = serde_json::to_string(snap)?;
+                self.set_preference(PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON, &encoded, now_ms)
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    fn load_quota_backcalc_entries(
+        &self,
+    ) -> Result<BTreeMap<String, PersistedQuotaBackcalcEntry>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_TELEMETRY_QUOTA_BACKCALC_JSON)? else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(serde_json::from_str::<BTreeMap<String, PersistedQuotaBackcalcEntry>>(&raw)
+            .unwrap_or_default())
+    }
+
+    fn save_quota_backcalc_entries(
+        &mut self,
+        entries: &BTreeMap<String, PersistedQuotaBackcalcEntry>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(entries)?;
+        self.set_preference(PREF_TELEMETRY_QUOTA_BACKCALC_JSON, &encoded, now_ms)
+    }
+
+    /// Loads the persisted quota window back-calculation cache from `app_preferences` (`WO-152`).
+    pub fn load_quota_backcalc_samples(
+        &self,
+    ) -> Result<BTreeMap<String, QuotaWindowUsageSample>, StoreError> {
+        Ok(self
+            .load_quota_backcalc_entries()?
+            .into_iter()
+            .filter(|(_, e)| !e.is_empty())
+            .map(|(k, e)| (k, e.to_sample()))
+            .collect())
+    }
+
+    /// Merges newly queried/sampled quota window back-calculation values into SQLite (`WO-152`).
+    ///
+    /// - Never overwrites a persisted non-empty sample with an empty (`0 / 0`) reading inside the
+    ///   same quota window.
+    /// - Cleanly resets a window's counter when its `reset_at_ms` advances by more than 60s to a
+    ///   new quota window (or when an older undated entry predates the new window's `start_ms`).
+    /// - Within the same window, retains `max(persisted, incoming)` so live turn increments and
+    ///   asynchronous ledger scans never double-count or regress.
+    pub fn merge_quota_backcalc_samples(
+        &mut self,
+        incoming: &BTreeMap<String, QuotaWindowUsageSample>,
+        window_bounds_ms: &BTreeMap<String, (Option<i64>, Option<i64>)>,
+        now_ms: i64,
+    ) -> Result<BTreeMap<String, QuotaWindowUsageSample>, StoreError> {
+        let mut entries = self.load_quota_backcalc_entries()?;
+        let mut changed = false;
+        for (key, sample) in incoming {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (bound_reset, incoming_start) =
+                window_bounds_ms.get(trimmed).copied().unwrap_or((None, None));
+            let incoming_reset = sample.reset_at_ms.or(bound_reset);
+            match entries.get_mut(trimmed) {
+                Some(existing) => {
+                    let rolled_over = existing.is_rolled_over(incoming_reset, incoming_start);
+                    if rolled_over {
+                        let next = PersistedQuotaBackcalcEntry {
+                            cost_micros: sample.cost_micros,
+                            tokens: sample.tokens,
+                            reset_at_ms: incoming_reset,
+                            updated_at_ms: now_ms,
+                        };
+                        if existing.cost_micros != next.cost_micros
+                            || existing.tokens != next.tokens
+                            || existing.reset_at_ms != next.reset_at_ms
+                        {
+                            *existing = next;
+                            changed = true;
+                        }
+                    } else if !sample.is_empty() {
+                        let next_cost = existing.cost_micros.max(sample.cost_micros);
+                        let next_tokens = existing.tokens.max(sample.tokens);
+                        let next_reset = incoming_reset.or(existing.reset_at_ms);
+                        if existing.cost_micros != next_cost
+                            || existing.tokens != next_tokens
+                            || existing.reset_at_ms != next_reset
+                        {
+                            existing.cost_micros = next_cost;
+                            existing.tokens = next_tokens;
+                            existing.reset_at_ms = next_reset;
+                            existing.updated_at_ms = now_ms;
+                            changed = true;
+                        }
+                    } else if existing.reset_at_ms.is_none() && incoming_reset.is_some() {
+                        existing.reset_at_ms = incoming_reset;
+                        existing.updated_at_ms = now_ms;
+                        changed = true;
+                    }
+                }
+                None => {
+                    if !sample.is_empty() {
+                        entries.insert(
+                            trimmed.to_string(),
+                            PersistedQuotaBackcalcEntry {
+                                cost_micros: sample.cost_micros,
+                                tokens: sample.tokens,
+                                reset_at_ms: incoming_reset,
+                                updated_at_ms: now_ms,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.save_quota_backcalc_entries(&entries, now_ms)?;
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|(_, e)| !e.is_empty())
+            .map(|(k, e)| (k, e.to_sample()))
+            .collect())
+    }
+
+    /// Accumulates one newly settled turn's `(delta_cost_micros, delta_tokens)` directly into
+    /// active persisted quota back-calculation windows so quota back-calculation persists on every
+    /// turn settlement even before a full `usage_analytics` JSONL scan runs (`WO-152`).
+    ///
+    /// Each tuple in `windows` carries `(window_key, reset_at_ms, window_start_ms)`.
+    pub fn record_live_quota_backcalc_delta(
+        &mut self,
+        windows: &[(String, Option<i64>, Option<i64>)],
+        delta_cost_micros: u64,
+        delta_tokens: u64,
+        now_ms: i64,
+    ) -> Result<BTreeMap<String, QuotaWindowUsageSample>, StoreError> {
+        let mut entries = self.load_quota_backcalc_entries()?;
+        if windows.is_empty() || (delta_cost_micros == 0 && delta_tokens == 0) {
+            return Ok(entries
+                .into_iter()
+                .filter(|(_, e)| !e.is_empty())
+                .map(|(k, e)| (k, e.to_sample()))
+                .collect());
+        }
+        let mut changed = false;
+        for (key, reset_at_ms, start_at_ms) in windows {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry = entries.entry(trimmed.to_string()).or_default();
+            let rolled_over = entry.is_rolled_over(*reset_at_ms, *start_at_ms);
+            if rolled_over {
+                entry.cost_micros = delta_cost_micros;
+                entry.tokens = delta_tokens;
+                entry.reset_at_ms = *reset_at_ms;
+            } else {
+                entry.cost_micros = entry.cost_micros.saturating_add(delta_cost_micros);
+                entry.tokens = entry.tokens.saturating_add(delta_tokens);
+                if entry.reset_at_ms.is_none() && reset_at_ms.is_some() {
+                    entry.reset_at_ms = *reset_at_ms;
+                }
+            }
+            entry.updated_at_ms = now_ms;
+            changed = true;
+        }
+        if changed {
+            self.save_quota_backcalc_entries(&entries, now_ms)?;
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|(_, e)| !e.is_empty())
+            .map(|(k, e)| (k, e.to_sample()))
+            .collect())
     }
 
     /// Inserts or updates a paired remote host in `paired_peers` (`Schema v7`, `M6-01`).
@@ -6259,6 +6707,7 @@ impl WorkbenchDb {
         let handoff_chains = self.list_all_active_handoff_chains()?;
         let background_host_mode = self.get_background_host_mode()?;
         let peer_relay_url = self.get_peer_relay_url()?;
+        let peer_relay_token = self.get_peer_relay_token()?;
         let paired_peers = self.list_paired_peers(true)?;
         let shared_workspaces = self.list_shared_workspaces(false)?;
         let agy_workspace_commands = self.load_all_agy_workspace_commands()?;
@@ -6266,6 +6715,17 @@ impl WorkbenchDb {
         let harness_defaults = self.load_harness_defaults()?;
         let long_session_policy = self.get_long_session_policy()?;
         let long_session_enabled_threads = self.get_long_session_enabled_threads()?;
+        let page_thread_ids: Vec<String> = threads_page
+            .threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let thread_usage = self.load_thread_usage_metrics_for_ids(&page_thread_ids)?;
+        let agy_quota = self.load_last_agy_quota()?;
+        let codex_rate_limits = self.load_last_codex_rate_limits()?;
+        let quota_backcalc_samples = self.load_quota_backcalc_samples()?;
+        let active_watch_counts =
+            crate::watch::list_active_watch_counts_by_notify_thread(self).unwrap_or_default();
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -6280,12 +6740,18 @@ impl WorkbenchDb {
             paired_peers,
             shared_workspaces,
             peer_relay_url,
+            peer_relay_token,
             agy_workspace_commands,
             slash_templates,
             harness_defaults,
             long_session_policy,
             long_session_enabled_threads,
+            active_watch_counts,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
+            thread_usage,
+            agy_quota,
+            codex_rate_limits,
+            quota_backcalc_samples,
         })
     }
 
@@ -9010,6 +9476,51 @@ mod tests {
         // Clearing sets preference to None.
         assert_eq!(db.set_peer_relay_url(None, t0 + 3).unwrap(), None);
         assert_eq!(db.get_peer_relay_url().unwrap(), None);
+
+        // Relay auth token persistence, validation, snapshot hydration, and clearing (`WO-156`).
+        assert_eq!(db.get_peer_relay_token().unwrap(), None);
+        assert_eq!(
+            db.set_peer_relay_token(Some("  tok_store_123  "), t0 + 4)
+                .unwrap()
+                .as_deref(),
+            Some("tok_store_123")
+        );
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_store_123")
+        );
+        let snap2 = db.load_initial_snapshot(10, t0 + 5).unwrap();
+        assert_eq!(snap2.peer_relay_token.as_deref(), Some("tok_store_123"));
+        assert!(db.set_peer_relay_token(Some("bad token with space"), t0 + 6).is_err());
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_store_123")
+        );
+        assert_eq!(db.set_peer_relay_token(None, t0 + 7).unwrap(), None);
+        assert_eq!(db.get_peer_relay_token().unwrap(), None);
+
+        // Atomic set_peer_relay_config commits both or leaves previous values intact on invalid input.
+        let (u, t) = db
+            .set_peer_relay_config(Some("wss://relay.atomic.test/"), Some("tok_atomic_1"), t0 + 8)
+            .unwrap();
+        assert_eq!(u.as_deref(), Some("wss://relay.atomic.test"));
+        assert_eq!(t.as_deref(), Some("tok_atomic_1"));
+        assert!(
+            db.set_peer_relay_config(
+                Some("wss://relay.changed.test"),
+                Some("bad token with space"),
+                t0 + 9
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.get_peer_relay_url().unwrap().as_deref(),
+            Some("wss://relay.atomic.test")
+        );
+        assert_eq!(
+            db.get_peer_relay_token().unwrap().as_deref(),
+            Some("tok_atomic_1")
+        );
     }
 
     #[test]
@@ -12329,5 +12840,339 @@ mod tests {
 
         // Second purge when nothing is archived must succeed with 0 deleted.
         assert_eq!(db.purge_all_archived_threads().unwrap(), 0);
+    }
+
+    #[test]
+    fn wo152_persists_quota_snapshots_backcalc_and_thread_usage_across_reopen() {
+        use crate::model::{CodexRateLimitWindow, QuotaBucket, QuotaPeriodKind};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wb-wo152-store-persist-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_798_200_000_000_i64;
+
+        let (codex_tid, agy_tid, agy_quota, codex_rl);
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+            let ws = db
+                .open_or_create_project(r"C:\Projects\wo152-persist", t0)
+                .unwrap();
+            let codex_t = db
+                .create_thread(
+                    &ws.id,
+                    "Codex 持久化验证",
+                    HarnessKind::Codex,
+                    Some("gpt-5.4"),
+                    None,
+                    Some("native-codex-152"),
+                    t0 + 10,
+                )
+                .unwrap();
+            let agy_t = db
+                .create_thread(
+                    &ws.id,
+                    "Agy 持久化验证",
+                    HarnessKind::Agy,
+                    Some("gemini-4-neon-high"),
+                    None,
+                    Some("native-agy-152"),
+                    t0 + 20,
+                )
+                .unwrap();
+            codex_tid = codex_t.id.clone();
+            agy_tid = agy_t.id.clone();
+
+            let mut codex_usage = SessionUsageSnapshot {
+                input_tokens: Some(120_000),
+                output_tokens: Some(2_400),
+                total_tokens: Some(122_400),
+                estimated_cost_micros: Some(336_000),
+                request_count: 2,
+                ..Default::default()
+            };
+            codex_usage.record_output_speed_sample(1_200, 10_000); // 120.0 tok/s
+            codex_usage.record_output_speed_sample(1_200, 6_000); // 200.0 tok/s latest, 150.0 avg
+            assert!(db.update_thread_usage_metrics(&codex_tid, &codex_usage).unwrap());
+
+            let mut agy_usage = SessionUsageSnapshot {
+                input_tokens: Some(80_000),
+                output_tokens: Some(1_500),
+                total_tokens: Some(81_500),
+                estimated_cost_micros: Some(180_000),
+                request_count: 1,
+                ..Default::default()
+            };
+            agy_usage.record_output_speed_sample(1_500, 10_000); // 150.0 tok/s
+            assert!(db.update_thread_usage_metrics(&agy_tid, &agy_usage).unwrap());
+
+            agy_quota = AgyQuotaSnapshot {
+                fetched_at_ms: t0 + 100,
+                description: None,
+                source: "agy --print=/usage".into(),
+                buckets: vec![QuotaBucket {
+                    id: "gemini-5h".into(),
+                    group_name: Some("Gemini Models".into()),
+                    group_order: 0,
+                    window: "5h".into(),
+                    period: QuotaPeriodKind::FiveHour,
+                    remaining_permille: 600,
+                    used_percent: 40,
+                    remaining_percent: 60,
+                    reset_time: Some("2026-12-26T10:00:00Z".into()),
+                    description: None,
+                }],
+            };
+            db.save_last_agy_quota(&agy_quota, t0 + 100).unwrap();
+
+            codex_rl = CodexRateLimitsSnapshot {
+                limit_id: Some("codex".into()),
+                plan_type: Some("pro".into()),
+                rate_limit_reached_type: None,
+                primary: Some(CodexRateLimitWindow {
+                    used_percent: Some(35),
+                    resets_at: Some((t0 + 18_000_000) / 1_000),
+                    window_duration_mins: Some(300),
+                }),
+                secondary: Some(CodexRateLimitWindow {
+                    used_percent: Some(12),
+                    resets_at: Some((t0 + 604_800_000) / 1_000),
+                    window_duration_mins: Some(10_080),
+                }),
+            };
+            db.save_last_codex_rate_limits(Some(&codex_rl), t0 + 110)
+                .unwrap();
+
+            // Record live turn deltas into quota back-calculation windows.
+            let win_reset = t0 + 18_000_000;
+            let live = db
+                .record_live_quota_backcalc_delta(
+                    &[
+                        ("codex:primary".to_string(), Some(win_reset), Some(t0)),
+                        ("agy:0:gemini-5h:5h".to_string(), Some(win_reset), Some(t0)),
+                    ],
+                    250_000,
+                    100_000,
+                    t0 + 120,
+                )
+                .unwrap();
+            assert_eq!(live["codex:primary"].cost_micros, 250_000);
+            assert_eq!(live["codex:primary"].reset_at_ms, Some(win_reset));
+            assert_eq!(live["agy:0:gemini-5h:5h"].tokens, 100_000);
+
+            // Merging an empty (0/0) reading inside the SAME window MUST NOT wipe persisted values!
+            let empty_incoming = BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(win_reset),
+                },
+            )]);
+            let same_bounds = BTreeMap::from([(
+                "codex:primary".to_string(),
+                (Some(win_reset), Some(t0)),
+            )]);
+            let preserved = db
+                .merge_quota_backcalc_samples(&empty_incoming, &same_bounds, t0 + 130)
+                .unwrap();
+            assert_eq!(preserved["codex:primary"].cost_micros, 250_000);
+            assert_eq!(preserved["codex:primary"].tokens, 100_000);
+
+            // Merging a larger reading inside the same window upgrades monotonically via max().
+            let higher_incoming = BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 420_000,
+                    tokens: 180_000,
+                    reset_at_ms: Some(win_reset),
+                },
+            )]);
+            let upgraded = db
+                .merge_quota_backcalc_samples(&higher_incoming, &same_bounds, t0 + 140)
+                .unwrap();
+            assert_eq!(upgraded["codex:primary"].cost_micros, 420_000);
+            assert_eq!(upgraded["codex:primary"].tokens, 180_000);
+
+            // Rolling over `reset_at_ms` by >60s into the next window resets cleanly to smaller spend.
+            let next_win_reset = win_reset + 18_000_000;
+            let rolled_incoming = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 55_000,
+                    tokens: 20_000,
+                    reset_at_ms: Some(next_win_reset),
+                },
+            )]);
+            let next_bounds = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                (Some(next_win_reset), Some(win_reset)),
+            )]);
+            let rolled = db
+                .merge_quota_backcalc_samples(&rolled_incoming, &next_bounds, t0 + 150)
+                .unwrap();
+            assert_eq!(rolled["agy:0:gemini-5h:5h"].cost_micros, 55_000);
+            assert_eq!(rolled["agy:0:gemini-5h:5h"].tokens, 20_000);
+            assert_eq!(
+                rolled["agy:0:gemini-5h:5h"].reset_at_ms,
+                Some(next_win_reset)
+            );
+        }
+
+        // Simulate full cold restart: reopen SQLite file and load initial snapshot.
+        let reopened = WorkbenchDb::open(&db_path).expect("reopen file db");
+        let snap = reopened.load_initial_snapshot(20, t0 + 20_000).unwrap();
+
+        let restored_codex = snap
+            .thread_usage
+            .get(&codex_tid)
+            .expect("codex thread_usage restored");
+        assert_eq!(restored_codex.output_tokens_per_sec_x10, Some(2_000));
+        assert_eq!(restored_codex.session_output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored_codex.session_timed_output_tokens, Some(2_400));
+        assert_eq!(restored_codex.session_timed_output_ms, Some(16_000));
+        assert_eq!(restored_codex.estimated_cost_micros, Some(336_000));
+
+        let restored_agy = snap
+            .thread_usage
+            .get(&agy_tid)
+            .expect("agy thread_usage restored");
+        assert_eq!(restored_agy.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored_agy.estimated_cost_micros, Some(180_000));
+
+        assert_eq!(snap.agy_quota, Some(agy_quota));
+        assert_eq!(snap.codex_rate_limits, Some(codex_rl));
+        let win_reset = t0 + 18_000_000;
+        let next_win_reset = win_reset + 18_000_000;
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:primary"),
+            Some(&QuotaWindowUsageSample {
+                cost_micros: 420_000,
+                tokens: 180_000,
+                reset_at_ms: Some(win_reset),
+            })
+        );
+        assert_eq!(
+            snap.quota_backcalc_samples.get("agy:0:gemini-5h:5h"),
+            Some(&QuotaWindowUsageSample {
+                cost_micros: 55_000,
+                tokens: 20_000,
+                reset_at_ms: Some(next_win_reset),
+            })
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo152_r1_quota_backcalc_rollover_to_zero_and_undated_entry_reset_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-wo152-r1-rollover-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_798_200_000_000_i64;
+        let r1 = t0 + 18_000_000;
+        let r2 = r1 + 18_000_000;
+
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+            // 1. Save dated window #1 with $8.00 + undated entry captured at t0 with $6.00.
+            db.record_live_quota_backcalc_delta(
+                &[("codex:primary".to_string(), Some(r1), Some(t0))],
+                8_000_000,
+                1_000_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+            db.record_live_quota_backcalc_delta(
+                &[("agy:0:gemini-5h:5h".to_string(), None, None)],
+                6_000_000,
+                900_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+
+            // 2. Same-window reset arrival for undated entry (start_ms == t0 <= updated_at_ms) preserves $6.00.
+            let bind_same = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r1),
+                },
+            )]);
+            let same_bounds = BTreeMap::from([(
+                "agy:0:gemini-5h:5h".to_string(),
+                (Some(r1), Some(t0)),
+            )]);
+            let bound = db
+                .merge_quota_backcalc_samples(&bind_same, &same_bounds, t0 + 2_000)
+                .unwrap();
+            assert_eq!(bound["agy:0:gemini-5h:5h"].cost_micros, 6_000_000);
+            assert_eq!(bound["agy:0:gemini-5h:5h"].reset_at_ms, Some(r1));
+
+            // 3. Window rollover to r2 with $0.00 spend MUST clear `codex:primary` cleanly!
+            let clear_codex = BTreeMap::from([(
+                "codex:primary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 0,
+                    tokens: 0,
+                    reset_at_ms: Some(r2),
+                },
+            )]);
+            let next_bounds = BTreeMap::from([("codex:primary".to_string(), (Some(r2), Some(r1)))]);
+            let after_clear = db
+                .merge_quota_backcalc_samples(&clear_codex, &next_bounds, r1 + 60_000)
+                .unwrap();
+            assert!(!after_clear.contains_key("codex:primary"));
+
+            // 4. Separate undated entry recorded at t0, then rolled-over window starting at r1 (> t0 + 60s)
+            //    with smaller spend $0.30 MUST reset rather than keeping old $5.00 max!
+            db.record_live_quota_backcalc_delta(
+                &[("codex:secondary".to_string(), None, None)],
+                5_000_000,
+                700_000,
+                t0 + 1_000,
+            )
+            .unwrap();
+            let undated_rollover = BTreeMap::from([(
+                "codex:secondary".to_string(),
+                QuotaWindowUsageSample {
+                    cost_micros: 300_000,
+                    tokens: 50_000,
+                    reset_at_ms: Some(r2),
+                },
+            )]);
+            let undated_bounds =
+                BTreeMap::from([("codex:secondary".to_string(), (Some(r2), Some(r1)))]);
+            let after_undated = db
+                .merge_quota_backcalc_samples(&undated_rollover, &undated_bounds, r1 + 120_000)
+                .unwrap();
+            assert_eq!(after_undated["codex:secondary"].cost_micros, 300_000);
+            assert_eq!(after_undated["codex:secondary"].reset_at_ms, Some(r2));
+        }
+
+        // Reopen SQLite: cleared `codex:primary` must stay absent and rolled-over `codex:secondary` must stay $0.30.
+        let reopened = WorkbenchDb::open(&db_path).expect("reopen file db");
+        let snap = reopened.load_initial_snapshot(20, r1 + 200_000).unwrap();
+        assert!(!snap.quota_backcalc_samples.contains_key("codex:primary"));
+        assert_eq!(
+            snap.quota_backcalc_samples.get("codex:secondary"),
+            Some(&QuotaWindowUsageSample {
+                cost_micros: 300_000,
+                tokens: 50_000,
+                reset_at_ms: Some(r2),
+            })
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

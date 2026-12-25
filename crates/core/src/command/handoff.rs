@@ -584,19 +584,24 @@ impl CoreWorker {
         }
 
         let dispatch_thread = committed.new_head_thread.clone();
+        let migrated_watch_count = committed.migrated_watch_count;
         self.emit(CoreEvent::ThreadHandoffCommitted {
-            previous_head_thread_id: source_thread_id,
+            previous_head_thread_id: source_thread_id.clone(),
             chain: committed.chain,
             edge: committed.edge,
             new_head_thread: committed.new_head_thread,
             user_item: committed.user_item,
             tail_page: committed.tail_page,
             stitched_prefix_episodes: committed.stitched_prefix_episodes,
-            migrated_watch_count: committed.migrated_watch_count,
+            migrated_watch_count,
             worktree: committed.inherited_worktree,
             degraded_to_fresh,
             origin: Some(origin),
         });
+        if migrated_watch_count > 0 && source_thread_id != dispatch_thread.id {
+            self.emit_thread_watch_count_updated(&source_thread_id);
+            self.emit_thread_watch_count_updated(&dispatch_thread.id);
+        }
 
         let formatted_user =
             crate::delegation::tools::format_prompt_with_references_and_annotations(
@@ -832,19 +837,24 @@ impl CoreWorker {
         );
 
         let dispatch_thread = committed.new_head_thread.clone();
+        let migrated_watch_count = committed.migrated_watch_count;
         self.emit(CoreEvent::ThreadHandoffCommitted {
-            previous_head_thread_id: source_thread_id,
+            previous_head_thread_id: source_thread_id.clone(),
             chain: committed.chain,
             edge: committed.edge,
             new_head_thread: committed.new_head_thread,
             user_item: None,
             tail_page: committed.tail_page,
             stitched_prefix_episodes: committed.stitched_prefix_episodes,
-            migrated_watch_count: committed.migrated_watch_count,
+            migrated_watch_count,
             worktree: committed.inherited_worktree,
             degraded_to_fresh,
             origin: None,
         });
+        if migrated_watch_count > 0 && source_thread_id != dispatch_thread.id {
+            self.emit_thread_watch_count_updated(&source_thread_id);
+            self.emit_thread_watch_count_updated(&dispatch_thread.id);
+        }
 
         let wire_prompt = match trigger_kind {
             HandoffTriggerKind::RateLimitRetry => {

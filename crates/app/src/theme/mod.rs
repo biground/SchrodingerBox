@@ -715,6 +715,13 @@ impl TurnOutcome {
     }
 }
 
+/// Drop placement relative to a target row when manually reordering pinned top-level threads (`WO-157`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedDropPlacement {
+    Before,
+    After,
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -729,6 +736,8 @@ pub struct UiPreferences {
     pub humorous_process_copy: bool,
     pub prompt_prediction_enabled: bool,
     pub auto_check_updates: bool,
+    /// Whether unfocused OS desktop notifications are enabled (`WO-158`, defaults to `true`).
+    pub desktop_notifications_enabled: bool,
     pub watchdog_timeout_secs: Option<u64>,
     pub watchdog_judge_harness: Option<String>,
     pub watchdog_judge_model: Option<String>,
@@ -750,6 +759,10 @@ pub struct UiPreferences {
     pub sidebar_width: Option<u32>,
     /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of sidebar pinned sessions (`WO-018`).
     pub pinned_threads: BTreeSet<String>,
+    /// User-defined fixed display order of pinned top-level session keys (`WO-157`).
+    ///
+    /// Kept synchronized with `pinned_threads` on pin/unpin/reorder and reconciled on load.
+    pub pinned_order: Vec<String>,
     /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of child sessions detached from parent trees (`WO-018`).
     pub detached_threads: BTreeSet<String>,
     /// Local workspace IDs removed/hidden from the sidebar workspace list without deleting SQLite history (`WO-018`).
@@ -782,6 +795,7 @@ impl Default for UiPreferences {
             humorous_process_copy: true,
             prompt_prediction_enabled: false,
             auto_check_updates: true,
+            desktop_notifications_enabled: true,
             watchdog_timeout_secs: Some(300),
             watchdog_judge_harness: None,
             watchdog_judge_model: None,
@@ -799,6 +813,7 @@ impl Default for UiPreferences {
             main_content_width: None,
             sidebar_width: None,
             pinned_threads: BTreeSet::new(),
+            pinned_order: Vec::new(),
             detached_threads: BTreeSet::new(),
             hidden_workspaces: BTreeSet::new(),
             unread_threads: BTreeMap::new(),
@@ -1075,14 +1090,42 @@ impl UiPreferences {
         }
     }
 
-    /// Returns all local thread IDs currently pinned in `pinned_threads` (stripping `local:` prefix, `WO-018`).
+    /// Returns the canonical, deduplicated user-defined order of pinned session keys (`WO-157`).
+    ///
+    /// Preserves every key in `pinned_order` that is still present in `pinned_threads`, followed
+    /// deterministically by any key present in `pinned_threads` that was missing from `pinned_order`.
+    pub fn effective_pinned_order(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.pinned_threads.len());
+        let mut seen = BTreeSet::new();
+        for key in &self.pinned_order {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty()
+                && self.pinned_threads.contains(&clean)
+                && seen.insert(clean.clone())
+            {
+                out.push(clean);
+            }
+        }
+        for key in &self.pinned_threads {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    /// Returns all local thread IDs currently pinned in `pinned_threads` (stripping `local:` prefix,
+    /// preserving user-defined `pinned_order`, `WO-018` / `WO-157`).
     pub fn pinned_local_thread_ids(&self) -> Vec<String> {
-        self.pinned_threads
-            .iter()
-            .filter_map(|key| key.strip_prefix("local:"))
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
+        self.effective_pinned_order()
+            .into_iter()
+            .filter_map(|key| {
+                key.strip_prefix("local:")
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
             .collect()
     }
 
@@ -1140,31 +1183,91 @@ impl UiPreferences {
         self.pinned_threads.contains(key)
     }
 
-    /// Sets pinned state for a session key, returning `true` when modified (`WO-018`).
+    /// Sets pinned state for a session key, returning `true` when modified (`WO-018`, `WO-157`).
+    ///
+    /// Newly pinned keys are appended stably to the end of `pinned_order`; unpinning removes
+    /// the key from both `pinned_threads` and `pinned_order` without disturbing remaining items.
     pub fn set_thread_pinned(&mut self, key: String, pinned: bool) -> bool {
         let cleaned = sanitize_single_line(&key);
         if cleaned.is_empty() {
             return false;
         }
         if pinned {
-            self.pinned_threads.insert(cleaned)
+            let inserted_set = self.pinned_threads.insert(cleaned.clone());
+            let inserted_order = if !self.pinned_order.iter().any(|k| k == &cleaned) {
+                self.pinned_order.push(cleaned);
+                true
+            } else {
+                false
+            };
+            inserted_set || inserted_order
         } else {
-            self.pinned_threads.remove(&cleaned)
+            let removed_set = self.pinned_threads.remove(&cleaned);
+            let before_len = self.pinned_order.len();
+            self.pinned_order.retain(|k| k != &cleaned);
+            removed_set || self.pinned_order.len() != before_len
         }
     }
 
-    /// Toggles pinned state for a session key, returning the new pinned state (`WO-018`).
+    /// Toggles pinned state for a session key, returning the new pinned state (`WO-018`, `WO-157`).
+    ///
+    /// Newly pinned keys are appended stably to the end of `pinned_order`; unpinning removes them.
     pub fn toggle_thread_pinned(&mut self, key: String) -> bool {
         let cleaned = sanitize_single_line(&key);
         if cleaned.is_empty() {
             return false;
         }
         if self.pinned_threads.remove(&cleaned) {
+            self.pinned_order.retain(|k| k != &cleaned);
             false
         } else {
-            self.pinned_threads.insert(cleaned);
+            self.pinned_threads.insert(cleaned.clone());
+            if !self.pinned_order.iter().any(|k| k == &cleaned) {
+                self.pinned_order.push(cleaned);
+            }
             true
         }
+    }
+
+    /// Reorders `dragged_key` relative to `target_key` inside `pinned_order` (`WO-157`).
+    ///
+    /// Returns `true` only when both keys are currently pinned and the resulting order actually
+    /// changed; hidden/filtered pinned keys keep their relative positions intact.
+    pub fn reorder_pinned_thread(
+        &mut self,
+        dragged_key: &str,
+        target_key: &str,
+        placement: PinnedDropPlacement,
+    ) -> bool {
+        let dragged = sanitize_single_line(dragged_key);
+        let target = sanitize_single_line(target_key);
+        if dragged.is_empty()
+            || target.is_empty()
+            || dragged == target
+            || !self.pinned_threads.contains(&dragged)
+            || !self.pinned_threads.contains(&target)
+        {
+            return false;
+        }
+        let mut next = self.effective_pinned_order();
+        let original = next.clone();
+        let Some(from_idx) = next.iter().position(|k| k == &dragged) else {
+            return false;
+        };
+        let moved = next.remove(from_idx);
+        let Some(target_idx) = next.iter().position(|k| k == &target) else {
+            return false;
+        };
+        let insert_idx = match placement {
+            PinnedDropPlacement::Before => target_idx,
+            PinnedDropPlacement::After => target_idx + 1,
+        };
+        next.insert(insert_idx, moved);
+        if next == original {
+            return false;
+        }
+        self.pinned_order = next;
+        true
     }
 
     /// Returns `true` if the child session key is detached from its parent tree (`WO-018`).
@@ -1381,6 +1484,7 @@ impl UiPreferences {
                 "humorous_process_copy={}\n",
                 "prompt_prediction_enabled={}\n",
                 "auto_check_updates={}\n",
+                "desktop_notifications_enabled={}\n",
                 "watchdog_timeout_secs={}\n",
                 "watchdog_judge_harness={}\n",
                 "watchdog_judge_model={}\n",
@@ -1412,6 +1516,7 @@ impl UiPreferences {
             self.humorous_process_copy,
             self.prompt_prediction_enabled,
             self.auto_check_updates,
+            self.desktop_notifications_enabled,
             self.watchdog_timeout_secs
                 .map_or_else(|| "off".to_string(), |secs| secs.to_string()),
             sanitize_single_line(self.watchdog_judge_harness.as_deref().unwrap_or("")),
@@ -1447,13 +1552,16 @@ impl UiPreferences {
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
         );
-        for key in &self.pinned_threads {
-            let clean = sanitize_single_line(key);
-            if !clean.is_empty() {
-                out.push_str("pinned_thread=");
-                out.push_str(&clean);
-                out.push('\n');
-            }
+        let ordered_pinned = self.effective_pinned_order();
+        for key in &ordered_pinned {
+            out.push_str("pinned_thread=");
+            out.push_str(key);
+            out.push('\n');
+        }
+        for key in &ordered_pinned {
+            out.push_str("pinned_order=");
+            out.push_str(key);
+            out.push('\n');
         }
         for key in &self.detached_threads {
             let clean = sanitize_single_line(key);
@@ -1535,6 +1643,7 @@ impl UiPreferences {
     pub fn from_conf_str(raw: &str) -> Self {
         let mut prefs = Self::default();
         let mut parsed_session_tab_active: Option<String> = None;
+        let mut parsed_pinned_order: Vec<String> = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1594,6 +1703,11 @@ impl UiPreferences {
                 "auto_check_updates" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.auto_check_updates = enabled;
+                    }
+                }
+                "desktop_notifications_enabled" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.desktop_notifications_enabled = enabled;
                     }
                 }
                 "watchdog_timeout_secs" => {
@@ -1697,6 +1811,12 @@ impl UiPreferences {
                 "pinned_thread" => {
                     prefs.set_thread_pinned(val.to_string(), true);
                 }
+                "pinned_order" => {
+                    let clean = sanitize_single_line(val);
+                    if !clean.is_empty() {
+                        parsed_pinned_order.push(clean);
+                    }
+                }
                 "detached_thread" => {
                     prefs.set_thread_detached(val.to_string(), true);
                 }
@@ -1744,6 +1864,22 @@ impl UiPreferences {
         }
         if let Some(active) = parsed_session_tab_active {
             prefs.set_session_tab_active(Some(active));
+        }
+        if !parsed_pinned_order.is_empty() {
+            let fallback_order = std::mem::take(&mut prefs.pinned_order);
+            let mut reconciled = Vec::with_capacity(prefs.pinned_threads.len());
+            let mut seen = BTreeSet::new();
+            for key in parsed_pinned_order.into_iter().chain(fallback_order) {
+                if prefs.pinned_threads.contains(&key) && seen.insert(key.clone()) {
+                    reconciled.push(key);
+                }
+            }
+            for key in &prefs.pinned_threads {
+                if seen.insert(key.clone()) {
+                    reconciled.push(key.clone());
+                }
+            }
+            prefs.pinned_order = reconciled;
         }
         prefs
     }
@@ -2885,6 +3021,15 @@ pub fn set_auto_check_updates(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.auto_check_updates = enabled);
 }
 
+pub fn desktop_notifications_enabled(cx: &App) -> bool {
+    cx.try_global::<UiPreferencesState>()
+        .map_or(true, |state| state.prefs.desktop_notifications_enabled)
+}
+
+pub fn set_desktop_notifications_enabled(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.desktop_notifications_enabled = enabled);
+}
+
 pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
     update_ui_preferences(cx, |prefs, cx| {
         prefs.motion = motion;
@@ -3063,6 +3208,18 @@ pub fn toggle_pinned_thread_preference(key: String, cx: &mut App) -> bool {
 #[allow(dead_code)]
 pub fn set_pinned_thread_preference(key: String, pinned: bool, cx: &mut App) -> bool {
     update_ui_preferences_if_changed(cx, |prefs| prefs.set_thread_pinned(key, pinned))
+}
+
+/// Reorders pinned top-level session `dragged_key` relative to `target_key` and persists immediately (`WO-157`).
+pub fn reorder_pinned_thread_preference(
+    dragged_key: &str,
+    target_key: &str,
+    placement: PinnedDropPlacement,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.reorder_pinned_thread(dragged_key, target_key, placement)
+    })
 }
 
 /// Toggles detached state for child session `key` (`local:<id>` / `remote:<host_id>:<id>`) and persists immediately (`WO-018`).
@@ -4159,6 +4316,7 @@ mod tests {
                         model_id: Some("gpt-5.4-mini".into()),
                     }),
                     auto_wake_parent: false,
+                    auto_terminate_stalled_child: false,
                 }
             );
         }
@@ -4214,6 +4372,10 @@ mod tests {
                 local_thread_pref_key("thr-pin-1"),
                 remote_thread_pref_key("host-chaos", "r-pin-2"),
             ]),
+            pinned_order: vec![
+                remote_thread_pref_key("host-chaos", "r-pin-2"),
+                local_thread_pref_key("thr-pin-1"),
+            ],
             detached_threads: BTreeSet::from([
                 local_thread_pref_key("thr-child-1"),
                 remote_thread_pref_key("host-eva", "r-child-2"),
@@ -5683,5 +5845,175 @@ mod tests {
             assert!(slip.border.a < slip.border_hover.a);
             assert!(slip.border_hover.a < slip.border_focus.a);
         }
+    }
+
+    #[test]
+    fn wo_157_pinned_order_pin_unpin_repin_reorder_and_persistence_roundtrip() {
+        let mut prefs = UiPreferences::default();
+        let k_c = local_thread_pref_key("thr-c");
+        let k_a = local_thread_pref_key("thr-a");
+        let k_r = remote_thread_pref_key("host-chaos", "r-1");
+        let k_b = local_thread_pref_key("thr-b");
+
+        // 1. Newly pinned sessions append stably in pin order (not lexicographical).
+        assert!(prefs.toggle_thread_pinned(k_c.clone()));
+        assert!(prefs.toggle_thread_pinned(k_a.clone()));
+        assert!(prefs.toggle_thread_pinned(k_r.clone()));
+        assert!(prefs.toggle_thread_pinned(k_b.clone()));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_c.clone(), k_a.clone(), k_r.clone(), k_b.clone()]
+        );
+        assert_eq!(
+            prefs.pinned_local_thread_ids(),
+            vec!["thr-c".to_string(), "thr-a".to_string(), "thr-b".to_string()]
+        );
+        // Re-pinning an already pinned key is a no-op and preserves its position.
+        assert!(!prefs.set_thread_pinned(k_a.clone(), true));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_c.clone(), k_a.clone(), k_r.clone(), k_b.clone()]
+        );
+
+        // 2. Manual reorder supports Before & After, rejects no-ops and unpinned keys.
+        assert!(!prefs.reorder_pinned_thread(&k_c, &k_c, PinnedDropPlacement::Before));
+        assert!(!prefs.reorder_pinned_thread(&k_c, &k_a, PinnedDropPlacement::Before));
+        assert!(!prefs.reorder_pinned_thread(&k_a, &k_c, PinnedDropPlacement::After));
+        assert!(!prefs.reorder_pinned_thread(
+            &local_thread_pref_key("thr-unpinned"),
+            &k_a,
+            PinnedDropPlacement::Before,
+        ));
+        assert!(!prefs.reorder_pinned_thread(
+            &k_a,
+            &local_thread_pref_key("thr-unpinned"),
+            PinnedDropPlacement::After,
+        ));
+
+        // Move `k_b` before `k_c` -> [b, c, a, r]
+        assert!(prefs.reorder_pinned_thread(&k_b, &k_c, PinnedDropPlacement::Before));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_b.clone(), k_c.clone(), k_a.clone(), k_r.clone()]
+        );
+
+        // Move `k_b` after `k_a` -> [c, a, b, r]
+        assert!(prefs.reorder_pinned_thread(&k_b, &k_a, PinnedDropPlacement::After));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_c.clone(), k_a.clone(), k_b.clone(), k_r.clone()]
+        );
+
+        // Move `k_c` after `k_r` (to very bottom) -> [a, b, r, c]
+        assert!(prefs.reorder_pinned_thread(&k_c, &k_r, PinnedDropPlacement::After));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_a.clone(), k_b.clone(), k_r.clone(), k_c.clone()]
+        );
+
+        // 3. Disk persistence roundtrip preserves exact custom `pinned_order`.
+        let unique = format!(
+            "wo-157-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist wo-157 prefs");
+        let reloaded =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload wo-157 prefs");
+        assert_eq!(reloaded.pinned_threads, prefs.pinned_threads);
+        assert_eq!(reloaded.pinned_order, prefs.pinned_order);
+        assert_eq!(
+            reloaded.pinned_local_thread_ids(),
+            vec!["thr-a".to_string(), "thr-b".to_string(), "thr-c".to_string()]
+        );
+
+        // 4. Unpinning removes from both set and order; re-pinning appends cleanly to tail.
+        assert!(!prefs.toggle_thread_pinned(k_b.clone()));
+        assert!(!prefs.is_thread_pinned(&k_b));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_a.clone(), k_r.clone(), k_c.clone()]
+        );
+        assert!(prefs.toggle_thread_pinned(k_b.clone()));
+        assert_eq!(
+            prefs.pinned_order,
+            vec![k_a.clone(), k_r.clone(), k_c.clone(), k_b.clone()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_157_pinned_order_legacy_migration_and_corrupted_conf_reconciliation() {
+        // 1. Legacy conf with only `pinned_thread=` preserves file appearance order.
+        let legacy_conf = concat!(
+            "prose_size=standard\n",
+            "pinned_thread=local:thr-z\n",
+            "pinned_thread=remote:host-1:r-9\n",
+            "pinned_thread=local:thr-a\n",
+        );
+        let migrated = UiPreferences::from_conf_str(legacy_conf);
+        assert_eq!(
+            migrated.pinned_order,
+            vec![
+                "local:thr-z".to_string(),
+                "remote:host-1:r-9".to_string(),
+                "local:thr-a".to_string(),
+            ]
+        );
+
+        // 2. Explicit `pinned_order=` (even appearing before `pinned_thread=`) wins, drops stale
+        //    unpinned entries, deduplicates repeats, and appends any remaining pinned keys stably.
+        let mixed_conf = concat!(
+            "pinned_order=local:thr-ghost\n",
+            "pinned_order=local:thr-b\n",
+            "pinned_order=local:thr-b\n",
+            "pinned_order=remote:host-1:r-2\n",
+            "pinned_thread=local:thr-a\n",
+            "pinned_thread=local:thr-b\n",
+            "pinned_thread=remote:host-1:r-2\n",
+            "pinned_thread=local:thr-c\n",
+        );
+        let reconciled = UiPreferences::from_conf_str(mixed_conf);
+        assert_eq!(
+            reconciled.pinned_order,
+            vec![
+                "local:thr-b".to_string(),
+                "remote:host-1:r-2".to_string(),
+                "local:thr-a".to_string(),
+                "local:thr-c".to_string(),
+            ]
+        );
+        assert!(!reconciled.is_thread_pinned("local:thr-ghost"));
+    }
+
+    #[test]
+    fn wo_158_desktop_notifications_preference_defaults_on_and_roundtrips() {
+        // Default preference is enabled.
+        let defaults = UiPreferences::default();
+        assert!(defaults.desktop_notifications_enabled);
+
+        // Legacy configs without the key also default to enabled.
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\nauto_check_updates=true\n");
+        assert!(legacy.desktop_notifications_enabled);
+
+        // Roundtrip false -> conf -> parsed -> true.
+        let mut prefs = UiPreferences::default();
+        prefs.desktop_notifications_enabled = false;
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("desktop_notifications_enabled=false\n"));
+        let reparsed = UiPreferences::from_conf_str(&conf);
+        assert!(!reparsed.desktop_notifications_enabled);
+        assert_eq!(reparsed, prefs);
+
+        prefs.desktop_notifications_enabled = true;
+        let conf_on = prefs.to_conf_string();
+        assert!(conf_on.contains("desktop_notifications_enabled=true\n"));
+        assert!(UiPreferences::from_conf_str(&conf_on).desktop_notifications_enabled);
     }
 }

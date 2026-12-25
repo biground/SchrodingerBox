@@ -74,13 +74,11 @@ impl CoreWorker {
                 if let Ok(ref rec) = res
                     && let Some(ref child_tid) = rec.child_thread_id
                 {
-                    let cancel_reason = reason
-                        .as_deref()
-                        .unwrap_or("委派已主动取消，未投递 Watch 已清理");
-                    let _ = cancel_undelivered_watches_for_target(
-                        &mut self.db,
+                    let cancel_reason = reason.as_deref().unwrap_or("委派已主动取消");
+                    self.settle_target_watches_unconditionally(
                         child_tid,
-                        cancel_reason,
+                        WatchTerminalOutcome::Cancelled,
+                        Some(cancel_reason),
                         now,
                     );
                 }
@@ -109,14 +107,24 @@ impl CoreWorker {
             ControlRequest::CancelWatchesForTarget {
                 target_thread_id,
                 reason,
-            } => cancel_undelivered_watches_for_target(
-                &mut self.db,
-                &target_thread_id,
-                reason.as_deref().unwrap_or("目标会话已主动取消"),
-                now,
-            )
-            .map(ControlResponse::WatchesUpdated)
-            .map_err(ControlError::from),
+            } => {
+                let res = cancel_undelivered_watches_for_target(
+                    &mut self.db,
+                    &target_thread_id,
+                    reason.as_deref().unwrap_or("目标会话监听已主动取消"),
+                    now,
+                );
+                if let Ok(ref cancelled) = res {
+                    let mut parents = HashSet::new();
+                    for w in cancelled {
+                        if parents.insert(w.notify_thread_id.clone()) {
+                            self.emit_thread_watch_count_updated(&w.notify_thread_id);
+                        }
+                    }
+                }
+                res.map(ControlResponse::WatchesUpdated)
+                    .map_err(ControlError::from)
+            }
             ControlRequest::ExecuteSessionTool {
                 caller_thread_id,
                 harness,
@@ -482,13 +490,14 @@ impl CoreWorker {
         else {
             return resp;
         };
-        let watch_opt = parse_delegate_watch_option(arguments).ok().flatten();
+        let watch_opt = parse_delegate_watch_option(arguments).ok();
+        let watch_enabled = watch_opt.is_some_and(|opt| opt.enabled);
         if body
             .get("deduplicated")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
         {
-            if let Some(timeout_ms) = watch_opt
+            if watch_enabled
                 && let Some(delegation_val) = body.get("delegation")
                 && let Some(child_tid) = delegation_val
                     .get("child_thread_id")
@@ -507,7 +516,7 @@ impl CoreWorker {
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
                     notify_thread_id: caller.thread_id.clone(),
-                    timeout_ms,
+                    timeout_ms: None,
                 };
                 match self.register_watch_and_maybe_drain(&req, now) {
                     Ok(outcome) => {
@@ -815,16 +824,17 @@ impl CoreWorker {
         // M5-02: Register durable watch BEFORE dispatching child prompt so instant completions
         // never race ahead of watch arming; watch failure never invalidates the delegation.
         let mut attached_watch_json: Option<serde_json::Value> = None;
-        if let Some(timeout_ms) = watch_opt {
+        if watch_enabled {
             let watch_req = RegisterWatchRequest {
                 delegation_request_id: Some(delegation_id.clone()),
                 target_thread_id: child_thread.id.clone(),
                 target_host_id: None,
                 notify_thread_id: caller.thread_id.clone(),
-                timeout_ms,
+                timeout_ms: None,
             };
             match register_watch(&mut self.db, &watch_req, None, now) {
                 Ok(outcome) => {
+                    self.emit_thread_watch_count_updated(&caller.thread_id);
                     attached_watch_json = serde_json::to_value(outcome.record()).ok();
                 }
                 Err(err) => {
@@ -966,6 +976,86 @@ impl CoreWorker {
             Err(err) => self.emit(CoreEvent::Error {
                 operation: "MarkDelegationTerminal".into(),
                 message: format!("委派 {delegation_id} 终态写入失败：{err}"),
+            }),
+        }
+    }
+
+    /// Reconciles a child delegation stuck in `UnknownDispatch` (or still in `Dispatching` /
+    /// `Accepted`) directly to its real terminal phase after native read-only inspection confirms
+    /// the Harness accepted the turn (`WO-151` / WO-B).
+    pub(super) fn reconcile_delegation_terminal_from_native_evidence(
+        &mut self,
+        child_thread_id: &str,
+        evidence: NativeAcceptanceEvidence,
+        phase: DelegationPhase,
+        error_message: Option<&str>,
+        now: i64,
+    ) {
+        let (_, del_id_opt) = self.thread_lineage(child_thread_id);
+        let Some(delegation_id) = del_id_opt.or_else(|| {
+            list_delegations(
+                &self.db,
+                &DelegationListFilter {
+                    parent_thread_id: None,
+                    child_thread_id: Some(child_thread_id.to_string()),
+                    phase: None,
+                    limit: Some(1),
+                },
+            )
+            .ok()
+            .and_then(|mut list| list.pop().map(|r| r.id))
+        }) else {
+            return;
+        };
+        let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id) else {
+            return;
+        };
+        if existing.phase.is_terminal() {
+            return;
+        }
+        let result_cursor_seq = self
+            .db
+            .read_thread_result(child_thread_id, 64)
+            .ok()
+            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+        let update_res = if existing.phase == DelegationPhase::UnknownDispatch {
+            reconcile_unknown_dispatch_from_native_evidence(
+                &mut self.db,
+                &delegation_id,
+                Some(child_thread_id),
+                &evidence,
+                phase,
+                result_cursor_seq,
+                error_message,
+                now,
+            )
+        } else {
+            if existing.phase == DelegationPhase::Dispatching {
+                let _ = mark_accepted(
+                    &mut self.db,
+                    &delegation_id,
+                    Some(child_thread_id),
+                    &evidence,
+                    now,
+                );
+            }
+            mark_terminal(
+                &mut self.db,
+                &delegation_id,
+                phase,
+                result_cursor_seq,
+                error_message,
+                now,
+            )
+        };
+        match update_res {
+            Ok(_) => {
+                self.active_delegations_by_child.remove(child_thread_id);
+                self.emit_delegation_summary(child_thread_id, now);
+            }
+            Err(err) => self.emit(CoreEvent::Error {
+                operation: "ReconcileDelegationFromNative".into(),
+                message: format!("委派 {delegation_id} 原生核对终态写入失败：{err}"),
             }),
         }
     }
@@ -1386,33 +1476,46 @@ impl CoreWorker {
                                 );
                             }
                             if let Some(ref child_tid) = rec.child_thread_id {
-                                self.handle_command(UiCommand::StopTurn {
-                                    thread_id: child_tid.clone(),
-                                });
+                                self.stop_thread_turn_with_reason(
+                                    child_tid,
+                                    reason.as_deref(),
+                                    now,
+                                );
                             }
-                            match mark_terminal(
-                                &mut self.db,
-                                &rec.id,
-                                DelegationPhase::Cancelled,
-                                None,
-                                reason.as_deref(),
-                                now,
-                            ) {
-                                Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                            if let Ok(Some(done)) = get_delegation(&self.db, &rec.id)
+                                && done.phase == DelegationPhase::Cancelled
+                            {
+                                SessionToolReply::ok(serde_json::json!({
                                     "ok": true,
                                     "caller_thread_id": caller_thread_id,
                                     "caller_principal": caller_principal,
-                                    "delegation": updated,
-                                })),
-                                Err(err) => SessionToolReply::err(
-                                    err.status_code(),
-                                    serde_json::json!({
-                                        "ok": false,
-                                        "status_code": err.status_code(),
-                                        "error": err.to_string(),
+                                    "delegation": done,
+                                }))
+                            } else {
+                                match mark_terminal(
+                                    &mut self.db,
+                                    &rec.id,
+                                    DelegationPhase::Cancelled,
+                                    None,
+                                    reason.as_deref(),
+                                    now,
+                                ) {
+                                    Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                                        "ok": true,
                                         "caller_thread_id": caller_thread_id,
-                                    }),
-                                ),
+                                        "caller_principal": caller_principal,
+                                        "delegation": updated,
+                                    })),
+                                    Err(err) => SessionToolReply::err(
+                                        err.status_code(),
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "status_code": err.status_code(),
+                                            "error": err.to_string(),
+                                            "caller_thread_id": caller_thread_id,
+                                        }),
+                                    ),
+                                }
                             }
                         }
                         Ok(None) => SessionToolReply::err(
@@ -1439,33 +1542,46 @@ impl CoreWorker {
                     match get_delegation_by_key(&self.db, caller_principal, req_id) {
                         Ok(Some(rec)) => {
                             if let Some(ref child_tid) = rec.child_thread_id {
-                                self.handle_command(UiCommand::StopTurn {
-                                    thread_id: child_tid.clone(),
-                                });
+                                self.stop_thread_turn_with_reason(
+                                    child_tid,
+                                    reason.as_deref(),
+                                    now,
+                                );
                             }
-                            match mark_terminal(
-                                &mut self.db,
-                                &rec.id,
-                                DelegationPhase::Cancelled,
-                                None,
-                                reason.as_deref(),
-                                now,
-                            ) {
-                                Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                            if let Ok(Some(done)) = get_delegation(&self.db, &rec.id)
+                                && done.phase == DelegationPhase::Cancelled
+                            {
+                                SessionToolReply::ok(serde_json::json!({
                                     "ok": true,
                                     "caller_thread_id": caller_thread_id,
                                     "caller_principal": caller_principal,
-                                    "delegation": updated,
-                                })),
-                                Err(err) => SessionToolReply::err(
-                                    err.status_code(),
-                                    serde_json::json!({
-                                        "ok": false,
-                                        "status_code": err.status_code(),
-                                        "error": err.to_string(),
+                                    "delegation": done,
+                                }))
+                            } else {
+                                match mark_terminal(
+                                    &mut self.db,
+                                    &rec.id,
+                                    DelegationPhase::Cancelled,
+                                    None,
+                                    reason.as_deref(),
+                                    now,
+                                ) {
+                                    Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                                        "ok": true,
                                         "caller_thread_id": caller_thread_id,
-                                    }),
-                                ),
+                                        "caller_principal": caller_principal,
+                                        "delegation": updated,
+                                    })),
+                                    Err(err) => SessionToolReply::err(
+                                        err.status_code(),
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "status_code": err.status_code(),
+                                            "error": err.to_string(),
+                                            "caller_thread_id": caller_thread_id,
+                                        }),
+                                    ),
+                                }
                             }
                         }
                         Ok(None) => SessionToolReply::err(
@@ -1526,9 +1642,7 @@ impl CoreWorker {
                             }),
                         );
                     }
-                    self.handle_command(UiCommand::StopTurn {
-                        thread_id: target_tid.to_string(),
-                    });
+                    self.stop_thread_turn_with_reason(target_tid, reason.as_deref(), now);
                     let mut cancelled_delegations = Vec::new();
                     if let Ok(records) = list_delegations(
                         &self.db,

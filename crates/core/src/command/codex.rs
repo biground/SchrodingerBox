@@ -706,6 +706,7 @@ impl CoreWorker {
                 thinking_level: effective_thinking,
                 started_at: Instant::now(),
                 first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
                 last_elapsed_secs: 0,
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,
@@ -871,10 +872,19 @@ impl CoreWorker {
                 native_session_id: native_tid,
                 prompt_text: strip_prediction_instruction(content),
                 expected_turn_id: None,
-                reason: message,
+                reason: message.clone(),
             });
             self.shutdown_codex();
             self.sample_and_emit_memory();
+            // WO-B: If a parent is watching this thread, automatically run read-only `thread/read`
+            // reconciliation (NEVER resending `turn/start`) so watched tasks never hang forever.
+            if self.has_any_target_watch(&thread.id) {
+                self.reconcile_codex_disconnect_for_watched_thread(
+                    &thread.id,
+                    &message,
+                    now,
+                );
+            }
             return;
         }
         self.record_delegation_terminal_for_child(
@@ -965,6 +975,7 @@ impl CoreWorker {
 
         let full_reason = format!("{reason}{suffix}");
         let mut pending_checks_to_emit = Vec::new();
+        let mut disconnected_without_check = Vec::new();
 
         for local_tid in affected_threads {
             self.clear_child_turn_activity(&local_tid);
@@ -1047,11 +1058,17 @@ impl CoreWorker {
                     format!("Codex 连接已关闭：{full_reason}{settled_note}"),
                     now,
                 );
+                disconnected_without_check.push(local_tid);
             }
         }
         self.shutdown_codex();
+        let mut watched_checks_to_reconcile: Vec<(String, String)> = Vec::new();
         for check in pending_checks_to_emit {
             let prompt_text = check.display_prompt();
+            if self.has_any_target_watch(&check.thread_id) {
+                watched_checks_to_reconcile
+                    .push((check.thread_id.clone(), check.disconnect_reason.clone()));
+            }
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: check.thread_id,
                 native_session_id: check.native_session_id,
@@ -1060,12 +1077,65 @@ impl CoreWorker {
                 reason: check.disconnect_reason,
             });
         }
+        // WO-B: Settle watches immediately for threads that disconnected without a reconcilable
+        // native turn, and run read-only `thread/read` reconciliation for watched threads that do.
+        for tid in disconnected_without_check {
+            self.record_delegation_terminal_for_child(
+                &tid,
+                DelegationPhase::Failed,
+                Some(&full_reason),
+                now,
+            );
+            self.settle_target_watches_unconditionally(
+                &tid,
+                WatchTerminalOutcome::Interrupted,
+                Some(&full_reason),
+                now,
+            );
+        }
+        for (tid, disconnect_reason) in watched_checks_to_reconcile {
+            self.reconcile_codex_disconnect_for_watched_thread(&tid, &disconnect_reason, now);
+        }
         self.sample_and_emit_memory();
         self.emit_reclaim_report(
             ReclaimPhase::Idle,
             Vec::new(),
             "Codex 进程已退出".to_string(),
         );
+    }
+
+    fn reconcile_codex_disconnect_for_watched_thread(
+        &mut self,
+        thread_id: &str,
+        disconnect_reason: &str,
+        now: i64,
+    ) {
+        if self.has_harness_factory(HarnessKind::Codex) && !self.codex_lifecycle.is_reclaiming() {
+            self.handle_check_disconnect_recovery(thread_id.to_string(), now);
+        }
+        // If read-only reconciliation could not settle the watch (e.g. Codex failed to respawn,
+        // or native history did not contain the turn), settle as Interrupted without resending.
+        if self.has_any_target_watch(thread_id) {
+            let reason = if self.pending_disconnect_retries.contains_key(thread_id) {
+                format!(
+                    "Codex 进程断开，只读核对原生记录未查到该回合（未自动重发）：{disconnect_reason}"
+                )
+            } else {
+                format!("Codex 进程断开，无法确认原生终态（未自动重发）：{disconnect_reason}")
+            };
+            self.record_delegation_terminal_for_child(
+                thread_id,
+                DelegationPhase::Failed,
+                Some(&reason),
+                now,
+            );
+            self.settle_target_watches_unconditionally(
+                thread_id,
+                WatchTerminalOutcome::Interrupted,
+                Some(&reason),
+                now,
+            );
+        }
     }
 
     pub(super) fn handle_check_disconnect_recovery(&mut self, thread_id: String, now: i64) {
@@ -1159,7 +1229,11 @@ impl CoreWorker {
                 } else {
                     "原生记录已受理本次回合，已跳过重复发送。".to_string()
                 };
-                if let Some(err_msg) = error_message.filter(|m| !m.trim().is_empty()) {
+                let cleaned_err = error_message
+                    .as_deref()
+                    .map(clean_diagnostic)
+                    .filter(|m| !m.trim().is_empty());
+                if let Some(ref err_msg) = cleaned_err {
                     notice_text.push_str(&format!("（原生回合状态异常：{err_msg}）"));
                 }
                 let _ = self.db.append_journal_event(
@@ -1180,10 +1254,70 @@ impl CoreWorker {
                     now,
                 );
                 self.emit(CoreEvent::DisconnectRecoveryResolved {
-                    thread_id,
+                    thread_id: thread_id.clone(),
                     accepted_by_native: true,
                     message: notice_text,
                 });
+
+                // WO-B: Reconcile linked delegation (including UnknownDispatch) from native
+                // evidence and settle any armed watches with the real committed outcome.
+                let conn_gen = self
+                    .codex_client
+                    .as_ref()
+                    .map(CodexClient::connection_generation);
+                let evidence = NativeAcceptanceEvidence::Codex {
+                    native_thread_id: check.native_session_id.clone(),
+                    turn_id: matched_turn_id.clone(),
+                    connection_generation: conn_gen,
+                };
+                let (del_phase, watch_outcome, watch_reason): (
+                    DelegationPhase,
+                    WatchTerminalOutcome,
+                    Option<String>,
+                ) = match turn_status {
+                    CodexTurnStatus::Completed => {
+                        (DelegationPhase::Succeeded, WatchTerminalOutcome::Succeeded, None)
+                    }
+                    CodexTurnStatus::Failed => (
+                        DelegationPhase::Failed,
+                        WatchTerminalOutcome::Failed,
+                        Some(
+                            cleaned_err
+                                .clone()
+                                .unwrap_or_else(|| "Codex 原生回合执行失败".to_string()),
+                        ),
+                    ),
+                    CodexTurnStatus::Interrupted => (
+                        DelegationPhase::Cancelled,
+                        WatchTerminalOutcome::Cancelled,
+                        Some(
+                            cleaned_err
+                                .clone()
+                                .unwrap_or_else(|| "Codex 原生回合已中断".to_string()),
+                        ),
+                    ),
+                    CodexTurnStatus::InProgress => (
+                        DelegationPhase::Failed,
+                        WatchTerminalOutcome::Interrupted,
+                        Some(format!(
+                            "Codex 断连恢复核对显示原生回合未完成：{}",
+                            check.disconnect_reason
+                        )),
+                    ),
+                };
+                self.reconcile_delegation_terminal_from_native_evidence(
+                    &thread_id,
+                    evidence,
+                    del_phase,
+                    watch_reason.as_deref(),
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &thread_id,
+                    watch_outcome,
+                    watch_reason.as_deref(),
+                    now,
+                );
             }
             DisconnectReconcileOutcome::NotFound { reason } => {
                 self.pending_disconnect_checks.remove(&thread_id);
@@ -1306,10 +1440,22 @@ impl CoreWorker {
             now,
         );
         self.emit(CoreEvent::DisconnectRecoveryResolved {
-            thread_id,
+            thread_id: thread_id.clone(),
             accepted_by_native: false,
             message: "已放弃重试发送".to_string(),
         });
+        self.record_delegation_terminal_for_child(
+            &thread_id,
+            DelegationPhase::Cancelled,
+            Some("已放弃断连重试"),
+            now,
+        );
+        self.settle_target_watches_unconditionally(
+            &thread_id,
+            WatchTerminalOutcome::Interrupted,
+            Some("Codex 断连后已放弃重试"),
+            now,
+        );
     }
 
     /// Best-effort stops in-flight Codex work for `local_tid`, cleans local runtime trackers,

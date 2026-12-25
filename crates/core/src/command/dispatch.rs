@@ -900,221 +900,7 @@ impl CoreWorker {
                 return;
             }
             UiCommand::StopTurn { thread_id } => {
-                self.thread_mailbox.pause_pending(&thread_id);
-                self.record_delegation_terminal_for_child(
-                    &thread_id,
-                    DelegationPhase::Cancelled,
-                    Some("会话回合已主动中止"),
-                    now,
-                );
-                let _ = cancel_undelivered_watches_for_target(
-                    &mut self.db,
-                    &thread_id,
-                    "目标会话已主动取消",
-                    now,
-                );
-                self.cancel_prediction(&thread_id);
-                // Persist the whole filtered stream before SQLite finalizes the first-delta row.
-                if let Some(turn) = self.active_turns.get_mut(&thread_id) {
-                    let mut prediction = std::mem::take(&mut turn.prediction);
-                    self.flush_codex_messages(&thread_id, &mut prediction, now);
-                }
-                let active_turn = self.active_turns.remove(&thread_id);
-                let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
-                if let Some(ref turn) = active_turn {
-                    if !turn.turn_id.trim().is_empty() {
-                        self.cancelled_codex_turns
-                            .entry(thread_id.clone())
-                            .or_default()
-                            .insert(turn.turn_id.clone());
-                    } else {
-                        *self
-                            .codex_cancelled_unconfirmed_launches
-                            .entry(thread_id.clone())
-                            .or_insert(0) += 1;
-                    }
-                }
-                let active_pi_turn = self.active_pi_turns.remove(&thread_id);
-                // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
-                // removing `active_agy_turns` so partial output before StopTurn is never lost.
-                self.flush_agy_thought_block(&thread_id, now);
-                self.flush_agy_text_block(&thread_id, now);
-                let active_agy_turn = self.active_agy_turns.remove(&thread_id);
-                if let Some(tracker) = self.agy_background_trackers.get_mut(&thread_id) {
-                    tracker.clear_pending_idle_confirm();
-                }
-                self.agy_inflight_tools_by_wire_id.remove(&thread_id);
-                self.clear_child_turn_activity(&thread_id);
-                // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
-                let removed_codex_queued = self
-                    .codex_lifecycle
-                    .remove_queued_prompts(|p| p.thread.id == thread_id)
-                    + self.shared.remove_deferred_codex_prompts(&thread_id);
-                if removed_codex_queued > 0 {
-                    let remaining = self.codex_lifecycle.queued_prompt_count();
-                    self.emit_reclaim_report(
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        if remaining == 0 {
-                            "已取消回收暂存消息，继续等待旧进程归零…".to_string()
-                        } else {
-                            format!(
-                                "已取消当前会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
-                            )
-                        },
-                    );
-                }
-                let removed_pi_queued = self
-                    .pi_lifecycles
-                    .get_mut(&thread_id)
-                    .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
-                if removed_pi_queued > 0 {
-                    let remaining = self.total_pi_queued_prompts();
-                    self.emit_pi_reclaim_report(
-                        Some(&thread_id),
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        if remaining == 0 {
-                            "已取消 Pi 回收暂存消息，继续等待旧进程归零…".to_string()
-                        } else {
-                            format!(
-                                "已取消当前 Pi 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
-                            )
-                        },
-                        false,
-                    );
-                }
-                let removed_agy_queued = self
-                    .agy_lifecycles
-                    .get_mut(&thread_id)
-                    .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
-                if removed_agy_queued > 0 {
-                    let remaining = self.total_agy_queued_prompts();
-                    self.emit_agy_reclaim_report(
-                        Some(&thread_id),
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        if remaining == 0 {
-                            "已取消 agy 回收暂存消息，继续等待旧进程归零…".to_string()
-                        } else {
-                            format!(
-                                "已取消当前 agy 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
-                            )
-                        },
-                        false,
-                    );
-                }
-                let removed_queued = removed_codex_queued + removed_pi_queued + removed_agy_queued;
-                self.on_long_session_compaction_finished(&thread_id, false, now);
-                let pending_ids: Vec<String> = self
-                    .pending_server_requests
-                    .iter()
-                    .filter(|(_, p)| p.local_thread_id == thread_id)
-                    .map(|(iid, _)| iid.clone())
-                    .collect();
-                for interaction_id in &pending_ids {
-                    if let Some(pending) = self.pending_server_requests.remove(interaction_id)
-                        && let Some(ref client) = self.codex_client
-                    {
-                        let _ = client.reply_server_request(
-                            &pending.request_key,
-                            pending.request.build_cancel_response("已随回合取消结清"),
-                        );
-                    }
-                }
-                let pending_pi_ids: Vec<String> = self
-                    .pending_pi_interactions
-                    .iter()
-                    .filter(|(_, p)| p.local_thread_id == thread_id)
-                    .map(|(iid, _)| iid.clone())
-                    .collect();
-                for interaction_id in &pending_pi_ids {
-                    if let Some(pending) = self.pending_pi_interactions.remove(interaction_id)
-                        && let Some(client) = self.pi_clients.get(&thread_id)
-                    {
-                        let _ = client
-                            .respond_extension_ui(pending.request.build_cancel_response());
-                    }
-                }
-                let pending_agy_ids: Vec<String> = self
-                    .pending_agy_interactions
-                    .iter()
-                    .filter(|(_, p)| p.local_thread_id == thread_id)
-                    .map(|(iid, _)| iid.clone())
-                    .collect();
-                for interaction_id in &pending_agy_ids {
-                    if let Some(pending) = self.pending_agy_interactions.remove(interaction_id)
-                        && let Some(client) = self.agy_clients.get(&thread_id)
-                    {
-                        let cancel = match &pending.kind {
-                            PendingAgyInteractionKind::Permission(_) => {
-                                AgyPermissionRequest::cancel_response()
-                            }
-                            PendingAgyInteractionKind::Elicitation(_) => {
-                                AgyElicitationRequest::cancel_response()
-                            }
-                        };
-                        let _ = client.reply_server_request(&pending.request_key, cancel);
-                    }
-                }
-                if let Some(ref turn) = active_turn
-                    && !turn.turn_id.trim().is_empty()
-                    && self
-                        .interrupt_codex_turn(
-                            &thread_id,
-                            &turn.native_thread_id,
-                            &turn.turn_id,
-                            false,
-                        )
-                        .is_ok()
-                {
-                    self.interrupting_turns
-                        .insert(thread_id.clone(), turn.turn_id.clone());
-                }
-                if let Some(client) = self.pi_clients.get(&thread_id) {
-                    let _ = client.cancel_all_pending_extension_ui();
-                    if active_pi_turn.is_some() || !pending_pi_ids.is_empty() {
-                        // R-012: record the aborted turn token so a late `AgentEnd` from the
-                        // aborted turn cannot delete or clobber a newly started `ActivePiTurn`.
-                        if let Some(ref stopped_pi) = active_pi_turn {
-                            self.pi_aborted_turn_tokens
-                                .entry(thread_id.clone())
-                                .or_default()
-                                .push_back((stopped_pi.turn_token, stopped_pi.agent_started));
-                        }
-                        let _ = client.enqueue_abort();
-                    }
-                    self.touch_pi_activity(&thread_id);
-                }
-                if let Some(client) = self.agy_clients.get(&thread_id) {
-                    let _ = client.cancel_all_pending_server_requests();
-                    if active_agy_turn.is_some() || !pending_agy_ids.is_empty() {
-                        if let Some(ref stopped_agy) = active_agy_turn {
-                            let aborted = self
-                                .agy_aborted_prompt_ids
-                                .entry(thread_id.clone())
-                                .or_default();
-                            aborted.extend(stopped_agy.in_flight_prompt_ids.iter().copied());
-                        }
-                        if let Some(sid) = self.agy_session_ids.get(&thread_id) {
-                            let _ = client.session_cancel(sid);
-                        }
-                    }
-                    self.touch_agy_activity(&thread_id);
-                }
-                if active_agy_turn.is_some() {
-                    self.settle_running_tools_for_thread(&thread_id, now);
-                }
-                let settled =
-                    self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
-                let force_stop = active_turn.is_some()
-                    || active_pi_turn.is_some()
-                    || active_agy_turn.is_some()
-                    || !settled.is_empty()
-                    || removed_queued > 0;
-                self.finish_stopped_turn(&thread_id, force_stop, None, now);
-                self.drain_pending_watches_for_parent(&thread_id, now);
-                self.drain_thread_mailbox_on_idle(&thread_id, now);
+                self.stop_thread_turn_with_reason(&thread_id, None, now);
                 return;
             }
             UiCommand::ResolveApproval {
@@ -1640,6 +1426,18 @@ impl CoreWorker {
                     snap.local_host_identity = Some(self.host_identity.summary());
                     if snap.peer_relay_url.is_none() {
                         snap.peer_relay_url = self.peer_relay_url.clone();
+                    }
+                    if snap.peer_relay_token.is_none() {
+                        snap.peer_relay_token = self.peer_relay_token.clone();
+                    }
+                    if snap.agy_quota.is_none() {
+                        snap.agy_quota = self.agy_quota.clone();
+                    }
+                    if snap.codex_rate_limits.is_none() {
+                        snap.codex_rate_limits = self.shared.current_codex_rate_limits();
+                    }
+                    if snap.quota_backcalc_samples.is_empty() {
+                        snap.quota_backcalc_samples = self.shared.current_quota_backcalc_samples();
                     }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
                     Some(CoreEvent::InitialStateLoaded(snap))
@@ -2443,6 +2241,23 @@ impl CoreWorker {
                         .map_err(|e| e.to_string())?;
                     Ok(Some(CoreEvent::PeerRelayConfigUpdated { relay_url: saved }))
                 }),
+            UiCommand::SetPeerRelayConfig {
+                relay_url,
+                relay_token,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let (saved_url, saved_token) = self
+                    .db
+                    .set_peer_relay_config(relay_url.as_deref(), relay_token.as_deref(), now)
+                    .map_err(|e| e.to_string())?;
+                self.peer_relay_url = saved_url.clone();
+                self.peer_relay_token = saved_token.clone();
+                self.start_or_update_relay_registration()
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(CoreEvent::PeerRelayAuthUpdated {
+                    relay_url: saved_url,
+                    relay_token: saved_token,
+                }))
+            })(),
             UiCommand::LoadRemoteHostThreads {
                 host_id,
                 shared_workspace_id,
@@ -2775,10 +2590,11 @@ impl CoreWorker {
                                 Some("会话已归档"),
                                 now,
                             );
-                            let _ = cancel_undelivered_watches_for_target(
-                                &mut self.db,
+                            // WO-B: Archived parent must never be woken; archived target notifies
+                            // any still-active listening parent with Cancelled.
+                            self.mark_watches_undeliverable_for_unavailable_parent(
                                 &meta.id,
-                                "目标会话已归档",
+                                "被通知父会话已归档，未触发新回合",
                                 now,
                             );
                             let synced = match meta.harness {
@@ -2795,6 +2611,12 @@ impl CoreWorker {
                                 }
                             };
                             self.retire_thread_caches(&meta.id, false);
+                            self.settle_target_watches_unconditionally(
+                                &meta.id,
+                                WatchTerminalOutcome::Cancelled,
+                                Some("目标会话已归档"),
+                                now,
+                            );
                             if synced {
                                 native_archive_synced_count += 1;
                             }
@@ -2851,6 +2673,19 @@ impl CoreWorker {
                 .and_then(|deleted| {
                     for tid in &deleted {
                         self.retire_thread_caches(tid, true);
+                        // WO-B: Permanently deleted parent must never wake; deleted target notifies
+                        // any still-active listener with Interrupted.
+                        self.mark_watches_undeliverable_for_unavailable_parent(
+                            tid,
+                            "被通知父会话已被永久删除，无法投递 Watch 唤醒",
+                            now,
+                        );
+                        self.settle_target_watches_unconditionally(
+                            tid,
+                            WatchTerminalOutcome::Interrupted,
+                            Some("目标会话已被永久删除"),
+                            now,
+                        );
                     }
                     let archived_threads = self.db.list_archived_threads(now)?;
                     Ok(Some(CoreEvent::ArchivedThreadsPurged {
@@ -2971,6 +2806,10 @@ impl CoreWorker {
                 self.trigger_agy_quota_refresh(force);
                 Ok(None)
             }
+            UiCommand::SaveQuotaBackcalcSamples { samples } => {
+                self.handle_save_quota_backcalc_samples(samples, now);
+                Ok(None)
+            }
             UiCommand::SetWatchdogConfig { config } => {
                 self.set_watchdog_config(config);
                 Ok(None)
@@ -3049,6 +2888,233 @@ impl CoreWorker {
                 message,
             }),
         }
+    }
+
+    pub(super) fn stop_thread_turn_with_reason(
+        &mut self,
+        thread_id: &str,
+        cancel_reason: Option<&str>,
+        now: i64,
+    ) {
+        let effective_reason = cancel_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("目标会话已主动中止");
+        self.thread_mailbox.pause_pending(thread_id);
+        self.record_delegation_terminal_for_child(
+            thread_id,
+            DelegationPhase::Cancelled,
+            Some(effective_reason),
+            now,
+        );
+        self.cancel_prediction(thread_id);
+        // Persist the whole filtered stream before SQLite finalizes the first-delta row.
+        if let Some(turn) = self.active_turns.get_mut(thread_id) {
+            let mut prediction = std::mem::take(&mut turn.prediction);
+            self.flush_codex_messages(thread_id, &mut prediction, now);
+        }
+        let active_turn = self.active_turns.remove(thread_id);
+        let _cancelled_launch = self.pending_turn_launches.cancel(thread_id);
+        if let Some(ref turn) = active_turn {
+            if !turn.turn_id.trim().is_empty() {
+                self.cancelled_codex_turns
+                    .entry(thread_id.to_string())
+                    .or_default()
+                    .insert(turn.turn_id.clone());
+            } else {
+                *self
+                    .codex_cancelled_unconfirmed_launches
+                    .entry(thread_id.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+        let active_pi_turn = self.active_pi_turns.remove(thread_id);
+        // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
+        // removing `active_agy_turns` so partial output before StopTurn is never lost.
+        self.flush_agy_thought_block(thread_id, now);
+        self.flush_agy_text_block(thread_id, now);
+        let active_agy_turn = self.active_agy_turns.remove(thread_id);
+        if let Some(tracker) = self.agy_background_trackers.get_mut(thread_id) {
+            tracker.clear_pending_idle_confirm();
+        }
+        self.agy_inflight_tools_by_wire_id.remove(thread_id);
+        self.clear_child_turn_activity(thread_id);
+        // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
+        let removed_codex_queued = self
+            .codex_lifecycle
+            .remove_queued_prompts(|p| p.thread.id == thread_id)
+            + self.shared.remove_deferred_codex_prompts(thread_id);
+        if removed_codex_queued > 0 {
+            let remaining = self.codex_lifecycle.queued_prompt_count();
+            self.emit_reclaim_report(
+                ReclaimPhase::Reclaiming,
+                Vec::new(),
+                if remaining == 0 {
+                    "已取消回收暂存消息，继续等待旧进程归零…".to_string()
+                } else {
+                    format!(
+                        "已取消当前会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                    )
+                },
+            );
+        }
+        let removed_pi_queued = self
+            .pi_lifecycles
+            .get_mut(thread_id)
+            .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
+        if removed_pi_queued > 0 {
+            let remaining = self.total_pi_queued_prompts();
+            self.emit_pi_reclaim_report(
+                Some(thread_id),
+                ReclaimPhase::Reclaiming,
+                Vec::new(),
+                if remaining == 0 {
+                    "已取消 Pi 回收暂存消息，继续等待旧进程归零…".to_string()
+                } else {
+                    format!(
+                        "已取消当前 Pi 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                    )
+                },
+                false,
+            );
+        }
+        let removed_agy_queued = self
+            .agy_lifecycles
+            .get_mut(thread_id)
+            .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
+        if removed_agy_queued > 0 {
+            let remaining = self.total_agy_queued_prompts();
+            self.emit_agy_reclaim_report(
+                Some(thread_id),
+                ReclaimPhase::Reclaiming,
+                Vec::new(),
+                if remaining == 0 {
+                    "已取消 agy 回收暂存消息，继续等待旧进程归零…".to_string()
+                } else {
+                    format!(
+                        "已取消当前 agy 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                    )
+                },
+                false,
+            );
+        }
+        let removed_queued = removed_codex_queued + removed_pi_queued + removed_agy_queued;
+        self.on_long_session_compaction_finished(thread_id, false, now);
+        let pending_ids: Vec<String> = self
+            .pending_server_requests
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == thread_id)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for interaction_id in &pending_ids {
+            if let Some(pending) = self.pending_server_requests.remove(interaction_id)
+                && let Some(ref client) = self.codex_client
+            {
+                let _ = client.reply_server_request(
+                    &pending.request_key,
+                    pending.request.build_cancel_response("已随回合取消结清"),
+                );
+            }
+        }
+        let pending_pi_ids: Vec<String> = self
+            .pending_pi_interactions
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == thread_id)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for interaction_id in &pending_pi_ids {
+            if let Some(pending) = self.pending_pi_interactions.remove(interaction_id)
+                && let Some(client) = self.pi_clients.get(thread_id)
+            {
+                let _ = client.respond_extension_ui(pending.request.build_cancel_response());
+            }
+        }
+        let pending_agy_ids: Vec<String> = self
+            .pending_agy_interactions
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == thread_id)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for interaction_id in &pending_agy_ids {
+            if let Some(pending) = self.pending_agy_interactions.remove(interaction_id)
+                && let Some(client) = self.agy_clients.get(thread_id)
+            {
+                let cancel = match &pending.kind {
+                    PendingAgyInteractionKind::Permission(_) => {
+                        AgyPermissionRequest::cancel_response()
+                    }
+                    PendingAgyInteractionKind::Elicitation(_) => {
+                        AgyElicitationRequest::cancel_response()
+                    }
+                };
+                let _ = client.reply_server_request(&pending.request_key, cancel);
+            }
+        }
+        if let Some(ref turn) = active_turn
+            && !turn.turn_id.trim().is_empty()
+            && self
+                .interrupt_codex_turn(
+                    thread_id,
+                    &turn.native_thread_id,
+                    &turn.turn_id,
+                    false,
+                )
+                .is_ok()
+        {
+            self.interrupting_turns
+                .insert(thread_id.to_string(), turn.turn_id.clone());
+        }
+        if let Some(client) = self.pi_clients.get(thread_id) {
+            let _ = client.cancel_all_pending_extension_ui();
+            if active_pi_turn.is_some() || !pending_pi_ids.is_empty() {
+                // R-012: record the aborted turn token so a late `AgentEnd` from the
+                // aborted turn cannot delete or clobber a newly started `ActivePiTurn`.
+                if let Some(ref stopped_pi) = active_pi_turn {
+                    self.pi_aborted_turn_tokens
+                        .entry(thread_id.to_string())
+                        .or_default()
+                        .push_back((stopped_pi.turn_token, stopped_pi.agent_started));
+                }
+                let _ = client.enqueue_abort();
+            }
+            self.touch_pi_activity(thread_id);
+        }
+        if let Some(client) = self.agy_clients.get(thread_id) {
+            let _ = client.cancel_all_pending_server_requests();
+            if active_agy_turn.is_some() || !pending_agy_ids.is_empty() {
+                if let Some(ref stopped_agy) = active_agy_turn {
+                    let aborted = self
+                        .agy_aborted_prompt_ids
+                        .entry(thread_id.to_string())
+                        .or_default();
+                    aborted.extend(stopped_agy.in_flight_prompt_ids.iter().copied());
+                }
+                if let Some(sid) = self.agy_session_ids.get(thread_id) {
+                    let _ = client.session_cancel(sid);
+                }
+            }
+            self.touch_agy_activity(thread_id);
+        }
+        if active_agy_turn.is_some() {
+            self.settle_running_tools_for_thread(thread_id, now);
+        }
+        let settled = self.settle_thread_pending_interactions(thread_id, "已随回合取消结清", now);
+        let force_stop = active_turn.is_some()
+            || active_pi_turn.is_some()
+            || active_agy_turn.is_some()
+            || !settled.is_empty()
+            || removed_queued > 0;
+        self.finish_stopped_turn(thread_id, force_stop, None, now);
+        // WO-B: Deliver a real Cancelled terminal settlement to any watching parent(s)
+        // instead of silently dropping armed watches when a target thread is explicitly stopped.
+        self.settle_target_watches_unconditionally(
+            thread_id,
+            WatchTerminalOutcome::Cancelled,
+            Some(effective_reason),
+            now,
+        );
+        self.drain_pending_watches_for_parent(thread_id, now);
+        self.drain_thread_mailbox_on_idle(thread_id, now);
     }
 
     fn emit_thread_prompt_anchors(&self, thread_id: &str) -> Result<(), String> {

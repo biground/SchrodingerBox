@@ -101,6 +101,7 @@ pub const fn alert_signal_priority(phase: &WatchdogEntryPhase) -> SignalPriority
         WatchdogEntryPhase::Terminated => SignalPriority::Error,
         WatchdogEntryPhase::Observing { .. }
         | WatchdogEntryPhase::Judging
+        | WatchdogEntryPhase::StallNotified
         | WatchdogEntryPhase::ParentWakeAttempted => SignalPriority::Pending,
     }
 }
@@ -122,6 +123,7 @@ pub const fn phase_header_label(phase: &WatchdogEntryPhase) -> &'static str {
     match phase {
         WatchdogEntryPhase::Observing { .. } => "防误杀观察中",
         WatchdogEntryPhase::Judging => "模型复核中",
+        WatchdogEntryPhase::StallNotified => "持续静默·已提醒主会话",
         WatchdogEntryPhase::Terminated => "已确认卡死·已终止",
         WatchdogEntryPhase::ParentWakeAttempted => "主会话已尝试唤醒",
     }
@@ -132,6 +134,7 @@ pub fn phase_compact_label(phase: &WatchdogEntryPhase) -> String {
     match phase {
         WatchdogEntryPhase::Observing { remaining_secs } => format!("观察 {remaining_secs}s"),
         WatchdogEntryPhase::Judging => "复核中".to_string(),
+        WatchdogEntryPhase::StallNotified => "已提醒".to_string(),
         WatchdogEntryPhase::Terminated => "已终止".to_string(),
         WatchdogEntryPhase::ParentWakeAttempted => "已唤醒".to_string(),
     }
@@ -185,6 +188,23 @@ pub fn build_timeline_steps(phase: &WatchdogEntryPhase) -> Vec<TimelineStepSpec>
             TimelineStepSpec {
                 label: "自动终止".to_string(),
                 state: TimelineStepState::Pending,
+                progress_ratio: None,
+            },
+        ],
+        WatchdogEntryPhase::StallNotified => vec![
+            TimelineStepSpec {
+                label: "静默超阈值".to_string(),
+                state: TimelineStepState::Done,
+                progress_ratio: None,
+            },
+            TimelineStepSpec {
+                label: "观察窗 30s".to_string(),
+                state: TimelineStepState::Done,
+                progress_ratio: None,
+            },
+            TimelineStepSpec {
+                label: "已提醒主会话".to_string(),
+                state: TimelineStepState::Active,
                 progress_ratio: None,
             },
         ],
@@ -245,6 +265,12 @@ pub const fn build_mini_phase_dots(phase: &WatchdogEntryPhase) -> [TimelineStepS
             TimelineStepState::Active,
             TimelineStepState::Pending,
         ],
+        WatchdogEntryPhase::StallNotified => [
+            TimelineStepState::Done,
+            TimelineStepState::Done,
+            TimelineStepState::Active,
+            TimelineStepState::Pending,
+        ],
         WatchdogEntryPhase::Terminated => [
             TimelineStepState::Done,
             TimelineStepState::Done,
@@ -287,7 +313,9 @@ pub fn detect_watchdog_recovered_notice(
     for prev in prev_alerts {
         if !matches!(
             prev.phase,
-            WatchdogEntryPhase::Observing { .. } | WatchdogEntryPhase::Judging
+            WatchdogEntryPhase::Observing { .. }
+                | WatchdogEntryPhase::Judging
+                | WatchdogEntryPhase::StallNotified
         ) {
             continue;
         }
@@ -344,6 +372,9 @@ pub fn resolve_floating_tail_bubble(
             }
             WatchdogEntryPhase::Judging => {
                 format!("看门狗 · {short_title} 模型复核中")
+            }
+            WatchdogEntryPhase::StallNotified => {
+                format!("看门狗 · {short_title} 已提醒主会话")
             }
             WatchdogEntryPhase::Terminated => {
                 format!("看门狗 · {short_title} 已确认卡死")
@@ -1490,5 +1521,49 @@ mod tests {
         );
         assert_eq!(format_multi_alert_summary(&[term]), "1 已终止");
         assert_eq!(format_multi_alert_summary(&[obs]), "1 观察/复核中");
+    }
+
+    #[test]
+    fn wo_151_c_stall_notified_timeline_bubble_and_recovery_notice() {
+        let now = Instant::now();
+        let notified = sample_alert(
+            "thr-stall-1",
+            "长耗时子会话",
+            330,
+            WatchdogEntryPhase::StallNotified,
+        );
+        assert_eq!(alert_signal_priority(&notified.phase), SignalPriority::Pending);
+        assert_eq!(phase_header_label(&notified.phase), "持续静默·已提醒主会话");
+        assert_eq!(phase_compact_label(&notified.phase), "已提醒");
+
+        let steps = build_timeline_steps(&notified.phase);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].state, TimelineStepState::Done);
+        assert_eq!(steps[1].state, TimelineStepState::Done);
+        assert_eq!(steps[2].state, TimelineStepState::Active);
+        assert_eq!(steps[2].label, "已提醒主会话");
+
+        assert_eq!(
+            build_mini_phase_dots(&notified.phase),
+            [
+                TimelineStepState::Done,
+                TimelineStepState::Done,
+                TimelineStepState::Active,
+                TimelineStepState::Pending,
+            ]
+        );
+        assert_eq!(
+            resolve_floating_tail_bubble(&[notified.clone()], true, "回到底部"),
+            FloatingTailBubble::WatchdogAlert {
+                tone: SignalPriority::Pending,
+                label: "看门狗 · 长耗时子会话 已提醒主会话".to_string(),
+                count: 1,
+            }
+        );
+
+        let recovered = detect_watchdog_recovered_notice(&[notified], &[], &HashSet::new(), now)
+            .expect("StallNotified clearing on child activity must trigger recovered notice");
+        assert_eq!(recovered.thread_id, "thr-stall-1");
+        assert_eq!(recovered.title, "长耗时子会话");
     }
 }

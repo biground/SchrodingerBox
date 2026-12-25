@@ -237,12 +237,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     },
                     "watch": {
                         "type": "boolean",
-                        "description": "When true, registers a durable terminal Watch that wakes the caller thread once the delegated child thread finishes."
-                    },
-                    "watch_timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "description": "Optional absolute Watch timeout in milliseconds (omit to bind the Watch to the child thread lifecycle with no wall-clock timeout; implies watch=true unless watch=false)."
+                        "description": "When true, registers an asynchronous, durable, lifecycle-bound Watch that wakes the caller thread once the delegated child thread reaches a terminal state. Registration returns immediately with no timeout required."
                     },
                     "worktree": {
                         "type": "string",
@@ -347,7 +342,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
         ),
         CodexDynamicToolSpec::function(
             "thread_watch",
-            "Register a durable one-shot Watch on a target thread so the caller thread is woken automatically once the target thread reaches terminal state (never triggered by needsInput).",
+            "Register an asynchronous, durable, lifecycle-bound one-shot Watch on a target thread so the caller thread is woken automatically once the target thread reaches a terminal state (never triggered by needsInput). Registration returns immediately with no timeout required.",
             json!({
                 "type": "object",
                 "properties": {
@@ -366,11 +361,6 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "notify_thread_id": {
                         "type": "string",
                         "description": "Optional thread ID to wake on completion (defaults to the verified caller thread)."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "description": "Optional absolute watch timeout in milliseconds (omit to bind the Watch to the target thread lifecycle with no wall-clock timeout)."
                     },
                     "delegation_request_id": {
                         "type": "string",
@@ -479,11 +469,15 @@ pub struct ThreadResumeResult {
     pub raw: Value,
 }
 
-/// Parameters for native Codex `thread/fork` (`V3-19`).
+/// Parameters for native Codex `thread/fork` (`V3-19`, `WO-153`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadForkRequest {
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// Optional last turn id to fork through, inclusive (`codex-cli 0.167+` / `0.177+`).
+    /// When set, turns strictly after `last_turn_id` are omitted from the forked thread.
+    #[serde(rename = "lastTurnId", skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -740,6 +734,23 @@ pub fn is_codex_fork_unsupported_error(err: &HarnessError) -> bool {
         || lower.contains("not implemented")
         || lower.contains("thread not found")
         || lower.contains("not found")
+}
+
+/// Returns `true` when a Codex `thread/fork` error indicates the server rejected an optional
+/// truncation parameter such as `lastTurnId` (allowing fallback to full fork + `thread/revert`
+/// or `thread/rollback`, `WO-153`).
+pub fn is_codex_fork_param_rejected_error(err: &HarnessError) -> bool {
+    if is_codex_fork_unsupported_error(err) {
+        return false;
+    }
+    if err.rpc_code == Some(-32602) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("invalid params")
+        || lower.contains("unknown field")
+        || lower.contains("lastturnid")
+        || lower.contains("last_turn_id")
 }
 
 /// Parameters for `turn/start`.
@@ -2455,6 +2466,7 @@ pub enum CodexEvent {
         last_input_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
         last_output_tokens: Option<u64>,
+        last_reasoning_output_tokens: Option<u64>,
     },
     ThreadStatusChanged {
         thread_id: String,
@@ -3477,6 +3489,53 @@ impl CodexClient {
         )
     }
 
+    /// Replaces a Codex native thread's durable history with the prefix strictly before
+    /// `before_turn_id` (`thread/revert`, `WO-153`).
+    pub fn thread_revert(
+        &self,
+        thread_id: &str,
+        before_turn_id: &str,
+    ) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        let btid = before_turn_id.trim();
+        if tid.is_empty() || btid.is_empty() {
+            return Err(HarnessError::new(
+                "thread/revert 需要非空的 threadId 与 beforeTurnId",
+            ));
+        }
+        self.request(
+            "thread/revert",
+            json!({
+                "threadId": tid,
+                "beforeTurnId": btid,
+            }),
+            DEFAULT_RPC_TIMEOUT,
+        )
+    }
+
+    /// Rolls back the trailing `num_turns` turns on a Codex native thread (`thread/rollback`,
+    /// `WO-153` compatibility fallback for Codex runtimes predating `thread/revert`).
+    pub fn thread_rollback(
+        &self,
+        thread_id: &str,
+        num_turns: u32,
+    ) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() || num_turns == 0 {
+            return Err(HarnessError::new(
+                "thread/rollback 需要非空的 threadId 且 numTurns > 0",
+            ));
+        }
+        self.request(
+            "thread/rollback",
+            json!({
+                "threadId": tid,
+                "numTurns": num_turns,
+            }),
+            DEFAULT_RPC_TIMEOUT,
+        )
+    }
+
     /// Archives an existing Codex native thread (`thread/archive`, `WO-007`).
     pub fn thread_archive(&self, thread_id: &str) -> Result<Value, HarnessError> {
         let tid = thread_id.trim();
@@ -4111,6 +4170,7 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
             let last_input = opt_u64(last_obj, "inputTokens");
             let last_cached_input = opt_u64(last_obj, "cachedInputTokens");
             let last_output = opt_u64(last_obj, "outputTokens");
+            let last_reasoning_output = opt_u64(last_obj, "reasoningOutputTokens");
             let total_tokens = opt_u64(total_obj, "totalTokens");
             let total_input_tokens = opt_u64(total_obj, "inputTokens");
             let total_cached_input_tokens = opt_u64(total_obj, "cachedInputTokens");
@@ -4140,6 +4200,7 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 last_input_tokens: last_input,
                 last_cached_input_tokens: last_cached_input,
                 last_output_tokens: last_output,
+                last_reasoning_output_tokens: last_reasoning_output,
             })
         }
         "account/rateLimits/updated" => parse_codex_rate_limits_update(params)
@@ -6194,6 +6255,7 @@ mod tests {
         let res = client
             .thread_fork(&ThreadForkRequest {
                 thread_id: "codex-orig-01".into(),
+                last_turn_id: None,
                 cwd: Some("D:\\repo".into()),
                 model: Some("gpt-6-luna".into()),
                 approval_policy: Some("on-request".into()),
@@ -6829,5 +6891,105 @@ mod tests {
             }
             other => panic!("expected TokenUsageUpdated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wo_153_codex_thread_fork_last_turn_id_and_revert_rollback_wire_protocol() {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let id = msg.get("id").cloned();
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), msg["params"].clone()));
+                match method.as_str() {
+                    "thread/fork" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-forked-trunc-1" },
+                                "model": "gpt-6-luna",
+                                "cwd": "D:\\repo"
+                            }
+                        }),
+                    ),
+                    "thread/revert" | "thread/rollback" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-forked-trunc-1", "turns": [] }
+                            }
+                        }),
+                    ),
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = CodexClient::from_io(s2c_read, c2s_write, None);
+        let res = client
+            .thread_fork(&ThreadForkRequest {
+                thread_id: "codex-src-1".into(),
+                last_turn_id: Some("turn-1".into()),
+                cwd: Some("D:\\repo".into()),
+                model: Some("gpt-6-luna".into()),
+                approval_policy: None,
+                approvals_reviewer: None,
+                sandbox: None,
+                dynamic_tools: Vec::new(),
+            })
+            .expect("thread/fork with lastTurnId succeeds");
+        assert_eq!(res.thread_id, "codex-forked-trunc-1");
+
+        client
+            .thread_revert("codex-forked-trunc-1", "turn-2")
+            .expect("thread/revert succeeds");
+        client
+            .thread_rollback("codex-forked-trunc-1", 2)
+            .expect("thread/rollback succeeds");
+
+        assert!(is_codex_fork_param_rejected_error(&HarnessError::rpc(
+            -32602,
+            "Invalid params: unknown field `lastTurnId`"
+        )));
+        assert!(!is_codex_fork_param_rejected_error(&HarnessError::rpc(
+            -32601,
+            "Method not found: thread/fork"
+        )));
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, "thread/fork");
+        assert_eq!(seen[0].1["threadId"], "codex-src-1");
+        assert_eq!(seen[0].1["lastTurnId"], "turn-1");
+        assert_eq!(seen[1].0, "thread/revert");
+        assert_eq!(seen[1].1["threadId"], "codex-forked-trunc-1");
+        assert_eq!(seen[1].1["beforeTurnId"], "turn-2");
+        assert_eq!(seen[2].0, "thread/rollback");
+        assert_eq!(seen[2].1["threadId"], "codex-forked-trunc-1");
+        assert_eq!(seen[2].1["numTurns"], 2);
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
     }
 }

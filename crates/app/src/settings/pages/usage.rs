@@ -510,6 +510,7 @@ fn query_quota_samples_in_conn(
             QuotaWindowUsageSample {
                 cost_micros,
                 tokens,
+                reset_at_ms: spec.reset_at_ms,
             },
         );
     }
@@ -611,6 +612,13 @@ impl UsageState {
         cx.notify();
     }
 
+    pub(crate) fn replace_persisted_quota_samples(
+        &mut self,
+        samples: &BTreeMap<String, QuotaWindowUsageSample>,
+    ) {
+        self.quota_samples = samples.clone();
+    }
+
     pub(crate) fn requery_with_quota(
         &mut self,
         agy_quota: Option<AgyQuotaSnapshot>,
@@ -668,7 +676,30 @@ impl UsageState {
                                 .scroll_to_item(report.data.buckets.len() - 1);
                         }
                         state.report = Some(Arc::new(report));
-                        state.quota_samples = quota_samples;
+                        let mut to_persist = BTreeMap::new();
+                        for (key, sample) in quota_samples {
+                            let prev = state.quota_samples.get(&key).copied();
+                            let next = QuotaWindowUsageSample::merge_local_query(prev, sample);
+                            match next {
+                                Some(v) => {
+                                    state.quota_samples.insert(key.clone(), v);
+                                }
+                                None => {
+                                    state.quota_samples.remove(&key);
+                                }
+                            }
+                            if next != prev {
+                                to_persist.insert(key, sample);
+                            }
+                        }
+                        if !to_persist.is_empty() {
+                            let _ = crate::dispatch_settings_command(
+                                workbench_core::command::UiCommand::SaveQuotaBackcalcSamples {
+                                    samples: to_persist,
+                                },
+                                cx,
+                            );
+                        }
                     }
                     Err(e) => {
                         state.report = None;

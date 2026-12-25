@@ -84,8 +84,8 @@ use crate::right_panel::{
 use crate::right_panel::files::RightPanelFilesState;
 use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
-    ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
-    SidebarHostFilter, ThreadContextMenuState, ThreadDragThresholdTracker,
+    ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, PinnedDragHoverTarget,
+    RenameThreadModalState, SidebarHostFilter, ThreadContextMenuState, ThreadDragThresholdTracker,
     WorkspaceContextMenuState,
 };
 use navigation::WorkspaceEmptyDraftCache;
@@ -1417,6 +1417,8 @@ pub struct WorkbenchShell {
     sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
     window_is_active: bool,
+    notification_gate: crate::window::NotificationGate,
+    last_synced_todo_badge: Option<usize>,
     manual_unread_hold: Option<String>,
     last_turn_outcomes: BTreeMap<String, crate::theme::TurnOutcome>,
     pending_remote_focus_interaction: Option<(String, String, String)>,
@@ -1448,6 +1450,8 @@ pub struct WorkbenchShell {
     empty_drafts: WorkspaceEmptyDraftCache,
     pending_composer_draft_sync: bool,
     drag_tracker: ThreadDragThresholdTracker,
+    pinned_drag_target: Option<PinnedDragHoverTarget>,
+    sidebar_scroll_drag_inside: bool,
     question_inputs: BTreeMap<String, (Entity<InputState>, Subscription)>,
     question_textareas: BTreeMap<String, (Entity<TextareaState>, Subscription)>,
     editing_user_message: Option<(String, String)>,
@@ -1772,6 +1776,8 @@ impl WorkbenchShell {
                 this.window_is_active = active;
                 if !active {
                     this.right_files.panel.presented_changes = None;
+                } else {
+                    crate::notify_main_window_focused(cx);
                 }
                 this.on_window_activation_changed(active, cx);
                 if active {
@@ -2459,6 +2465,8 @@ impl WorkbenchShell {
             sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
             window_is_active: initial_window_active,
+            notification_gate: crate::window::NotificationGate::new(),
+            last_synced_todo_badge: None,
             manual_unread_hold: None,
             last_turn_outcomes: BTreeMap::new(),
             pending_remote_focus_interaction: None,
@@ -2493,6 +2501,8 @@ impl WorkbenchShell {
             },
             pending_composer_draft_sync: false,
             drag_tracker: ThreadDragThresholdTracker::default(),
+            pinned_drag_target: None,
+            sidebar_scroll_drag_inside: false,
             question_inputs,
             question_textareas,
             editing_user_message: None,
@@ -2583,9 +2593,13 @@ impl WorkbenchShell {
             );
         }
 
-        if shell.core_handle.is_none() && !shell.is_one_shot_automation {
-            shell.ensure_slash_sources_loaded(cx);
+        if shell.core_handle.is_none() {
+            shell.seed_known_todo_notifications();
+            if !shell.is_one_shot_automation {
+                shell.ensure_slash_sources_loaded(cx);
+            }
         }
+        shell.sync_todo_attention_badge(window, cx);
 
         shell
     }
@@ -3033,6 +3047,7 @@ impl WorkbenchShell {
             crate::theme::current_theme_mode(cx),
         );
         snap.codex_rate_limits = self.codex_rate_limits.clone();
+        snap.quota_backcalc_samples = self.quota_backcalc_cache.clone();
         snap.peer_grants = self.peer_grants.clone();
         snap
     }
@@ -3755,8 +3770,33 @@ impl WorkbenchShell {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.quota_backcalc_task = None;
+                let mut to_persist = BTreeMap::new();
                 for (key, sample) in samples {
-                    this.quota_backcalc_cache.insert(key, sample);
+                    let prev = this.quota_backcalc_cache.get(&key).copied();
+                    let next =
+                        crate::composer::usage_bar::QuotaWindowUsageSample::merge_local_query(
+                            prev, sample,
+                        );
+                    match next {
+                        Some(v) => {
+                            this.quota_backcalc_cache.insert(key.clone(), v);
+                        }
+                        None => {
+                            this.quota_backcalc_cache.remove(&key);
+                        }
+                    }
+                    if next != prev {
+                        // Send the raw fresh ledger sample (with its `reset_at_ms`), never stale `prev`,
+                        // so Core/SQLite cleanly rolls over expired windows without poisoning.
+                        to_persist.insert(key, sample);
+                    }
+                }
+                if !to_persist.is_empty() {
+                    this.store
+                        .apply_quota_backcalc_updated(this.quota_backcalc_cache.clone());
+                    this.dispatch_core_command(UiCommand::SaveQuotaBackcalcSamples {
+                        samples: to_persist,
+                    });
                 }
                 cx.notify();
             });
@@ -3890,6 +3930,7 @@ fn query_quota_windows_backcalc(
             crate::composer::usage_bar::QuotaWindowUsageSample {
                 cost_micros,
                 tokens,
+                reset_at_ms: spec.reset_at_ms,
             },
         );
     }
