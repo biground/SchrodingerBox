@@ -27,8 +27,8 @@ use nsh_core::prelude::*;
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::model::normalize_local_workspace_path;
 
-use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent};
-use crate::store::UiStore;
+use crate::contracts::{FeatureCtx, OverlayDismissTarget, SearchConsumer, UiIntent};
+use crate::store::{SearchCoordinatorState, UiStore};
 use crate::theme::{NshTheme, TOAST_DEFAULT_DURATION, ToastTone};
 
 /// Hard minimum font size for all UI prose, buttons, tabs, badges, and shortcut hints (`WO-213`).
@@ -62,7 +62,6 @@ pub struct CommandsFeatureState {
     pub pending_import_workspace_filter: RefCell<Option<String>>,
     pub pending_palette_scope: RefCell<Option<palette::Scope>>,
     pub palette_search_seq: Cell<u64>,
-    pub last_seen_scan_count: Cell<u64>,
     pub palette_query_sig: Signal<String>,
     pub import_query_sig: Signal<String>,
     pub ui_rev: Signal<u64>,
@@ -79,7 +78,6 @@ impl CommandsFeatureState {
             pending_import_workspace_filter: RefCell::new(None),
             pending_palette_scope: RefCell::new(None),
             palette_search_seq: Cell::new(0),
-            last_seen_scan_count: Cell::new(0),
             palette_query_sig,
             import_query_sig,
             ui_rev,
@@ -141,6 +139,40 @@ pub(crate) fn show_local_toast(store: &UiStore, tone: ToastTone, message: impl I
     store.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
     let next = store.signals.toast_rev.get_untracked().saturating_add(1);
     store.signals.toast_rev.set(next);
+}
+
+/// Returns `true` when the single-flight [`SearchCoordinatorState`] still holds an active,
+/// pending-dispatch, or queued `SearchConsumer::Palette` request.
+pub fn coordinator_has_palette_search(coord: &SearchCoordinatorState) -> bool {
+    coord
+        .in_flight
+        .as_ref()
+        .is_some_and(|req| req.consumer == SearchConsumer::Palette)
+        || coord
+            .pending_dispatch
+            .as_ref()
+            .is_some_and(|req| req.consumer == SearchConsumer::Palette)
+        || coord.queued_palette.is_some()
+}
+
+/// Fail-closed attribution predicate for `CoreEvent::Error { operation: "SearchThreads" }` (`P1-2`).
+///
+/// Only clears `pal.awaiting_request` when:
+/// 1. The palette is open and its awaited request has ALREADY been dispatched to Core (protecting
+///    newer debounced queries that have not been sent yet from stale in-flight errors); AND
+/// 2. `search_coordinator` has NO remaining Palette request in `in_flight`, `pending_dispatch`, or
+///    `queued_palette` (protecting queued Palette requests promoted after a Sidebar error or newer
+///    queued Palette requests after an older Palette query failed).
+pub fn should_clear_palette_awaiting_on_search_error(
+    pal: &palette::CommandPaletteState,
+    coord: &SearchCoordinatorState,
+) -> bool {
+    pal.open
+        && pal
+            .awaiting_request
+            .as_ref()
+            .is_some_and(|req| req.dispatched)
+        && !coordinator_has_palette_search(coord)
 }
 
 /// Synchronizes `store.overlays.is_composing` from the active command/import modal IME state.
@@ -205,7 +237,7 @@ pub fn sync_overlay_transitions(cx: &FeatureCtx, state: &CommandsFeatureState) {
         };
         if should_dispatch_search {
             let _ = state.next_palette_search_seq();
-            palette::dispatch_palette_search(cx, search_query, 0);
+            palette::dispatch_palette_search(cx, state, search_query, 0);
         }
     } else if !overlays.palette_open && palette_was_open {
         let _ = state.next_palette_search_seq();
@@ -300,7 +332,8 @@ pub fn install(cx: &FeatureCtx) {
     }
 
     // 1. CoreEvent observer: react to SearchResults, LocalSessionsScanned, LocalSessionsImported, Error.
-    cx.register_event_observer("wo-213-commands", |ui, event| {
+    let emit_obs = Rc::clone(&cx.emit);
+    cx.register_event_observer("wo-213-commands", move |ui, event| {
         let Some(state) = find_state_by_ref(ui) else {
             return;
         };
@@ -320,27 +353,36 @@ pub fn install(cx: &FeatureCtx) {
                     .import_sessions
                     .borrow_mut()
                     .apply_scan_summary(summary.clone());
-                let cnt = state.last_seen_scan_count.get().saturating_add(1);
-                state.last_seen_scan_count.set(cnt);
                 state.bump_ui();
             }
             CoreEvent::LocalSessionsImported(outcome) => {
+                let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
+                let origin_tid = state
+                    .import_sessions
+                    .borrow_mut()
+                    .import_origin_thread_id
+                    .take();
+                let user_stayed_on_origin = ui.model.borrow().active_thread_id == origin_tid;
                 state
                     .import_sessions
                     .borrow_mut()
                     .apply_import_outcome(outcome);
-                let tone = if outcome.failed_count > 0 && outcome.imported_count == 0 {
-                    ToastTone::Error
-                } else if outcome.failed_count > 0 {
-                    ToastTone::Warning
-                } else if outcome.imported_count > 0 {
-                    ToastTone::Success
-                } else {
-                    ToastTone::Info
-                };
-                let notice = import_modal::format_import_outcome_toast(outcome);
+                let (tone, notice) = import_modal::format_import_outcome_toast_with_tone(outcome);
                 show_local_toast(ui, tone, notice);
                 state.bump_ui();
+
+                if outcome.failed_count == 0 && outcome.imported_count > 0 && user_stayed_on_origin
+                {
+                    (emit_obs)(UiIntent::CloseImportModal);
+                    if let Some(tid) = first_imported_tid {
+                        (emit_obs)(UiIntent::SelectThread {
+                            host_id: None,
+                            shared_workspace_id: None,
+                            thread_id: tid,
+                            target_seq: None,
+                        });
+                    }
+                }
             }
             CoreEvent::Error { operation, message } => {
                 let op = operation.as_str();
@@ -357,8 +399,13 @@ pub fn install(cx: &FeatureCtx) {
                     drop(imp);
                     state.bump_ui();
                 } else if op.starts_with("SearchThreads") && ui.overlays.borrow().palette_open {
-                    let mut pal = state.palette.borrow_mut();
-                    if pal.awaiting_request.is_some() {
+                    let should_clear = {
+                        let pal = state.palette.borrow();
+                        let coord = ui.search_coordinator.borrow();
+                        should_clear_palette_awaiting_on_search_error(&pal, &coord)
+                    };
+                    if should_clear {
+                        let mut pal = state.palette.borrow_mut();
                         pal.awaiting_request = None;
                         pal.search_error = Some(message.clone());
                         drop(pal);
@@ -371,7 +418,8 @@ pub fn install(cx: &FeatureCtx) {
     });
 
     // 2. Intent handler: handle DismissOverlay cleanup & custom domain entrypoints.
-    cx.register_intent_handler("wo-213-commands", |ui, intent| {
+    let emit_handler = Rc::clone(&cx.emit);
+    cx.register_intent_handler("wo-213-commands", move |ui, intent| {
         let Some(state) = find_state_by_ref(ui) else {
             return false;
         };
@@ -384,6 +432,13 @@ pub fn install(cx: &FeatureCtx) {
                 true
             }
             UiIntent::DismissOverlay(OverlayDismissTarget::ImportSessionsModal) => {
+                if state.import_sessions.borrow().importing {
+                    // Active-import lock (`P2-2`): block Esc dismissal & preserve `importing == true`.
+                    ui.overlays.borrow_mut().import_sessions_open = true;
+                    let next = ui.signals.overlay_rev.get_untracked().saturating_add(1);
+                    ui.signals.overlay_rev.set(next);
+                    return true;
+                }
                 state.import_sessions.borrow_mut().on_closed();
                 sync_overlay_composing_flag(ui, &state);
                 state.bump_ui();
@@ -400,29 +455,36 @@ pub fn install(cx: &FeatureCtx) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    {
-                        let mut overlays = ui.overlays.borrow_mut();
-                        overlays.palette_open = false;
-                        overlays.palette_initial_query = None;
-                        overlays.import_sessions_open = true;
+                    if ui.overlays.borrow().palette_open {
+                        (emit_handler)(UiIntent::ClosePalette);
                     }
-                    let next = ui.signals.overlay_rev.get_untracked().saturating_add(1);
-                    ui.signals.overlay_rev.set(next);
+                    (emit_handler)(UiIntent::OpenImportModal);
                     true
                 }
                 "open_palette_scope" => {
+                    if state.import_sessions.borrow().importing {
+                        return true;
+                    }
                     let scope = payload
                         .as_deref()
                         .and_then(palette::Scope::from_key)
                         .unwrap_or(palette::Scope::All);
-                    *state.pending_palette_scope.borrow_mut() = Some(scope);
-                    {
-                        let mut overlays = ui.overlays.borrow_mut();
-                        overlays.import_sessions_open = false;
-                        overlays.palette_open = true;
+                    if ui.overlays.borrow().import_sessions_open {
+                        (emit_handler)(UiIntent::CloseImportModal);
                     }
-                    let next = ui.signals.overlay_rev.get_untracked().saturating_add(1);
-                    ui.signals.overlay_rev.set(next);
+                    if ui.overlays.borrow().palette_open && state.palette.borrow().open {
+                        *state.pending_palette_scope.borrow_mut() = None;
+                        let exited_cmd = state.palette.borrow_mut().set_scope(scope);
+                        if exited_cmd {
+                            state.palette_query_sig.set(String::new());
+                        }
+                        state.bump_ui();
+                    } else {
+                        *state.pending_palette_scope.borrow_mut() = Some(scope);
+                        (emit_handler)(UiIntent::OpenPalette {
+                            initial_query: None,
+                        });
+                    }
                     true
                 }
                 _ => false,

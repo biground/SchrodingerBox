@@ -13,12 +13,13 @@
 //! - Paginated search results (`LoadMoreThreads`)
 //! - Strictly reuses parent shell `Ctrl+K` & `Esc` bindings and `>= 15px` UI typography floor.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_core::element::input;
-use nsh_core::keymap::{Key, Keystroke, Modifiers};
+use nsh_core::keymap::{Key, Keystroke, Modifiers, When};
 use nsh_core::prelude::*;
 use workbench_core::model::{
     HarnessKind, SearchHighlightSpan, SearchMatchRole, ThreadPromptAnchor, ThreadSearchPage,
@@ -29,8 +30,9 @@ use workbench_core::theme::ThemeMode;
 
 use crate::config::shortcut_label;
 use crate::contracts::{
-    FeatureCtx, FilesSubTab, PaletteCommandRegistry, PaletteCommandSpec as RegistryCommandSpec,
-    ReviewSubTab, RightPanelRoute, SearchConsumer, UiIntent, UiPreferencePatch,
+    FeatureCtx, FilesSubTab, OverlayDismissTarget, PaletteCommandRegistry,
+    PaletteCommandSpec as RegistryCommandSpec, ReviewSubTab, RightPanelRoute, SearchConsumer,
+    UiIntent, UiPreferencePatch,
 };
 use crate::shell::shortcuts::ShellFocusRegion;
 use crate::theme::{
@@ -772,6 +774,9 @@ pub struct PaletteAwaitingSearch {
     pub query: String,
     pub page: usize,
     pub generation: u64,
+    /// `false` while waiting inside the debounce timer; flipped to `true` only once
+    /// [`dispatch_palette_search`] actually sends `UiIntent::SearchThreads`.
+    pub dispatched: bool,
 }
 
 /// Complete state for the independent `Ctrl+K` five-domain command palette (`WO-213`).
@@ -879,8 +884,19 @@ impl CommandPaletteState {
             query,
             page,
             generation: gen_id,
+            dispatched: false,
         });
         gen_id
+    }
+
+    /// Marks the currently awaited `(query, page)` request as dispatched to `SearchCoordinator`.
+    pub fn mark_awaiting_dispatched(&mut self, query: &str, page: usize) {
+        if let Some(req) = self.awaiting_request.as_mut()
+            && req.query == query
+            && req.page == page
+        {
+            req.dispatched = true;
+        }
     }
 
     /// Applies an authoritative `SearchConsumer::Palette` page reply.
@@ -1136,8 +1152,18 @@ impl CommandPaletteState {
     }
 }
 
-/// Dispatches an isolated `SearchConsumer::Palette` thread search intent.
-pub fn dispatch_palette_search(cx: &FeatureCtx, query: String, page: usize) {
+/// Dispatches an isolated `SearchConsumer::Palette` thread search intent and marks the
+/// matching `awaiting_request` as dispatched for fail-closed error attribution (`P1-2`).
+pub fn dispatch_palette_search(
+    cx: &FeatureCtx,
+    state: &CommandsFeatureState,
+    query: String,
+    page: usize,
+) {
+    state
+        .palette
+        .borrow_mut()
+        .mark_awaiting_dispatched(&query, page);
     cx.dispatch(UiIntent::SearchThreads {
         consumer: SearchConsumer::Palette,
         query,
@@ -1215,13 +1241,13 @@ pub fn on_palette_query_changed(
                                     && !is_palette_command_mode(&pal.query)
                             };
                             if still_valid {
-                                dispatch_palette_search(&cx_async, target_query, 0);
+                                dispatch_palette_search(&cx_async, &state_async, target_query, 0);
                             }
                         });
                     });
                 } else {
                     // Synchronous path in headless/unit tests without an active NSH OS timer loop.
-                    dispatch_palette_search(cx, target_query, 0);
+                    dispatch_palette_search(cx, state, target_query, 0);
                 }
             } else {
                 let model = cx.store.model.borrow();
@@ -1262,7 +1288,7 @@ pub fn request_next_palette_page(cx: &FeatureCtx, state: &CommandsFeatureState) 
         (query, next_page)
     };
     state.bump_ui();
-    dispatch_palette_search(cx, next_req.0, next_req.1);
+    dispatch_palette_search(cx, state, next_req.0, next_req.1);
 }
 
 /// Executes one built-in [`PaletteCommandKind`] through `UiIntent`.
@@ -1322,26 +1348,30 @@ pub fn execute_builtin_command(
             if cx.store.signals.sidebar_collapsed.get_untracked() {
                 cx.dispatch(UiIntent::ToggleSidebar);
             }
-            let _ = cx
+            if !cx
                 .ports
                 .focus_consumers
-                .focus_region(ShellFocusRegion::Sidebar);
-            cx.dispatch(UiIntent::Custom {
-                domain: "sidebar",
-                action: "focus_filter".to_owned(),
-                payload: None,
-            });
+                .focus_region(ShellFocusRegion::Sidebar)
+            {
+                cx.dispatch(UiIntent::Custom {
+                    domain: "sidebar",
+                    action: "focus_filter".to_owned(),
+                    payload: None,
+                });
+            }
         }
         PaletteCommandKind::FocusComposer => {
-            let _ = cx
+            if !cx
                 .ports
                 .focus_consumers
-                .focus_region(ShellFocusRegion::Composer);
-            cx.dispatch(UiIntent::Custom {
-                domain: "composer",
-                action: "focus_input".to_owned(),
-                payload: None,
-            });
+                .focus_region(ShellFocusRegion::Composer)
+            {
+                cx.dispatch(UiIntent::Custom {
+                    domain: "composer",
+                    action: "focus_input".to_owned(),
+                    payload: None,
+                });
+            }
         }
         PaletteCommandKind::SelectModel => {
             cx.dispatch(UiIntent::Custom {
@@ -1685,6 +1715,220 @@ pub fn render_highlighted_text(
     container.into_element()
 }
 
+const PALETTE_ROW_HEIGHT_PX: f32 = 42.0;
+const PALETTE_ROW_STRIDE_PX: f32 = 44.0;
+const PALETTE_LIST_PAD_Y_PX: f32 = 6.0;
+const PALETTE_ERROR_BANNER_H_PX: f32 = 48.0;
+
+fn palette_card_width(vw: f32) -> f32 {
+    (vw.max(640.0) - 32.0).clamp(480.0, 660.0)
+}
+
+fn palette_max_card_height(vh: f32) -> f32 {
+    (vh.max(480.0) * 0.84).clamp(320.0, 560.0)
+}
+
+fn palette_top_pad(vh: f32) -> f32 {
+    (vh.max(480.0) * 0.10).clamp(48.0, 110.0)
+}
+
+fn palette_max_list_height(vh: f32) -> f32 {
+    (palette_max_card_height(vh) - 140.0).max(160.0)
+}
+
+fn palette_list_height(row_count: usize, vh: f32) -> f32 {
+    ((row_count as f32) * PALETTE_ROW_STRIDE_PX + 16.0)
+        .max(88.0)
+        .min(palette_max_list_height(vh))
+}
+
+/// Computes the vertical scroll offset required to keep `selected_index` wholly visible inside a
+/// viewport of height `viewport_h` currently scrolled to `current_scroll_y` (`P2-1`).
+pub fn compute_palette_scroll_target(
+    selected_index: usize,
+    current_scroll_y: f32,
+    viewport_h: f32,
+    has_error_banner: bool,
+) -> Option<f32> {
+    if viewport_h <= 0.0 {
+        return None;
+    }
+    let top_offset = PALETTE_LIST_PAD_Y_PX
+        + if has_error_banner {
+            PALETTE_ERROR_BANNER_H_PX
+        } else {
+            0.0
+        };
+    let row_top = top_offset + (selected_index as f32) * PALETTE_ROW_STRIDE_PX;
+    let row_bottom = row_top + PALETTE_ROW_HEIGHT_PX;
+    if row_top < current_scroll_y {
+        Some((row_top - PALETTE_LIST_PAD_Y_PX).max(0.0))
+    } else if row_bottom > current_scroll_y + viewport_h {
+        Some((row_bottom - viewport_h + PALETTE_LIST_PAD_Y_PX).max(0.0))
+    } else {
+        None
+    }
+}
+
+/// Unified keyboard router shared by modal-scoped `When::Always` keybindings, native input
+/// `on_key_press`, and card `on_key_down` (`P1-1`).
+pub fn handle_palette_key_input(
+    cx: &FeatureCtx,
+    state: &Rc<CommandsFeatureState>,
+    key: &str,
+    is_composing_ev: bool,
+    ctrl_or_alt: bool,
+    shift: bool,
+    input_ref: Option<ElementRef>,
+) -> PaletteKeyAction {
+    let (palette_open, is_composing, count) = {
+        let pal = state.palette.borrow();
+        (
+            pal.open,
+            is_composing_ev || pal.is_composing,
+            pal.active_item_count(),
+        )
+    };
+    let action =
+        decide_palette_key_action(palette_open, is_composing, count, key, ctrl_or_alt, shift);
+    match action {
+        PaletteKeyAction::CycleScopeNext => {
+            let exited = state.palette.borrow_mut().cycle_scope(false);
+            if exited {
+                on_palette_query_changed(cx, state, String::new());
+            } else {
+                state.bump_ui();
+            }
+            if let Some(r) = input_ref {
+                r.focus();
+            }
+        }
+        PaletteKeyAction::CycleScopePrev => {
+            let exited = state.palette.borrow_mut().cycle_scope(true);
+            if exited {
+                on_palette_query_changed(cx, state, String::new());
+            } else {
+                state.bump_ui();
+            }
+            if let Some(r) = input_ref {
+                r.focus();
+            }
+        }
+        PaletteKeyAction::MovePrev => {
+            state.palette.borrow_mut().step_selection(-1);
+            state.bump_ui();
+        }
+        PaletteKeyAction::MoveNext => {
+            state.palette.borrow_mut().step_selection(1);
+            state.bump_ui();
+        }
+        PaletteKeyAction::AcceptSelected => {
+            accept_palette_row(cx, state, None);
+            if state.palette.borrow().open
+                && let Some(r) = input_ref
+            {
+                r.focus();
+            }
+        }
+        PaletteKeyAction::Dismiss => {
+            cx.dispatch(UiIntent::DismissOverlay(
+                OverlayDismissTarget::CommandPalette,
+            ));
+        }
+        PaletteKeyAction::PassThrough => {}
+    }
+    action
+}
+
+/// Installs modal-scoped `When::Always` keyboard bindings (`up`/`down`/`enter`/`escape`) that
+/// live strictly while the command palette overlay is mounted and auto-unregister on close (`P1-1`).
+///
+/// Mirrors `nsh-base/src/command.rs:936-1020` so arrow navigation works on Windows/Linux and
+/// first-press `Esc` closes the palette even while the native text input holds keyboard focus.
+fn install_palette_modal_keybindings(
+    cx: &FeatureCtx,
+    state: &Rc<CommandsFeatureState>,
+    input_ref: Option<ElementRef>,
+) {
+    if try_os().is_none() {
+        return;
+    }
+    let nav_opts = KeyOptions {
+        scope: KeyScope::Window,
+        when: When::Always,
+        repeat: true,
+        for_focus: true,
+        ..Default::default()
+    };
+    {
+        let cx_up = cx.clone();
+        let state_up = Rc::clone(state);
+        on_key_with("up", nav_opts, move |_| {
+            let _ = handle_palette_key_input(
+                &cx_up, &state_up, "ArrowUp", false, false, false, input_ref,
+            );
+        });
+    }
+    {
+        let cx_down = cx.clone();
+        let state_down = Rc::clone(state);
+        on_key_with("down", nav_opts, move |_| {
+            let _ = handle_palette_key_input(
+                &cx_down,
+                &state_down,
+                "ArrowDown",
+                false,
+                false,
+                false,
+                input_ref,
+            );
+        });
+    }
+    {
+        let cx_enter = cx.clone();
+        let state_enter = Rc::clone(state);
+        on_key_with(
+            "enter",
+            KeyOptions {
+                scope: KeyScope::Window,
+                when: When::Always,
+                repeat: false,
+                for_focus: true,
+                ..Default::default()
+            },
+            move |_| {
+                let _ = handle_palette_key_input(
+                    &cx_enter,
+                    &state_enter,
+                    "Enter",
+                    false,
+                    false,
+                    false,
+                    input_ref,
+                );
+            },
+        );
+    }
+    {
+        let cx_esc = cx.clone();
+        let state_esc = Rc::clone(state);
+        on_key_with(
+            "escape",
+            KeyOptions {
+                scope: KeyScope::Window,
+                when: When::Always,
+                repeat: false,
+                ..Default::default()
+            },
+            move |_| {
+                let _ = handle_palette_key_input(
+                    &cx_esc, &state_esc, "Escape", false, false, false, input_ref,
+                );
+            },
+        );
+    }
+}
+
 /// Renders the `Ctrl+K` five-domain command palette overlay using sibling scrim backdrop +
 /// centered foreground card (`WO-213`).
 pub fn render_command_palette_overlay(
@@ -1697,14 +1941,56 @@ pub fn render_command_palette_overlay(
         theme.mode == ThemeMode::Dark,
         !mica_enabled(),
     );
-    let vh = cx.store.signals.viewport_height.get_untracked().max(480.0);
-    let vw = cx.store.signals.viewport_width.get_untracked().max(640.0);
-    let card_w = (vw - 32.0).clamp(480.0, 660.0);
-    let max_card_h = (vh * 0.84).clamp(320.0, 560.0);
-    let top_pad = (vh * 0.10).clamp(48.0, 110.0);
 
     let input_ref = try_os().map(|_| element_ref());
+    let scroll_ref = try_os().map(|_| element_ref());
+    let scroll_y = Rc::new(Cell::new(0.0f32));
     let query_sig = state.palette_query_sig;
+
+    // Modal-scoped `When::Always` bindings (disposed automatically when palette unmounts).
+    install_palette_modal_keybindings(&cx, &state, input_ref);
+
+    // Keep the keyboard-selected row scrolled inside the viewport whenever selection changes (`P2-1`).
+    {
+        let store_sc = Rc::clone(&cx.store);
+        let state_sc = Rc::clone(&state);
+        let scroll_y_eff = Rc::clone(&scroll_y);
+        let last_synced: Rc<Cell<Option<(u64, usize)>>> = Rc::new(Cell::new(None));
+        effect(move || {
+            let _ = state_sc.ui_rev.get();
+            let vh = store_sc.signals.viewport_height.get();
+            let (open, open_gen, selected_index, row_count, has_error) = {
+                let pal = state_sc.palette.borrow();
+                (
+                    pal.open,
+                    pal.open_generation,
+                    pal.selected_index,
+                    pal.active_item_count(),
+                    pal.search_error.is_some(),
+                )
+            };
+            if !open || row_count == 0 {
+                return;
+            }
+            let key = (open_gen, selected_index);
+            if last_synced.get() == Some(key) {
+                return;
+            }
+            last_synced.set(Some(key));
+            let viewport_h = palette_list_height(row_count, vh);
+            if let Some(target_y) = compute_palette_scroll_target(
+                selected_index,
+                scroll_y_eff.get(),
+                viewport_h,
+                has_error,
+            ) {
+                scroll_y_eff.set(target_y);
+                if let Some(r) = scroll_ref {
+                    r.scroll_to(point(px(0.), px(target_y)), false);
+                }
+            }
+        });
+    }
 
     let cx_backdrop = cx.clone();
     let state_backdrop = Rc::clone(&state);
@@ -1723,6 +2009,11 @@ pub fn render_command_palette_overlay(
 
     let cx_keydown = cx.clone();
     let state_keydown = Rc::clone(&state);
+
+    let store_w = Rc::clone(&cx.store);
+    let store_max_h = Rc::clone(&cx.store);
+    let store_top_pad = Rc::clone(&cx.store);
+    let store_list_h = Rc::clone(&cx.store);
 
     // Tab / Shift+Tab scope switching captured on the palette card without duplicating root Esc/Ctrl+K.
     let capture_tab = KeyCapture::keys([
@@ -1871,15 +2162,31 @@ pub fn render_command_palette_overlay(
         })
     };
 
-    let list_host = {
+    let list_scroll = {
         let cx_list = cx.clone();
         let state_list = Rc::clone(&state);
-        let max_list_h = (max_card_h - 140.0).max(160.0);
-        dynamic(move || {
+        let state_list_h = Rc::clone(&state);
+        let scroll_y_cb = Rc::clone(&scroll_y);
+        let inner_host = dynamic(move || {
             let _ = state_list.ui_rev.get();
             let theme = current_theme();
-            render_palette_results_list(&cx_list, &state_list, &theme, max_list_h)
-        })
+            render_palette_results_inner(&cx_list, &state_list, &theme, input_ref)
+        });
+        scroll()
+            .test_id("command-palette-list")
+            .when_some(scroll_ref, |el, r| el.element_ref(&r))
+            .w_full()
+            .h(move || {
+                let _ = state_list_h.ui_rev.get();
+                let vh = store_list_h.signals.viewport_height.get();
+                let count = state_list_h.palette.borrow().active_item_count();
+                px(palette_list_height(count, vh))
+            })
+            .min_h(px(0.))
+            .on_scroll(move |ev: &ScrollEvent| {
+                scroll_y_cb.set(ev.offset.y.0);
+            })
+            .child(inner_host)
     };
 
     let search_icon = {
@@ -1904,9 +2211,13 @@ pub fn render_command_palette_overlay(
     let card = view()
         .test_id("command-palette-card")
         .relative()
-        .w(px(card_w))
+        .w(move || px(palette_card_width(store_w.signals.viewport_width.get())))
         .max_w_full()
-        .max_h(px(max_card_h))
+        .max_h(move || {
+            px(palette_max_card_height(
+                store_max_h.signals.viewport_height.get(),
+            ))
+        })
         .rounded(palette_glass.radius)
         .bg(palette_glass.tint)
         .when_some(palette_glass.blur, |el, radius| el.backdrop_blur(radius))
@@ -1918,52 +2229,16 @@ pub fn render_command_palette_overlay(
         .flex_col()
         .capture_keys(capture_tab)
         .on_key_down(move |ev: &KeyEvent| {
-            let is_composing = ev.is_composing || state_keydown.palette.borrow().is_composing;
-            let count = state_keydown.palette.borrow().active_item_count();
             let ctrl_or_alt = ev.modifiers.ctrl || ev.modifiers.alt || ev.modifiers.cmd;
-            match decide_palette_key_action(
-                true,
-                is_composing,
-                count,
+            let _ = handle_palette_key_input(
+                &cx_keydown,
+                &state_keydown,
                 ev.key.as_str(),
+                ev.is_composing,
                 ctrl_or_alt,
                 ev.modifiers.shift,
-            ) {
-                PaletteKeyAction::CycleScopeNext => {
-                    let exited = state_keydown.palette.borrow_mut().cycle_scope(false);
-                    if exited {
-                        on_palette_query_changed(&cx_keydown, &state_keydown, String::new());
-                    } else {
-                        state_keydown.bump_ui();
-                    }
-                    if let Some(r) = input_ref {
-                        r.focus();
-                    }
-                }
-                PaletteKeyAction::CycleScopePrev => {
-                    let exited = state_keydown.palette.borrow_mut().cycle_scope(true);
-                    if exited {
-                        on_palette_query_changed(&cx_keydown, &state_keydown, String::new());
-                    } else {
-                        state_keydown.bump_ui();
-                    }
-                    if let Some(r) = input_ref {
-                        r.focus();
-                    }
-                }
-                PaletteKeyAction::MovePrev => {
-                    state_keydown.palette.borrow_mut().step_selection(-1);
-                    state_keydown.bump_ui();
-                }
-                PaletteKeyAction::MoveNext => {
-                    state_keydown.palette.borrow_mut().step_selection(1);
-                    state_keydown.bump_ui();
-                }
-                PaletteKeyAction::AcceptSelected => {
-                    accept_palette_row(&cx_keydown, &state_keydown, None);
-                }
-                PaletteKeyAction::Dismiss | PaletteKeyAction::PassThrough => {}
-            }
+                input_ref,
+            );
         })
         // 1px specular glass top edge highlight
         .child(
@@ -2014,48 +2289,32 @@ pub fn render_command_palette_overlay(
                             on_palette_query_changed(&cx_change, &state_change, val.to_owned());
                         })
                         .on_submit(move |_: &str| {
-                            accept_palette_row(&cx_submit, &state_submit, None);
+                            let _ = handle_palette_key_input(
+                                &cx_submit,
+                                &state_submit,
+                                "Enter",
+                                false,
+                                false,
+                                false,
+                                input_ref,
+                            );
                         })
                         .on_key_press(move |key: &str| {
-                            let is_composing = state_keypress.palette.borrow().is_composing;
-                            let count = state_keypress.palette.borrow().active_item_count();
-                            match decide_palette_key_action(
-                                true,
-                                is_composing,
-                                count,
+                            let _ = handle_palette_key_input(
+                                &cx_keypress,
+                                &state_keypress,
                                 key,
                                 false,
                                 false,
-                            ) {
-                                PaletteKeyAction::MovePrev => {
-                                    state_keypress.palette.borrow_mut().step_selection(-1);
-                                    state_keypress.bump_ui();
-                                }
-                                PaletteKeyAction::MoveNext => {
-                                    state_keypress.palette.borrow_mut().step_selection(1);
-                                    state_keypress.bump_ui();
-                                }
-                                PaletteKeyAction::CycleScopeNext => {
-                                    let exited =
-                                        state_keypress.palette.borrow_mut().cycle_scope(false);
-                                    if exited {
-                                        on_palette_query_changed(
-                                            &cx_keypress,
-                                            &state_keypress,
-                                            String::new(),
-                                        );
-                                    } else {
-                                        state_keypress.bump_ui();
-                                    }
-                                }
-                                _ => {}
-                            }
+                                false,
+                                input_ref,
+                            );
                         }),
                 )
                 .child(badge_host),
         )
         .child(tabs_host)
-        .child(list_host)
+        .child(list_scroll)
         // Bottom keyboard hint bar (>= 15px UI font floor)
         .child(
             view()
@@ -2093,7 +2352,7 @@ pub fn render_command_palette_overlay(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(top_pad))
+        .pt(move || px(palette_top_pad(store_top_pad.signals.viewport_height.get())))
         .px(px(16.))
         .child(
             view()
@@ -2114,11 +2373,11 @@ pub fn render_command_palette_overlay(
         .into_element()
 }
 
-fn render_palette_results_list(
+fn render_palette_results_inner(
     cx: &FeatureCtx,
     state: &Rc<CommandsFeatureState>,
     theme: &NshTheme,
-    max_list_h: f32,
+    input_ref: Option<ElementRef>,
 ) -> AnyElement {
     let (
         rows,
@@ -2151,9 +2410,6 @@ fn render_palette_results_list(
         )
     };
 
-    let list_h = ((rows.len() as f32) * 44.0 + 16.0)
-        .max(88.0)
-        .min(max_list_h);
     let mut inner = view().flex().flex_col().gap(px(2.)).p(px(6.));
 
     if let Some(err) = search_error {
@@ -2395,6 +2651,11 @@ fn render_palette_results_list(
                         };
                         if still_same {
                             accept_palette_row(&cx_click, &state_click, Some(idx));
+                            if state_click.palette.borrow().open
+                                && let Some(r) = input_ref
+                            {
+                                r.focus();
+                            }
                         }
                     })
                     .child(
@@ -2450,11 +2711,5 @@ fn render_palette_results_list(
         }
     }
 
-    scroll()
-        .test_id("command-palette-list")
-        .w_full()
-        .h(px(list_h))
-        .min_h(px(0.))
-        .child(inner)
-        .into_element()
+    inner.into_element()
 }

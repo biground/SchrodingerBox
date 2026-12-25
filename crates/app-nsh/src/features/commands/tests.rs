@@ -11,7 +11,7 @@
 //! 5. `overlay_rev` & `store.overlays` synchronization + parent shortcut reuse.
 //! 6. Static `< 15px` UI font floor audit & zero duplicate `Ctrl+K`/`Esc` binding guard.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use nsh_core::element::{Runtime, create_root};
@@ -29,20 +29,22 @@ use crate::contracts::{
     FeatureCtx, OverlayDismissTarget, PaletteCommandSpec, SearchConsumer, UiIntent, WindowScope,
 };
 use crate::features;
+use crate::shell::shortcuts::ShellFocusRegion;
 use crate::store::{DirtyFlags, UiStore};
 use crate::theme::UiPreferences;
 use crate::window::SettingsSection;
 
 use super::import_modal::{
-    ImportSessionsModalState, open_imported_thread_from_modal, rescan_local_sessions,
-    submit_import_selected_sessions, workspace_paths_match_with_platform,
+    ImportSessionsModalState, handle_import_modal_escape, open_imported_thread_from_modal,
+    rescan_local_sessions, submit_import_selected_sessions, workspace_paths_match_with_platform,
 };
 use super::palette::{
     CommandPaletteState, PALETTE_COMMANDS, PALETTE_SEARCH_PAGE_SIZE, PaletteCommandKind,
     PaletteKeyAction, PaletteQueryDispatchPlan, PaletteRow, Scope, accept_palette_row,
-    decide_palette_key_action, filter_palette_commands, fuzzy_score_candidate,
-    is_palette_command_mode, on_palette_query_changed, plan_palette_query_change,
-    request_next_palette_page, search_store_threads_in_memory,
+    compute_palette_scroll_target, decide_palette_key_action, dispatch_palette_search,
+    execute_builtin_command, filter_palette_commands, fuzzy_score_candidate,
+    handle_palette_key_input, is_palette_command_mode, on_palette_query_changed,
+    plan_palette_query_change, request_next_palette_page, search_store_threads_in_memory,
 };
 use super::{install, mount, state_for_store, sync_overlay_transitions};
 
@@ -840,12 +842,19 @@ fn static_guard_zero_sub_15px_ui_fonts_and_no_duplicate_root_shortcuts() {
         "theme.fonts.micro_label(",
         "theme.typo.caption_size",
     ];
-    let forbidden_shortcut_regs = [
+    let forbidden_global_shortcut_regs = [
         "on_key(\"mod+k\"",
         "on_key_with(\"mod+k\"",
         "on_key(\"escape\"",
-        "on_key_with(\"escape\"",
+        "KeyScope::App",
     ];
+
+    // `mod.rs` (root `install`) must NEVER register any root/app-lifetime key bindings.
+    let mod_src = sources[0].1;
+    assert!(
+        !mod_src.contains("on_key(") && !mod_src.contains("on_key_with("),
+        "mod.rs must not register any root/app-lifetime key bindings"
+    );
 
     for (name, src) in sources {
         for forbidden in forbidden_font_calls {
@@ -854,11 +863,30 @@ fn static_guard_zero_sub_15px_ui_fonts_and_no_duplicate_root_shortcuts() {
                 "{name} must not call sub-15px font helper `{forbidden}`"
             );
         }
-        for forbidden in forbidden_shortcut_regs {
+        for forbidden in forbidden_global_shortcut_regs {
             assert!(
                 !src.contains(forbidden),
-                "{name} must not register duplicate root shortcut `{forbidden}`"
+                "{name} must not register duplicate global/root shortcut `{forbidden}`"
             );
+        }
+
+        // Any modal-scoped `on_key_with("escape"` in palette/import must use `When::Always`
+        // (and never `mod+k`).
+        let mut key_cursor = src;
+        while let Some(pos) = key_cursor.find("on_key_with(") {
+            let after = &key_cursor[pos + "on_key_with(".len()..];
+            let window: String = after.chars().take(240).collect();
+            assert!(
+                !window.contains("\"mod+k\""),
+                "{name} must not register duplicate `mod+k` shortcut"
+            );
+            if window.trim_start().starts_with("\"escape\"") {
+                assert!(
+                    window.contains("When::Always"),
+                    "{name} modal-scoped escape binding must use `When::Always`"
+                );
+            }
+            key_cursor = after;
         }
 
         // Check every literal `.text_size(px(N))` call is >= 15.0 px.
@@ -877,4 +905,553 @@ fn static_guard_zero_sub_15px_ui_fonts_and_no_duplicate_root_shortcuts() {
             cursor = after;
         }
     }
+}
+
+#[test]
+fn p1_1_focused_input_up_down_enter_first_escape_and_load_more_routing() {
+    with_test_harness(WorkbenchStore::with_demo_data(), |h| {
+        let state = state_for_store(&h.ui);
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(state.palette.borrow().open);
+        assert_eq!(state.palette.borrow().selected_index, 0);
+
+        // Simulated focused-input ArrowDown / ArrowUp (Windows/Linux via modal `When::Always`
+        // + `handle_palette_key_input`) advances and wraps selection immediately.
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "ArrowDown", false, false, false, None),
+            PaletteKeyAction::MoveNext
+        );
+        assert_eq!(state.palette.borrow().selected_index, 1);
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "ArrowUp", false, false, false, None),
+            PaletteKeyAction::MovePrev
+        );
+        assert_eq!(state.palette.borrow().selected_index, 0);
+
+        // During Chinese IME composition, Up/Down/Enter/Escape must all pass through without
+        // moving selection or closing the palette.
+        state.palette.borrow_mut().is_composing = true;
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "ArrowDown", false, false, false, None),
+            PaletteKeyAction::PassThrough
+        );
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "Escape", false, false, false, None),
+            PaletteKeyAction::PassThrough
+        );
+        assert!(h.ui.overlays.borrow().palette_open);
+        assert_eq!(state.palette.borrow().selected_index, 0);
+        state.palette.borrow_mut().is_composing = false;
+
+        // First-press Escape while input is focused immediately dismisses the palette via
+        // parent `DismissOverlay(CommandPalette)` (not merely blurring the text field).
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "Escape", false, false, false, None),
+            PaletteKeyAction::Dismiss
+        );
+        assert!(!h.ui.overlays.borrow().palette_open);
+        assert!(!state.palette.borrow().open);
+        assert!(h.emitted_intents.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::DismissOverlay(OverlayDismissTarget::CommandPalette)
+        )));
+
+        // Non-closing row (`LoadMoreThreads`) triggered via Enter keeps palette open and
+        // dispatches page 1.
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        {
+            let mut pal = state.palette.borrow_mut();
+            pal.scope = Scope::Threads;
+            pal.has_more = true;
+            pal.total_matches = 25;
+            let load_more_idx = pal
+                .rows()
+                .iter()
+                .position(|r| matches!(r, PaletteRow::LoadMoreThreads))
+                .expect("LoadMoreThreads row must exist when has_more == true");
+            pal.selected_index = load_more_idx;
+        }
+        assert_eq!(
+            handle_palette_key_input(&h.cx, &state, "Enter", false, false, false, None),
+            PaletteKeyAction::AcceptSelected
+        );
+        assert!(
+            state.palette.borrow().open,
+            "LoadMoreThreads must keep palette open"
+        );
+        assert!(state.palette.borrow().is_loading_more());
+
+        // Import modal: first-press Escape closes cleanly when idle, blocked when composing.
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        assert!(state.import_sessions.borrow().open);
+        state.import_sessions.borrow_mut().is_composing = true;
+        assert!(!handle_import_modal_escape(&h.cx, &state));
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        state.import_sessions.borrow_mut().is_composing = false;
+        assert!(handle_import_modal_escape(&h.cx, &state));
+        assert!(!h.ui.overlays.borrow().import_sessions_open);
+        assert!(!state.import_sessions.borrow().open);
+    });
+}
+
+#[test]
+fn p1_2_search_threads_error_isolation_across_sidebar_stale_and_palette_requests() {
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/iso"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.threads.push(sample_thread(
+        "thr-base",
+        "ws-1",
+        "基础会话",
+        HarnessKind::Codex,
+    ));
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+
+        // Case 1: Sidebar search is in-flight -> Palette search P queues behind it ->
+        // Sidebar fails with `CoreEvent::Error("SearchThreads")` -> reducer promotes P ->
+        // Palette MUST keep awaiting P, show NO Sidebar error, and apply P's `SearchResults`!
+        h.cx.dispatch(UiIntent::SearchThreads {
+            consumer: SearchConsumer::Sidebar,
+            query: "sidebar-q".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 20,
+        });
+        assert!(
+            h.ui.search_coordinator
+                .borrow()
+                .in_flight
+                .as_ref()
+                .is_some_and(|r| r.consumer == SearchConsumer::Sidebar)
+        );
+
+        state.palette.borrow_mut().query = "palette-q".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting("palette-q".to_owned(), 0);
+        dispatch_palette_search(&h.cx, &state, "palette-q".to_owned(), 0);
+        assert!(h.ui.search_coordinator.borrow().queued_palette.is_some());
+
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "SearchThreads".to_owned(),
+                message: "sidebar syntax error".to_owned(),
+            },
+        );
+        assert!(
+            state.palette.borrow().awaiting_request.is_some(),
+            "Sidebar SearchThreads error must NEVER clear queued/promoted Palette awaiting_request"
+        );
+        assert!(
+            state.palette.borrow().search_error.is_none(),
+            "Sidebar SearchThreads error must NEVER leak into Palette search_error"
+        );
+
+        // Now deliver Palette's valid SearchResults -> must land cleanly!
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::SearchResults(ThreadSearchPage {
+                query: "palette-q".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: PALETTE_SEARCH_PAGE_SIZE,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-palette-ok",
+                    "ws-1",
+                    "Palette 合法结果",
+                    HarnessKind::Agy,
+                )],
+                results: vec![ThreadSearchResult {
+                    thread_id: "thr-palette-ok".to_owned(),
+                    title_matched: true,
+                    title_highlights: Vec::new(),
+                    body_hit: None,
+                    body_match_count: 0,
+                }],
+            }),
+        );
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(state.palette.borrow().threads.len(), 1);
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-palette-ok");
+
+        // Case 2: Old Palette query "a" is in-flight -> user edits to "ab" (awaiting in debounce,
+        // `dispatched == false`) -> old "a" fails -> MUST NOT swallow "ab"'s awaiting_request!
+        state.palette.borrow_mut().query = "a".to_owned();
+        state.palette.borrow_mut().mark_awaiting("a".to_owned(), 0);
+        dispatch_palette_search(&h.cx, &state, "a".to_owned(), 0);
+
+        state.palette.borrow_mut().query = "ab".to_owned();
+        state.palette.borrow_mut().mark_awaiting("ab".to_owned(), 0);
+        // Note: "ab" is NOT dispatched yet (simulating the 90ms debounce window).
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "SearchThreads".to_owned(),
+                message: "stale query a failed".to_owned(),
+            },
+        );
+        assert!(
+            state
+                .palette
+                .borrow()
+                .awaiting_request
+                .as_ref()
+                .is_some_and(|r| r.query == "ab" && !r.dispatched),
+            "error from stale query `a` must not clear newer debounced query `ab`"
+        );
+        assert!(state.palette.borrow().search_error.is_none());
+
+        // Now "ab" dispatches and succeeds -> lands cleanly!
+        dispatch_palette_search(&h.cx, &state, "ab".to_owned(), 0);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::SearchResults(ThreadSearchPage {
+                query: "ab".to_owned(),
+                inbox_only: false,
+                page: 0,
+                page_size: PALETTE_SEARCH_PAGE_SIZE,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![sample_thread(
+                    "thr-ab-ok",
+                    "ws-1",
+                    "新查询 ab 结果",
+                    HarnessKind::Pi,
+                )],
+                results: vec![ThreadSearchResult {
+                    thread_id: "thr-ab-ok".to_owned(),
+                    title_matched: true,
+                    title_highlights: Vec::new(),
+                    body_hit: None,
+                    body_match_count: 0,
+                }],
+            }),
+        );
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(state.palette.borrow().threads[0].id, "thr-ab-ok");
+
+        // Case 3: Palette's own dispatched request fails (no remaining Palette work in coordinator)
+        // -> awaiting_request unlocks and error message is surfaced.
+        state.palette.borrow_mut().query = "broken".to_owned();
+        state
+            .palette
+            .borrow_mut()
+            .mark_awaiting("broken".to_owned(), 0);
+        dispatch_palette_search(&h.cx, &state, "broken".to_owned(), 0);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::Error {
+                operation: "SearchThreads".to_owned(),
+                message: "fts5 malformed MATCH".to_owned(),
+            },
+        );
+        assert!(state.palette.borrow().awaiting_request.is_none());
+        assert_eq!(
+            state.palette.borrow().search_error.as_deref(),
+            Some("fts5 malformed MATCH")
+        );
+    });
+}
+
+#[test]
+fn p1_3_import_outcome_auto_closes_and_selects_first_thread_only_when_user_stayed() {
+    let mut store = WorkbenchStore::empty_state();
+    store
+        .workspaces
+        .push(WorkspaceProject::from_local_path("ws-1", "/repo/imp"));
+    store.active_workspace_id = "ws-1".to_owned();
+    store.threads.push(sample_thread(
+        "thr-origin",
+        "ws-1",
+        "原会话",
+        HarnessKind::Codex,
+    ));
+    store.threads.push(sample_thread(
+        "thr-other",
+        "ws-1",
+        "用户切换去的新会话",
+        HarnessKind::Pi,
+    ));
+    store.active_thread_id = Some("thr-origin".to_owned());
+
+    with_test_harness(store, |h| {
+        let state = state_for_store(&h.ui);
+
+        // Direction A: User stays on `thr-origin` -> auto-closes modal & opens first imported thread.
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Codex,
+                    "ext-auto-1",
+                    "首个导入会话",
+                    "/repo/imp",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Codex, "ext-auto-1");
+        submit_import_selected_sessions(&h.cx, &state);
+        assert_eq!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_thread_id
+                .as_deref(),
+            Some("thr-origin")
+        );
+
+        let mut imported1 = sample_thread(
+            "thr-imported-first",
+            "ws-1",
+            "首个导入会话",
+            HarnessKind::Codex,
+        );
+        imported1.native_session_id = Some("ext-auto-1".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/imp")],
+                imported_threads: vec![imported1],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_thread_id
+                .is_none(),
+            "import_origin_thread_id must be consumed via take()"
+        );
+        assert!(
+            !h.ui.overlays.borrow().import_sessions_open,
+            "import modal must auto-close when user stayed on origin thread"
+        );
+        assert!(h.emitted_intents.borrow().iter().any(|i| matches!(
+            i,
+            UiIntent::SelectThread {
+                host_id: None,
+                shared_workspace_id: None,
+                thread_id,
+                target_seq: None,
+            } if thread_id == "thr-imported-first"
+        )));
+
+        // Direction B: User switches away to `thr-other` before import finishes -> MUST NOT hijack!
+        h.ui.model.borrow_mut().active_thread_id = Some("thr-origin".to_owned());
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsScanned(LocalSessionScanSummary {
+                sessions: vec![sample_discovered(
+                    HarnessKind::Pi,
+                    "ext-auto-2",
+                    "迟到导入会话",
+                    "/repo/imp",
+                    false,
+                    None,
+                )],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            }),
+        );
+        state
+            .import_sessions
+            .borrow_mut()
+            .toggle_selection(HarnessKind::Pi, "ext-auto-2");
+        submit_import_selected_sessions(&h.cx, &state);
+
+        // User manually switches to `thr-other` while import is running.
+        h.ui.model.borrow_mut().active_thread_id = Some("thr-other".to_owned());
+        let intents_before = h.emitted_intents.borrow().len();
+
+        let mut imported2 =
+            sample_thread("thr-imported-late", "ws-1", "迟到导入会话", HarnessKind::Pi);
+        imported2.native_session_id = Some("ext-auto-2".to_owned());
+        deliver_core_event(
+            &h.ui,
+            CoreEvent::LocalSessionsImported(LocalSessionImportOutcome {
+                imported_count: 1,
+                skipped_duplicate_count: 0,
+                failed_count: 0,
+                created_workspaces: Vec::new(),
+                workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/repo/imp")],
+                imported_threads: vec![imported2],
+                errors: Vec::new(),
+            }),
+        );
+        assert!(
+            state
+                .import_sessions
+                .borrow()
+                .import_origin_thread_id
+                .is_none()
+        );
+        assert!(
+            h.ui.overlays.borrow().import_sessions_open,
+            "modal must NOT auto-close when user switched away"
+        );
+        let new_intents = &h.emitted_intents.borrow()[intents_before..];
+        assert!(
+            !new_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::SelectThread { thread_id, .. } if thread_id == "thr-imported-late"
+            )),
+            "late import outcome must NEVER hijack active thread after user switched away"
+        );
+    });
+}
+
+#[test]
+fn p2_scroll_follow_active_import_esc_lock_focus_ports_and_standard_custom_entry() {
+    // P2-1: pure scroll visibility computation keeps selected row visible.
+    assert_eq!(compute_palette_scroll_target(0, 0.0, 220.0, false), None);
+    assert_eq!(compute_palette_scroll_target(3, 0.0, 220.0, false), None);
+    let scroll_down = compute_palette_scroll_target(8, 0.0, 220.0, false)
+        .expect("row 8 below 220px viewport must scroll down");
+    assert!(scroll_down > 150.0);
+    // Once scrolled down, row 8 is visible (no redundant scroll).
+    assert_eq!(
+        compute_palette_scroll_target(8, scroll_down, 220.0, false),
+        None
+    );
+    // Wrapping back to row 0 scrolls back to top.
+    assert_eq!(
+        compute_palette_scroll_target(0, scroll_down, 220.0, false),
+        Some(0.0)
+    );
+
+    with_test_harness(WorkbenchStore::with_demo_data(), |h| {
+        let state = state_for_store(&h.ui);
+
+        // P2-2: Active-import lock blocks Esc dismissal (`handle_import_modal_escape` AND
+        // `DismissOverlay(ImportSessionsModal)`) and preserves `importing == true`.
+        h.cx.dispatch(UiIntent::OpenImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+        state.import_sessions.borrow_mut().importing = true;
+        assert!(!handle_import_modal_escape(&h.cx, &state));
+        h.cx.dispatch(UiIntent::DismissOverlay(
+            OverlayDismissTarget::ImportSessionsModal,
+        ));
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        assert!(state.import_sessions.borrow().open);
+        assert!(state.import_sessions.borrow().importing);
+        // `open_palette_scope` must also refuse to interrupt active import.
+        h.cx.dispatch(UiIntent::Custom {
+            domain: "commands",
+            action: "open_palette_scope".to_owned(),
+            payload: Some("commands".to_owned()),
+        });
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        assert!(!h.ui.overlays.borrow().palette_open);
+        state.import_sessions.borrow_mut().importing = false;
+        h.cx.dispatch(UiIntent::CloseImportModal);
+        sync_overlay_transitions(&h.cx, &state);
+
+        // P2-4: `FilterSidebar` and `FocusComposer` prefer frozen `focus_consumers` port with
+        // ZERO redundant `Custom` intent when a consumer is registered.
+        let sidebar_focused = Rc::new(Cell::new(false));
+        let composer_focused = Rc::new(Cell::new(false));
+        {
+            let sb = Rc::clone(&sidebar_focused);
+            h.cx.register_focus_region_consumer(ShellFocusRegion::Sidebar, move || {
+                sb.set(true);
+                true
+            });
+            let comp = Rc::clone(&composer_focused);
+            h.cx.register_focus_region_consumer(ShellFocusRegion::Composer, move || {
+                comp.set(true);
+                true
+            });
+        }
+        let intents_before = h.emitted_intents.borrow().len();
+        execute_builtin_command(&h.cx, &state, PaletteCommandKind::FilterSidebar);
+        execute_builtin_command(&h.cx, &state, PaletteCommandKind::FocusComposer);
+        assert!(sidebar_focused.get());
+        assert!(composer_focused.get());
+        let emitted_after = &h.emitted_intents.borrow()[intents_before..];
+        assert!(
+            !emitted_after.iter().any(|i| matches!(
+                i,
+                UiIntent::Custom {
+                    domain: "sidebar" | "composer",
+                    ..
+                }
+            )),
+            "registered focus_consumers must avoid redundant Custom intents"
+        );
+
+        // P2-5: `open_palette_scope` switches scope immediately when palette is already open;
+        // `open_import_modal` routes through `ClosePalette` to invalidate Palette search generation.
+        h.cx.dispatch(UiIntent::OpenPalette {
+            initial_query: None,
+        });
+        sync_overlay_transitions(&h.cx, &state);
+        assert_eq!(state.palette.borrow().scope, Scope::All);
+
+        h.cx.dispatch(UiIntent::Custom {
+            domain: "commands",
+            action: "open_palette_scope".to_owned(),
+            payload: Some("settings".to_owned()),
+        });
+        assert_eq!(state.palette.borrow().scope, Scope::Settings);
+        assert!(state.pending_palette_scope.borrow().is_none());
+
+        let gen_before = h.ui.search_coordinator.borrow().palette_generation;
+        h.ui.transient.borrow_mut().palette_search_results = Some(ThreadSearchPage {
+            query: "old".to_owned(),
+            inbox_only: false,
+            page: 0,
+            page_size: 20,
+            total_matches: 0,
+            has_more: false,
+            threads: Vec::new(),
+            results: Vec::new(),
+        });
+        h.cx.dispatch(UiIntent::Custom {
+            domain: "commands",
+            action: "open_import_modal".to_owned(),
+            payload: None,
+        });
+        assert!(!h.ui.overlays.borrow().palette_open);
+        assert!(h.ui.overlays.borrow().import_sessions_open);
+        assert!(
+            h.ui.search_coordinator.borrow().palette_generation > gen_before,
+            "open_import_modal must route through ClosePalette to invalidate Palette search"
+        );
+        assert!(h.ui.transient.borrow().palette_search_results.is_none());
+    });
 }

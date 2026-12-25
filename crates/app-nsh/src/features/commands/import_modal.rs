@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use nsh_core::element::input;
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
@@ -22,7 +23,7 @@ use workbench_core::model::{
     LocalSessionScanSummary, normalize_local_workspace_path, split_search_terms,
 };
 
-use crate::contracts::{FeatureCtx, UiIntent};
+use crate::contracts::{FeatureCtx, OverlayDismissTarget, UiIntent};
 use crate::theme::{NshTheme, ToastTone, current_theme};
 
 use super::{
@@ -93,23 +94,55 @@ pub fn workspace_paths_match(session_path: &str, target_workspace: &str) -> bool
     workspace_paths_match_with_platform(session_path, target_workspace, cfg!(windows))
 }
 
+/// Formats the 1:1 receipt toast `(tone, message)` for [`LocalSessionImportOutcome`]
+/// matching `crates/app/src/layout/events.rs:2194-2233` (`P1-3` / `P2-7`).
+pub fn format_import_outcome_toast_with_tone(
+    outcome: &LocalSessionImportOutcome,
+) -> (ToastTone, String) {
+    if outcome.imported_count > 0 && outcome.failed_count == 0 {
+        if outcome.skipped_duplicate_count > 0 {
+            (
+                ToastTone::Success,
+                format!(
+                    "已导入 {} 个本地会话，跳过 {} 个已存在会话",
+                    outcome.imported_count, outcome.skipped_duplicate_count
+                ),
+            )
+        } else {
+            (
+                ToastTone::Success,
+                format!("已成功导入 {} 个本地会话", outcome.imported_count),
+            )
+        }
+    } else if outcome.imported_count > 0 {
+        (
+            ToastTone::Info,
+            format!(
+                "已导入 {} 个会话，{} 个失败，{} 个已存在跳过",
+                outcome.imported_count, outcome.failed_count, outcome.skipped_duplicate_count
+            ),
+        )
+    } else if outcome.failed_count > 0 {
+        (
+            ToastTone::Error,
+            format!("导入失败（{} 个会话未能导入）", outcome.failed_count),
+        )
+    } else if outcome.skipped_duplicate_count > 0 {
+        (
+            ToastTone::Info,
+            format!(
+                "所选 {} 个会话均已导入，未重复创建",
+                outcome.skipped_duplicate_count
+            ),
+        )
+    } else {
+        (ToastTone::Info, "未导入新的本地会话".to_owned())
+    }
+}
+
 /// Formats a concise user-visible receipt toast for [`LocalSessionImportOutcome`].
 pub fn format_import_outcome_toast(outcome: &LocalSessionImportOutcome) -> String {
-    let mut parts = Vec::new();
-    if outcome.imported_count > 0 {
-        parts.push(format!("已导入 {} 个本地会话", outcome.imported_count));
-    }
-    if outcome.skipped_duplicate_count > 0 {
-        parts.push(format!("跳过 {} 个重复", outcome.skipped_duplicate_count));
-    }
-    if outcome.failed_count > 0 {
-        parts.push(format!("失败 {} 个", outcome.failed_count));
-    }
-    if parts.is_empty() {
-        "未导入新的本地会话".to_owned()
-    } else {
-        parts.join(" · ")
-    }
+    format_import_outcome_toast_with_tone(outcome).1
 }
 
 impl ImportSessionsModalState {
@@ -341,9 +374,9 @@ pub fn submit_import_selected_sessions(cx: &FeatureCtx, state: &CommandsFeatureS
         let mut imp = state.import_sessions.borrow_mut();
         imp.error_message = None;
         imp.last_import_summary = None;
+        imp.import_origin_thread_id = origin_tid;
         if cx.store.core.is_some() {
             imp.importing = true;
-            imp.import_origin_thread_id = origin_tid;
         }
     }
     state.bump_ui();
@@ -414,6 +447,34 @@ fn render_harness_badge(theme: &NshTheme, harness: HarnessKind) -> AnyElement {
         .into_element()
 }
 
+fn import_modal_width(vw: f32) -> f32 {
+    (vw.max(640.0) - 48.0).clamp(500.0, 820.0)
+}
+
+fn import_modal_max_height(vh: f32) -> f32 {
+    (vh.max(480.0) - 72.0).clamp(380.0, 660.0)
+}
+
+fn import_list_max_height(vh: f32) -> f32 {
+    (import_modal_max_height(vh) - 230.0).max(180.0)
+}
+
+/// Handles `Esc` while the import modal is open (`P1-1` / `P2-2`):
+/// ignores IME composition and active import batches, otherwise dispatches
+/// `UiIntent::DismissOverlay(OverlayDismissTarget::ImportSessionsModal)`.
+pub fn handle_import_modal_escape(cx: &FeatureCtx, state: &CommandsFeatureState) -> bool {
+    {
+        let imp = state.import_sessions.borrow();
+        if !imp.open || imp.is_composing || imp.importing {
+            return false;
+        }
+    }
+    cx.dispatch(UiIntent::DismissOverlay(
+        OverlayDismissTarget::ImportSessionsModal,
+    ));
+    true
+}
+
 /// Renders the centered local-session discovery & batch import modal using sibling scrim backdrop +
 /// centered foreground card (`WO-213`).
 pub fn render_import_sessions_overlay(
@@ -421,12 +482,26 @@ pub fn render_import_sessions_overlay(
     state: Rc<CommandsFeatureState>,
 ) -> AnyElement {
     let theme = current_theme();
-    let vw = cx.store.signals.viewport_width.get_untracked().max(640.0);
-    let vh = cx.store.signals.viewport_height.get_untracked().max(480.0);
-    let modal_w = (vw - 48.0).clamp(500.0, 820.0);
-    let modal_max_h = (vh - 72.0).clamp(380.0, 660.0);
-
     let import_query_sig = state.import_query_sig;
+
+    // Modal-scoped `When::Always` Escape binding so first-press Esc dismisses even while the
+    // native search input is focused (disposed automatically when modal unmounts, `P1-1`).
+    if try_os().is_some() {
+        let cx_esc = cx.clone();
+        let state_esc = Rc::clone(&state);
+        on_key_with(
+            "escape",
+            KeyOptions {
+                scope: KeyScope::Window,
+                when: When::Always,
+                repeat: false,
+                ..Default::default()
+            },
+            move |_| {
+                let _ = handle_import_modal_escape(&cx_esc, &state_esc);
+            },
+        );
+    }
 
     let cx_backdrop = cx.clone();
     let state_backdrop = Rc::clone(&state);
@@ -434,7 +509,13 @@ pub fn render_import_sessions_overlay(
     let cx_comp = cx.clone();
     let state_comp = Rc::clone(&state);
 
+    let cx_keypress = cx.clone();
+    let state_keypress = Rc::clone(&state);
+
     let state_change = Rc::clone(&state);
+
+    let store_w = Rc::clone(&cx.store);
+    let store_max_h = Rc::clone(&cx.store);
 
     let header_host = {
         let cx_hdr = cx.clone();
@@ -701,7 +782,8 @@ pub fn render_import_sessions_overlay(
                         }),
                 );
 
-            view()
+            let current_ws_path = imp.current_workspace_path.clone();
+            let top_bar = view()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -709,8 +791,25 @@ pub fn render_import_sessions_overlay(
                 .gap(px(8.))
                 .flex_wrap()
                 .child(tabs_row)
-                .child(ws_toggle)
-                .into_element()
+                .child(ws_toggle);
+
+            if only_current_ws && let Some(ws_path) = current_ws_path {
+                view()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(top_bar)
+                    .child(
+                        text(SharedString::from(format!("当前工作区过滤：{ws_path}")))
+                            .truncate()
+                            .text_size(code_font_px(&theme))
+                            .font_family(theme.fonts.mono_stack.clone())
+                            .text_color(theme.text_muted),
+                    )
+                    .into_element()
+            } else {
+                top_bar.into_element()
+            }
         })
     };
 
@@ -786,11 +885,10 @@ pub fn render_import_sessions_overlay(
     let body_host = {
         let cx_body = cx.clone();
         let state_body = Rc::clone(&state);
-        let list_max_h = (modal_max_h - 230.0).max(180.0);
         dynamic(move || {
             let _ = state_body.ui_rev.get();
             let theme = current_theme();
-            render_import_body(&cx_body, &state_body, &theme, list_max_h)
+            render_import_body(&cx_body, &state_body, &theme)
         })
     };
 
@@ -932,9 +1030,13 @@ pub fn render_import_sessions_overlay(
     let card = view()
         .test_id("import-sessions-modal-card")
         .relative()
-        .w(px(modal_w))
+        .w(move || px(import_modal_width(store_w.signals.viewport_width.get())))
         .max_w_full()
-        .max_h(px(modal_max_h))
+        .max_h(move || {
+            px(import_modal_max_height(
+                store_max_h.signals.viewport_height.get(),
+            ))
+        })
         .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()
@@ -1014,6 +1116,14 @@ pub fn render_import_sessions_overlay(
                                             state_change.import_sessions.borrow_mut().query =
                                                 val.to_owned();
                                             state_change.bump_ui();
+                                        })
+                                        .on_key_press(move |key: &str| {
+                                            if key.eq_ignore_ascii_case("escape") {
+                                                let _ = handle_import_modal_escape(
+                                                    &cx_keypress,
+                                                    &state_keypress,
+                                                );
+                                            }
                                         }),
                                 ),
                         )
@@ -1060,7 +1170,6 @@ fn render_import_body(
     cx: &FeatureCtx,
     state: &Rc<CommandsFeatureState>,
     theme: &NshTheme,
-    list_max_h: f32,
 ) -> AnyElement {
     let imp = state.import_sessions.borrow();
     let filtered_indices = imp.filtered_indices();
@@ -1068,7 +1177,24 @@ fn render_import_body(
     let scanning = imp.scanning;
     let importing = imp.importing;
     let skipped_count = imp.skipped_count;
+    let skipped_samples_preview: Option<String> = if imp.skipped_samples.is_empty() {
+        None
+    } else {
+        let preview = imp
+            .skipped_samples
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(if imp.skipped_samples.len() > 2 {
+            format!("样本：{preview} 等")
+        } else {
+            format!("样本：{preview}")
+        })
+    };
     let hover_bg = theme.hover;
+    let store_list_h = Rc::clone(&cx.store);
 
     let mut wrapper = view().flex_1().min_h(px(0.)).flex().flex_col();
 
@@ -1082,25 +1208,40 @@ fn render_import_body(
                 .border_b_1()
                 .border_color(theme.line)
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
+                .flex_col()
+                .gap(px(4.))
                 .child(
-                    text("!")
-                        .text_size(ui_font_px(theme))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.caution_ink)
-                        .flex_shrink_0(),
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            text("!")
+                                .text_size(ui_font_px(theme))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.caution_ink)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(SharedString::from(format!(
+                                "已安全跳过 {skipped_count} 个损坏、空或无法解析的外部文件（只读扫描未修改任何源文件）"
+                            )))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(ui_font_px(theme))
+                            .text_color(theme.caution_ink),
+                        ),
                 )
-                .child(
-                    text(SharedString::from(format!(
-                        "已安全跳过 {skipped_count} 个损坏、空或无法解析的外部文件（只读扫描未修改任何源文件）"
-                    )))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(ui_font_px(theme))
-                    .text_color(theme.caution_ink),
-                ),
+                .when_some(skipped_samples_preview, |el, sample| {
+                    el.child(
+                        text(SharedString::from(sample))
+                            .truncate()
+                            .text_size(code_font_px(theme))
+                            .font_family(theme.fonts.mono_stack.clone())
+                            .text_color(theme.text_faint),
+                    )
+                }),
         );
     }
 
@@ -1355,7 +1496,11 @@ fn render_import_body(
                 .w_full()
                 .flex_1()
                 .min_h(px(180.))
-                .max_h(px(list_max_h))
+                .max_h(move || {
+                    px(import_list_max_height(
+                        store_list_h.signals.viewport_height.get(),
+                    ))
+                })
                 .child(rows_col),
         )
         .into_element()
