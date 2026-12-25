@@ -1535,7 +1535,7 @@ fn reset_in_flight_reads_on_lagged(
             || !coord.remote_pending_dispatch_pages.is_empty()
             || !coord.remote_queued_pages.is_empty()
         {
-            for (req, sw) in coord.remote_in_flight_pages.drain(..) {
+            for (req, sw) in std::mem::take(&mut coord.remote_in_flight_pages) {
                 coord.remote_disambiguation_retried.remove(&req.generation);
                 if let Some(ref h) = req.host_id {
                     coord.note_abandoned_remote_in_flight(h.clone(), req.thread_id.clone());

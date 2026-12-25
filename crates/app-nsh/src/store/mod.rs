@@ -719,7 +719,8 @@ impl PageCoordinatorState {
         let mut drained = Vec::new();
 
         let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
-        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+        let prev_in_flight = std::mem::take(&mut self.remote_in_flight_pages);
+        for (req, sw) in prev_in_flight {
             if should_keep(&req) {
                 kept_in_flight.push_back((req, sw));
             } else {
@@ -772,7 +773,8 @@ impl PageCoordinatorState {
         let mut drained = Vec::new();
 
         let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
-        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+        let prev_in_flight = std::mem::take(&mut self.remote_in_flight_pages);
+        for (req, sw) in prev_in_flight {
             if matches_host(&req) {
                 self.remote_disambiguation_retried.remove(&req.generation);
                 if record_abandoned && let Some(ref h) = req.host_id {
@@ -821,7 +823,8 @@ impl PageCoordinatorState {
         let mut drained = Vec::new();
 
         let mut kept_in_flight = VecDeque::with_capacity(self.remote_in_flight_pages.len());
-        for (req, sw) in self.remote_in_flight_pages.drain(..) {
+        let prev_in_flight = std::mem::take(&mut self.remote_in_flight_pages);
+        for (req, sw) in prev_in_flight {
             if matches_target(&req) {
                 self.remote_disambiguation_retried.remove(&req.generation);
                 if record_abandoned && let Some(ref h) = req.host_id {
