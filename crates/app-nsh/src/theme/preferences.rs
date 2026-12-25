@@ -1846,9 +1846,40 @@ pub(crate) fn sync_harness_env_override(
     }
 }
 
+#[cfg(test)]
+static GLOBAL_PREFS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-wide test synchronization guard serializing all unit tests that mutate global
+/// `UI_PREFS_STATE` / `THEME_PREF_STATE` (including `init_theme_preference` in `theme/tokens.rs`
+/// and `PrefsTestGuard` in `bridge/mod.rs`).
+#[cfg(test)]
+pub(crate) fn test_preferences_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_PREFS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resets in-memory `UI_PREFS_STATE` for isolated unit tests without writing to a deleted
+/// temporary persistence file left behind by another test.
+#[cfg(test)]
+pub(crate) fn reset_test_ui_preferences(prefs: UiPreferences) {
+    let mut guard = UI_PREFS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(UiPreferencesState {
+        prefs,
+        persistence_path: None,
+        startup_codex_env: None,
+        startup_pi_env: None,
+        startup_agy_env: None,
+        last_persist_error: None,
+    });
+}
+
 /// Initializes process-wide [`ThemePreferenceState`] and [`UiPreferencesState`] at startup
 /// without rewriting unchanged files.
 pub fn init_theme_preference(initial_mode: ThemeMode, persistence_path: Option<PathBuf>) {
+    #[cfg(test)]
+    let _test_prefs_guard = test_preferences_lock();
+
     let loaded = load_persisted_theme_mode(persistence_path.as_deref());
     let ui_pref_path = persistence_path
         .as_deref()

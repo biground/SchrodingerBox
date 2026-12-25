@@ -52,7 +52,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, MutexGuard};
     use std::time::{Duration, Instant};
 
     use nsh_core::desktop::{DesktopCommand, QuitMode, WindowCloseCause, WindowEvent};
@@ -105,8 +105,6 @@ mod tests {
     };
     use super::*;
 
-    static PREFS_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     struct PrefsTestGuard {
         _lock: MutexGuard<'static, ()>,
         saved: UiPreferences,
@@ -114,17 +112,16 @@ mod tests {
 
     impl PrefsTestGuard {
         fn with_prefs(prefs: UiPreferences) -> Self {
-            let lock = PREFS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::theme::preferences::test_preferences_lock();
             let saved = current_ui_preferences();
-            update_ui_preferences(|slot| *slot = prefs);
+            crate::theme::preferences::reset_test_ui_preferences(prefs);
             Self { _lock: lock, saved }
         }
     }
 
     impl Drop for PrefsTestGuard {
         fn drop(&mut self) {
-            let restore = self.saved.clone();
-            update_ui_preferences(|slot| *slot = restore);
+            crate::theme::preferences::reset_test_ui_preferences(self.saved.clone());
         }
     }
 
@@ -975,6 +972,7 @@ mod tests {
         let _entered = rt.enter();
         let (owner, ()) = create_root(|| {});
 
+        let _prefs_guard = PrefsTestGuard::with_prefs(UiPreferences::default());
         let ui = make_test_ui_store(make_active_thread_store("thr-obs"));
 
         // Lazy RowSlot creation: unvisited history row has no eager slot until `ensure_slot`.
