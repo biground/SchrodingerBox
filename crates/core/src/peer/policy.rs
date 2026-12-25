@@ -212,7 +212,8 @@ pub struct RemoteDelegateRequest {
     pub references: Vec<ThreadReference>,
     #[serde(default)]
     pub watch: bool,
-    #[serde(default)]
+    /// Deprecated and ignored (`WO-151`); retained for backward deserialization compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_timeout_ms: Option<i64>,
     #[serde(default)]
     pub worktree_branch: Option<String>,

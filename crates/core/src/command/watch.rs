@@ -118,6 +118,73 @@ impl CoreWorker {
         None
     }
 
+    pub(super) fn emit_thread_watch_count_updated(&self, notify_thread_id: &str) {
+        let active_watch_count =
+            count_active_watches_for_notify_thread(&self.db, notify_thread_id);
+        self.emit(CoreEvent::ThreadWatchCountUpdated {
+            thread_id: notify_thread_id.to_string(),
+            active_watch_count,
+        });
+    }
+
+    pub(super) fn has_any_target_watch(&self, target_thread_id: &str) -> bool {
+        has_armed_watch_for_target(&self.db, target_thread_id)
+            || self.has_remote_watch_for_target(target_thread_id)
+    }
+
+    /// Settles any local or remote `Armed` watches on `target_thread_id` without requiring the
+    /// target thread row to still exist or pass normal idle checks (used for explicit stop/cancel,
+    /// archive, permanent purge, and unexpected process exit — `WO-151` / WO-B).
+    pub(super) fn settle_target_watches_unconditionally(
+        &mut self,
+        target_thread_id: &str,
+        outcome: WatchTerminalOutcome,
+        reason: Option<&str>,
+        now: i64,
+    ) {
+        let has_local_watch = has_armed_watch_for_target(&self.db, target_thread_id);
+        let has_remote_watch = self.has_remote_watch_for_target(target_thread_id);
+        if !has_local_watch && !has_remote_watch {
+            return;
+        }
+        self.deliver_checked_target_watches(
+            target_thread_id,
+            outcome,
+            reason,
+            now,
+            has_local_watch,
+            has_remote_watch,
+        );
+    }
+
+    /// Marks all undelivered watches targeting `notify_thread_id` as `Undeliverable`, drops any
+    /// queued stall notices or in-flight wake markers, and refreshes the UI watching count so an
+    /// archived or permanently deleted parent never receives a new turn (`WO-151` / WO-B).
+    pub(super) fn mark_watches_undeliverable_for_unavailable_parent(
+        &mut self,
+        notify_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        self.in_flight_watch_wakes.remove(notify_thread_id);
+        self.watchdog.pending_stall_notices.remove(notify_thread_id);
+        match mark_watches_undeliverable_for_notify_thread(
+            &mut self.db,
+            notify_thread_id,
+            reason,
+            now,
+        ) {
+            Ok(_) => {}
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "MarkWatchesUndeliverable".into(),
+                    message: err.to_string(),
+                });
+            }
+        }
+        self.emit_thread_watch_count_updated(notify_thread_id);
+    }
+
     pub(super) fn register_watch_and_maybe_drain(
         &mut self,
         req: &RegisterWatchRequest,
@@ -125,8 +192,9 @@ impl CoreWorker {
     ) -> Result<crate::watch::RegisterWatchOutcome, crate::watch::WatchError> {
         let initial = self.evaluate_initial_terminal_for_watch(&req.target_thread_id, now);
         let outcome = register_watch(&mut self.db, req, initial.as_ref(), now)?;
+        let parent_tid = outcome.record().notify_thread_id.clone();
+        self.emit_thread_watch_count_updated(&parent_tid);
         if outcome.record().state == WatchState::PendingDelivery {
-            let parent_tid = outcome.record().notify_thread_id.clone();
             self.drain_pending_watches_for_parent(&parent_tid, now);
             if let Ok(Some(refreshed)) = get_watch(&self.db, &outcome.record().id) {
                 return Ok(if outcome.is_existing() {
@@ -195,13 +263,13 @@ impl CoreWorker {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| caller.thread_id.clone());
-        let timeout_ms = match arguments
+        let deprecated_timeout_ignored = match arguments
             .get("timeout_ms")
             .or_else(|| arguments.get("watch_timeout_ms"))
         {
-            None | Some(serde_json::Value::Null) => None,
+            None | Some(serde_json::Value::Null) => false,
             Some(v) => match v.as_i64() {
-                Some(ms) => Some(ms),
+                Some(_) => true,
                 None => {
                     return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
                         "ok": false,
@@ -227,20 +295,29 @@ impl CoreWorker {
             target_thread_id: target_meta.id,
             target_host_id: parsed.host_id,
             notify_thread_id,
-            timeout_ms,
+            timeout_ms: None,
         };
         match self.register_watch_and_maybe_drain(&req, now) {
             Ok(outcome) => {
                 let deduplicated = outcome.is_existing();
                 let watch = outcome.record();
                 let already_terminal = watch.terminal_outcome.is_some();
-                CodexDynamicToolCallResponse::ok_json(&serde_json::json!({
+                let mut payload = serde_json::json!({
                     "ok": true,
                     "deduplicated": deduplicated,
                     "already_terminal": already_terminal,
                     "caller_thread_id": caller.thread_id,
                     "watch": watch,
-                }))
+                });
+                if deprecated_timeout_ignored
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert(
+                        "warnings".to_string(),
+                        serde_json::json!([WATCH_TIMEOUT_DEPRECATION_WARNING]),
+                    );
+                }
+                CodexDynamicToolCallResponse::ok_json(&payload)
             }
             Err(err) => CodexDynamicToolCallResponse::err_json(&serde_json::json!({
                 "ok": false,
@@ -366,15 +443,22 @@ impl CoreWorker {
         if !has_local_watch {
             return;
         }
-        let Ok(settled) = settle_armed_watches_for_target(
+        let settled = match settle_armed_watches_for_target(
             &mut self.db,
             target_thread_id,
             outcome,
             result_cursor_seq,
             reason,
             now,
-        ) else {
-            return;
+        ) {
+            Ok(settled) => settled,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "SettleTargetWatches".into(),
+                    message: err.to_string(),
+                });
+                return;
+            }
         };
         if settled.is_empty() {
             return;
@@ -386,6 +470,7 @@ impl CoreWorker {
             }
         }
         for parent_tid in parents {
+            self.emit_thread_watch_count_updated(&parent_tid);
             self.maybe_advance_long_session(&parent_tid, now);
             self.drain_pending_watches_for_parent(&parent_tid, now);
         }
@@ -456,28 +541,23 @@ impl CoreWorker {
 
     pub(super) fn drain_pending_watches_for_parent(&mut self, notify_thread_id: &str, now: i64) {
         let parent_meta = match self.db.get_thread_metadata(notify_thread_id, now) {
-            Ok(Some(meta)) => meta,
-            Ok(None) => {
-                // Parent thread no longer exists -> mark its PendingDelivery watches Undeliverable.
-                if let Ok(pending) = list_watches(
-                    &self.db,
-                    &WatchListFilter {
-                        target_thread_id: None,
-                        notify_thread_id: Some(notify_thread_id.to_string()),
-                        delegation_request_id: None,
-                        state: Some(WatchState::PendingDelivery),
-                        include_terminal: false,
-                        limit: Some(100),
-                    },
-                ) {
-                    let ids: Vec<String> = pending.into_iter().map(|w| w.id).collect();
-                    let _ = mark_watches_undeliverable(
-                        &mut self.db,
-                        &ids,
-                        "被通知父会话已不存在，无法投递 Watch 唤醒",
+            Ok(Some(meta)) => {
+                if matches!(self.db.get_thread_archived_at_ms(notify_thread_id), Ok(Some(_))) {
+                    self.mark_watches_undeliverable_for_unavailable_parent(
+                        notify_thread_id,
+                        "被通知父会话已归档，未触发新回合",
                         now,
                     );
+                    return;
                 }
+                meta
+            }
+            Ok(None) => {
+                self.mark_watches_undeliverable_for_unavailable_parent(
+                    notify_thread_id,
+                    "被通知父会话已不存在，无法投递 Watch 唤醒",
+                    now,
+                );
                 return;
             }
             Err(_) => return,
@@ -492,13 +572,21 @@ impl CoreWorker {
             return;
         }
 
-        let Ok(claimed) = claim_pending_watches_for_parent(&mut self.db, notify_thread_id, now)
-        else {
-            return;
+        let claimed = match claim_pending_watches_for_parent(&mut self.db, notify_thread_id, now) {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "ClaimPendingWatches".into(),
+                    message: err.to_string(),
+                });
+                return;
+            }
         };
         if claimed.is_empty() {
+            self.drain_pending_stall_notices_for_parent(notify_thread_id, now);
             return;
         }
+        self.emit_thread_watch_count_updated(notify_thread_id);
 
         let watch_ids: Vec<String> = claimed.iter().map(|w| w.id.clone()).collect();
         let items: Vec<(crate::watch::WatchRecord, Option<String>)> = claimed
@@ -558,6 +646,7 @@ impl CoreWorker {
                             now,
                         );
                     }
+                    self.emit_thread_watch_count_updated(notify_thread_id);
                     return;
                 }
             };
@@ -615,6 +704,7 @@ impl CoreWorker {
                 now,
             );
         }
+        self.emit_thread_watch_count_updated(parent_thread_id);
     }
 
     pub(super) fn persist_watch_circuit_breaker_notice(
@@ -642,7 +732,7 @@ impl CoreWorker {
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
             return WatchWakeFailureAction::NotAWatchWake;
         };
-        match record_watch_delivery_failure(
+        let action = match record_watch_delivery_failure(
             &mut self.db,
             &in_flight.watch_ids,
             Some(reason),
@@ -654,7 +744,9 @@ impl CoreWorker {
                 WatchWakeFailureAction::CircuitBroken
             }
             _ => WatchWakeFailureAction::RetryScheduled,
-        }
+        };
+        self.emit_thread_watch_count_updated(parent_thread_id);
+        action
     }
 
     pub(super) fn handle_in_flight_watch_wake_on_disconnect(
@@ -684,6 +776,7 @@ impl CoreWorker {
         {
             self.persist_watch_circuit_breaker_notice(parent_thread_id, reason, now);
         }
+        self.emit_thread_watch_count_updated(parent_thread_id);
     }
 
     pub(super) fn fail_in_flight_watch_wake_undeliverable(
@@ -696,12 +789,19 @@ impl CoreWorker {
             return;
         };
         let _ = mark_watches_undeliverable(&mut self.db, &in_flight.watch_ids, reason, now);
+        self.emit_thread_watch_count_updated(parent_thread_id);
     }
 
     pub(super) fn record_child_turn_activity(&mut self, thread_id: &str) {
+        self.record_child_turn_activity_at(thread_id, Instant::now());
+    }
+
+    pub(super) fn record_child_turn_activity_at(&mut self, thread_id: &str, at: Instant) {
         self.child_turn_last_activity_at
-            .insert(thread_id.to_string(), Instant::now());
+            .insert(thread_id.to_string(), at);
         self.watchdog.woken.remove(thread_id);
+        self.watchdog.stall_notified.remove(thread_id);
+        self.remove_pending_stall_notice_for_child(thread_id);
         self.cancel_observation(thread_id);
     }
 
@@ -709,9 +809,18 @@ impl CoreWorker {
         self.set_prediction_tail(thread_id, false);
         self.child_turn_last_activity_at.remove(thread_id);
         self.watchdog.woken.remove(thread_id);
+        self.watchdog.stall_notified.remove(thread_id);
+        self.remove_pending_stall_notice_for_child(thread_id);
         self.watchdog.codex_tools.remove(thread_id);
         self.watchdog.interrupts.remove(thread_id);
         self.cancel_observation(thread_id);
+    }
+
+    fn remove_pending_stall_notice_for_child(&mut self, child_thread_id: &str) {
+        self.watchdog.pending_stall_notices.retain(|_, entries| {
+            entries.retain(|item| item.child_thread_id != child_thread_id);
+            !entries.is_empty()
+        });
     }
 
     fn cancel_observation(&mut self, id: &str) {
@@ -731,8 +840,9 @@ impl CoreWorker {
         self.watchdog.window = Duration::from_secs(config.observation_secs);
         self.watchdog.judge = config.judge;
         self.watchdog.auto_wake_parent = config.auto_wake_parent;
+        self.watchdog.auto_terminate_stalled_child = config.auto_terminate_stalled_child;
         // Dropping the receiver invalidates any outstanding verdict. A config change or
-        // dismissal is not activity and must never re-arm a parent wake.
+        // dismissal is not activity and must never re-arm a parent wake or duplicate stall notice.
         self.watchdog.states.clear();
         self.watchdog
             .alerts
@@ -835,6 +945,10 @@ impl CoreWorker {
     }
 
     pub(super) fn check_stalled_child_threads(&mut self, now: i64) {
+        self.check_stalled_child_threads_at(Instant::now(), now);
+    }
+
+    pub(super) fn check_stalled_child_threads_at(&mut self, tick: Instant, now: i64) {
         let Some(timeout) = self.watchdog.timeout else {
             return;
         };
@@ -845,13 +959,13 @@ impl CoreWorker {
                 continue;
             }
             if let Some((_, _, deadline)) = self.watchdog.interrupts.get(&id) {
-                if Instant::now() >= *deadline {
+                if tick >= *deadline {
                     self.watchdog.interrupts.remove(&id);
                     self.watchdog_stop_failed(&id, "未收到 Codex 回合中断确认");
                 }
                 continue;
             }
-            if self.watchdog.woken.contains(&id) {
+            if self.watchdog.woken.contains(&id) || self.watchdog.stall_notified.contains(&id) {
                 continue;
             }
             // Do not act on a quiet timer while a new frame is already queued.
@@ -877,29 +991,35 @@ impl CoreWorker {
                 || self.has_pending_interactions_for_stall_check(&id, &meta)
                 || self.compacting_threads.contains(&id)
                 || self.pi_compacting_threads.contains(&id)
+                || self.is_long_session_auto_compacting(&id)
                 || (is_parent
                     && (!self.watchdog.auto_wake_parent || self.parent_has_active_tool(&id)))
                 || self.is_listening(&id, is_parent)
                 || !matches!(self.db.get_thread_archived_at_ms(&id), Ok(None))
             {
                 self.cancel_observation(&id);
-                self.child_turn_last_activity_at.insert(id, Instant::now());
+                self.child_turn_last_activity_at.insert(id, tick);
                 continue;
             }
-            let Some(last) = self.child_turn_last_activity_at.get(&id) else {
+            let Some(last) = self.child_turn_last_activity_at.get(&id).copied() else {
                 continue;
             };
-            let elapsed = last.elapsed();
+            let elapsed = tick.saturating_duration_since(last);
             if elapsed < timeout {
                 continue;
             }
-            self.advance_watchdog(&meta, elapsed.as_secs(), now);
+            self.advance_watchdog(&meta, elapsed.as_secs(), tick, now);
         }
     }
 
-    fn advance_watchdog(&mut self, meta: &ThreadSummary, stalled_secs: u64, now: i64) {
+    fn advance_watchdog(
+        &mut self,
+        meta: &ThreadSummary,
+        stalled_secs: u64,
+        tick: Instant,
+        now: i64,
+    ) {
         let id = meta.id.as_str();
-        let tick = Instant::now();
         let alert = |phase, detail: String| WatchdogAlertEntry {
             thread_id: meta.id.clone(),
             parent_thread_id: meta.parent_thread_id.clone(),
@@ -909,6 +1029,7 @@ impl CoreWorker {
             phase,
             detail,
         };
+        let mut explicit_judge_stalled = false;
         match self.watchdog.states.get(id) {
             None => {
                 let Some(deadline) = tick.checked_add(self.watchdog.window) else {
@@ -949,14 +1070,15 @@ impl CoreWorker {
             Some(WatchdogObservationState::Observing { .. }) => {
                 if let Some(config) = self.watchdog.judge.clone() {
                     let deadline = tick + Duration::from_secs(20);
+                    let judge_deadline = Instant::now() + Duration::from_secs(20);
                     let (tx, result) = flume::bounded(1);
                     let prompt = self.watchdog_judge_prompt(meta, stalled_secs);
                     let _ = thread::Builder::new()
                         .name("watchdog-judge".into())
                         .spawn(move || {
-                            let working =
-                                run_watchdog_judge(config, prompt, deadline, &tx).unwrap_or(false);
-                            let _ = tx.try_send(working);
+                            let verdict =
+                                run_watchdog_judge(config, prompt, judge_deadline, &tx);
+                            let _ = tx.try_send(verdict);
                         });
                     self.watchdog.states.insert(
                         meta.id.clone(),
@@ -971,12 +1093,20 @@ impl CoreWorker {
             }
             Some(WatchdogObservationState::Judging { deadline, result }) => match result.try_recv()
             {
-                Ok(true) => {
-                    self.record_child_turn_activity(id);
+                Ok(WatchdogJudgeVerdict::Working) => {
+                    self.record_child_turn_activity_at(id, tick);
                     return;
                 }
+                Ok(WatchdogJudgeVerdict::Stalled) => {
+                    explicit_judge_stalled = true;
+                }
                 Err(flume::TryRecvError::Empty) if tick < *deadline => return,
-                _ => {} // Timeout, disconnected judge or STALLED.
+                Ok(WatchdogJudgeVerdict::Indeterminate)
+                | Err(flume::TryRecvError::Empty)
+                | Err(flume::TryRecvError::Disconnected) => {
+                    // Timeout, disconnected judge, or indeterminate verdict NEVER auto-terminates.
+                    explicit_judge_stalled = false;
+                }
             },
         }
         self.watchdog.states.remove(id);
@@ -992,17 +1122,160 @@ impl CoreWorker {
                 WatchdogEntryPhase::ParentWakeAttempted,
                 detail.into(),
             ));
-        } else {
+        } else if self.watchdog.auto_terminate_stalled_child && explicit_judge_stalled {
             let reason = format!(
                 "{}{:?} 持续观察确认子会话卡死，已自动终止。",
                 crate::watch::WATCHDOG_STOP_PREFIX,
                 self.watchdog.window
             );
             let terminal = alert(WatchdogEntryPhase::Terminated, reason);
-            if let Err(error) = self.stop_watchdog_child(meta, terminal, now) {
+            if let Err(error) = self.stop_watchdog_child(meta, terminal, tick, now) {
                 self.watchdog_stop_failed(id, &error);
             }
+        } else {
+            self.enqueue_child_stall_notice(meta, stalled_secs, now);
         }
+    }
+
+    fn enqueue_child_stall_notice(&mut self, meta: &ThreadSummary, stalled_secs: u64, now: i64) {
+        self.watchdog.stall_notified.insert(meta.id.clone());
+        let mut notify_parents = list_armed_watch_notify_thread_ids_for_target(&self.db, &meta.id);
+        if notify_parents.is_empty()
+            && let Some(parent_id) = meta.parent_thread_id.clone()
+        {
+            notify_parents.push(parent_id);
+        }
+        let available_parents: Vec<String> = notify_parents
+            .into_iter()
+            .filter(|parent_tid| matches!(self.db.get_thread_archived_at_ms(parent_tid), Ok(None)))
+            .collect();
+        for parent_tid in &available_parents {
+            let queue = self
+                .watchdog
+                .pending_stall_notices
+                .entry(parent_tid.clone())
+                .or_default();
+            if let Some(existing) = queue.iter_mut().find(|n| n.child_thread_id == meta.id) {
+                existing.stalled_secs = stalled_secs;
+                existing.child_title = Some(meta.title.clone());
+            } else {
+                queue.push(PendingStallNotice {
+                    child_thread_id: meta.id.clone(),
+                    child_title: Some(meta.title.clone()),
+                    stalled_secs,
+                });
+            }
+        }
+        self.show_watchdog_alert(WatchdogAlertEntry {
+            thread_id: meta.id.clone(),
+            parent_thread_id: meta.parent_thread_id.clone(),
+            title: meta.title.clone(),
+            is_parent: false,
+            stalled_secs,
+            phase: WatchdogEntryPhase::StallNotified,
+            detail: "子会话持续静默且进程仍存活，已发送停滞提醒（未终止子会话，Watch 保持监听）。"
+                .into(),
+        });
+        for parent_tid in available_parents {
+            self.drain_pending_stall_notices_for_parent(&parent_tid, now);
+        }
+    }
+
+    pub(super) fn drain_all_pending_stall_notices(&mut self, now: i64) {
+        let parent_ids: Vec<String> = self
+            .watchdog
+            .pending_stall_notices
+            .keys()
+            .cloned()
+            .collect();
+        for parent_tid in parent_ids {
+            self.drain_pending_stall_notices_for_parent(&parent_tid, now);
+        }
+    }
+
+    pub(super) fn drain_pending_stall_notices_for_parent(
+        &mut self,
+        notify_thread_id: &str,
+        now: i64,
+    ) {
+        let Some(mut entries) = self.watchdog.pending_stall_notices.remove(notify_thread_id) else {
+            return;
+        };
+        entries.retain(|item| {
+            self.watchdog.stall_notified.contains(&item.child_thread_id)
+                && self.has_active_foreground_turn(&item.child_thread_id)
+        });
+        if entries.is_empty() {
+            return;
+        }
+        let parent_meta = match self.db.get_thread_metadata(notify_thread_id, now) {
+            Ok(Some(meta))
+                if matches!(self.db.get_thread_archived_at_ms(notify_thread_id), Ok(None)) =>
+            {
+                meta
+            }
+            Ok(_) => return,
+            Err(_) => {
+                self.watchdog
+                    .pending_stall_notices
+                    .insert(notify_thread_id.to_string(), entries);
+                return;
+            }
+        };
+        if parent_meta.has_pending_interactions()
+            || self.is_thread_busy_for_watch_wake(notify_thread_id, parent_meta.harness)
+            || list_ready_pending_notify_thread_ids(&self.db, now)
+                .is_ok_and(|ids| ids.iter().any(|id| id == notify_thread_id))
+            || !self.has_harness_factory(parent_meta.harness)
+        {
+            self.watchdog
+                .pending_stall_notices
+                .insert(notify_thread_id.to_string(), entries);
+            return;
+        }
+
+        let batch: Vec<(String, Option<String>, u64)> = entries
+            .into_iter()
+            .map(|item| (item.child_thread_id, item.child_title, item.stalled_secs))
+            .collect();
+        let notice_message = format_child_stall_check_batch_message(&batch);
+        let origin = SubmitOrigin::WatchWake {
+            watch_ids: Vec::new(),
+        };
+        let (submitted_thread, user_item, created_new_thread) = match self.db.submit_prompt(
+            &parent_meta.workspace_id,
+            Some(&parent_meta.id),
+            &notice_message,
+            parent_meta.harness,
+            parent_meta.model_id.as_deref(),
+            parent_meta.thinking_level,
+            &origin,
+            now,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "WatchdogStallNotice".into(),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        self.emit(CoreEvent::PromptSubmitted {
+            thread: submitted_thread.clone(),
+            user_item,
+            created_new_thread,
+            origin,
+        });
+        let model_id = submitted_thread.model_id.clone();
+        let thinking_level = submitted_thread.thinking_level;
+        self.enqueue_and_dispatch_prompt(
+            submitted_thread,
+            notice_message,
+            model_id,
+            thinking_level,
+            now,
+        );
     }
 
     fn probe_watchdog_parent(&mut self, meta: &ThreadSummary) -> bool {
@@ -1072,6 +1345,7 @@ impl CoreWorker {
         &mut self,
         meta: &ThreadSummary,
         terminal: WatchdogAlertEntry,
+        tick: Instant,
         now: i64,
     ) -> Result<(), String> {
         let id = &meta.id;
@@ -1090,7 +1364,7 @@ impl CoreWorker {
                 self.interrupt_codex_turn(id, &native_id, &turn_id, true)?;
                 self.watchdog.interrupts.insert(
                     id.clone(),
-                    (turn_id, terminal, Instant::now() + Duration::from_secs(10)),
+                    (turn_id, terminal, tick + Duration::from_secs(10)),
                 );
                 return Ok(());
             }
@@ -1202,7 +1476,8 @@ impl CoreWorker {
         // including its durable queue for busy parents and native acceptance checks.
         if let Some(parent) = &terminal.parent_thread_id
             && matches!(self.db.get_thread_archived_at_ms(parent), Ok(None))
-            && let Err(err) = register_watch(
+        {
+            if let Err(err) = register_watch(
                 &mut self.db,
                 &RegisterWatchRequest {
                     delegation_request_id: None,
@@ -1213,12 +1488,14 @@ impl CoreWorker {
                 },
                 None,
                 now,
-            )
-        {
-            self.emit(CoreEvent::Error {
-                operation: "WatchdogNotify".into(),
-                message: err.to_string(),
-            });
+            ) {
+                self.emit(CoreEvent::Error {
+                    operation: "WatchdogNotify".into(),
+                    message: err.to_string(),
+                });
+            } else {
+                self.emit_thread_watch_count_updated(parent);
+            }
         }
         self.show_watchdog_alert(terminal.clone());
         self.on_target_thread_terminal(
@@ -1260,6 +1537,20 @@ impl CoreWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchdogJudgeVerdict {
+    Working,
+    Stalled,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingStallNotice {
+    child_thread_id: String,
+    child_title: Option<String>,
+    stalled_secs: u64,
+}
+
 pub(super) enum WatchdogObservationState {
     Observing {
         started_at: Instant,
@@ -1268,7 +1559,7 @@ pub(super) enum WatchdogObservationState {
     },
     Judging {
         deadline: Instant,
-        result: Receiver<bool>,
+        result: Receiver<WatchdogJudgeVerdict>,
     },
 }
 
@@ -1277,9 +1568,12 @@ pub(super) struct Watchdog {
     pub(super) window: Duration,
     judge: Option<WatchdogJudgeConfig>,
     auto_wake_parent: bool,
+    pub(super) auto_terminate_stalled_child: bool,
     pub(super) states: HashMap<String, WatchdogObservationState>,
     pub(super) alerts: BTreeMap<String, WatchdogAlertEntry>,
     woken: HashSet<String>,
+    pub(super) stall_notified: HashSet<String>,
+    pending_stall_notices: HashMap<String, Vec<PendingStallNotice>>,
     codex_tools: HashMap<String, HashSet<String>>,
     interrupts: HashMap<String, (String, WatchdogAlertEntry, Instant)>,
 }
@@ -1291,12 +1585,21 @@ impl Watchdog {
             window: config.stall_observation_window,
             judge: config.watchdog_judge.clone(),
             auto_wake_parent: config.auto_wake_parent,
+            auto_terminate_stalled_child: config.auto_terminate_stalled_child,
             states: HashMap::new(),
             alerts: BTreeMap::new(),
             woken: HashSet::new(),
+            stall_notified: HashSet::new(),
+            pending_stall_notices: HashMap::new(),
             codex_tools: HashMap::new(),
             interrupts: HashMap::new(),
         }
+    }
+
+    pub(super) fn has_pending_stall_notices(&self) -> bool {
+        self.pending_stall_notices
+            .values()
+            .any(|entries| !entries.is_empty())
     }
 }
 
@@ -1312,8 +1615,18 @@ fn run_watchdog_judge(
     config: WatchdogJudgeConfig,
     prompt: String,
     deadline: Instant,
-    result: &Sender<bool>,
-) -> Option<bool> {
+    result: &Sender<WatchdogJudgeVerdict>,
+) -> WatchdogJudgeVerdict {
+    run_watchdog_judge_inner(config, prompt, deadline, result)
+        .unwrap_or(WatchdogJudgeVerdict::Indeterminate)
+}
+
+fn run_watchdog_judge_inner(
+    config: WatchdogJudgeConfig,
+    prompt: String,
+    deadline: Instant,
+    result: &Sender<WatchdogJudgeVerdict>,
+) -> Option<WatchdogJudgeVerdict> {
     use crate::process::{
         ManagedProcessTree, discover_agy_binary, discover_codex_binary, discover_pi_binary,
     };
@@ -1428,9 +1741,9 @@ fn run_watchdog_judge(
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .ok()?;
             return match output.trim().to_ascii_uppercase().as_str() {
-                "WORKING" => Some(true),
-                "STALLED" => Some(false),
-                _ => None,
+                "WORKING" => Some(WatchdogJudgeVerdict::Working),
+                "STALLED" => Some(WatchdogJudgeVerdict::Stalled),
+                _ => Some(WatchdogJudgeVerdict::Indeterminate),
             };
         }
         thread::sleep(Duration::from_millis(20));

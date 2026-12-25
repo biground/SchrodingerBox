@@ -38,10 +38,9 @@ use crate::right_panel::{
 use crate::settings::SettingsSection;
 use crate::settings::updater::{format_update_pill_label, update_status};
 use crate::sidebar::{
-    SidebarRenderProps, SidebarRowPressTarget, render_add_workspace_menu,
-    render_archive_thread_confirm_modal, render_new_thread_harness_menu,
-    render_rename_thread_modal, render_sidebar, render_thread_context_menu,
-    render_workspace_context_menu,
+    SidebarRenderProps, render_add_workspace_menu, render_archive_thread_confirm_modal,
+    render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
+    render_thread_context_menu, render_workspace_context_menu,
 };
 use crate::theme::{
     GpuiTheme, SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX,
@@ -1199,6 +1198,17 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.pinned_drag_target.is_some()
+                || (cx.has_active_drag() && self.drag_tracker.active_drag_pref_key().is_some())
+            {
+                self.pinned_drag_target = None;
+                self.sidebar_scroll_drag_inside = false;
+                cx.stop_active_drag(window);
+                let _ = self.drag_tracker.finish_mouse_up_target();
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.is_lightbox_open(cx) {
                 self.close_lightbox_with_focus_restore(window, cx);
                 cx.stop_propagation();
@@ -1518,42 +1528,14 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        if self.pinned_drag_target.take().is_some()
+            || self.drag_tracker.active_drag_pref_key().is_some()
+        {
+            changed = true;
+        }
+        self.sidebar_scroll_drag_inside = false;
         if let Some(target) = self.drag_tracker.finish_mouse_up_target() {
-            match target {
-                SidebarRowPressTarget::Local {
-                    thread_id,
-                    focus_interaction_id,
-                } => {
-                    let body_hit = if focus_interaction_id.is_none() {
-                        self.store
-                            .threads
-                            .iter()
-                            .find(|t| t.id == thread_id)
-                            .and_then(|t| self.store.effective_search_result_for(t))
-                            .and_then(|res| res.body_hit)
-                    } else {
-                        None
-                    };
-                    if let Some(hit) = body_hit {
-                        self.select_thread_at_search_hit(thread_id, hit, window, cx);
-                    } else {
-                        self.select_thread(thread_id, focus_interaction_id, window, cx);
-                    }
-                }
-                SidebarRowPressTarget::Remote {
-                    host_id,
-                    thread_id,
-                    shared_workspace_id,
-                } => {
-                    self.open_remote_thread(
-                        host_id,
-                        thread_id,
-                        Some(shared_workspace_id),
-                        window,
-                        cx,
-                    );
-                }
-            }
+            self.activate_sidebar_row_press_target(target, window, cx);
             return;
         }
         if self.resizing_right {
@@ -1666,7 +1648,7 @@ impl WorkbenchShell {
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
         let changes = active.map_or(0, confirmed_count);
-        let pending_count = store.pending_interaction_count();
+        let pending_count = crate::window::compute_todo_attention_summary(store).total_pending();
         let selected = if !metrics.right_panel_visible {
             None
         } else if self.right_panel_tab == RightPanelViewTab::Review {
@@ -1782,6 +1764,10 @@ impl WorkbenchShell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if on {
                         this.close_right_panel(window, cx);
+                    } else if tab == SignalTab::Pending
+                        && let Some(target) = crate::window::resolve_primary_todo_target(&this.store)
+                    {
+                        this.jump_to_notification_target(target, true, window, cx);
                     } else {
                         this.show_signal(tab, window, cx);
                     }
@@ -3450,6 +3436,7 @@ impl Render for WorkbenchShell {
         }
 
         self.sync_inspector(metrics.right_panel_visible, cx);
+        self.sync_todo_attention_badge(window, cx);
 
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
@@ -3987,7 +3974,7 @@ impl Render for WorkbenchShell {
         let header_plan = compute_header_plan(
             vw - update_width,
             chrome_mode,
-            store.pending_interaction_count(),
+            crate::window::compute_todo_attention_summary(store).total_pending(),
             store.active_display_thread().map_or(0, confirmed_count),
             self.has_secondary_context_strip(),
         );
@@ -4045,6 +4032,13 @@ impl Render for WorkbenchShell {
         } else {
             context
         };
+        let has_active_drag = cx.has_active_drag();
+        let active_pinned_drag_key = has_active_drag
+            .then(|| self.drag_tracker.active_drag_pref_key())
+            .flatten();
+        let pinned_drag_target = has_active_drag
+            .then_some(self.pinned_drag_target.as_ref())
+            .flatten();
         let sidebar = |width| SidebarRenderProps {
             width,
             store,
@@ -4064,6 +4058,9 @@ impl Render for WorkbenchShell {
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
             collapsed_parent_threads,
             pinned_threads: &ui_prefs.pinned_threads,
+            pinned_order: &ui_prefs.pinned_order,
+            active_pinned_drag_key: active_pinned_drag_key.as_deref(),
+            pinned_drag_target,
             detached_threads: &ui_prefs.detached_threads,
             hidden_workspaces: &ui_prefs.hidden_workspaces,
             unread_threads: &ui_prefs.unread_threads,
@@ -4156,10 +4153,15 @@ impl Render for WorkbenchShell {
             )
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
             .on_drag_move::<DraggedThreadRef>(cx.listener(
-                |this, event: &DragMoveEvent<DraggedThreadRef>, _, _| {
+                |this, event: &DragMoveEvent<DraggedThreadRef>, _, cx| {
+                    let was_exceeded = this.drag_tracker.has_exceeded_threshold();
                     let pos = event.event.position;
-                    this.drag_tracker
+                    let now_exceeded = this
+                        .drag_tracker
                         .record_move(f32::from(pos.x), f32::from(pos.y));
+                    if !was_exceeded && now_exceeded {
+                        cx.notify();
+                    }
                 },
             ))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))

@@ -36,7 +36,10 @@ use crate::harness::apply_sanitized_harness_env;
 use crate::harness::pricing::{
     ModelPriceCatalog, PricedUsageRequest, has_implicit_zero_cache_write, normalize_usage_model,
 };
-use crate::model::{AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot};
+use crate::model::{
+    AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot,
+    StreamGenerationWindow,
+};
 use crate::process::ManagedProcessTree;
 
 /// Default timeout for `agy --print=/usage --output-format stream-json`.
@@ -1217,14 +1220,52 @@ pub fn apply_agy_acp_turn_completion(
     turn_duration_ms: Option<u64>,
     pricing: &ModelPriceCatalog,
 ) -> SessionUsageSnapshot {
+    let stream_window = host_stream_duration_ms.map(|duration_ms| StreamGenerationWindow {
+        duration_ms,
+        has_reasoning_deltas: true,
+        has_text_deltas: true,
+    });
+    apply_agy_acp_turn_completion_with_window(
+        previous,
+        active_model_id,
+        acp_context_used,
+        acp_context_window,
+        prompt_usage,
+        host_ttft_ms,
+        stream_window,
+        turn_duration_ms,
+        pricing,
+    )
+}
+
+/// Variant of [`apply_agy_acp_turn_completion`] accepting a [`StreamGenerationWindow`] so
+/// host-observed streaming TPS matches numerator tokens (streamed reasoning vs hidden reasoning)
+/// against active streaming duration excluding tool/approval/wait pauses (`WO-152`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_agy_acp_turn_completion_with_window(
+    previous: Option<SessionUsageSnapshot>,
+    active_model_id: Option<&str>,
+    acp_context_used: Option<u64>,
+    acp_context_window: Option<u64>,
+    prompt_usage: Option<&AgyPromptUsage>,
+    host_ttft_ms: Option<u64>,
+    host_stream_window: Option<StreamGenerationWindow>,
+    turn_duration_ms: Option<u64>,
+    pricing: &ModelPriceCatalog,
+) -> SessionUsageSnapshot {
     let mut snap = previous.unwrap_or_default();
 
-    // Reset turn-scoped / latest-request fields before recording this turn's measurements.
-    snap.ttft_ms = host_ttft_ms;
-    snap.latest_request_ttft_ms = None;
-    snap.output_tokens_per_sec_x10 = None;
-    snap.turn_duration_ms = turn_duration_ms;
-    snap.latest_cache_hit_permille = None;
+    // WO-152: Update turn-scoped timing without wiping the last confirmed TPS when a turn has
+    // no positive streaming window (e.g. tool-only, no deltas, sub-ms completion, or eff_out == 0).
+    // `output_tokens_per_sec_x10` is only replaced when `record_output_speed_sample` records a
+    // valid new sample below.
+    if let Some(ttft) = host_ttft_ms {
+        snap.ttft_ms = Some(ttft);
+        snap.latest_request_ttft_ms = None;
+    }
+    if let Some(dur) = turn_duration_ms {
+        snap.turn_duration_ms = Some(dur);
+    }
 
     if let Some(pu) = prompt_usage {
         let (norm_model, provider) = active_model_id
@@ -1272,10 +1313,11 @@ pub fn apply_agy_acp_turn_completion(
         }
         if let Some(out) = req_output {
             snap.output_tokens = Some(snap.output_tokens.unwrap_or(0).saturating_add(out));
-            if let Some(dur) = host_stream_duration_ms
-                && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
-            {
-                snap.output_tokens_per_sec_x10 = Some(speed);
+            if let Some(win) = host_stream_window {
+                let eff_out = win.effective_output_tokens(out, pu.thought_tokens);
+                if eff_out > 0 && win.duration_ms > 0 {
+                    snap.record_output_speed_sample(eff_out, win.duration_ms);
+                }
             }
         }
         if let Some(th) = pu.thought_tokens {
@@ -1435,6 +1477,9 @@ pub fn collect_agy_session_usage(
     }
 
     let mut native_context_window: Option<u64> = None;
+    let prev_total_output_before_native = snap.output_tokens.unwrap_or(0);
+    let mut native_delta_output_for_host_speed: Option<u64> = None;
+    let mut native_latest_speed_updated = false;
 
     // 1. Native per-step aggregation (exact session totals when untruncated; tail latest-step only
     //    when truncated so partial tails never fabricate incomplete session totals/costs).
@@ -1482,17 +1527,18 @@ pub fn collect_agy_session_usage(
                 {
                     native_context_window = Some(win);
                 }
+                // WO-152: `stream_completed_at_ms - stream_started_at_ms` equals `chat.streamed`
+                // (verified in `extract_step_facts_from_blobs` with `planner_steps.len() == 1`),
+                // spanning ALL generated tokens in that LLM response (thought + text + tool args)
+                // while strictly excluding TTFT and tool execution. Never subtract reasoning tokens
+                // from the numerator while leaving reasoning duration in the denominator.
                 if let (Some(start), Some(end)) =
                     (facts.stream_started_at_ms, facts.stream_completed_at_ms)
                     && end > start
-                    && !step.has_tool_calls
-                    && step.output_tokens > facts.reasoning_output_tokens
+                    && step.output_tokens > 0
                 {
-                    let non_thought_out = step
-                        .output_tokens
-                        .saturating_sub(facts.reasoning_output_tokens);
                     let dur_ms = end - start;
-                    timed_tokens = timed_tokens.saturating_add(non_thought_out);
+                    timed_tokens = timed_tokens.saturating_add(step.output_tokens);
                     timed_ms = timed_ms.saturating_add(dur_ms);
                 }
             }
@@ -1527,6 +1573,10 @@ pub fn collect_agy_session_usage(
                 .is_some_and(|prev_total| native_total_tokens < prev_total);
 
         if !native_is_lagging {
+            if total_output > prev_total_output_before_native {
+                native_delta_output_for_host_speed =
+                    Some(total_output - prev_total_output_before_native);
+            }
             snap.input_tokens = Some(total_input);
             snap.uncached_input_tokens = Some(uncached_input);
             snap.cached_read_tokens = cached_read_opt;
@@ -1539,9 +1589,10 @@ pub fn collect_agy_session_usage(
                 snap.last_model_id = Some(m);
             }
 
-            // P1-5: Latest-request fields derive STRICTLY from the latest step, never an older step.
-            // When native DB lacks streaming timestamps, preserve any confirmed current-turn host
-            // `tok/s` already recorded in `snap` (cleared on `is_turn_completion` / new turn commit).
+            // P1-5 & WO-152: Latest-request fields derive strictly from the latest step, using
+            // full generated output tokens against native LLM streaming duration (`end - start`).
+            // When native DB lacks streaming timestamps, preserve any confirmed host `tok/s`
+            // already recorded in `snap`.
             if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
                 snap.latest_cache_hit_permille = latest
                     .cached_read_tokens
@@ -1551,26 +1602,23 @@ pub fn collect_agy_session_usage(
                 snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
                 if let Some(speed) = latest_facts.and_then(|f| {
                     let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
-                    if end <= start
-                        || latest.has_tool_calls
-                        || latest.output_tokens <= f.reasoning_output_tokens
-                    {
+                    if end <= start || latest.output_tokens == 0 {
                         return None;
                     }
-                    let non_thought = latest.output_tokens.saturating_sub(f.reasoning_output_tokens);
-                    SessionUsageSnapshot::speed_x10(non_thought, end - start)
+                    SessionUsageSnapshot::speed_x10(latest.output_tokens, end - start)
                 }) {
                     snap.output_tokens_per_sec_x10 = Some(speed);
+                    native_latest_speed_updated = true;
                 }
             }
             snap.session_cache_hit_permille = cached_read_opt
                 .filter(|_| total_input > 0)
                 .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, total_input));
-            snap.session_output_tokens_per_sec_x10 = if timed_tokens > 0 && timed_ms > 0 {
-                SessionUsageSnapshot::speed_x10(timed_tokens, timed_ms)
-            } else {
-                None
-            };
+            // WO-152: Only overwrite session average TPS when native DB actually carries timed
+            // steps; otherwise preserve any persisted host-measured session TPS across SelectThread/reclaim!
+            if timed_tokens > 0 && timed_ms > 0 {
+                snap.set_session_speed_totals(timed_tokens, timed_ms);
+            }
 
             let cost = pricing.estimate_requests(&priced_requests);
             apply_cost_estimate(&mut snap, cost);
@@ -1585,22 +1633,29 @@ pub fn collect_agy_session_usage(
         // When truncated: extract ONLY latest-request metrics from the tail, honestly withhold
         // incomplete session totals/cost, and still apply any fresh ACP prompt_usage update.
         if native_truncated {
-            snap.input_tokens = None;
-            snap.uncached_input_tokens = None;
-            snap.cached_read_tokens = None;
-            snap.cached_write_tokens = None;
-            snap.output_tokens = None;
-            snap.reasoning_output_tokens = None;
-            snap.total_tokens = None;
-            snap.session_cache_hit_permille = None;
-            snap.session_output_tokens_per_sec_x10 = None;
-            snap.estimated_cost_micros = None;
-            snap.input_cost_micros = None;
-            snap.cache_read_cost_micros = None;
-            snap.cache_write_cost_micros = None;
-            snap.output_cost_micros = None;
-            snap.cost_source = None;
-            snap.unpriced_models.clear();
+            // Only clear cumulative totals when no persisted baseline (`previous_usage`) exists;
+            // on SelectThread/reclaim cold restore of oversized (>16 MiB) transcripts, keep the
+            // last persisted cumulative cost & session TPS while refreshing tail latest-step fields (`WO-152`).
+            if observation.previous_usage.is_none() {
+                snap.input_tokens = None;
+                snap.uncached_input_tokens = None;
+                snap.cached_read_tokens = None;
+                snap.cached_write_tokens = None;
+                snap.output_tokens = None;
+                snap.reasoning_output_tokens = None;
+                snap.total_tokens = None;
+                snap.session_cache_hit_permille = None;
+                snap.session_output_tokens_per_sec_x10 = None;
+                snap.session_timed_output_tokens = None;
+                snap.session_timed_output_ms = None;
+                snap.estimated_cost_micros = None;
+                snap.input_cost_micros = None;
+                snap.cache_read_cost_micros = None;
+                snap.cache_write_cost_micros = None;
+                snap.output_cost_micros = None;
+                snap.cost_source = None;
+                snap.unpriced_models.clear();
+            }
 
             if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
                 let active_norm_model = observation
@@ -1627,18 +1682,13 @@ pub fn collect_agy_session_usage(
                 snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
                 if let Some(speed) = latest_facts.and_then(|f| {
                     let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
-                    if end <= start
-                        || latest.has_tool_calls
-                        || latest.output_tokens <= f.reasoning_output_tokens
-                    {
+                    if end <= start || latest.output_tokens == 0 {
                         return None;
                     }
-                    let non_thought = latest
-                        .output_tokens
-                        .saturating_sub(f.reasoning_output_tokens);
-                    SessionUsageSnapshot::speed_x10(non_thought, end - start)
+                    SessionUsageSnapshot::speed_x10(latest.output_tokens, end - start)
                 }) {
                     snap.output_tokens_per_sec_x10 = Some(speed);
+                    native_latest_speed_updated = true;
                 }
             }
             if let Some(ref pu) = observation.prompt_usage {
@@ -1722,10 +1772,8 @@ pub fn collect_agy_session_usage(
             }
             if let Some(out) = req_output {
                 snap.output_tokens = Some(snap.output_tokens.unwrap_or(0).saturating_add(out));
-                if let Some(dur) = observation.host_stream_duration_ms
-                    && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
-                {
-                    snap.output_tokens_per_sec_x10 = Some(speed);
+                if let Some(dur) = observation.host_stream_duration_ms {
+                    snap.record_output_speed_sample(out, dur);
                 }
             }
             if let Some(th) = pu.thought_tokens {
@@ -1808,16 +1856,28 @@ pub fn collect_agy_session_usage(
     if let Some(dur) = observation.turn_duration_ms {
         snap.turn_duration_ms = Some(dur);
     }
-    // Host stream speed fallback ONLY for the current turn's real output tokens.
-    if snap.output_tokens_per_sec_x10.is_none()
-        && let Some(dur) = observation.host_stream_duration_ms
-        && let Some(out) = observation
+    // Host stream speed fallback ONLY for the current turn's real generated output tokens when
+    // native DB lacks streaming timestamps AND ACP turn completion did not already record this
+    // host stream window (`host_stream_duration_ms` is suppressed by caller once recorded, `WO-152`).
+    if !native_latest_speed_updated
+        && let Some(dur) = observation.host_stream_duration_ms.filter(|&d| d > 0)
+    {
+        let fallback_out = observation
             .prompt_usage
             .as_ref()
             .and_then(|u| u.output_tokens)
-        && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
-    {
-        snap.output_tokens_per_sec_x10 = Some(speed);
+            .filter(|&o| o > 0)
+            .or(native_delta_output_for_host_speed)
+            .or_else(|| {
+                (snap.output_tokens_per_sec_x10.is_none()
+                    && observation.turn_duration_ms.is_some())
+                .then(|| native_steps.iter().next_back().map(|(_, s)| s.output_tokens))
+                .flatten()
+                .filter(|&o| o > 0)
+            });
+        if let Some(out) = fallback_out {
+            snap.record_output_speed_sample(out, dur);
+        }
     }
     if snap.last_model_id.is_none()
         && let Some(ref m) = observation.active_model_id
@@ -2089,7 +2149,9 @@ mod tests {
         assert_eq!(snap.context_window_tokens, Some(1_048_576));
         assert_eq!(snap.latest_cache_hit_permille, Some(800));
         assert_eq!(snap.latest_request_ttft_ms, Some(1_200));
-        assert_eq!(snap.output_tokens_per_sec_x10, Some(1_000));
+        // WO-152: native `stream_ms` (10s) spans ALL 1,500 generated output tokens (500 thought + 1,000 visible) => 150.0 tok/s.
+        assert_eq!(snap.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(snap.session_output_tokens_per_sec_x10, Some(1_500));
         assert_eq!(snap.estimated_cost_micros, Some(94_500));
 
         // P1-5: Turn 2 without native transcript/timing and with a DIFFERENT model context window
@@ -2649,5 +2711,313 @@ mod tests {
         queued.merge_newer(AgyTurnObservation::default());
         assert_eq!(queued.host_ttft_ms, Some(300));
         assert_eq!(queued.turn_duration_ms, Some(1_500));
+    }
+
+    #[test]
+    fn wo152_native_tps_counts_streamed_reasoning_and_tool_call_steps_and_preserves_session_speed_on_select_thread() {
+        let tmp = std::env::temp_dir().join(format!("wb-agy-wo152-tps-{}", now_unix_ms()));
+        let sid = "conv-wo152-tps";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        let conv_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        // Step 1: high-reasoning planner step WITH tool_calls (4,500 thought + 500 visible = 5,000 output over 50s -> 100.0 tok/s).
+        // Step 2: answer step (500 thought + 1,500 visible = 2,000 output over 10s -> 200.0 tok/s).
+        // Session average across both steps: 7,000 output / 60s = 116.7 tok/s (1_167).
+        let step1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":40000,"output_tokens":5000,"tool_calls":[{"name":"read_file"}]}"#;
+        let step2 = r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":5000,"cache_read_tokens":45000,"output_tokens":2000}"#;
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            format!("{step1}\n{step2}\n"),
+        )
+        .unwrap();
+
+        let db_path = conv_dir.join(format!("{sid}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+        let insert_step = |step_idx: u64,
+                           gen_idx: u64,
+                           created_ms: u64,
+                           ttft_ms: u64,
+                           stream_ms: u64,
+                           raw_in: u64,
+                           cached: u64,
+                           out: u64,
+                           thought: u64| {
+            let started_ms = created_ms + ttft_ms;
+            let completed_ms = started_ms + stream_ms;
+
+            let mut usage_proto = Vec::new();
+            usage_proto.extend(encode_field_varint(2, raw_in));
+            usage_proto.extend(encode_field_varint(3, out));
+            usage_proto.extend(encode_field_varint(5, cached));
+            usage_proto.extend(encode_field_varint(9, thought));
+
+            let mut source_proto = Vec::new();
+            source_proto.extend(encode_field_varint(2, step_idx));
+            source_proto.extend(encode_field_varint(3, gen_idx));
+            source_proto.extend(encode_field_bytes(4, sid.as_bytes()));
+
+            let mut metadata_proto = Vec::new();
+            metadata_proto.extend(encode_field_bytes(1, &encode_timestamp_ms(created_ms)));
+            metadata_proto.extend(encode_field_bytes(6, &encode_timestamp_ms(started_ms)));
+            metadata_proto.extend(encode_field_bytes(7, &encode_timestamp_ms(completed_ms)));
+            metadata_proto.extend(encode_field_bytes(9, &usage_proto));
+            metadata_proto.extend(encode_field_bytes(20, &source_proto));
+
+            let ctx_proto = encode_field_varint(4, 1_048_576);
+            let start_proto = encode_field_bytes(10, &ctx_proto);
+            let mut chat_proto = Vec::new();
+            chat_proto.extend(encode_field_bytes(4, &usage_proto));
+            chat_proto.extend(encode_field_bytes(9, &start_proto));
+            chat_proto.extend(encode_field_bytes(11, &encode_timestamp_ms(ttft_ms)));
+            chat_proto.extend(encode_field_bytes(12, &encode_timestamp_ms(stream_ms)));
+
+            let mut gen_proto = Vec::new();
+            gen_proto.extend(encode_field_bytes(1, &chat_proto));
+            gen_proto.extend(encode_field_varint(2, step_idx));
+
+            conn.execute(
+                "INSERT INTO steps (idx, metadata) VALUES (?1, ?2)",
+                params![step_idx as i64, metadata_proto],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+                params![gen_idx as i64, gen_proto],
+            )
+            .unwrap();
+        };
+
+        insert_step(1, 10, 1_700_000_000_000, 1_500, 50_000, 10_000, 40_000, 5_000, 4_500);
+        insert_step(2, 11, 1_700_000_100_000, 800, 10_000, 5_000, 45_000, 2_000, 500);
+        drop(conn);
+
+        let pricing = ModelPriceCatalog::builtin();
+        let obs = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(50_000),
+            acp_context_window: Some(1_048_576),
+            is_turn_completion: true,
+            ..Default::default()
+        };
+        let snap = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
+        assert_eq!(snap.output_tokens, Some(7_000));
+        assert_eq!(snap.reasoning_output_tokens, Some(5_000));
+        assert_eq!(snap.output_tokens_per_sec_x10, Some(2_000));
+        assert_eq!(snap.session_output_tokens_per_sec_x10, Some(1_167));
+        assert_eq!(snap.session_timed_output_tokens, Some(7_000));
+        assert_eq!(snap.session_timed_output_ms, Some(60_000));
+        assert!(snap.estimated_cost_micros.is_some_and(|c| c > 0));
+
+        // Remove native DB to simulate SelectThread cold-restore when DB timestamps are absent:
+        // persisted latest & cumulative session TPS must be preserved rather than wiped to None.
+        let _ = std::fs::remove_file(&db_path);
+        let select_obs = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(50_000),
+            acp_context_window: Some(1_048_576),
+            previous_usage: Some(snap.clone()),
+            is_turn_completion: false,
+            ..Default::default()
+        };
+        let after_select = collect_agy_session_usage(Some(sid), Some(&tmp), &select_obs, &pricing);
+        assert_eq!(after_select.output_tokens_per_sec_x10, Some(2_000));
+        assert_eq!(after_select.session_output_tokens_per_sec_x10, Some(1_167));
+        assert_eq!(after_select.session_timed_output_tokens, Some(7_000));
+        assert_eq!(after_select.session_timed_output_ms, Some(60_000));
+        assert_eq!(after_select.estimated_cost_micros, snap.estimated_cost_micros);
+
+        // ACP window matching: streamed reasoning counts full output_tokens; hidden reasoning subtracts thought_tokens.
+        let pu = AgyPromptUsage {
+            input_tokens: Some(10_000),
+            output_tokens: Some(1_500),
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(500),
+            total_tokens: Some(11_500),
+        };
+        let streamed_thought = apply_agy_acp_turn_completion_with_window(
+            None,
+            Some("gemini-4-neon-high"),
+            Some(11_500),
+            Some(1_048_576),
+            Some(&pu),
+            Some(600),
+            Some(StreamGenerationWindow {
+                duration_ms: 10_000,
+                has_reasoning_deltas: true,
+                has_text_deltas: true,
+            }),
+            Some(15_000),
+            &pricing,
+        );
+        assert_eq!(streamed_thought.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(streamed_thought.session_output_tokens_per_sec_x10, Some(1_500));
+
+        let hidden_thought = apply_agy_acp_turn_completion_with_window(
+            None,
+            Some("gemini-4-neon-high"),
+            Some(11_500),
+            Some(1_048_576),
+            Some(&pu),
+            Some(600),
+            Some(StreamGenerationWindow {
+                duration_ms: 10_000,
+                has_reasoning_deltas: false,
+                has_text_deltas: true,
+            }),
+            Some(15_000),
+            &pricing,
+        );
+        assert_eq!(hidden_thought.output_tokens_per_sec_x10, Some(1_000));
+
+        // Intermediate steered commit without timing preserves previous TPS.
+        let steered = apply_agy_acp_turn_completion_with_window(
+            Some(streamed_thought),
+            Some("gemini-4-neon-high"),
+            Some(12_000),
+            Some(1_048_576),
+            Some(&pu),
+            None,
+            None,
+            None,
+            &pricing,
+        );
+        assert_eq!(steered.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(steered.session_output_tokens_per_sec_x10, Some(1_500));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wo152_r1_agy_preserves_last_tps_on_empty_window_and_truncated_cold_restore() {
+        use std::io::Write as _;
+
+        let pricing = ModelPriceCatalog::builtin();
+        let pu1 = AgyPromptUsage {
+            input_tokens: Some(10_000),
+            output_tokens: Some(1_500),
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(500),
+            total_tokens: Some(11_500),
+        };
+        let t1 = apply_agy_acp_turn_completion_with_window(
+            None,
+            Some("gemini-4-neon-high"),
+            Some(11_500),
+            Some(1_048_576),
+            Some(&pu1),
+            Some(600),
+            Some(StreamGenerationWindow {
+                duration_ms: 10_000,
+                has_reasoning_deltas: true,
+                has_text_deltas: true,
+            }),
+            Some(12_000),
+            &pricing,
+        );
+        assert_eq!(t1.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t1.session_output_tokens_per_sec_x10, Some(1_500));
+
+        // P1-2: Turn 2 completes with turn_duration_ms = Some(...) but NO positive streaming window
+        // (e.g. tool-only / sub-ms / no deltas): MUST preserve last confirmed TPS instead of None!
+        let pu2 = AgyPromptUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(200),
+            total_tokens: Some(5_200),
+        };
+        let t2_no_window = apply_agy_acp_turn_completion_with_window(
+            Some(t1.clone()),
+            Some("gemini-4-neon-high"),
+            Some(16_700),
+            Some(1_048_576),
+            Some(&pu2),
+            None,
+            None,
+            Some(3_000),
+            &pricing,
+        );
+        assert_eq!(t2_no_window.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_no_window.session_output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_no_window.ttft_ms, Some(600));
+
+        // P1-2: Hidden-only reasoning where eff_out == 0 also preserves last confirmed TPS!
+        let t2_zero_eff = apply_agy_acp_turn_completion_with_window(
+            Some(t1.clone()),
+            Some("gemini-4-neon-high"),
+            Some(16_700),
+            Some(1_048_576),
+            Some(&pu2),
+            Some(400),
+            Some(StreamGenerationWindow {
+                duration_ms: 1_000,
+                has_reasoning_deltas: false,
+                has_text_deltas: true,
+            }),
+            Some(1_400),
+            &pricing,
+        );
+        assert_eq!(t2_zero_eff.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(t2_zero_eff.session_output_tokens_per_sec_x10, Some(1_500));
+
+        // P2-3: Truncated (> MAX_TRANSCRIPT_STEPS) transcript on SelectThread with persisted
+        // `previous_usage` preserves cumulative cost & session TPS rather than wiping to None!
+        let tmp = std::env::temp_dir().join(format!("wb-agy-r1-trunc-{}", now_unix_ms()));
+        let sid = "conv-r1-trunc";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let mut f = File::create(logs_dir.join("transcript.jsonl")).unwrap();
+        for idx in 1..=2_060u64 {
+            writeln!(
+                f,
+                r#"{{"step_index":{idx},"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":100}}"#
+            )
+            .unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+
+        let select_obs = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(11_500),
+            acp_context_window: Some(1_048_576),
+            previous_usage: Some(t1.clone()),
+            is_turn_completion: false,
+            ..Default::default()
+        };
+        let restored = collect_agy_session_usage(Some(sid), Some(&tmp), &select_obs, &pricing);
+        assert_eq!(restored.estimated_cost_micros, t1.estimated_cost_micros);
+        assert_eq!(restored.output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored.session_output_tokens_per_sec_x10, Some(1_500));
+        assert_eq!(restored.latest_cache_hit_permille, Some(900));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

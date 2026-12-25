@@ -32,7 +32,8 @@ use crate::model::{
     LocalSessionScanRoots, LocalSessionScanSummary, LongSessionPhase, LongSessionPolicyConfig,
     ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
-    PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
+    PinnedMessageCandidate, QuestionPromptAnswer, QuotaWindowUsageSample, SequencedTranscriptItem,
+    SessionUsageSnapshot,
     SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
     ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
     ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
@@ -145,6 +146,8 @@ pub struct CoreRuntimeConfig {
     pub stall_observation_window: Duration,
     pub watchdog_judge: Option<WatchdogJudgeConfig>,
     pub auto_wake_parent: bool,
+    /// Opt-in legacy policy for auto-terminating stalled child sessions; defaults to `false` (`WO-151`).
+    pub auto_terminate_stalled_child: bool,
     /// Optional override for agy's native home directory containing `.gemini/antigravity-cli`
     /// (`conversation_summaries.db`, `brain/<sid>/.system_generated/logs/transcript.jsonl`).
     pub agy_native_home: Option<PathBuf>,
@@ -195,6 +198,7 @@ impl Default for CoreRuntimeConfig {
             stall_observation_window: DEFAULT_STALL_OBSERVATION_WINDOW,
             watchdog_judge: None,
             auto_wake_parent: true,
+            auto_terminate_stalled_child: false,
             agy_native_home: None,
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
@@ -267,6 +271,7 @@ impl CoreRuntimeConfig {
         self.stall_observation_window = Duration::from_secs(config.observation_secs);
         self.watchdog_judge = config.judge;
         self.auto_wake_parent = config.auto_wake_parent;
+        self.auto_terminate_stalled_child = config.auto_terminate_stalled_child;
         self
     }
 
@@ -694,6 +699,11 @@ pub enum UiCommand {
     SetPeerRelayUrl {
         relay_url: Option<String>,
     },
+    /// Atomically persists and applies both self-hosted Relay URL and optional access token (`WO-156`).
+    SetPeerRelayConfig {
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+    },
     /// On-demand paginated thread listing for an expanded remote host or search query (`M6-05`).
     LoadRemoteHostThreads {
         host_id: String,
@@ -861,6 +871,10 @@ pub enum UiCommand {
     RefreshAgyQuota {
         force: bool,
     },
+    /// Persists freshly sampled quota window back-calculation values into SQLite (`WO-152`).
+    SaveQuotaBackcalcSamples {
+        samples: BTreeMap<String, QuotaWindowUsageSample>,
+    },
     /// Runs an isolated, read-only `/btw` sidebar explanation request (`WO-120B`).
     /// Never writes SQLite `threads` / `transcript_items` and never touches active main sessions.
     AskBtwSideExplain {
@@ -989,6 +1003,7 @@ impl UiCommand {
             Self::StartPeerServer { .. } => "StartPeerServer",
             Self::StopPeerServer => "StopPeerServer",
             Self::SetPeerRelayUrl { .. } => "SetPeerRelayUrl",
+            Self::SetPeerRelayConfig { .. } => "SetPeerRelayConfig",
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CreateRemoteThread { .. } => "CreateRemoteThread",
@@ -1017,6 +1032,7 @@ impl UiCommand {
             Self::ScanLocalSessions { .. } => "ScanLocalSessions",
             Self::ImportLocalSessions { .. } => "ImportLocalSessions",
             Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
+            Self::SaveQuotaBackcalcSamples { .. } => "SaveQuotaBackcalcSamples",
             Self::AskBtwSideExplain { .. } => "AskBtwSideExplain",
             Self::CancelBtwSideExplain { .. } => "CancelBtwSideExplain",
             Self::ConfigureMcpBridge { .. } => "ConfigureMcpBridge",
@@ -1230,6 +1246,12 @@ pub enum CoreEvent {
         state: ThreadRunState,
         turn_metrics: TurnMetrics,
     },
+    /// Authoritative count of active (`Armed` / `PendingDelivery`) watches waiting to notify
+    /// `thread_id` (`WO-151`), driving the independent "监听中 (Watching)" parent status.
+    ThreadWatchCountUpdated {
+        thread_id: String,
+        active_watch_count: usize,
+    },
     /// Incremental elapsed-time or token-usage update for the 11 DIP composer status row.
     TurnMetricsUpdated {
         thread_id: String,
@@ -1360,6 +1382,11 @@ pub enum CoreEvent {
     /// Persisted local cloud Relay WSS URL updated (`M7-03`).
     PeerRelayConfigUpdated {
         relay_url: Option<String>,
+    },
+    /// Persisted local self-hosted Relay URL and optional access token updated (`WO-156`).
+    PeerRelayAuthUpdated {
+        relay_url: Option<String>,
+        relay_token: Option<String>,
     },
     /// Live local host Relay `/register` daemon status update (`M7-03`).
     PeerRelayStatusUpdated {
@@ -1515,6 +1542,8 @@ pub enum CoreEvent {
     /// Live Codex account rate-limit snapshot updated (`account/rateLimits/updated`) or cleared
     /// (`account/updated`) (`WO-088`, `C-05`).
     CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
+    /// Persisted quota window back-calculation samples updated on quota refresh or turn settlement (`WO-152`).
+    QuotaBackcalcUpdated(BTreeMap<String, QuotaWindowUsageSample>),
     /// Streaming text chunk for an isolated `/btw` sidebar explanation request (`WO-120B`).
     BtwExplainDelta {
         request_id: String,

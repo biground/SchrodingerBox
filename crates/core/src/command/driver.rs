@@ -146,8 +146,8 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.tick_agy_background_and_wake_observers(now);
-        let _ = expire_timed_out_watches(&mut self.db, now);
         self.drain_all_pending_watches(now);
+        self.drain_all_pending_stall_notices(now);
         self.check_stalled_child_threads(now);
         self.check_pi_auto_idle_reclaim(now);
         self.check_agy_auto_idle_reclaim(now);
@@ -806,7 +806,8 @@ impl CoreWorker {
                 target_host_id,
                 caller_thread_id,
                 caller_principal,
-                watch_opt,
+                watch_enabled,
+                watch_warning,
                 result,
                 reply_target,
             } => {
@@ -815,7 +816,8 @@ impl CoreWorker {
                     &target_host_id,
                     &caller_thread_id,
                     &caller_principal,
-                    watch_opt,
+                    watch_enabled,
+                    watch_warning,
                     result,
                     reply_target,
                     now,
@@ -934,11 +936,13 @@ impl CoreWorker {
                     Ok(snapshot) => {
                         self.agy_quota_failure_count = 0;
                         self.agy_quota = Some(snapshot.clone());
+                        let _ = self.db.save_last_agy_quota(&snapshot, now);
                         self.emit(CoreEvent::AgyQuotaUpdated {
                             quota: Some(snapshot),
                             refreshing: false,
                             error: None,
                         });
+                        self.refresh_and_persist_quota_backcalc_from_ledger(HarnessKind::Agy, now);
                     }
                     Err(err) => {
                         let bump = if err.severe { 2 } else { 1 };
@@ -980,6 +984,28 @@ impl CoreWorker {
                     .unwrap_or(0);
                 let should_apply = generation >= latest_gen && !usage.is_empty();
                 if should_apply {
+                    let prev_usage = self
+                        .db
+                        .load_thread_usage_metrics(&thread_id)
+                        .ok()
+                        .flatten();
+                    let prev_cost = prev_usage
+                        .as_ref()
+                        .and_then(|u| u.estimated_cost_micros)
+                        .unwrap_or(0);
+                    let prev_tokens = prev_usage
+                        .as_ref()
+                        .and_then(|u| u.total_tokens)
+                        .unwrap_or(0);
+                    let delta_cost = usage
+                        .estimated_cost_micros
+                        .unwrap_or(0)
+                        .saturating_sub(prev_cost);
+                    let delta_tokens = usage
+                        .total_tokens
+                        .unwrap_or(0)
+                        .saturating_sub(prev_tokens);
+                    let usage_model_id = usage.last_model_id.clone();
                     let _ = self.db.update_thread_usage_metrics(&thread_id, &usage);
                     if let Some(native_win) = usage.context_window_tokens.filter(|&w| w > 0) {
                         let updated_turn_metrics =
@@ -1023,6 +1049,15 @@ impl CoreWorker {
                         usage,
                     });
                     self.on_long_session_usage_updated(&thread_id, usage_permille, now);
+                    if delta_cost > 0 || delta_tokens > 0 {
+                        self.record_turn_cost_into_quota_backcalc(
+                            HarnessKind::Agy,
+                            usage_model_id.as_deref(),
+                            delta_cost,
+                            delta_tokens,
+                            now,
+                        );
+                    }
                 }
                 if let Some(mut next_job) = self.agy_usage_queued.remove(&thread_id) {
                     // Refresh `previous_usage` from the latest committed SQLite snapshot before
@@ -1140,9 +1175,25 @@ pub(super) fn run_worker_loop(
         "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
         boot_now,
     );
-    // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
-    // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
-    let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
+    // M5-03 / WO-151 crash/restart watch reconciliation: Delivering -> Undeliverable,
+    // legacy finite-deadline Armed -> upgraded to lifecycle-bound (i64::MAX),
+    // already-terminal Armed -> PendingDelivery, interrupted running local Armed ->
+    // PendingDelivery(Interrupted), remote Armed preserved, archived/deleted parent -> Undeliverable.
+    let startup_watch_reconcile = match reconcile_watches_on_startup(&mut db, boot_now) {
+        Ok(report) => Some(report),
+        Err(err) => {
+            emit_event(
+                &seq_gen,
+                &subscriptions,
+                &shared,
+                CoreEvent::Error {
+                    operation: "ReconcileWatchesOnStartup".into(),
+                    message: err.to_string(),
+                },
+            );
+            None
+        }
+    };
     // Watches need the pre-crash Running state to identify interrupted targets.
     if startup_watch_reconcile.is_some()
         && let Err(err) = db.reconcile_stale_running_threads_on_startup(boot_now)
@@ -1195,6 +1246,7 @@ pub(super) fn run_worker_loop(
     } else {
         db.get_peer_relay_url().ok().flatten()
     };
+    let initial_peer_relay_token = db.get_peer_relay_token().ok().flatten();
 
     let initial_long_session_policy = db.get_long_session_policy().unwrap_or_default();
     let initial_long_session_enabled_threads: HashSet<String> = db
@@ -1210,6 +1262,15 @@ pub(super) fn run_worker_loop(
     mcp_bridge_shared.set_bearer_token(initial_mcp_bridge_config.bearer_token.clone());
     mcp_bridge_shared.set_allow_user_turn_trigger(initial_mcp_bridge_config.allow_user_turn_trigger);
     mcp_bridge_shared.replace_subscriptions(initial_mcp_subscriptions);
+    let initial_agy_quota = db.load_last_agy_quota().ok().flatten();
+    if let Ok(Some(rl)) = db.load_last_codex_rate_limits() {
+        shared.replace_codex_rate_limits(Some(rl));
+    }
+    if let Ok(samples) = db.load_quota_backcalc_samples()
+        && !samples.is_empty()
+    {
+        shared.replace_quota_backcalc_samples(samples);
+    }
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
 
     let mut worker = CoreWorker {
@@ -1232,7 +1293,7 @@ pub(super) fn run_worker_loop(
         agy_quota_mode,
         btw_tasks: HashMap::new(),
         btw_finished_workers: Vec::new(),
-        agy_quota: None,
+        agy_quota: initial_agy_quota,
         agy_quota_in_flight: false,
         agy_quota_worker: None,
         agy_quota_done_rx: None,
@@ -1324,6 +1385,7 @@ pub(super) fn run_worker_loop(
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: initial_peer_relay_url,
+        peer_relay_token: initial_peer_relay_token,
         peer_relay_tls,
         peer_disable_direct_for_test,
         next_local_import_batch_id: 0,
@@ -1387,8 +1449,9 @@ pub(super) fn run_worker_loop(
 
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
-        let has_stall_monitoring = worker.watchdog.timeout.is_some()
-            && !worker.child_turn_last_activity_at.is_empty();
+        let has_stall_monitoring = (worker.watchdog.timeout.is_some()
+            && !worker.child_turn_last_activity_at.is_empty())
+            || worker.watchdog.has_pending_stall_notices();
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()

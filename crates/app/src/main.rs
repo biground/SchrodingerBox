@@ -41,8 +41,9 @@ use crate::theme::{
     init_theme_preference, load_persisted_theme_mode, set_theme_mode, theme_preference_path_for_db,
 };
 use crate::window::{
-    LaunchConfig, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController,
-    build_settings_window_options, build_window_options,
+    LaunchConfig, NOTIFICATION_CLICK_CHANNEL_CAPACITY, NativeNotificationController,
+    NativeNotificationPayload, NotificationJumpTarget, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand,
+    TrayController, build_settings_window_options, build_window_options,
 };
 
 /// CLI options controlling SQLite persistence (`--db-path`), deterministic M0 replay scenarios
@@ -451,6 +452,7 @@ pub struct AppHostState {
     core_handle: Option<Arc<CoreHandle>>,
     close_policy: WindowClosePolicy,
     tray: TrayController,
+    notifier: NativeNotificationController,
     main_window: Option<WindowHandle<Root>>,
     opening_window: bool,
     active_shell: Option<WeakEntity<WorkbenchShell>>,
@@ -461,6 +463,7 @@ pub struct AppHostState {
     last_settings_section: SettingsSection,
     last_active_thread_id: Option<String>,
     pending_new_thread_workspace_id: Option<String>,
+    pending_notification_jump: Option<NotificationJumpTarget>,
     project_harness_pref_path: Option<PathBuf>,
     project_default_harnesses: BTreeMap<String, HarnessKind>,
     explicit_exit_requested: bool,
@@ -508,6 +511,77 @@ pub fn remember_active_thread_id(cx: &mut App, thread_id: Option<String>) {
     cx.global_mut::<AppHostState>().last_active_thread_id = thread_id;
 }
 
+/// Dispatches one approved unfocused native OS notification (`WO-158`).
+pub fn dispatch_native_notification(payload: NativeNotificationPayload, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>().notifier.dispatch(payload);
+}
+
+/// Synchronizes the main window title prefix `(N) 薛定谔的魔盒` and native taskbar badge (`WO-158`).
+pub fn sync_main_window_todo_badge(todo_count: usize, window: &mut gpui::Window, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>()
+        .notifier
+        .sync_taskbar_badge(todo_count, window);
+}
+
+/// Stops taskbar attention flash and clears any lingering balloon when the main window gains focus.
+pub fn notify_main_window_focused(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>().notifier.on_window_focused();
+}
+
+/// Consumes any deferred notification click target queued while reopening the main window.
+pub fn take_pending_notification_jump(cx: &mut App) -> Option<NotificationJumpTarget> {
+    if !cx.has_global::<AppHostState>() {
+        return None;
+    }
+    cx.global_mut::<AppHostState>()
+        .pending_notification_jump
+        .take()
+}
+
+/// Brings the main window to the foreground (reopening from tray if hidden) and jumps directly to
+/// the target host, session, and approval/todo card (`WO-158`).
+fn activate_and_jump_to_notification_target(target: NotificationJumpTarget, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let (main_handle, active_shell) = {
+        let host = cx.global::<AppHostState>();
+        host.notifier.restore_and_foreground_main_window();
+        (host.main_window, host.active_shell.clone())
+    };
+    if let (Some(handle), Some(weak_shell)) = (main_handle, active_shell) {
+        let target_for_update = target.clone();
+        let ok = handle.update(cx, |_, window, cx| {
+            let _ = weak_shell.update(cx, |shell, cx| {
+                shell.jump_to_notification_target(target_for_update, false, window, cx);
+            });
+            window.activate_window();
+            cx.activate(true);
+        });
+        if ok.is_ok() {
+            let host = cx.global_mut::<AppHostState>();
+            if host.close_policy.is_background_host_mode() {
+                let _ = host.tray.sync(true, false);
+            }
+            return;
+        }
+    }
+    {
+        let host = cx.global_mut::<AppHostState>();
+        host.pending_notification_jump = Some(target);
+    }
+    open_or_focus_main_window(cx);
+}
+
 /// Idempotently withdraws the Windows tray icon (`NIM_DELETE`) and synchronously shuts down
 /// `CoreRuntime` (revoking credentials, stopping the Named Pipe server, and draining all managed
 /// Job Object child process trees to zero).
@@ -518,6 +592,7 @@ fn shutdown_host_resources(cx: &mut App) {
     let core_to_shutdown = {
         let host = cx.global_mut::<AppHostState>();
         host.tray.shutdown();
+        host.notifier.shutdown();
         if host.shutdown_completed {
             None
         } else {
@@ -1158,10 +1233,23 @@ pub fn open_or_focus_main_window(cx: &mut App) {
                         let _ = host.tray.sync(true, false);
                     }
                 }
-                if let (Some(ws_id), Some(weak_shell)) = (pending_ws, active_shell) {
+                if let (Some(ws_id), Some(weak_shell)) = (pending_ws, active_shell.clone()) {
                     let _ = window_handle.update(cx, |_, window, cx| {
                         let _ = weak_shell.update(cx, |shell, cx| {
                             shell.start_new_thread(Some(ws_id), window, cx);
+                        });
+                        window.activate_window();
+                    });
+                }
+                if let Some(weak_shell) = active_shell
+                    && weak_shell
+                        .upgrade()
+                        .is_some_and(|shell| shell.read(cx).is_ready_for_notification_jump())
+                    && let Some(target) = take_pending_notification_jump(cx)
+                {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = weak_shell.update(cx, |shell, cx| {
+                            shell.jump_to_notification_target(target, false, window, cx);
                         });
                         window.activate_window();
                     });
@@ -1330,6 +1418,8 @@ fn main() {
         });
 
         let (tray_tx, tray_rx) = flume::bounded::<TrayCommand>(TRAY_COMMAND_CHANNEL_CAPACITY);
+        let (notify_click_tx, notify_click_rx) =
+            flume::bounded::<String>(NOTIFICATION_CLICK_CHANNEL_CAPACITY);
         let close_policy = WindowClosePolicy::new(if cfg!(windows) {
             config.lifecycle_mode
         } else {
@@ -1340,6 +1430,7 @@ fn main() {
         if initial_bg {
             let _ = tray.sync(true, false);
         }
+        let notifier = NativeNotificationController::new(notify_click_tx);
 
         cx.set_quit_mode(if initial_bg {
             QuitMode::Explicit
@@ -1353,6 +1444,7 @@ fn main() {
             core_handle,
             close_policy,
             tray,
+            notifier,
             main_window: None,
             opening_window: false,
             active_shell: None,
@@ -1363,6 +1455,7 @@ fn main() {
             last_settings_section: SettingsSection::default(),
             last_active_thread_id: None,
             pending_new_thread_workspace_id: None,
+            pending_notification_jump: None,
             project_harness_pref_path,
             project_default_harnesses,
             explicit_exit_requested: false,
@@ -1475,6 +1568,18 @@ fn main() {
                     }
                     TrayCommand::QuitCompletely => request_explicit_app_exit(cx),
                 });
+            }
+        })
+        .detach();
+
+        // Event-driven async consumer for native OS notification clicks (bounded channel, zero polling).
+        cx.spawn(async move |cx| {
+            while let Ok(action_uri) = notify_click_rx.recv_async().await {
+                if let Some(target) = NotificationJumpTarget::from_action_uri(&action_uri) {
+                    cx.update(|cx| {
+                        activate_and_jump_to_notification_target(target, cx);
+                    });
+                }
             }
         })
         .detach();

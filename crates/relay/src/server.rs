@@ -15,7 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::{HeaderMap, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
@@ -28,8 +29,8 @@ use crate::config::{RelayConfig, RelayTlsMode};
 use crate::error::RelayError;
 use crate::limiter::TokenBucket;
 use crate::protocol::{
-    ControlClientMessage, ControlServerMessage, RelayRoute, TunnelControlMessage, close_codes,
-    parse_request_route,
+    ControlClientMessage, ControlServerMessage, HEADER_RELAY_AUTH_TOKEN, RelayRoute,
+    TunnelControlMessage, close_codes, parse_request_route,
 };
 
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
@@ -395,6 +396,9 @@ async fn handle_tcp_connection(
 
     let mut parsed_route: Option<RelayRoute> = None;
     let ws_config = state.ws_config();
+    let expected_auth_token = state.config.auth_token.as_deref();
+    let require_dial_auth = state.config.require_dial_auth;
+    let metrics_ref = &state.metrics;
     let ws_result = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         accept_hdr_async_with_config(
@@ -402,6 +406,39 @@ async fn handle_tcp_connection(
             |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
                 match parse_request_route(&req.uri().to_string(), req.headers()) {
                     Ok(route) => {
+                        if let Some(expected_token) = expected_auth_token {
+                            let unauthorized = match extract_relay_auth_token(req.headers()) {
+                                Err(()) => true,
+                                Ok(supplied) => {
+                                    let must_check = match &route {
+                                        RelayRoute::Register => true,
+                                        RelayRoute::Dial { .. } => {
+                                            require_dial_auth || supplied.is_some()
+                                        }
+                                        RelayRoute::TunnelAttach { .. } => supplied.is_some(),
+                                    };
+                                    must_check
+                                        && !supplied.is_some_and(|tok| {
+                                            constant_time_eq(
+                                                tok.as_bytes(),
+                                                expected_token.as_bytes(),
+                                            )
+                                        })
+                                }
+                            };
+                            if unauthorized {
+                                metrics_ref.rejected_auth.fetch_add(1, Ordering::AcqRel);
+                                let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(Some("missing or invalid relay auth token".into()))
+                                    .unwrap_or_else(|_| {
+                                        tokio_tungstenite::tungstenite::http::Response::new(Some(
+                                            "unauthorized".into(),
+                                        ))
+                                    });
+                                return Err(resp);
+                            }
+                        }
                         parsed_route = Some(route);
                         Ok(resp)
                     }
@@ -1220,6 +1257,46 @@ fn register_slot_sync(
         SlotRegisterOutcome::Registered {
             replaced_old_tx: None,
         }
+    }
+}
+
+fn extract_relay_auth_token(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+    let custom = match headers.get(HEADER_RELAY_AUTH_TOKEN) {
+        None => None,
+        Some(val) => {
+            let raw = val.to_str().map_err(|_| ())?.trim();
+            if raw.is_empty() {
+                return Err(());
+            }
+            Some(raw)
+        }
+    };
+    let bearer = match headers.get(AUTHORIZATION) {
+        None => None,
+        Some(val) => {
+            let raw = val.to_str().map_err(|_| ())?.trim();
+            if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+                let tok = raw[7..].trim();
+                if tok.is_empty() {
+                    return Err(());
+                }
+                Some(tok)
+            } else {
+                return Err(());
+            }
+        }
+    };
+    match (custom, bearer) {
+        (Some(a), Some(b)) => {
+            if constant_time_eq(a.as_bytes(), b.as_bytes()) {
+                Ok(Some(a))
+            } else {
+                Err(())
+            }
+        }
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
     }
 }
 

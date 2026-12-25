@@ -37,7 +37,8 @@ use crate::delegation::{
     mark_terminal, mark_unknown_dispatch, parse_delegate_model_and_thinking,
     parse_delegate_watch_option, parse_delegate_worktree_spec, parse_thread_read_pin_args,
     parse_thread_reference_target, provision_managed_worktree, reconcile_in_flight_delegations,
-    register_delegation, resolve_thread_target_with_optional_host, set_delegation_worktree_path,
+    reconcile_unknown_dispatch_from_native_evidence, register_delegation,
+    resolve_thread_target_with_optional_host, set_delegation_worktree_path,
     validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
@@ -60,7 +61,8 @@ use crate::harness::agy_rollback::{
 };
 use crate::harness::agy_usage::{
     AgyQuotaErrorKind, AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT,
-    apply_agy_acp_turn_completion, collect_agy_session_usage, fetch_agy_quota_cancellable,
+    apply_agy_acp_turn_completion_with_window, collect_agy_session_usage,
+    fetch_agy_quota_cancellable,
 };
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
@@ -71,12 +73,15 @@ use crate::harness::codex::{
     ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
     build_codex_turn_input_items, classify_codex_resume_error, default_workbench_dynamic_tools,
     format_codex_resume_error_message, is_codex_already_unarchived_error,
-    is_codex_fork_unsupported_error, is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
+    is_codex_fork_param_rejected_error, is_codex_fork_unsupported_error,
+    is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
 };
 use crate::harness::pi::{
-    PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
-    PiNativeModel, build_pi_tool_call_record, inspect_pi_session_file,
-    is_pi_fork_unsupported_error, split_pi_model_ref, validate_pi_thinking_level,
+    PiBranchPlan, PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent,
+    PiLaunchConfig, PiNativeModel, PiTokenUsage, build_pi_tool_call_record,
+    clone_and_truncate_pi_session_file, inspect_pi_session_file, is_pi_fork_unsupported_error,
+    read_pi_active_branch, split_pi_model_ref, validate_pi_thinking_level,
+    verify_pi_session_file_truncated,
 };
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
@@ -84,7 +89,7 @@ use crate::harness::{
     validate_pi_model_supports_images, workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
-    BackgroundTasksState, DisconnectReconcileOutcome, PendingDisconnectCheck,
+    BackgroundTasksState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
     ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction, ReclaimBlockerKind,
     ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
     evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
@@ -100,8 +105,9 @@ use crate::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE,
     DraftPayload, ForkMode, HarnessKind, ImageAttachment, LongSessionPhase,
     LongSessionPolicyConfig, MAX_INITIAL_USER_BACKFILL_ITEMS, MAX_MANUAL_EXCERPT_BYTES,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
-    REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind, QuotaBucket, QuotaPeriodKind,
+    QuotaWindowUsageSample, REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem,
+    StreamGenerationMeter, SubmitOrigin, ThinkingLevel,
     ThreadCreationOrigin, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
     ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics,
     UnifiedDiffFile, build_fork_excerpt_context_prefix, merge_confirmed_diff_files,
@@ -149,24 +155,26 @@ use crate::peer::rpc::{
 };
 use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
 use crate::store::{
-    InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
+    InteractionResolveAction, StoreError, StoredTranscriptForkRow, WorkbenchDb, truncate_utf8_bytes,
+    unix_epoch_ms,
 };
 use crate::watch::{
     InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
-    TargetSettlementContext, WatchListFilter, WatchState, WatchTerminalOutcome,
-    can_settle_watch_for_target, cancel_undelivered_watches_for_target,
-    claim_pending_watches_for_parent, count_undelivered_watches_for_notify_thread,
-    expire_timed_out_watches, format_watch_wake_message,
-    get_watch, get_watch_delivery_retry_state, has_active_or_pending_watches,
-    has_armed_watch_for_target,
-    list_ready_pending_notify_thread_ids, list_watches, mark_watches_delivered,
-    mark_watches_undeliverable, normalize_watch_timeout_ms, reconcile_watches_on_startup,
+    TargetSettlementContext, WATCH_TIMEOUT_DEPRECATION_WARNING, WatchListFilter, WatchState,
+    WatchTerminalOutcome, can_settle_watch_for_target, cancel_undelivered_watches_for_target,
+    claim_pending_watches_for_parent, count_active_watches_for_notify_thread,
+    count_undelivered_watches_for_notify_thread, format_child_stall_check_batch_message,
+    format_watch_wake_message, get_watch, get_watch_delivery_retry_state,
+    has_active_or_pending_watches, has_armed_watch_for_target,
+    list_armed_watch_notify_thread_ids_for_target, list_ready_pending_notify_thread_ids,
+    list_watches, mark_watches_delivered, mark_watches_undeliverable,
+    mark_watches_undeliverable_for_notify_thread, reconcile_watches_on_startup,
     record_watch_delivery_failure, register_watch, settle_armed_watches_for_remote_target,
     settle_armed_watches_for_target,
 };
 use self::watch::Watchdog;
 #[cfg(test)]
-use self::watch::WatchdogObservationState;
+use self::watch::{WatchdogJudgeVerdict, WatchdogObservationState};
 
 /// Default bounded capacity for UI -> Core commands.
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -265,6 +273,7 @@ struct SharedChannelState {
     shutdown_requested: AtomicBool,
     staged_codex_thread_permission: Mutex<Option<String>>,
     codex_rate_limits: Mutex<Option<CodexRateLimitsSnapshot>>,
+    quota_backcalc_samples: Mutex<BTreeMap<String, QuotaWindowUsageSample>>,
     codex_deferred_prompts: Mutex<HashMap<String, VecDeque<QueuedCodexPrompt>>>,
     latest_memory_breakdown: Mutex<Option<crate::process::memory::EngineMemoryBreakdown>>,
 }
@@ -330,11 +339,31 @@ impl SharedChannelState {
         }
     }
 
+    fn replace_codex_rate_limits(&self, snapshot: Option<CodexRateLimitsSnapshot>) {
+        if let Ok(mut guard) = self.codex_rate_limits.lock() {
+            *guard = snapshot;
+        }
+    }
+
     fn current_codex_rate_limits(&self) -> Option<CodexRateLimitsSnapshot> {
         self.codex_rate_limits
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    fn replace_quota_backcalc_samples(&self, samples: BTreeMap<String, QuotaWindowUsageSample>) {
+        if let Ok(mut guard) = self.quota_backcalc_samples.lock() {
+            *guard = samples;
+        }
+    }
+
+    fn current_quota_backcalc_samples(&self) -> BTreeMap<String, QuotaWindowUsageSample> {
+        self.quota_backcalc_samples
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     fn enqueue_deferred_codex_prompt(&self, thread_id: String, prompt: QueuedCodexPrompt) {
@@ -1158,6 +1187,7 @@ struct ActiveCodexTurn {
     thinking_level: Option<ThinkingLevel>,
     started_at: Instant,
     first_output_at: Option<Instant>,
+    stream_meter: StreamGenerationMeter,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1206,8 +1236,14 @@ struct ActivePiTurn {
     turn_token: u64,
     /// Becomes `true` once the matching `AgentStart` frame arrives on stdout.
     agent_started: bool,
+    model_id: Option<String>,
     started_at: Instant,
+    /// Per-LLM-turn request start baseline refreshed on `ToolExecutionEnd` / `TurnEnd` (`WO-152`).
+    turn_started_at: Instant,
     first_output_at: Option<Instant>,
+    /// Last per-turn TTFT measured before `first_output_at` resets on `TurnEnd` (`WO-152`).
+    last_turn_ttft_ms: Option<u64>,
+    stream_meter: StreamGenerationMeter,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1270,6 +1306,7 @@ struct ActiveAgyTurn {
     executed_model_id: Option<String>,
     started_at: Instant,
     first_output_at: Option<Instant>,
+    stream_meter: StreamGenerationMeter,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1457,7 +1494,8 @@ enum WorkerAsyncResult {
         target_host_id: String,
         caller_thread_id: String,
         caller_principal: String,
-        watch_opt: Option<Option<i64>>,
+        watch_enabled: bool,
+        watch_warning: Option<&'static str>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
     },
@@ -1555,7 +1593,7 @@ struct RemoteWatchLocalRegistration {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    timeout_ms: Option<i64>,
+    warning: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1564,7 +1602,6 @@ struct RemoteWatchSubscriber {
     target_thread_id: String,
     notify_thread_id: String,
     delegation_request_id: Option<String>,
-    expires_at_ms: i64,
 }
 
 enum WorkerInput {
@@ -1723,6 +1760,8 @@ struct CoreWorker {
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
     peer_relay_url: Option<String>,
+    /// Configured optional pre-shared access token for self-hosted `sb-relay` (`WO-156`).
+    peer_relay_token: Option<String>,
     /// Outer TLS trust config for outbound WSS Relay connections (`M7-03`).
     peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).
@@ -1804,6 +1843,344 @@ impl CoreWorker {
                 idx += 1;
             }
         }
+    }
+
+    fn collect_active_quota_window_bounds(
+        &self,
+        now: i64,
+    ) -> BTreeMap<String, (Option<i64>, Option<i64>)> {
+        const FIVE_HOUR_MS: i64 = 5 * 3_600_000;
+        const WEEKLY_MS: i64 = 7 * 86_400_000;
+        let mut bounds = BTreeMap::new();
+        if let Some(ref snap) = self.agy_quota {
+            for bucket in &snap.buckets {
+                let dur_ms = match bucket.period {
+                    QuotaPeriodKind::FiveHour | QuotaPeriodKind::Unknown => FIVE_HOUR_MS,
+                    QuotaPeriodKind::Weekly => WEEKLY_MS,
+                };
+                let reset_ms = bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(crate::harness::local_sessions::parse_timestamp_to_ms);
+                let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                bounds.insert(core_agy_quota_backcalc_key(bucket), (reset_ms, Some(start_ms)));
+            }
+        }
+        if let Some(snap) = self.shared.current_codex_rate_limits() {
+            for (role, win, fallback_ms) in [
+                ("primary", snap.primary.as_ref(), FIVE_HOUR_MS),
+                ("secondary", snap.secondary.as_ref(), WEEKLY_MS),
+            ] {
+                let Some(win) = win else {
+                    continue;
+                };
+                let dur_ms = win
+                    .window_duration_mins
+                    .filter(|&m| m > 0)
+                    .map(|m| (m as i64).saturating_mul(60_000))
+                    .unwrap_or(fallback_ms);
+                let reset_ms = win.resets_at.and_then(normalize_codex_reset_epoch_ms);
+                let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                bounds.insert(core_codex_quota_backcalc_key(role), (reset_ms, Some(start_ms)));
+            }
+        }
+        bounds
+    }
+
+    pub(super) fn handle_save_quota_backcalc_samples(
+        &mut self,
+        samples: BTreeMap<String, QuotaWindowUsageSample>,
+        now: i64,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        let prev = self.shared.current_quota_backcalc_samples();
+        let bounds = self.collect_active_quota_window_bounds(now);
+        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&samples, &bounds, now) {
+            self.shared.replace_quota_backcalc_samples(merged.clone());
+            if merged != prev {
+                self.emit(CoreEvent::QuotaBackcalcUpdated(merged));
+            }
+        }
+    }
+
+    pub(super) fn record_turn_cost_into_quota_backcalc(
+        &mut self,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        delta_cost_micros: u64,
+        delta_tokens: u64,
+        now: i64,
+    ) {
+        const FIVE_HOUR_MS: i64 = 5 * 3_600_000;
+        const WEEKLY_MS: i64 = 7 * 86_400_000;
+        if delta_cost_micros == 0 && delta_tokens == 0 {
+            return;
+        }
+        let mut windows: Vec<(String, Option<i64>, Option<i64>)> = Vec::new();
+        match harness {
+            HarnessKind::Codex => {
+                if let Some(snap) = self.shared.current_codex_rate_limits() {
+                    for (role, win_opt, fallback_ms) in [
+                        ("primary", snap.primary.as_ref(), FIVE_HOUR_MS),
+                        ("secondary", snap.secondary.as_ref(), WEEKLY_MS),
+                    ] {
+                        let Some(win) = win_opt else {
+                            continue;
+                        };
+                        let reset_ms = win.resets_at.and_then(normalize_codex_reset_epoch_ms);
+                        if reset_ms.is_some_and(|r| r <= now) {
+                            continue;
+                        }
+                        let dur_ms = win
+                            .window_duration_mins
+                            .filter(|&m| m > 0)
+                            .map(|m| (m as i64).saturating_mul(60_000))
+                            .unwrap_or(fallback_ms);
+                        let (start_ms, _) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                        windows.push((core_codex_quota_backcalc_key(role), reset_ms, Some(start_ms)));
+                    }
+                }
+            }
+            HarnessKind::Agy => {
+                if let Some(ref snap) = self.agy_quota {
+                    for bucket in &snap.buckets {
+                        let reset_ms = bucket
+                            .reset_time
+                            .as_deref()
+                            .and_then(crate::harness::local_sessions::parse_timestamp_to_ms);
+                        if reset_ms.is_some_and(|r| r <= now) {
+                            continue;
+                        }
+                        if agy_group_matches_model(bucket.group_name.as_deref(), model_id) {
+                            let dur_ms = match bucket.period {
+                                QuotaPeriodKind::FiveHour | QuotaPeriodKind::Unknown => {
+                                    FIVE_HOUR_MS
+                                }
+                                QuotaPeriodKind::Weekly => WEEKLY_MS,
+                            };
+                            let (start_ms, _) =
+                                resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                            windows.push((
+                                core_agy_quota_backcalc_key(bucket),
+                                reset_ms,
+                                Some(start_ms),
+                            ));
+                        }
+                    }
+                }
+            }
+            HarnessKind::Pi => return,
+        }
+        if windows.is_empty() {
+            return;
+        }
+        let prev = self.shared.current_quota_backcalc_samples();
+        if let Ok(updated) =
+            self.db
+                .record_live_quota_backcalc_delta(&windows, delta_cost_micros, delta_tokens, now)
+        {
+            self.shared.replace_quota_backcalc_samples(updated.clone());
+            if updated != prev {
+                self.emit(CoreEvent::QuotaBackcalcUpdated(updated));
+            }
+        }
+    }
+
+    pub(super) fn refresh_and_persist_quota_backcalc_from_ledger(
+        &mut self,
+        harness: HarnessKind,
+        now: i64,
+    ) {
+        const FIVE_HOUR_MS: i64 = 5 * 3_600_000;
+        const WEEKLY_MS: i64 = 7 * 86_400_000;
+
+        struct WindowSpec {
+            key: String,
+            group_name: Option<String>,
+            start_ms: i64,
+            end_ms: i64,
+            reset_ms: Option<i64>,
+        }
+
+        let mut specs = Vec::new();
+        match harness {
+            HarnessKind::Agy => {
+                let Some(ref snap) = self.agy_quota else {
+                    return;
+                };
+                for bucket in &snap.buckets {
+                    let dur_ms = match bucket.period {
+                        QuotaPeriodKind::FiveHour | QuotaPeriodKind::Unknown => FIVE_HOUR_MS,
+                        QuotaPeriodKind::Weekly => WEEKLY_MS,
+                    };
+                    let reset_ms = bucket
+                        .reset_time
+                        .as_deref()
+                        .and_then(crate::harness::local_sessions::parse_timestamp_to_ms);
+                    let (start_ms, end_ms) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                    specs.push(WindowSpec {
+                        key: core_agy_quota_backcalc_key(bucket),
+                        group_name: bucket.group_name.clone(),
+                        start_ms,
+                        end_ms,
+                        reset_ms,
+                    });
+                }
+            }
+            HarnessKind::Codex => {
+                let Some(snap) = self.shared.current_codex_rate_limits() else {
+                    return;
+                };
+                for (role, win_opt, fallback_ms) in [
+                    ("primary", snap.primary.as_ref(), FIVE_HOUR_MS),
+                    ("secondary", snap.secondary.as_ref(), WEEKLY_MS),
+                ] {
+                    let Some(win) = win_opt else {
+                        continue;
+                    };
+                    let dur_ms = win
+                        .window_duration_mins
+                        .filter(|&m| m > 0)
+                        .map(|m| (m as i64).saturating_mul(60_000))
+                        .unwrap_or(fallback_ms);
+                    let reset_ms = win.resets_at.and_then(normalize_codex_reset_epoch_ms);
+                    let (start_ms, end_ms) = resolve_core_quota_window_bounds(reset_ms, dur_ms, now);
+                    specs.push(WindowSpec {
+                        key: core_codex_quota_backcalc_key(role),
+                        group_name: None,
+                        start_ms,
+                        end_ms,
+                        reset_ms,
+                    });
+                }
+            }
+            HarnessKind::Pi => return,
+        }
+        if specs.is_empty() {
+            return;
+        }
+        if crate::usage_analytics::ensure_usage_ledger_schema(self.db.conn()).is_err() {
+            return;
+        }
+
+        let mut report_cache: BTreeMap<(i64, i64), crate::usage_analytics::UsageQueryResult> =
+            BTreeMap::new();
+        let mut queried: BTreeMap<String, QuotaWindowUsageSample> = BTreeMap::new();
+        let mut bounds: BTreeMap<String, (Option<i64>, Option<i64>)> = BTreeMap::new();
+
+        for spec in &specs {
+            bounds.insert(spec.key.clone(), (spec.reset_ms, Some(spec.start_ms)));
+            let range_key = (spec.start_ms, spec.end_ms);
+            if !report_cache.contains_key(&range_key) {
+                let query = crate::usage_analytics::UsageQuery {
+                    start_ms: spec.start_ms,
+                    end_ms: spec.end_ms,
+                    tz_offset_secs: 0,
+                    precision: crate::usage_analytics::BucketPrecision::Day,
+                    filter: crate::usage_analytics::UsageFilter {
+                        machine: None,
+                        harness: Some(harness.code().to_string()),
+                        model: None,
+                        project: None,
+                    },
+                };
+                if let Ok(fetched) =
+                    crate::usage_analytics::query_usage_analytics(self.db.conn(), &query, now)
+                {
+                    report_cache.insert(range_key, fetched);
+                }
+            }
+            let mut cost_micros = 0u64;
+            let mut tokens = 0u64;
+            if let Some(report) = report_cache.get(&range_key) {
+                for row in &report.by_model {
+                    if agy_group_matches_model(spec.group_name.as_deref(), Some(&row.key)) {
+                        cost_micros = cost_micros.saturating_add(row.agg.cost_micros);
+                        tokens = tokens.saturating_add(row.agg.total_tokens());
+                    }
+                }
+            }
+            queried.insert(
+                spec.key.clone(),
+                QuotaWindowUsageSample {
+                    cost_micros,
+                    tokens,
+                    reset_at_ms: spec.reset_ms,
+                },
+            );
+        }
+
+        let prev = self.shared.current_quota_backcalc_samples();
+        if let Ok(merged) = self.db.merge_quota_backcalc_samples(&queried, &bounds, now) {
+            self.shared.replace_quota_backcalc_samples(merged.clone());
+            if merged != prev {
+                self.emit(CoreEvent::QuotaBackcalcUpdated(merged));
+            }
+        }
+    }
+}
+
+fn resolve_core_quota_window_bounds(reset_ms: Option<i64>, duration_ms: i64, now: i64) -> (i64, i64) {
+    let dur = duration_ms.max(60_000);
+    let start_ms = match reset_ms {
+        Some(r) => {
+            let cand = r.saturating_sub(dur);
+            if cand < now && now.saturating_sub(cand) <= dur.saturating_mul(2) {
+                cand
+            } else {
+                now.saturating_sub(dur)
+            }
+        }
+        None => now.saturating_sub(dur),
+    };
+    let end_ms = now.max(start_ms).saturating_add(1);
+    (start_ms, end_ms)
+}
+
+fn normalize_codex_reset_epoch_ms(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        return None;
+    }
+    if raw < 1_000_000_000_000 {
+        raw.checked_mul(1_000)
+    } else {
+        Some(raw)
+    }
+}
+
+fn core_agy_quota_backcalc_key(bucket: &QuotaBucket) -> String {
+    format!("agy:{}:{}:{}", bucket.group_order, bucket.id, bucket.window)
+}
+
+fn core_codex_quota_backcalc_key(role: &str) -> String {
+    format!("codex:{role}")
+}
+
+fn agy_group_matches_model(group_name: Option<&str>, model_id: Option<&str>) -> bool {
+    let Some(group_raw) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(model_raw) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let group_lower = group_raw.to_ascii_lowercase();
+    let has_gemini = group_lower.contains("gemini");
+    let has_claude = group_lower.contains("claude");
+    let has_gpt = group_lower.contains("gpt");
+    let model_lower = model_raw.to_ascii_lowercase();
+    let is_o_series = model_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "o1" | "o3" | "o4"));
+    match (has_gemini, has_claude, has_gpt) {
+        (true, false, false) => model_lower.contains("gemini"),
+        (false, true, true) => {
+            model_lower.contains("claude") || model_lower.contains("gpt") || is_o_series
+        }
+        (false, true, false) => model_lower.contains("claude"),
+        (false, false, true) => model_lower.contains("gpt") || is_o_series,
+        _ => true,
     }
 }
 

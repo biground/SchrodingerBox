@@ -12,6 +12,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod limiter;
+pub mod link;
 pub mod protocol;
 pub mod server;
 pub mod tls;
@@ -26,10 +27,15 @@ pub use auth::{
 pub use config::{RelayConfig, RelayTlsMode, default_burst_bytes};
 pub use error::RelayError;
 pub use limiter::TokenBucket;
+pub use link::{
+    MAX_RELAY_LINK_LEN, MAX_RELAY_TOKEN_LEN, RELAY_LINK_PREFIX, RELAY_LINK_SCHEME, RelayLink,
+    RelayLinkError, format_relay_link, generate_random_relay_token, parse_relay_link,
+    validate_relay_token,
+};
 pub use protocol::{
-    ControlClientMessage, ControlServerMessage, HEADER_TUNNEL_TOKEN, PATH_DIAL, PATH_REGISTER,
-    PATH_TUNNEL_PREFIX, REGISTER_DOMAIN_PREFIX, RegisterProof, RelayRoute, TunnelControlMessage,
-    close_codes, parse_request_route,
+    ControlClientMessage, ControlServerMessage, HEADER_RELAY_AUTH_TOKEN, HEADER_TUNNEL_TOKEN,
+    PATH_DIAL, PATH_REGISTER, PATH_TUNNEL_PREFIX, REGISTER_DOMAIN_PREFIX, RegisterProof,
+    RelayRoute, TunnelControlMessage, close_codes, parse_request_route,
 };
 pub use server::{RelayHandle, RelayMetricsSnapshot, RelayServer, RelayStream};
 pub use tls::{

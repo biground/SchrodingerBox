@@ -2377,6 +2377,7 @@ fn build_dial_target(host: &PairedHostRecord) -> PeerDialTarget {
         host_id: host.host_id.clone(),
         endpoints: host.endpoints.clone(),
         relay_url: host.relay_url.clone(),
+        relay_auth_token: None,
         relay_tls: RelayTlsConfig::SystemRoots,
         disable_direct: false,
     }

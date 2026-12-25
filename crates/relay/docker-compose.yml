@@ -1,0 +1,85 @@
+# SchrodingerBox 自建加密中继（sb-relay）Docker Compose 示例配置
+#
+# 使用方法：
+#   1. 生成随机鉴权 Token（可任选其一）：
+#        openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+#      或构建后执行：
+#        docker compose -f crates/relay/docker-compose.yml run --rm sb-relay generate-token
+#   2. 准备证书目录（方案 A）：
+#        不要直接把 /etc/letsencrypt/live/<域名> 单独挂进 /certs（会因相对符号链接指向 ../../archive/
+#        且私钥属主 0600 root:root 导致容器内 UID 10001 读取失败）。
+#        请先用 `cp -L` 解引用复制到 crates/relay/certs 并赋权给 10001:10001（详见 docs/selfhost-relay.md）。
+#   3. 在 crates/relay/.env 写入环境变量后启动：
+#        docker compose -f crates/relay/docker-compose.yml up -d --build
+#   4. 打印一键接入链接（复制后直接粘贴到桌面端「设置 → 远程访问 → 一键粘贴导入中继链接」）：
+#        docker compose -f crates/relay/docker-compose.yml exec sb-relay sb-relay link
+
+services:
+  sb-relay:
+    build:
+      context: ../..
+      dockerfile: crates/relay/Dockerfile
+    image: sb-relay:local
+    container_name: sb-relay
+    restart: unless-stopped
+
+    # 容器内以非 root 用户（sbrelay:10001）监听 8443：
+    # - 方案 A（直接终止 TLS）：默认映射 "443:8443"
+    # - 方案 B（Caddy/Nginx 反代）：在 .env 设置 SB_RELAY_PORT_BINDING=127.0.0.1:8443:8443（严禁暴露明文到公网 0.0.0.0）
+    ports:
+      - "${SB_RELAY_PORT_BINDING:-443:8443}"
+
+    environment:
+      # 必填：对外提供服务的规范域名（必须与客户端 wss://<域名> 完全一致，Ed25519 注册签名强绑定此字段）
+      SB_RELAY_HOST: "${SB_RELAY_HOST:?请设置 SB_RELAY_HOST，例如 relay.example.com}"
+      # 必填：自建中继访问鉴权 Token（建议至少 32 字节随机值，保护 /register 不被陌生主机占用）
+      SB_RELAY_AUTH_TOKEN: "${SB_RELAY_AUTH_TOKEN:?请设置 SB_RELAY_AUTH_TOKEN}"
+      # 可选：用于 `sb-relay link` 输出完整公开地址（默认按 wss://${SB_RELAY_HOST} 拼装）
+      SB_RELAY_PUBLIC_URL: "${SB_RELAY_PUBLIC_URL:-}"
+      # 容器内监听地址（默认 0.0.0.0:8443，无需 CAP_NET_BIND_SERVICE）
+      SB_RELAY_LISTEN: "0.0.0.0:8443"
+
+      # --- 方案 A（推荐）：sb-relay 直接终止 TLS ---
+      # 注意此处使用 `${VAR-default}`（而非 `:-`）：
+      #   - 未设置变量时默认指向 `/certs/fullchain.pem` 与 `/certs/privkey.pem`；
+      #   - 在方案 B 中显式设置 `SB_RELAY_TLS_CERT=` / `SB_RELAY_TLS_KEY=`（空字符串）时不会回退默认值，可干净关闭容器内 TLS。
+      SB_RELAY_TLS_CERT: "${SB_RELAY_TLS_CERT-/certs/fullchain.pem}"
+      SB_RELAY_TLS_KEY: "${SB_RELAY_TLS_KEY-/certs/privkey.pem}"
+
+      # --- 方案 B：由 Caddy / Nginx 终结 TLS，容器仅暴露回环明文 WS ---
+      # 在 .env 中设置：
+      #   SB_RELAY_PORT_BINDING=127.0.0.1:8443:8443
+      #   SB_RELAY_TLS_CERT=
+      #   SB_RELAY_TLS_KEY=
+      #   SB_RELAY_ALLOW_PLAINTEXT_WS=1
+      SB_RELAY_ALLOW_PLAINTEXT_WS: "${SB_RELAY_ALLOW_PLAINTEXT_WS:-0}"
+
+      # 可选：是否要求 /dial 也强制携带 Token（默认 0 以兼容移动端 sbpair2 扫码；桌面端已自动在同源中继 /dial 透传 Token）
+      SB_RELAY_REQUIRE_DIAL_AUTH: "${SB_RELAY_REQUIRE_DIAL_AUTH:-0}"
+
+      # 可选：容量、限流与心跳参数（均为官方推荐默认值）
+      SB_RELAY_MAX_GLOBAL_CONNS: "${SB_RELAY_MAX_GLOBAL_CONNS:-1024}"
+      SB_RELAY_MAX_TUNNELS_PER_SLOT: "${SB_RELAY_MAX_TUNNELS_PER_SLOT:-32}"
+      SB_RELAY_RATE_LIMIT_BYTES_PER_SEC: "${SB_RELAY_RATE_LIMIT_BYTES_PER_SEC:-10485760}"
+      SB_RELAY_IDLE_TIMEOUT_SECS: "${SB_RELAY_IDLE_TIMEOUT_SECS:-120}"
+      SB_RELAY_HEARTBEAT_INTERVAL_SECS: "${SB_RELAY_HEARTBEAT_INTERVAL_SECS:-25}"
+
+    volumes:
+      # 方案 A：挂载包含真实 PEM 文件（非相对软链）且 UID 10001 可读的目录；方案 B 可保持为空目录或注释此段。
+      - "${SB_RELAY_CERT_DIR:-./certs}:/certs:ro"
+
+    # 最小权限安全加固
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 128m
+    pids_limit: 128
+
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sb-relay", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

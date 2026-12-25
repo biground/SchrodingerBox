@@ -201,7 +201,22 @@ impl CoreWorker {
                     return;
                 }
 
-                let watch_opt = parse_delegate_watch_option(arguments).ok().flatten();
+                let watch_opt = match parse_delegate_watch_option(arguments) {
+                    Ok(opt) => opt,
+                    Err(msg) => {
+                        self.send_remote_tool_reply(
+                            reply_target,
+                            CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                                "ok": false,
+                                "status_code": 400,
+                                "error": "invalid_arguments",
+                                "message": msg,
+                                "caller_thread_id": caller.thread_id,
+                            })),
+                        );
+                        return;
+                    }
+                };
                 let prompt = arguments
                     .get("prompt")
                     .and_then(serde_json::Value::as_str)
@@ -220,8 +235,8 @@ impl CoreWorker {
                     model_id,
                     thinking_level,
                     references: Vec::new(),
-                    watch: watch_opt.is_some(),
-                    watch_timeout_ms: watch_opt.flatten(),
+                    watch: watch_opt.enabled,
+                    watch_timeout_ms: None,
                     worktree_branch: local_rec.worktree_branch.clone(),
                     worktree_base_ref: local_rec.worktree_base_ref.clone(),
                 };
@@ -250,7 +265,10 @@ impl CoreWorker {
                         target_host_id,
                         caller_thread_id: caller_tid,
                         caller_principal,
-                        watch_opt,
+                        watch_enabled: watch_opt.enabled,
+                        watch_warning: watch_opt
+                            .deprecated_timeout_ignored
+                            .then_some(WATCH_TIMEOUT_DEPRECATION_WARNING),
                         result,
                         reply_target,
                     });
@@ -585,10 +603,26 @@ impl CoreWorker {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| caller.thread_id.clone());
-                let timeout_ms = arguments
+                let deprecated_timeout_ignored = match arguments
                     .get("timeout_ms")
                     .or_else(|| arguments.get("watch_timeout_ms"))
-                    .and_then(serde_json::Value::as_i64);
+                {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(v) if v.as_i64().is_some() => true,
+                    Some(_) => {
+                        self.send_remote_tool_reply(
+                            reply_target,
+                            CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                                "ok": false,
+                                "status_code": 400,
+                                "error": "invalid_arguments",
+                                "message": "argument 'timeout_ms' must be an integer",
+                                "caller_thread_id": caller.thread_id,
+                            })),
+                        );
+                        return;
+                    }
+                };
                 let del_req_id = arguments
                     .get("delegation_request_id")
                     .or_else(|| arguments.get("delegation_id"))
@@ -606,14 +640,15 @@ impl CoreWorker {
                     target_thread_id: parsed.thread_id.clone(),
                     notify_thread_id: notify_tid.clone(),
                     delegation_request_id: del_req_id.clone(),
-                    timeout_ms,
+                    timeout_ms: None,
                 };
                 let local_reg = RemoteWatchLocalRegistration {
                     target_host_id: host_id.clone(),
                     target_thread_id: parsed.thread_id.clone(),
                     notify_thread_id: notify_tid,
                     delegation_request_id: del_req_id,
-                    timeout_ms,
+                    warning: deprecated_timeout_ignored
+                        .then_some(WATCH_TIMEOUT_DEPRECATION_WARNING),
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
@@ -658,7 +693,8 @@ impl CoreWorker {
         target_host_id: &str,
         caller_thread_id: &str,
         caller_principal: &str,
-        watch_opt: Option<Option<i64>>,
+        watch_enabled: bool,
+        watch_warning: Option<&'static str>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
         now: i64,
@@ -694,7 +730,9 @@ impl CoreWorker {
                     }
                 }
                 let mut watch_json: Option<serde_json::Value> = None;
-                if let (Some(timeout_ms), Some(child_tid)) = (watch_opt, &remote_child_tid) {
+                if watch_enabled
+                    && let Some(child_tid) = &remote_child_tid
+                {
                     let initial_terminal = WatchTerminalOutcome::from_delegation_phase(
                         remote_resp.delegation.phase,
                     )
@@ -708,12 +746,13 @@ impl CoreWorker {
                         target_thread_id: child_tid.clone(),
                         target_host_id: Some(target_host_id.to_string()),
                         notify_thread_id: caller_thread_id.to_string(),
-                        timeout_ms,
+                        timeout_ms: None,
                     };
                     if let Ok(outcome) =
                         register_watch(&mut self.db, &wreq, initial_terminal.as_ref(), now)
                     {
                         let rec = outcome.record().clone();
+                        self.emit_thread_watch_count_updated(caller_thread_id);
                         watch_json = serde_json::to_value(&rec).ok();
                         if rec.state == WatchState::PendingDelivery {
                             self.drain_pending_watches_for_parent(caller_thread_id, now);
@@ -735,6 +774,9 @@ impl CoreWorker {
                 });
                 if let Some(w) = watch_json {
                     payload["watch"] = w;
+                }
+                if let Some(warning) = watch_warning {
+                    payload["warnings"] = serde_json::json!([warning]);
                 }
                 self.send_remote_tool_reply(
                     reply_target,
@@ -809,12 +851,13 @@ impl CoreWorker {
                         target_thread_id: reg.target_thread_id,
                         target_host_id: Some(reg.target_host_id),
                         notify_thread_id: reg.notify_thread_id.clone(),
-                        timeout_ms: reg.timeout_ms,
+                        timeout_ms: None,
                     };
                     if let Ok(outcome) =
                         register_watch(&mut self.db, &wreq, initial_terminal.as_ref(), now)
                     {
                         let rec = outcome.record().clone();
+                        self.emit_thread_watch_count_updated(&reg.notify_thread_id);
                         if rec.state == WatchState::PendingDelivery {
                             self.drain_pending_watches_for_parent(&reg.notify_thread_id, now);
                         }
@@ -825,6 +868,11 @@ impl CoreWorker {
                                 serde_json::to_value(rec).unwrap_or_else(|_| serde_json::json!({})),
                             );
                         }
+                    }
+                    if let Some(warning) = reg.warning
+                        && let Some(obj) = body.as_object_mut()
+                    {
+                        obj.insert("warnings".into(), serde_json::json!([warning]));
                     }
                 }
                 if let Some(obj) = body.as_object_mut() {
@@ -1020,6 +1068,7 @@ impl CoreWorker {
                                     )
                                 {
                                     for w in settled {
+                                        self.emit_thread_watch_count_updated(&w.notify_thread_id);
                                         self.drain_pending_watches_for_parent(
                                             &w.notify_thread_id,
                                             now,

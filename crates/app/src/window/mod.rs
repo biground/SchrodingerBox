@@ -1,6 +1,8 @@
 //! Windows window configuration, native caption hit-testing controls, `--native-titlebar`
-//! fallback, and native Win32 system tray controller (`M5-05`).
+//! fallback, native Win32 system tray controller (`M5-05`), and cross-platform desktop native
+//! notifications / taskbar todo badges (`WO-158`).
 
+pub mod notifications;
 pub mod tray;
 
 #[cfg(not(target_os = "windows"))]
@@ -18,6 +20,12 @@ use workbench_core::theme::ThemeMode;
 
 use crate::theme::GpuiTheme;
 
+pub use notifications::{
+    NOTIFICATION_CLICK_CHANNEL_CAPACITY, NativeNotificationController, NativeNotificationPayload,
+    NotificationCandidate, NotificationCategory, NotificationGate, NotificationGateDecision,
+    NotificationJumpTarget, ResolvedTodoJump, compute_todo_attention_summary, resolve_jump_plan,
+    resolve_primary_todo_target,
+};
 pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
 
 pub(crate) const TOPBAR_HEIGHT: f32 = 44.;

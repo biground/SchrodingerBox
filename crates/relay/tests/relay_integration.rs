@@ -10,12 +10,14 @@ use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async};
 use workbench_relay::{
-    ControlClientMessage, ControlServerMessage, RelayConfig, RelayHandle, RelayServer,
-    RelayTlsMode, TunnelControlMessage, build_client_config_with_root_cert, close_codes,
-    decode_b64_exact, derive_host_id, encode_b64, load_server_config_from_pem_bytes,
+    ControlClientMessage, ControlServerMessage, HEADER_RELAY_AUTH_TOKEN, RelayConfig, RelayHandle,
+    RelayServer, RelayTlsMode, TunnelControlMessage, build_client_config_with_root_cert,
+    close_codes, decode_b64_exact, derive_host_id, encode_b64, load_server_config_from_pem_bytes,
     sign_register_challenge,
 };
 
@@ -705,4 +707,106 @@ async fn handles_offline_dial_attach_timeout_multi_tunnel_isolation_oversize_and
     })
     .await;
     handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforces_optional_relay_auth_token_on_register_and_dial() {
+    let secret_token = "tok_selfhost_integration_test_99";
+    let mut cfg = plain_test_config("relay.token.local");
+    cfg.auth_token = Some(secret_token.to_string());
+    cfg.require_dial_auth = true;
+    let handle = RelayServer::spawn(cfg).await.unwrap();
+    let addr = handle.local_addr();
+
+    let try_ws = |path: &str, headers: &[(&str, &str)]| {
+        let url = format!("ws://{addr}{path}");
+        let hdrs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut req = url.into_client_request().unwrap();
+            for (k, v) in hdrs {
+                let name = HeaderName::from_bytes(k.as_bytes()).unwrap();
+                let val = HeaderValue::from_str(&v).unwrap();
+                req.headers_mut().insert(name, val);
+            }
+            client_async(req, MaybeTlsStream::Plain(tcp)).await
+        }
+    };
+
+    // 1) Missing token on /register -> HTTP 401 Unauthorized.
+    let err_missing = try_ws("/register", &[]).await.unwrap_err();
+    match err_missing {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 for missing token, got {other:?}"),
+    }
+
+    // 2) Wrong token on /register -> HTTP 401 Unauthorized.
+    let err_wrong = try_ws("/register", &[(HEADER_RELAY_AUTH_TOKEN, "wrong_token")])
+        .await
+        .unwrap_err();
+    match err_wrong {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 for wrong token, got {other:?}"),
+    }
+
+    // 3) Valid Authorization: Bearer token succeeds full Ed25519 registration.
+    let (kp, host_id) = gen_host_keypair();
+    let (mut ctrl, _) = try_ws(
+        "/register",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {secret_token}"))],
+    )
+    .await
+    .expect("valid bearer token must pass HTTP upgrade");
+    let challenge = match recv_text_json::<ControlServerMessage>(&mut ctrl).await {
+        ControlServerMessage::RegisterChallenge { challenge_b64, .. } => challenge_b64,
+        other => panic!("expected RegisterChallenge, got {other:?}"),
+    };
+    let proof = sign_register_challenge(&kp, "relay.token.local", &host_id, &challenge).unwrap();
+    ctrl.send(Message::Text(
+        serde_json::to_string(&ControlClientMessage::RegisterProof(proof))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        recv_text_json::<ControlServerMessage>(&mut ctrl).await,
+        ControlServerMessage::RegisterAck { .. }
+    ));
+
+    // 4) With require_dial_auth=true, /dial without token fails with HTTP 401.
+    let err_dial_no_tok = try_ws(&format!("/dial/{host_id}"), &[]).await.unwrap_err();
+    match err_dial_no_tok {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 for unauthenticated dial, got {other:?}"),
+    }
+
+    // 5) With valid x-sb-relay-token header, /dial succeeds and notifies host.
+    let dialer = try_ws(
+        &format!("/dial/{host_id}"),
+        &[(HEADER_RELAY_AUTH_TOKEN, secret_token)],
+    )
+    .await
+    .expect("valid x-sb-relay-token must allow dial");
+    match recv_text_json::<ControlServerMessage>(&mut ctrl).await {
+        ControlServerMessage::IncomingTunnel { .. } => {}
+        other => panic!("expected IncomingTunnel, got {other:?}"),
+    }
+
+    drop(dialer);
+    drop(ctrl);
+    wait_for_metrics(&handle, |m| {
+        m.active_connections == 0 && m.active_slots == 0 && m.pending_tunnels == 0
+    })
+    .await;
+    handle.shutdown().await;
 }

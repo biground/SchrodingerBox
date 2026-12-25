@@ -976,7 +976,9 @@ pub struct RemoteDelegateStartParams {
     pub references: Vec<ThreadReference>,
     #[serde(default)]
     pub watch: bool,
-    #[serde(default)]
+    /// Deprecated and ignored (`WO-151`); retained for wire deserialization compatibility with
+    /// older peers under `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_timeout_ms: Option<i64>,
     #[serde(default)]
     pub worktree_branch: Option<String>,
@@ -1060,7 +1062,9 @@ pub struct RemoteWatchRegisterParams {
     pub notify_thread_id: String,
     #[serde(default)]
     pub delegation_request_id: Option<String>,
-    #[serde(default)]
+    /// Deprecated and ignored (`WO-151`); retained for wire deserialization compatibility with
+    /// older peers under `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
 }
 

@@ -30,6 +30,8 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_AUTH: u8 = 3;
 const EXIT_NOT_FOUND_OR_CONFLICT: u8 = 4;
 
+const WATCH_TIMEOUT_DEPRECATION_WARNING: &str = "watch timeout flag (--watch-timeout-ms / --ttl-ms) is deprecated and ignored; watches are now lifecycle-bound until the target reaches a terminal state.";
+
 static AUTO_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,7 @@ struct ParsedInvocation {
     format: OutputFormat,
     watch_parent_pid: Option<u32>,
     timeout_ms: u64,
+    warnings: Vec<&'static str>,
     action: CliAction,
 }
 
@@ -145,6 +148,9 @@ fn main() -> ExitCode {
 
 fn run(raw_args: &[String]) -> Result<u8, CliError> {
     let parsed = parse_args(raw_args)?;
+    for warning in &parsed.warnings {
+        eprintln!("sb-cli warning: {warning}");
+    }
 
     match parsed.action {
         CliAction::Help => {
@@ -645,6 +651,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
     let mut timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
     let mut positional: Vec<String> = Vec::new();
     let mut flags: Vec<(String, Option<String>)> = Vec::new();
+    let mut warnings: Vec<&'static str> = Vec::new();
 
     if raw_args.is_empty() {
         return Ok(ParsedInvocation {
@@ -653,6 +660,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             format,
             watch_parent_pid,
             timeout_ms,
+            warnings,
             action: CliAction::Help,
         });
     }
@@ -668,6 +676,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     format,
                     watch_parent_pid,
                     timeout_ms,
+                    warnings,
                     action: CliAction::Help,
                 });
             }
@@ -678,6 +687,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     format,
                     watch_parent_pid,
                     timeout_ms,
+                    warnings,
                     action: CliAction::Version,
                 });
             }
@@ -751,6 +761,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
 
     match (group, verb) {
         ("delegate", "start") => {
+            let mut saw_deprecated_watch_timeout = false;
             for (k, v) in flags {
                 let val = v.unwrap_or_default();
                 match k.as_str() {
@@ -790,11 +801,11 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         let flag = parse_bool_flag(&val, "--watch")?;
                         args_map.insert("watch".into(), Value::Bool(flag));
                     }
-                    "--watch-timeout-ms" => {
-                        let n = val.trim().parse::<i64>().map_err(|err| {
-                            CliError::usage(format!("invalid --watch-timeout-ms '{val}': {err}"))
+                    "--watch-timeout-ms" | "--ttl-ms" => {
+                        let _ = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid {k} '{val}': {err}"))
                         })?;
-                        args_map.insert("watch_timeout_ms".into(), Value::Number(n.into()));
+                        saw_deprecated_watch_timeout = true;
                     }
                     "--worktree" | "--worktree-branch" => {
                         let valid = validate_cli_git_ref_flag(&val, &k)?;
@@ -810,6 +821,14 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         )));
                     }
                 }
+            }
+            if saw_deprecated_watch_timeout {
+                warnings.push(WATCH_TIMEOUT_DEPRECATION_WARNING);
+                // Legacy compat: passing only --watch-timeout-ms implicitly enables a
+                // lifecycle-bound watch, while an explicit `--watch false` takes precedence.
+                args_map
+                    .entry("watch".to_string())
+                    .or_insert(Value::Bool(true));
             }
             if args_map.contains_key("worktree_base_ref") && !args_map.contains_key("worktree") {
                 return Err(CliError::usage(
@@ -832,6 +851,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "delegate_start",
                     request_id: top_request_id,
@@ -922,6 +942,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_read",
                     request_id: None,
@@ -963,6 +984,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_send",
                     request_id: None,
@@ -1003,6 +1025,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_status",
                     request_id: top_request_id,
@@ -1054,6 +1077,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_cancel",
                     request_id: top_request_id,
@@ -1062,6 +1086,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             })
         }
         ("thread", "watch") => {
+            let mut saw_deprecated_watch_timeout = false;
             for (k, v) in flags {
                 let val = v.unwrap_or_default();
                 match k.as_str() {
@@ -1078,10 +1103,10 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         args_map.insert("notify_thread_id".into(), Value::String(val));
                     }
                     "--watch-timeout-ms" | "--ttl-ms" => {
-                        let n = val.trim().parse::<i64>().map_err(|err| {
+                        let _ = val.trim().parse::<i64>().map_err(|err| {
                             CliError::usage(format!("invalid {k} '{val}': {err}"))
                         })?;
-                        args_map.insert("timeout_ms".into(), Value::Number(n.into()));
+                        saw_deprecated_watch_timeout = true;
                     }
                     "--delegation-id" | "--delegation-request-id" => {
                         args_map.insert("delegation_request_id".into(), Value::String(val));
@@ -1092,6 +1117,9 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         )));
                     }
                 }
+            }
+            if saw_deprecated_watch_timeout {
+                warnings.push(WATCH_TIMEOUT_DEPRECATION_WARNING);
             }
             if !args_map.contains_key("target_thread_id") {
                 return Err(CliError::usage(
@@ -1104,6 +1132,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_watch",
                     request_id: None,
@@ -1147,6 +1176,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 format,
                 watch_parent_pid,
                 timeout_ms,
+                warnings,
                 action: CliAction::Command {
                     command_name: "thread_watches",
                     request_id: None,
@@ -1403,37 +1433,39 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
     Ok(val.clone())
 }
 
+fn usage_text() -> &'static str {
+    concat!(
+        "sb-cli — local control CLI for 薛定谔的魔盒 (SchrodingerBox / SB)\n\n",
+        "USAGE:\n",
+        "  sb-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+        "GLOBAL OPTIONS:\n",
+        "  --pipe <name>            Named Pipe or Unix socket path (default: $SB_CONTROL_PIPE)\n",
+        "  --token <hex>            Session bearer token (default: $SB_SESSION_TOKEN)\n",
+        "  --format <json|compact>  Output format (default: json)\n",
+        "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $SB_PARENT_PID)\n",
+        "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
+        "  -h, --help               Show this help\n",
+        "  -V, --version            Show version\n\n",
+        "SUBCOMMANDS:\n",
+        "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]\n",
+        "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
+        "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
+        "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
+        "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
+        "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]\n",
+        "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n",
+        "  schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]\n",
+        "  schedule list    [--db-path <path>]\n",
+        "  schedule status  --task-id <id> [--db-path <path>]\n",
+        "  schedule sync    [--db-path <path>] [--dry-run]\n\n",
+        "NOTES:\n",
+        "  Watch is asynchronous, durable, and lifecycle-bound (stays armed until the target reaches a terminal state\n",
+        "  or is explicitly cancelled). Registration returns immediately; no timeout or periodic re-registration is required.\n"
+    )
+}
+
 fn print_usage() {
-    println!(
-        concat!(
-            "sb-cli — local control CLI for 薛定谔的魔盒 (SchrodingerBox / SB)\n\n",
-            "USAGE:\n",
-            "  sb-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
-            "GLOBAL OPTIONS:\n",
-            "  --pipe <name>            Named Pipe or Unix socket path (default: $SB_CONTROL_PIPE)\n",
-            "  --token <hex>            Session bearer token (default: $SB_SESSION_TOKEN)\n",
-            "  --format <json|compact>  Output format (default: json)\n",
-            "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $SB_PARENT_PID)\n",
-            "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
-            "  -h, --help               Show this help\n",
-            "  -V, --version            Show version\n\n",
-            "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
-            "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
-            "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
-            "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
-            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
-            "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--watch-timeout-ms <ms>] [--delegation-id <id>]\n",
-            "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n",
-            "  schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]\n",
-            "  schedule list    [--db-path <path>]\n",
-            "  schedule status  --task-id <id> [--db-path <path>]\n",
-            "  schedule sync    [--db-path <path>] [--dry-run]\n\n",
-            "NOTES:\n",
-            "  Watches default to child-thread lifecycle binding (stay armed until the child reaches terminal state,\n",
-            "  is cancelled, or fails crash reconciliation); pass --watch-timeout-ms <ms> to enable an absolute timeout.\n"
-        )
-    );
+    println!("{}", usage_text());
 }
 
 fn arm_parent_exit_watchdog(parent_pid: u32) -> Result<(), CliError> {
@@ -1871,6 +1903,9 @@ mod tests {
 
     #[test]
     fn cli_parses_delegate_watch_and_thread_watch_subcommands() {
+        assert!(!usage_text().contains("--watch-timeout-ms"));
+        assert!(!usage_text().contains("--ttl-ms"));
+
         let del = parse_args(&to_args(&[
             "delegate",
             "start",
@@ -1882,14 +1917,59 @@ mod tests {
             "--watch-timeout-ms",
             "30000",
         ]))
-        .expect("parse delegate start --watch");
+        .expect("parse delegate start --watch with deprecated timeout");
+        assert_eq!(del.warnings, vec![WATCH_TIMEOUT_DEPRECATION_WARNING]);
         match del.action {
             CliAction::Command {
                 command_name, args, ..
             } => {
                 assert_eq!(command_name, "delegate_start");
                 assert_eq!(args["watch"], json!(true));
-                assert_eq!(args["watch_timeout_ms"], json!(30000));
+                assert!(args.get("watch_timeout_ms").is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Legacy caller passing only `--watch-timeout-ms` implicitly enables lifecycle-bound watch.
+        let del_legacy = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--request-id",
+            "req-w1-legacy",
+            "--prompt",
+            "audit",
+            "--watch-timeout-ms",
+            "30000",
+        ]))
+        .expect("parse legacy timeout-only delegate start");
+        assert_eq!(del_legacy.warnings, vec![WATCH_TIMEOUT_DEPRECATION_WARNING]);
+        match del_legacy.action {
+            CliAction::Command { args, .. } => {
+                assert_eq!(args["watch"], json!(true));
+                assert!(args.get("watch_timeout_ms").is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Explicit `--watch false` wins even when legacy `--watch-timeout-ms` is also provided.
+        let del_false = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--request-id",
+            "req-w1-false",
+            "--prompt",
+            "audit",
+            "--watch",
+            "false",
+            "--watch-timeout-ms",
+            "30000",
+        ]))
+        .expect("parse --watch false with deprecated timeout");
+        assert_eq!(del_false.warnings, vec![WATCH_TIMEOUT_DEPRECATION_WARNING]);
+        match del_false.action {
+            CliAction::Command { args, .. } => {
+                assert_eq!(args["watch"], json!(false));
+                assert!(args.get("watch_timeout_ms").is_none());
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -1905,6 +1985,7 @@ mod tests {
             "15000",
         ]))
         .expect("parse thread watch");
+        assert_eq!(watch.warnings, vec![WATCH_TIMEOUT_DEPRECATION_WARNING]);
         match watch.action {
             CliAction::Command {
                 command_name, args, ..
@@ -1912,10 +1993,21 @@ mod tests {
                 assert_eq!(command_name, "thread_watch");
                 assert_eq!(args["target_thread_id"], json!("thread://child-1"));
                 assert_eq!(args["notify_thread_id"], json!("parent-1"));
-                assert_eq!(args["timeout_ms"], json!(15000));
+                assert!(args.get("timeout_ms").is_none());
             }
             other => panic!("unexpected action: {other:?}"),
         }
+
+        let watch_clean = parse_args(&to_args(&[
+            "thread",
+            "watch",
+            "--thread-id",
+            "thread://child-1",
+            "--notify-thread-id",
+            "parent-1",
+        ]))
+        .expect("parse clean lifecycle-bound thread watch");
+        assert!(watch_clean.warnings.is_empty());
 
         let watches = parse_args(&to_args(&[
             "thread",
@@ -2016,6 +2108,10 @@ mod tests {
         assert!(instructions.contains("$env:SB_CLI_PATH"));
         assert!(instructions.contains("sb://local/threads/"));
         assert!(instructions.contains("Real sb-cli subcommands:"));
+        assert!(
+            !instructions.contains("--watch-timeout-ms") && !instructions.contains("--ttl-ms"),
+            "WO-151: sb-cli instructions must omit deprecated watch timeout flags"
+        );
 
         // Verify every documented subcommand and flag in the instructions parses cleanly
         // against the real `sb-cli` parser.

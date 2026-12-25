@@ -25,10 +25,11 @@ use std::fmt;
 
 pub use tools::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
-    MAX_THREAD_READ_MESSAGES_MAX_BYTES, MAX_THREAD_READ_RESULT_MAX_BYTES, ParsedThreadTarget,
-    VerifiedToolCaller, execute_dynamic_tool_call, format_prompt_with_thread_references,
-    parse_delegate_model_and_thinking, parse_delegate_watch_option, parse_thread_read_pin_args,
-    parse_thread_reference_target, resolve_thread_target_with_optional_host,
+    MAX_THREAD_READ_MESSAGES_MAX_BYTES, MAX_THREAD_READ_RESULT_MAX_BYTES,
+    ParsedDelegateWatchOption, ParsedThreadTarget, VerifiedToolCaller, execute_dynamic_tool_call,
+    format_prompt_with_thread_references, parse_delegate_model_and_thinking,
+    parse_delegate_watch_option, parse_thread_read_pin_args, parse_thread_reference_target,
+    resolve_thread_target_with_optional_host,
 };
 pub use worktree::{
     ProvisionedWorktree, WORKTREE_FORBIDDEN_ERROR_CODE, WorktreeError, WorktreeSpec,
@@ -761,6 +762,98 @@ pub fn mark_terminal(
             "phase": terminal_phase.code(),
             "result_cursor_seq": effective_cursor,
             "error_message": effective_error,
+        }),
+        now_ms,
+    )?;
+
+    let updated = query_by_id_in_tx(&tx, delegation_id)?
+        .ok_or_else(|| DelegationError::NotFound(delegation_id.to_string()))?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// Reconciles a delegation stuck in `UnknownDispatch` directly to a committed terminal phase
+/// (`Succeeded` / `Failed` / `Cancelled`) ONLY after native read-only inspection (e.g. Codex
+/// `thread/read`) proves the Harness accepted and settled the turn (`WO-151` / WO-B).
+///
+/// Strictly NEVER transitions `UnknownDispatch` back to `Registered` / `Dispatching` / `Accepted`
+/// and NEVER authorizes an automatic re-run.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_unknown_dispatch_from_native_evidence(
+    db: &mut WorkbenchDb,
+    delegation_id: &str,
+    child_thread_id: Option<&str>,
+    evidence: &NativeAcceptanceEvidence,
+    terminal_phase: DelegationPhase,
+    result_cursor_seq: Option<i64>,
+    error_message: Option<&str>,
+    now_ms: i64,
+) -> Result<DelegationRecord, DelegationError> {
+    if !terminal_phase.is_terminal() {
+        return Err(DelegationError::InvalidInput(format!(
+            "phase '{}' is not a terminal delegation phase",
+            terminal_phase.code()
+        )));
+    }
+    let child_tid = normalize_optional(child_thread_id);
+    let normalized_error = normalize_optional(error_message);
+    let tx = db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = query_by_id_in_tx(&tx, delegation_id)?
+        .ok_or_else(|| DelegationError::NotFound(delegation_id.to_string()))?;
+
+    if existing.phase != DelegationPhase::UnknownDispatch {
+        return Err(DelegationError::InvalidTransition {
+            delegation_id: existing.id,
+            from: existing.phase,
+            to: terminal_phase,
+            reason: "native evidence reconciliation only applies to UnknownDispatch delegations"
+                .into(),
+        });
+    }
+    evidence.validate(existing.harness, existing.target_host_id.as_deref())?;
+    let evidence_json = serde_json::to_string(evidence)?;
+    let effective_child = child_tid.or(existing.child_thread_id.clone());
+    let effective_cursor = result_cursor_seq.or(existing.result_cursor_seq);
+    let effective_error = if terminal_phase == DelegationPhase::Succeeded {
+        None
+    } else {
+        normalized_error.or(existing.error_message.clone())
+    };
+
+    tx.execute(
+        "UPDATE delegation_requests
+         SET phase = ?1,
+             child_thread_id = ?2,
+             native_acceptance_json = ?3,
+             result_cursor_seq = ?4,
+             error_message = ?5,
+             updated_at_ms = ?6
+         WHERE id = ?7 AND phase = 'unknown_dispatch'",
+        params![
+            terminal_phase.code(),
+            effective_child,
+            evidence_json,
+            effective_cursor,
+            effective_error,
+            now_ms,
+            delegation_id,
+        ],
+    )?;
+
+    append_delegation_journal_in_tx(
+        &tx,
+        existing.target_host_id.as_deref(),
+        existing.parent_thread_id.as_deref(),
+        local_child_thread_id(&existing).or(effective_child.as_deref()),
+        "delegation.reconciled_from_native",
+        serde_json::json!({
+            "delegation_id": delegation_id,
+            "phase": terminal_phase.code(),
+            "result_cursor_seq": effective_cursor,
+            "error_message": effective_error,
+            "native_acceptance": evidence,
         }),
         now_ms,
     )?;
@@ -1852,5 +1945,113 @@ mod tests {
             b_drift["actual_sha256"],
             crate::peer::sha256_hex(mutated_text.as_bytes())
         );
+    }
+
+    #[test]
+    fn wo151_a_codex_schema_omits_watch_timeouts_and_b_unknown_dispatch_reconciles_from_native_evidence()
+    {
+        use serde_json::{Value, json};
+
+        let parse_body = |resp: crate::harness::codex::CodexDynamicToolCallResponse| -> Value {
+            let crate::harness::codex::CodexDynamicToolOutputItem::InputText { text } =
+                &resp.content_items[0];
+            serde_json::from_str(text).unwrap()
+        };
+
+        // 1. WO-A: Codex dynamic tools schema must omit wall-clock watch timeout properties.
+        let tools = crate::harness::codex::default_workbench_dynamic_tools();
+        let del_tool = tools
+            .iter()
+            .find(|t| t.name == "delegate_start")
+            .expect("delegate_start tool");
+        let del_props = del_tool.input_schema["properties"]
+            .as_object()
+            .expect("delegate_start properties");
+        assert!(!del_props.contains_key("watch_timeout_ms"));
+        assert!(!del_props.contains_key("timeout_ms"));
+
+        let watch_tool = tools
+            .iter()
+            .find(|t| t.name == "thread_watch")
+            .expect("thread_watch tool");
+        let watch_props = watch_tool.input_schema["properties"]
+            .as_object()
+            .expect("thread_watch properties");
+        assert!(!watch_props.contains_key("timeout_ms"));
+        assert!(!watch_props.contains_key("watch_timeout_ms"));
+
+        // 2. WO-A: Legacy `delegate_start` passing `watch_timeout_ms` still succeeds and emits deprecation warning.
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_755_000_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\wo151-del", t0).unwrap();
+        let parent = db
+            .create_thread(&ws.id, "parent", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let caller = VerifiedToolCaller::for_codex(&parent.id, "native-parent-151", &ws.id);
+        let resp = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-wo151-legacy-timeout",
+                "prompt": "do long work",
+                "watch_timeout_ms": 5000
+            }),
+            t0 + 1,
+        );
+        assert!(resp.success);
+        let body = parse_body(resp);
+        assert_eq!(body["ok"], true);
+        let warnings = body["warnings"]
+            .as_array()
+            .expect("deprecated timeout must produce warnings array");
+        assert!(warnings.iter().any(|w| {
+            w.as_str() == Some(crate::watch::WATCH_TIMEOUT_DEPRECATION_WARNING)
+        }));
+        let del_id = body["delegation"]["id"].as_str().unwrap().to_string();
+
+        // 3. WO-B: `reconcile_unknown_dispatch_from_native_evidence` requires valid native proof
+        // and reconciles `UnknownDispatch -> Succeeded` without blindly resending.
+        mark_dispatching(&mut db, &del_id, None, t0 + 2).unwrap();
+        mark_unknown_dispatch(&mut db, &del_id, "disconnect in flight", t0 + 3).unwrap();
+        let bad_ev = NativeAcceptanceEvidence::Codex {
+            native_thread_id: String::new(),
+            turn_id: "turn-1".into(),
+            connection_generation: None,
+        };
+        assert_eq!(
+            reconcile_unknown_dispatch_from_native_evidence(
+                &mut db,
+                &del_id,
+                None,
+                &bad_ev,
+                DelegationPhase::Succeeded,
+                Some(9),
+                None,
+                t0 + 4,
+            )
+            .unwrap_err()
+            .status_code(),
+            400
+        );
+        let good_ev = NativeAcceptanceEvidence::Codex {
+            native_thread_id: "codex-nat-151".into(),
+            turn_id: "turn-151".into(),
+            connection_generation: None,
+        };
+        let reconciled = reconcile_unknown_dispatch_from_native_evidence(
+            &mut db,
+            &del_id,
+            None,
+            &good_ev,
+            DelegationPhase::Succeeded,
+            Some(9),
+            None,
+            t0 + 5,
+        )
+        .unwrap();
+        assert_eq!(reconciled.phase, DelegationPhase::Succeeded);
+        assert_eq!(reconciled.native_acceptance, Some(good_ev));
+        assert_eq!(reconciled.result_cursor_seq, Some(9));
     }
 }
