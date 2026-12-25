@@ -2270,10 +2270,15 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
 
-            // P1-01: when already drafting a remote new thread for the SAME `(hid, sw_id)`,
-            // validate remote capabilities and update `(harness, model_id)` strictly IN PLACE
-            // without losing `(hid, sw_id)` or existing draft text.
-            if let (Some(hid), Some(sw_id)) = (clean_host.as_ref(), clean_sw.as_ref()) {
+            // P1-01: when explicitly switching harness (`harness = Some(target_h)`) on the SAME
+            // remote new-thread draft `(hid, sw_id)`, validate remote capabilities and update
+            // `(harness, model_id)` strictly IN PLACE without losing `(hid, sw_id)` or draft text.
+            // When `harness` is `None`, always fall through to the full `NewThread` path so
+            // `latest_selection` generation, pagination invalidation, and recovery target update
+            // cleanly cancel any in-flight `OpenRemoteThread`.
+            if let (Some(hid), Some(sw_id), Some(target_h)) =
+                (clean_host.as_ref(), clean_sw.as_ref(), *harness)
+            {
                 enum RemoteInPlaceAction {
                     NotSameRemoteDraft,
                     Noop,
@@ -2293,7 +2298,7 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                             .is_some_and(|d| d.host_id == *hid && d.shared_workspace_id == *sw_id);
                     if !same_draft {
                         RemoteInPlaceAction::NotSameRemoteDraft
-                    } else if let Some(target_h) = *harness {
+                    } else {
                         let cur_h = model
                             .remote_new_thread_draft
                             .as_ref()
@@ -2317,8 +2322,6 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                         } else {
                             RemoteInPlaceAction::Unsupported(target_h)
                         }
-                    } else {
-                        RemoteInPlaceAction::Noop
                     }
                 };
                 match action {
@@ -2356,24 +2359,22 @@ pub fn handle_intent(ui: &UiStore, intent: UiIntent) {
                     RemoteInPlaceAction::NotSameRemoteDraft => {
                         // If a specific harness is requested for a brand-new remote draft and
                         // capabilities are already cached without that harness, reject cleanly.
-                        if let Some(target_h) = *harness {
-                            let explicitly_disallowed = ui
-                                .model
-                                .borrow()
-                                .remote_capabilities_for(hid, Some(sw_id.as_str()))
-                                .is_some_and(|caps| !caps.harnesses.contains(&target_h));
-                            if explicitly_disallowed {
-                                let msg = format!(
-                                    "远端共享工作区暂不支持 {} 引擎，已阻止切换",
-                                    target_h.label()
-                                );
-                                let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
-                                ui.signals.toast_action.set(None);
-                                ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
-                                dirty.toast = true;
-                                ui.commit_dirty(&dirty);
-                                return;
-                            }
+                        let explicitly_disallowed = ui
+                            .model
+                            .borrow()
+                            .remote_capabilities_for(hid, Some(sw_id.as_str()))
+                            .is_some_and(|caps| !caps.harnesses.contains(&target_h));
+                        if explicitly_disallowed {
+                            let msg = format!(
+                                "远端共享工作区暂不支持 {} 引擎，已阻止切换",
+                                target_h.label()
+                            );
+                            let id = ui.toast.borrow_mut().show(ToastTone::Warning, msg);
+                            ui.signals.toast_action.set(None);
+                            ui.schedule_toast_expiry(id, TOAST_DEFAULT_DURATION);
+                            dirty.toast = true;
+                            ui.commit_dirty(&dirty);
+                            return;
                         }
                     }
                 }
