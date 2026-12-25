@@ -17937,7 +17937,7 @@ mod tests {
                     }],
                 },
             };
-            let mut dirty = DirtyFlags::default();
+            let mut dirty = crate::store::DirtyFlags::default();
             let mut effects = Vec::new();
             reduce(&ui, ev, &mut dirty, &mut effects);
             ui.commit_dirty(&dirty);
