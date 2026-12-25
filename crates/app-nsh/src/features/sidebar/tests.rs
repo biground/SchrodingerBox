@@ -1446,8 +1446,8 @@ fn default_local_tab_peer_panel_projects_remote_sessions_and_reconciles_on_peers
                 thread_ids.contains(&"r-pinned"),
                 "pinned remote thread must stay visible in expanded Peer card under Local tab"
             );
-            assert_eq!(sec.unloaded_pending.len(), 1);
-            assert_eq!(sec.unloaded_pending[0].thread_id, "r-unloaded-pi");
+            assert_eq!(sec.pending_unloaded.len(), 1);
+            assert_eq!(sec.pending_unloaded[0].thread_id, "r-unloaded-pi");
         }
 
         // Full sidebar render under default `Local` tab with expanded peer card succeeds cleanly.
