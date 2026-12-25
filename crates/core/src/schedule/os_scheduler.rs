@@ -251,28 +251,15 @@ pub fn schedule_spec_requires_os_rearm(spec: &ScheduleSpec, backend: OsScheduler
             }
             _ => false,
         },
-        OsSchedulerKind::MacosLaunchd => match clean {
-            ScheduleSpec::Cron { expr } => {
-                let Ok(cron) = ParsedCron::parse(&expr) else {
-                    return false;
-                };
-                if cron.hours.len() == 24
-                    && cron.dom_wildcard
-                    && cron.dow_wildcard
-                    && cron.months.len() == 12
-                    && detect_uniform_step(&cron.minutes, 60).is_some()
-                {
-                    return false;
-                }
-                estimate_macos_cron_calendar_entries(&cron) > 128
-            }
-            _ => false,
-        },
         OsSchedulerKind::LinuxCrontab => match clean {
             ScheduleSpec::Interval { every_minutes } => !is_exact_crontab_interval(every_minutes),
             _ => false,
         },
-        OsSchedulerKind::LinuxSystemd | OsSchedulerKind::None => false,
+        // macOS launchd (`launchctl bootout` would kill the active launchd job process mid-flight)
+        // and Linux systemd (`OnCalendar` natively handles all specs) never re-arm during trigger.
+        OsSchedulerKind::MacosLaunchd | OsSchedulerKind::LinuxSystemd | OsSchedulerKind::None => {
+            false
+        }
     }
 }
 
@@ -283,36 +270,6 @@ const fn is_exact_crontab_interval(every_minutes: u32) -> bool {
         every_minutes % 60 == 0 && 24 % (every_minutes / 60) == 0
     } else {
         every_minutes == 24 * 60
-    }
-}
-
-fn estimate_macos_cron_calendar_entries(cron: &ParsedCron) -> usize {
-    let months = if cron.months.len() == 12 {
-        1
-    } else {
-        cron.months.len()
-    };
-    let hm = cron.hours.len().saturating_mul(cron.minutes.len());
-    if !cron.dom_wildcard && !cron.dow_wildcard {
-        // Vixie OR semantics: DOM-only union DOW-only.
-        let dom_part = months.saturating_mul(cron.days_of_month.len()).saturating_mul(hm);
-        let dow_part = months.saturating_mul(cron.days_of_week.len()).saturating_mul(hm);
-        dom_part.saturating_add(dow_part)
-    } else {
-        let doms = if cron.dom_wildcard {
-            1
-        } else {
-            cron.days_of_month.len()
-        };
-        let dows = if cron.dow_wildcard {
-            1
-        } else {
-            cron.days_of_week.len()
-        };
-        months
-            .saturating_mul(doms)
-            .saturating_mul(dows)
-            .saturating_mul(hm)
     }
 }
 
@@ -1330,6 +1287,13 @@ pub fn rearm_triggered_task_with_driver(
     now_ms: i64,
 ) -> Result<bool, String> {
     let backend = driver.kind();
+    if backend == OsSchedulerKind::MacosLaunchd {
+        // macOS launchd re-registration / removal invokes `launchctl bootout`, which terminates
+        // the currently running launchd job (`sb-cli`) mid-flight if called during a trigger.
+        // Launchd updates/cleanup therefore run strictly via desktop CRUD / startup reconcile
+        // outside the launchd job process (`WO-159` P1-5).
+        return Ok(false);
+    }
     let Some(task) = db.get_scheduled_task(task_id).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
@@ -2052,5 +2016,140 @@ mod tests {
         assert!(!crate::schedule::is_valid_schedule_task_id("bad id with space"));
         assert!(!crate::schedule::is_valid_schedule_task_id("bad%id"));
         assert!(!crate::schedule::is_valid_schedule_task_id("bad\"quote"));
+    }
+
+    #[test]
+    fn wo_159_r2_macos_launchd_never_rearms_or_bootouts_during_trigger() {
+        use crate::schedule::ScheduledTaskDraft;
+
+        struct PanicOnMutateMacosDriver;
+        impl OsSchedulerDriver for PanicOnMutateMacosDriver {
+            fn kind(&self) -> OsSchedulerKind {
+                OsSchedulerKind::MacosLaunchd
+            }
+
+            fn register_or_update(
+                &self,
+                _task: &ScheduledTaskRecord,
+                _ctx: &OsSchedulerContext,
+            ) -> Result<String, String> {
+                panic!("macOS launchd must NEVER call bootout/bootstrap during a triggered run");
+            }
+
+            fn remove(
+                &self,
+                _task_id: &str,
+                _os_task_id: Option<&str>,
+                _ctx: &OsSchedulerContext,
+            ) -> Result<(), String> {
+                panic!("macOS launchd must NEVER call bootout/remove during a triggered run");
+            }
+
+            fn list_registered_task_tokens(
+                &self,
+                _ctx: &OsSchedulerContext,
+            ) -> Result<BTreeSet<String>, String> {
+                Ok(BTreeSet::new())
+            }
+        }
+
+        // Dense macOS Cron specs (>128 entries) must NEVER request in-trigger re-arm.
+        for expr in [
+            "*/5 9-17 * * 1-5",
+            "*/10 9-17 * * 1-5",
+            "0,15,30,45 9-17 * * 1-5",
+        ] {
+            assert!(
+                !schedule_spec_requires_os_rearm(
+                    &ScheduleSpec::Cron { expr: expr.into() },
+                    OsSchedulerKind::MacosLaunchd,
+                ),
+                "macOS launchd must not re-arm `{expr}` during trigger"
+            );
+        }
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open db");
+        let t0 = local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8);
+        let ws = db
+            .open_or_create_project("/Users/alice/work/demo", t0)
+            .unwrap();
+
+        db.upsert_scheduled_task_with_tz(
+            &ScheduledTaskDraft {
+                id: Some("mac-dense-cron".into()),
+                workspace_id: ws.id.clone(),
+                name: "工作日高频巡检".into(),
+                prompt: "检查状态".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                spec: ScheduleSpec::Cron {
+                    expr: "*/5 9-17 * * 1-5".into(),
+                },
+                enabled: true,
+            },
+            t0,
+            UTC8,
+        )
+        .unwrap();
+        db.upsert_scheduled_task_with_tz(
+            &ScheduledTaskDraft {
+                id: Some("mac-once-done".into()),
+                workspace_id: ws.id,
+                name: "已完成一次性任务".into(),
+                prompt: "一次性执行".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                spec: ScheduleSpec::Once {
+                    run_at_ms: t0 + 60_000,
+                },
+                enabled: false,
+            },
+            t0,
+            UTC8,
+        )
+        .unwrap();
+        let _ = db.update_scheduled_task_os_sync(
+            "mac-once-done",
+            OsSchedulerKind::MacosLaunchd,
+            Some("com.schrodingerbox.schedule.mac-once-done"),
+            OsSyncState::Synced,
+            None,
+            t0,
+        );
+
+        let ctx = OsSchedulerContext {
+            cli_path: PathBuf::from("/usr/local/bin/sb-cli"),
+            db_path: PathBuf::from("/Users/alice/workbench.db"),
+            state_dir: PathBuf::from("/Users/alice/schedules"),
+            home_dir: Some(PathBuf::from("/Users/alice")),
+            now_ms: t0,
+            tz_offset_minutes: UTC8,
+        };
+
+        // Neither enabled dense Cron nor disabled Once may trigger launchctl bootout in-process.
+        assert!(
+            !rearm_triggered_task_with_driver(
+                &mut db,
+                &PanicOnMutateMacosDriver,
+                &ctx,
+                "mac-dense-cron",
+                t0,
+            )
+            .unwrap()
+        );
+        assert!(
+            !rearm_triggered_task_with_driver(
+                &mut db,
+                &PanicOnMutateMacosDriver,
+                &ctx,
+                "mac-once-done",
+                t0,
+            )
+            .unwrap()
+        );
     }
 }

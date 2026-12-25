@@ -421,7 +421,9 @@ impl CoreWorker {
         if let Ok(Some((task, _))) = finished {
             if is_one_shot && task.enabled {
                 let _ = self.db.set_scheduled_task_enabled(&task.id, false, None, now);
-                self.sync_single_task_with_os(&task.id, now);
+                if self.enable_os_scheduler_sync {
+                    self.sync_single_task_with_os(&task.id, now);
+                }
             } else {
                 self.rearm_task_in_os_if_needed(&task.id, now);
             }
